@@ -37,8 +37,10 @@ import {
   APPROVE_CAPABILITY,
   approvalRequiredByPolicy,
   approvalState,
+  clearRejection,
   contentFingerprint,
   newApprovalRequest,
+  newRejection,
   readApproval,
   type ApprovalState,
   type DraftApproval,
@@ -62,8 +64,14 @@ export interface DraftApprovalView {
   requestedAt: string | null;
   approvedBy: ApprovalPerson | null;
   approvedAt: string | null;
+  /** Who sent it back, when and why. All null unless it is waiting for the author to resubmit. */
+  rejectedBy: ApprovalPerson | null;
+  rejectedAt: string | null;
+  rejectionReason: string | null;
   /** The caller may approve it now. */
   canApprove: boolean;
+  /** The caller may send it back with a reason. */
+  canReject: boolean;
   /** The caller may switch the requirement off. */
   canTurnOff: boolean;
   /**
@@ -176,7 +184,9 @@ export class DraftApprovalService {
    * turn it off and schedule). Turning it on again after it was on is a
    * no-op, except for a request the workspace approval policy wrote, which
    * tells the approvers the first time. A policy request cannot be switched
-   * off while the policy still covers its author.
+   * off while the policy still covers its author. Asking again after an
+   * approver sent the draft back is a resubmission: the rejection is cleared
+   * and the approvers are told again.
    */
   async setRequired(
     workspaceId: string,
@@ -202,10 +212,41 @@ export class DraftApprovalService {
       // reaches this route (posts:draft) gets the current view back.
       const policyNotSentYet =
         !!current?.byPolicy && !current.notifiedAt && !current.approvedAt;
-      const wouldWrite = !current || policyNotSentYet;
+      // A rejected draft is asked about again by its author. Without this the
+      // "already on" no-op below would leave the stale reason on it for good.
+      const resubmitting = !!current?.rejectedAt;
+      const wouldWrite = !current || policyNotSentYet || resubmitting;
       if (wouldWrite && !mayRequestApproval(row, userId, role)) {
         throw new ForbiddenException(
           'Only the author or an approver can ask for approval on this draft.',
+        );
+      }
+      if (current && resubmitting) {
+        const now = new Date().toISOString();
+        const resubmitted: DraftApproval = {
+          ...clearRejection(current),
+          // A new request: a new time, so the approvers' email key differs
+          // from the first request's and they hear about it again.
+          requestedById: userId,
+          requestedAt: now,
+          // The approvers are told now, so a policy request is not "unsent".
+          ...(current.byPolicy ? { notifiedAt: now } : {}),
+        };
+        const changed = await this.writeResubmission(
+          workspaceId,
+          postId,
+          resubmitted,
+          userId,
+        );
+        if (changed) {
+          // Not awaited, like the first request.
+          void this.notifyApprovers(workspaceId, row, userId, now);
+        }
+        return this.view(
+          workspaceId,
+          await this.findRow(workspaceId, postId),
+          userId,
+          role,
         );
       }
       // A request the policy wrote silently on the first save: sending it
@@ -356,6 +397,86 @@ export class DraftApprovalService {
     );
   }
 
+  /**
+   * Send the draft back to its author with a reason. The request stays (the
+   * draft is still awaiting approval) and any grant is withdrawn. Same
+   * compare-and-set on `updated_at` as approve: a save that lands while the
+   * approver is typing the reason is not judged on content they never saw.
+   */
+  async reject(
+    workspaceId: string,
+    postId: string,
+    userId: string,
+    role: CallerRole,
+    reason: string,
+  ): Promise<DraftApprovalView> {
+    assertRoleCan(role, APPROVE_CAPABILITY);
+    const row = await this.findRow(workspaceId, postId);
+    if (!row) throw new NotFoundException('Post not found');
+    if (row.status !== 'draft') {
+      throw new BadRequestException('Only drafts can be sent back');
+    }
+    const current = readApproval(row.metadata);
+    if (!current) {
+      throw new BadRequestException('This draft is not waiting for approval');
+    }
+    if (!ALLOW_SELF_APPROVAL && current.requestedById === userId) {
+      throw new ForbiddenException(
+        'You asked for this approval, so someone else has to answer it',
+      );
+    }
+    // Already sent back and not resubmitted: the author has one reason to act
+    // on, and a second click must not ring their bell twice.
+    if (current.rejectedAt) return this.view(workspaceId, row, userId, role);
+
+    const rejected = newRejection(current, userId, reason);
+    const changed = await this.db.transaction(async (tx) => {
+      const rows = await tx
+        .update(posts)
+        .set({
+          metadata: sql`coalesce(${posts.metadata}, '{}'::jsonb) || jsonb_build_object('approval', ${JSON.stringify(rejected)}::jsonb)`,
+        })
+        .where(
+          and(
+            eq(posts.id, postId),
+            eq(posts.workspaceId, workspaceId),
+            eq(posts.status, 'draft'),
+            sql`(extract(epoch from ${posts.updatedAt}) * 1000000)::bigint = ${row.versionMicros}::bigint`,
+          ),
+        )
+        .returning({ id: posts.id });
+      if (rows.length > 0) {
+        await tx.insert(postHistory).values({
+          postId,
+          action: 'rejected',
+          previousStatus: 'draft',
+          newStatus: 'draft',
+          performedById: userId,
+        });
+      }
+      return rows.length > 0;
+    });
+    if (!changed) {
+      throw new ConflictException(
+        'The draft changed while you were reviewing it. Open it again to see the latest version.',
+      );
+    }
+    // Not awaited, like approve's notification.
+    void this.notifyRequesterOfRejection(
+      workspaceId,
+      row,
+      userId,
+      current.requestedById,
+      reason,
+    );
+    return this.view(
+      workspaceId,
+      await this.findRow(workspaceId, postId),
+      userId,
+      role,
+    );
+  }
+
   // ---------------------------------------------------------------------------
 
   private async findRow(
@@ -421,6 +542,45 @@ export class DraftApprovalService {
         await tx.insert(postHistory).values({
           postId,
           action,
+          previousStatus: 'draft',
+          newStatus: 'draft',
+          performedById: userId,
+        });
+      }
+      return rows.length > 0;
+    });
+  }
+
+  /**
+   * Replaces a rejected request with the author's fresh one, and records it.
+   * Conditional on the rejection still being there, so two clicks resubmit
+   * (and notify) once. Like writeApproval, never touches `updated_at`.
+   */
+  private async writeResubmission(
+    workspaceId: string,
+    postId: string,
+    approval: DraftApproval,
+    userId: string,
+  ): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      const rows = await tx
+        .update(posts)
+        .set({
+          metadata: sql`coalesce(${posts.metadata}, '{}'::jsonb) || jsonb_build_object('approval', ${JSON.stringify(approval)}::jsonb)`,
+        })
+        .where(
+          and(
+            eq(posts.id, postId),
+            eq(posts.workspaceId, workspaceId),
+            eq(posts.status, 'draft'),
+            sql`${posts.metadata} -> 'approval' ->> 'rejectedAt' IS NOT NULL`,
+          ),
+        )
+        .returning({ id: posts.id });
+      if (rows.length > 0) {
+        await tx.insert(postHistory).values({
+          postId,
+          action: 'approval_requested',
           previousStatus: 'draft',
           newStatus: 'draft',
           performedById: userId,
@@ -508,17 +668,27 @@ export class DraftApprovalService {
         requestedAt: null,
         approvedBy: null,
         approvedAt: null,
+        rejectedBy: null,
+        rejectedAt: null,
+        rejectionReason: null,
         canApprove: false,
+        canReject: false,
         canTurnOff,
         // Nothing saved yet: whoever saves it is its author.
         canRequest: !row || mayRequestApproval(row, userId, role),
       };
     }
     const state = approvalState(approval, contentFingerprint(row));
+    // A grant and a rejection never show together: approving clears the
+    // other, and a rejection withdraws the grant.
+    const showRejection = !!approval.rejectedAt && state !== 'approved';
     const people = await this.people([
       approval.requestedById,
       ...(state === 'approved' && approval.approvedById
         ? [approval.approvedById]
+        : []),
+      ...(showRejection && approval.rejectedById
+        ? [approval.rejectedById]
         : []),
     ]);
     return {
@@ -531,9 +701,23 @@ export class DraftApprovalService {
           ? (people.get(approval.approvedById) ?? null)
           : null,
       approvedAt: state === 'approved' ? approval.approvedAt : null,
+      rejectedBy:
+        showRejection && approval.rejectedById
+          ? (people.get(approval.rejectedById) ?? null)
+          : null,
+      rejectedAt: showRejection ? approval.rejectedAt : null,
+      rejectionReason: showRejection ? approval.rejectionReason : null,
       canApprove:
         state === 'pending' &&
         row.status === 'draft' &&
+        may(role, APPROVE_CAPABILITY) &&
+        (ALLOW_SELF_APPROVAL || approval.requestedById !== userId),
+      // Once sent back there is nothing more to say until the author
+      // resubmits; the same self-answer rule as approving.
+      canReject:
+        state === 'pending' &&
+        row.status === 'draft' &&
+        !approval.rejectedAt &&
         may(role, APPROVE_CAPABILITY) &&
         (ALLOW_SELF_APPROVAL || approval.requestedById !== userId),
       canTurnOff,
@@ -770,6 +954,44 @@ export class DraftApprovalService {
     } catch (err) {
       this.logger.warn(
         `draft_approved notification for post ${row.id} failed: ${(err as Error).message}`,
+      );
+    }
+  }
+
+  /**
+   * The bell, to whoever asked for the approval. No email: there is no
+   * designed rejection template yet. It rides the post_approved switch,
+   * because it answers the same request. Never throws.
+   */
+  private async notifyRequesterOfRejection(
+    workspaceId: string,
+    row: ApprovalRow,
+    rejecterId: string,
+    requesterId: string,
+    reason: string,
+  ): Promise<void> {
+    if (requesterId === rejecterId) return;
+    try {
+      const rejecter = await this.recipients.user(rejecterId);
+      const rejectedByName = rejecter
+        ? this.recipients.displayName(rejecter)
+        : 'A teammate';
+      await this.notify.notify({
+        userId: requesterId,
+        workspaceId,
+        event: 'post_approved',
+        bell: () =>
+          this.notifications.draftRejected(requesterId, {
+            workspaceId,
+            postId: row.id,
+            rejectedByName,
+            reason,
+            preview: readyPreview(row.content),
+          }),
+      });
+    } catch (err) {
+      this.logger.warn(
+        `draft_rejected notification for post ${row.id} failed: ${(err as Error).message}`,
       );
     }
   }

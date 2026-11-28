@@ -26,6 +26,7 @@ import { ComposerSchedulingService } from './services/composer-scheduling.servic
 import { PublishDraftDto } from './dto/publish-draft.dto';
 import { SaveDraftDto } from './dto/save-draft.dto';
 import { ScheduleDraftDto } from './dto/schedule-draft.dto';
+import { RejectApprovalDto } from './dto/reject-approval.dto';
 import { SetApprovalDto } from './dto/set-approval.dto';
 import { DraftApprovalService } from './services/draft-approval.service';
 import { LinkPreviewService } from './services/link-preview.service';
@@ -155,6 +156,20 @@ export class ComposerController {
     @CurrentWorkspaceRole() role: CallerRole,
   ) {
     return this.approvals.approve(wsId, draftId, user.userId, role);
+  }
+
+  /** Send the draft back to its author with a reason. ADMIN and OWNER. */
+  @RequireCapability('posts:approve')
+  @Post('drafts/:draftId/approval/reject')
+  @HttpCode(HttpStatus.OK)
+  async rejectDraft(
+    @Param('wsId', ParseUUIDPipe) wsId: string,
+    @Param('draftId', ParseUUIDPipe) draftId: string,
+    @Body() dto: RejectApprovalDto,
+    @CurrentUser() user: { userId: string },
+    @CurrentWorkspaceRole() role: CallerRole,
+  ) {
+    return this.approvals.reject(wsId, draftId, user.userId, role, dto.reason);
   }
 
   @RequireCapability('posts:draft')

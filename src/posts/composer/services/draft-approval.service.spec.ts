@@ -1,5 +1,9 @@
 /* eslint-disable @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/require-await, @typescript-eslint/no-unsafe-return, @typescript-eslint/no-unsafe-call -- test doubles are loosely typed */
-import { ForbiddenException, Logger } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  Logger,
+} from '@nestjs/common';
 import { campaigns } from '../../../drizzle/schema/campaigns.schema';
 import { socialMediaChannels } from '../../../drizzle/schema/channels.schema';
 import { posts } from '../../../drizzle/schema/posts.schema';
@@ -11,6 +15,7 @@ import {
 import { EmailOutboxService } from '../../../email/queue/email-outbox.service';
 import { getTemplate } from '../../../email/templates/registry';
 import { NotifyService } from '../../../notifications/notify.service';
+import { contentFingerprint } from '../../lib/draft-approval';
 import { DraftApprovalService } from './draft-approval.service';
 
 const WS = '11111111-1111-4111-8111-111111111111';
@@ -34,7 +39,13 @@ interface Harness {
   service: DraftApprovalService;
   row: Record<string, any>;
   queued: Array<{ id: string; data: EmailJobData }>;
-  bell: { approvalRequested: jest.Mock; draftApproved: jest.Mock };
+  bell: {
+    approvalRequested: jest.Mock;
+    draftApproved: jest.Mock;
+    draftRejected: jest.Mock;
+  };
+  /** Every post_history row the service wrote, in order. */
+  history: Array<Record<string, any>>;
   add: jest.Mock;
   outbox: EmailOutboxService;
   prefs: { shouldSend: jest.Mock };
@@ -42,8 +53,34 @@ interface Harness {
   tables: Map<unknown, any[]>;
 }
 
+/**
+ * The approval JSON an UPDATE's `metadata` SQL carries, or null when it only
+ * removes the key. The service passes it as one JSON string parameter.
+ */
+function approvalWrittenBy(metadata: unknown): Record<string, any> | null {
+  const walk = (node: any): Record<string, any> | null => {
+    if (typeof node === 'string' && node.startsWith('{"required":true')) {
+      return JSON.parse(node);
+    }
+    const chunks = node?.queryChunks ?? node?.value;
+    for (const child of Array.isArray(chunks) ? chunks : []) {
+      const found = walk(child);
+      if (found) return found;
+    }
+    return null;
+  };
+  return walk(metadata);
+}
+
 /** A select chain that resolves to the rows registered for its table. */
-function fakeDb(tables: Map<unknown, any[]>) {
+function fakeDb(
+  tables: Map<unknown, any[]>,
+  hooks: {
+    /** The `metadata.approval` an UPDATE wrote, as the service built it. */
+    onApproval?: (approval: Record<string, any>) => void;
+    onHistory?: (values: Record<string, any>) => void;
+  } = {},
+) {
   const select = () => ({
     from: (table: unknown) => {
       const chain: any = {
@@ -57,9 +94,19 @@ function fakeDb(tables: Map<unknown, any[]>) {
   });
   const tx = {
     update: () => ({
-      set: () => ({ where: () => ({ returning: async () => [{ id: POST }] }) }),
+      set: (values: { metadata?: unknown }) => ({
+        where: () => ({
+          returning: async () => {
+            const written = approvalWrittenBy(values.metadata);
+            if (written) hooks.onApproval?.(written);
+            return [{ id: POST }];
+          },
+        }),
+      }),
     }),
-    insert: () => ({ values: async () => undefined }),
+    insert: () => ({
+      values: async (v: Record<string, any>) => hooks.onHistory?.(v),
+    }),
   };
   return { select, transaction: async (fn: (t: unknown) => unknown) => fn(tx) };
 }
@@ -140,19 +187,38 @@ function setup(
   const bell = {
     approvalRequested: jest.fn(async () => undefined),
     draftApproved: jest.fn(async () => undefined),
+    draftRejected: jest.fn(async () => undefined),
   };
+  const history: Harness['history'] = [];
   const links = {
     planner: (ws: string, post: string) =>
       `https://app.test/w/${ws}/planner?post=${post}`,
   };
   const service = new DraftApprovalService(
-    fakeDb(tables) as any,
+    fakeDb(tables, {
+      // A write lands on the row, so the next read sees what was stored.
+      onApproval: (approval) => {
+        row.metadata = { ...row.metadata, approval };
+      },
+      onHistory: (v) => history.push(v),
+    }) as any,
     bell as any,
     notify,
     recipients as any,
     links as any,
   );
-  return { service, row, queued, bell, add, outbox, prefs, recipients, tables };
+  return {
+    service,
+    row,
+    queued,
+    bell,
+    history,
+    add,
+    outbox,
+    prefs,
+    recipients,
+    tables,
+  };
 }
 
 /**
@@ -744,6 +810,250 @@ describe('DraftApprovalService emails', () => {
       await expect(
         h.service.setRequired(WS, POST, ADMIN, 'ADMIN', false),
       ).resolves.toBeDefined();
+    });
+  });
+
+  describe('sending a draft back (reject)', () => {
+    const reject = async (
+      h: Harness,
+      userId = ADMIN,
+      role: any = 'ADMIN',
+      reason = 'The offer date is wrong',
+    ) => {
+      const view = await h.service.reject(WS, POST, userId, role, reason);
+      await settle();
+      return view;
+    };
+
+    it('refuses a caller without posts:approve', async () => {
+      const h = setup();
+      pending(h);
+      await expect(
+        h.service.reject(WS, POST, ADMIN, 'MEMBER', 'Nope'),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(h.history).toEqual([]);
+    });
+
+    it('refuses the requester rejecting their own request', async () => {
+      const h = setup();
+      pending(h);
+      await expect(
+        h.service.reject(WS, POST, REQUESTER, 'ADMIN', 'Nope'),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(h.row.metadata.approval.rejectedAt ?? null).toBeNull();
+      expect(h.history).toEqual([]);
+    });
+
+    it('refuses when the draft carries no approval request', async () => {
+      const h = setup();
+      await expect(
+        h.service.reject(WS, POST, ADMIN, 'ADMIN', 'Nope'),
+      ).rejects.toBeInstanceOf(BadRequestException);
+    });
+
+    it('refuses a post that is not a draft', async () => {
+      const h = setup();
+      pending(h);
+      h.row.status = 'scheduled';
+      await expect(
+        h.service.reject(WS, POST, ADMIN, 'ADMIN', 'Nope'),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(h.history).toEqual([]);
+    });
+
+    it('refuses a draft that was not found', async () => {
+      const h = setup();
+      h.tables.set(posts, []);
+      await expect(
+        h.service.reject(WS, POST, ADMIN, 'ADMIN', 'Nope'),
+      ).rejects.toThrow('Post not found');
+    });
+
+    it('stores who rejected it, when, and the reason', async () => {
+      const h = setup();
+      pending(h);
+      const before = Date.now();
+      const view = await reject(h, ADMIN, 'ADMIN', 'The offer date is wrong');
+
+      const stored = h.row.metadata.approval;
+      expect(stored.rejectedById).toBe(ADMIN);
+      expect(stored.rejectionReason).toBe('The offer date is wrong');
+      expect(Date.parse(stored.rejectedAt)).toBeGreaterThanOrEqual(before);
+      // The request stays, so the draft still reads as awaiting approval.
+      expect(stored.requestedById).toBe(REQUESTER);
+      expect(view).toMatchObject({
+        required: true,
+        state: 'pending',
+        rejectedBy: { id: ADMIN, name: 'Sana Noor' },
+        rejectedAt: stored.rejectedAt,
+        rejectionReason: 'The offer date is wrong',
+      });
+    });
+
+    it('withdraws an existing grant when rejecting', async () => {
+      const h = setup();
+      pending(h);
+      h.row.metadata.approval = {
+        ...h.row.metadata.approval,
+        approvedById: ADMIN,
+        approvedAt: '2026-10-26T10:00:00.000Z',
+        approvedFingerprint: contentFingerprint(h.row as any),
+      };
+      expect((await h.service.get(WS, POST, OWNER, 'OWNER')).state).toBe(
+        'approved',
+      );
+
+      const view = await reject(h, OWNER, 'OWNER');
+
+      expect(h.row.metadata.approval).toMatchObject({
+        approvedById: null,
+        approvedAt: null,
+        approvedFingerprint: null,
+      });
+      expect(view.state).toBe('pending');
+      expect(view.approvedBy).toBeNull();
+    });
+
+    it('clears the rejection when the author requests approval again', async () => {
+      const h = setup();
+      pending(h);
+      await reject(h);
+      expect(h.row.metadata.approval.rejectionReason).not.toBeNull();
+      h.queued.length = 0;
+      h.history.length = 0;
+
+      const view = await ask(h, REQUESTER);
+
+      expect(h.row.metadata.approval).toMatchObject({
+        rejectedById: null,
+        rejectedAt: null,
+        rejectionReason: null,
+        requestedById: REQUESTER,
+      });
+      expect(view).toMatchObject({
+        rejectedBy: null,
+        rejectedAt: null,
+        rejectionReason: null,
+        state: 'pending',
+      });
+      // A resubmission is a new request: it is written and the approvers are
+      // told again, not swallowed by the "already on" no-op.
+      expect(h.history.map((r) => r.action)).toEqual(['approval_requested']);
+      expect(h.queued.map((q) => q.data.to.email).sort()).toEqual([
+        'admin@example.test',
+        'owner@example.test',
+      ]);
+    });
+
+    it('refuses a non-author MEMBER resubmitting a draft someone else wrote', async () => {
+      const h = setup();
+      pending(h);
+      await reject(h);
+      await expect(
+        h.service.setRequired(WS, POST, 'u-other-member', 'MEMBER', true),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(h.row.metadata.approval.rejectionReason).not.toBeNull();
+    });
+
+    it('answers a second rejection with the current view and writes nothing', async () => {
+      const h = setup();
+      pending(h);
+      await reject(h, ADMIN, 'ADMIN', 'First reason');
+      h.history.length = 0;
+      h.bell.draftRejected.mockClear();
+
+      const view = await reject(h, OWNER, 'OWNER', 'Second reason');
+
+      expect(view.rejectionReason).toBe('First reason');
+      expect(h.history).toEqual([]);
+      expect(h.bell.draftRejected).not.toHaveBeenCalled();
+    });
+
+    it('writes a post_history row with action "rejected"', async () => {
+      const h = setup();
+      pending(h);
+      await reject(h);
+      expect(h.history).toEqual([
+        {
+          postId: POST,
+          action: 'rejected',
+          previousStatus: 'draft',
+          newStatus: 'draft',
+          performedById: ADMIN,
+        },
+      ]);
+    });
+
+    it('rings the requester bell with the reason, and never waits for it', async () => {
+      const h = setup();
+      pending(h);
+      h.bell.draftRejected.mockReturnValue(NEVER);
+      const outcome = await unlessBlocked(
+        h.service.reject(WS, POST, ADMIN, 'ADMIN', 'Wrong date'),
+      );
+      expect(outcome).not.toBe(TIMED_OUT);
+      await settle();
+      expect(h.bell.draftRejected).toHaveBeenCalledWith(REQUESTER, {
+        workspaceId: WS,
+        postId: POST,
+        rejectedByName: 'Sana Noor',
+        reason: 'Wrong date',
+        preview: 'Summer menu is here',
+      });
+    });
+
+    it('never fails the rejection when the bell is down', async () => {
+      const h = setup();
+      pending(h);
+      h.bell.draftRejected.mockRejectedValue(new Error('redis down'));
+      await expect(reject(h)).resolves.toMatchObject({
+        rejectionReason: 'The offer date is wrong',
+      });
+    });
+
+    describe('canReject on the view', () => {
+      it('is true for an approver who did not ask, while pending', async () => {
+        const h = setup();
+        pending(h);
+        expect((await h.service.get(WS, POST, ADMIN, 'ADMIN')).canReject).toBe(
+          true,
+        );
+      });
+
+      it('is false for the requester, a MEMBER, and a draft nobody asked about', async () => {
+        const h = setup();
+        expect((await h.service.get(WS, POST, ADMIN, 'ADMIN')).canReject).toBe(
+          false,
+        );
+        pending(h);
+        expect(
+          (await h.service.get(WS, POST, REQUESTER, 'ADMIN')).canReject,
+        ).toBe(false);
+        expect(
+          (await h.service.get(WS, POST, 'u-other-member', 'MEMBER')).canReject,
+        ).toBe(false);
+      });
+
+      it('is false once the draft is approved or already rejected', async () => {
+        const h = setup();
+        pending(h);
+        await reject(h);
+        expect((await h.service.get(WS, POST, OWNER, 'OWNER')).canReject).toBe(
+          false,
+        );
+
+        const approved = setup();
+        pending(approved);
+        approved.row.metadata.approval = {
+          ...approved.row.metadata.approval,
+          approvedById: ADMIN,
+          approvedAt: '2026-10-26T10:00:00.000Z',
+          approvedFingerprint: contentFingerprint(approved.row as any),
+        };
+        expect(
+          (await approved.service.get(WS, POST, OWNER, 'OWNER')).canReject,
+        ).toBe(false);
+      });
     });
   });
 });

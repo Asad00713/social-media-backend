@@ -489,6 +489,40 @@ export class NotificationEmitterService {
     );
   }
 
+  /**
+   * An approver sent the draft back. Typed 'draft_ready' like the approval:
+   * a new notification type would need an enum migration for one more bell
+   * line in the same Planner thread.
+   */
+  async draftRejected(
+    userId: string,
+    args: {
+      workspaceId: string;
+      postId: string;
+      rejectedByName: string;
+      reason: string;
+      preview: string;
+    },
+  ) {
+    return this.emitNotification(
+      userId,
+      'draft_ready',
+      'Draft sent back',
+      `${args.rejectedByName} sent your draft back: "${args.reason}"`,
+      {
+        priority: 'medium',
+        metadata: {
+          workspaceId: args.workspaceId,
+          postId: args.postId,
+          rejectedByName: args.rejectedByName,
+          preview: args.preview,
+          approval: 'rejected',
+        },
+        actionUrl: `/w/${args.workspaceId}/planner?post=${args.postId}`,
+      },
+    );
+  }
+
   /** The draft someone asked to have approved was approved. */
   async draftApproved(
     userId: string,
