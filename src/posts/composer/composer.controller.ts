@@ -28,6 +28,7 @@ import { SaveDraftDto } from './dto/save-draft.dto';
 import { ScheduleDraftDto } from './dto/schedule-draft.dto';
 import { RejectApprovalDto } from './dto/reject-approval.dto';
 import { SetApprovalDto } from './dto/set-approval.dto';
+import { ApprovalsListService } from './services/approvals-list.service';
 import { DraftApprovalService } from './services/draft-approval.service';
 import { LinkPreviewService } from './services/link-preview.service';
 import { LinkPreviewQueryDto } from './dto/link-preview.dto';
@@ -49,6 +50,7 @@ export class ComposerController {
     private readonly scheduling: ComposerSchedulingService,
     private readonly versions: DraftVersionsService,
     private readonly approvals: DraftApprovalService,
+    private readonly approvalsList: ApprovalsListService,
     private readonly linkPreviews: LinkPreviewService,
   ) {}
 
@@ -170,6 +172,17 @@ export class ComposerController {
     @CurrentWorkspaceRole() role: CallerRole,
   ) {
     return this.approvals.reject(wsId, draftId, user.userId, role, dto.reason);
+  }
+
+  /** Every draft waiting on an approver, bucketed for the approvals board. */
+  @RequireCapability('posts:approve')
+  @Get('approvals')
+  async listApprovals(
+    @Param('wsId', ParseUUIDPipe) wsId: string,
+    @CurrentUser() user: { userId: string },
+    @CurrentWorkspaceRole() role: CallerRole,
+  ) {
+    return this.approvalsList.list(wsId, user.userId, role);
   }
 
   @RequireCapability('posts:draft')
