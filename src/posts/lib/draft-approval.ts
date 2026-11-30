@@ -38,6 +38,14 @@ export interface DraftApproval {
   /** Fingerprint of the content the grant covers; null until approved. */
   approvedFingerprint: string | null;
   /**
+   * An approver sent the draft back. Kept beside the request, not in place of
+   * it: the draft is still awaiting approval, and the author needs the reason
+   * to know what to change. Cleared when the author resubmits.
+   */
+  rejectedById: string | null;
+  rejectedAt: string | null;
+  rejectionReason: string | null;
+  /**
    * Added by the workspace approval policy when the draft was created, not
    * asked for by the author. An approver cannot switch it off while the
    * policy still covers the author.
@@ -163,6 +171,11 @@ export function readApproval(metadata: unknown): DraftApproval | null {
     approvedAt: typeof a.approvedAt === 'string' ? a.approvedAt : null,
     approvedFingerprint:
       typeof a.approvedFingerprint === 'string' ? a.approvedFingerprint : null,
+    // Rows written before rejections existed have none of these keys.
+    rejectedById: typeof a.rejectedById === 'string' ? a.rejectedById : null,
+    rejectedAt: typeof a.rejectedAt === 'string' ? a.rejectedAt : null,
+    rejectionReason:
+      typeof a.rejectionReason === 'string' ? a.rejectionReason : null,
     ...(a.byPolicy === true ? { byPolicy: true as const } : {}),
     ...(typeof a.notifiedAt === 'string' ? { notifiedAt: a.notifiedAt } : {}),
   };
@@ -180,7 +193,42 @@ export function newApprovalRequest(
     approvedById: null,
     approvedAt: null,
     approvedFingerprint: null,
+    rejectedById: null,
+    rejectedAt: null,
+    rejectionReason: null,
     ...(opts.byPolicy ? { byPolicy: true as const } : {}),
+  };
+}
+
+/**
+ * A rejection withdraws any grant: a draft that was approved and is then sent
+ * back must not stay schedulable on the strength of the earlier approval.
+ * The request itself is kept, so the draft still reads as awaiting approval.
+ */
+export function newRejection(
+  approval: DraftApproval,
+  userId: string,
+  reason: string,
+  now: Date = new Date(),
+): DraftApproval {
+  return {
+    ...approval,
+    approvedById: null,
+    approvedAt: null,
+    approvedFingerprint: null,
+    rejectedById: userId,
+    rejectedAt: now.toISOString(),
+    rejectionReason: reason,
+  };
+}
+
+/** Forgets a rejection, so a resubmitted draft is not still shown as rejected. */
+export function clearRejection(approval: DraftApproval): DraftApproval {
+  return {
+    ...approval,
+    rejectedById: null,
+    rejectedAt: null,
+    rejectionReason: null,
   };
 }
 

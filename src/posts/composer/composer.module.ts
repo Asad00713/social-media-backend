@@ -12,6 +12,7 @@ import { ChannelCredentialsAdapter } from './services/channel-credentials.adapte
 import { DraftStoreService } from './services/draft-store.service';
 import { DraftVersionsService } from './services/draft-versions.service';
 import { ComposerSchedulingService } from './services/composer-scheduling.service';
+import { ApprovalsListService } from './services/approvals-list.service';
 import { DraftApprovalService } from './services/draft-approval.service';
 import { LinkPreviewService } from './services/link-preview.service';
 import { QueueModule } from '../../queue/queue.module';
@@ -53,6 +54,7 @@ import { LabelsModule } from '../../labels/labels.module';
     DraftStoreService,
     DraftVersionsService,
     ComposerSchedulingService,
+    ApprovalsListService,
     DraftApprovalService,
     // ApprovalPolicyService comes from PostsModule (imported above).
     LinkPreviewService,

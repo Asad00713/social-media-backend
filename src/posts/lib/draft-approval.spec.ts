@@ -4,8 +4,10 @@ import {
   assertApprovedFor,
   canonicalJson,
   carryApproval,
+  clearRejection,
   contentFingerprint,
   newApprovalRequest,
+  newRejection,
   readApproval,
   withoutApproval,
   type ApprovableContent,
@@ -257,6 +259,9 @@ describe('readApproval', () => {
       approvedById: null,
       approvedAt: null,
       approvedFingerprint: null,
+      rejectedById: null,
+      rejectedAt: null,
+      rejectionReason: null,
     });
   });
 });
@@ -331,5 +336,60 @@ describe('withoutApproval', () => {
       withoutApproval({ title: 't', approval: { required: true } }),
     ).toEqual({ title: 't' });
     expect(withoutApproval(undefined)).toBeUndefined();
+  });
+});
+
+describe('rejection', () => {
+  it('readApproval defaults the rejection fields to null on an old row', () => {
+    const a = readApproval({
+      approval: { required: true, requestedById: 'u1', requestedAt: 'T' },
+    })!;
+    expect(a.rejectedById).toBeNull();
+    expect(a.rejectedAt).toBeNull();
+    expect(a.rejectionReason).toBeNull();
+  });
+
+  it('newRejection records who, when and why, and withdraws any grant', () => {
+    const granted = {
+      ...newApprovalRequest('u1'),
+      approvedById: 'u2',
+      approvedAt: 'T',
+      approvedFingerprint: 'f',
+    };
+    const r = newRejection(
+      granted,
+      'u2',
+      'Add the disclaimer',
+      new Date('2026-11-28T10:00:00Z'),
+    );
+    expect(r.rejectedById).toBe('u2');
+    expect(r.rejectedAt).toBe('2026-11-28T10:00:00.000Z');
+    expect(r.rejectionReason).toBe('Add the disclaimer');
+    expect(r.approvedById).toBeNull();
+    expect(r.approvedAt).toBeNull();
+    expect(r.approvedFingerprint).toBeNull();
+  });
+
+  it('clearRejection wipes all three fields, so a resubmitted draft is not still rejected', () => {
+    const r = newRejection(newApprovalRequest('u1'), 'u2', 'why', new Date());
+    const c = clearRejection(r);
+    expect(c.rejectedById).toBeNull();
+    expect(c.rejectedAt).toBeNull();
+    expect(c.rejectionReason).toBeNull();
+  });
+
+  it('a rejected request is still pending, not approved', () => {
+    const r = newRejection(newApprovalRequest('u1'), 'u2', 'why', new Date());
+    expect(approvalState(r, 'anything')).toBe('pending');
+  });
+
+  it('a rejection survives a round trip through stored metadata', () => {
+    const r = newRejection(
+      newApprovalRequest('u1'),
+      'u2',
+      'why',
+      new Date('2026-11-28T10:00:00Z'),
+    );
+    expect(readApproval({ approval: r })).toEqual(r);
   });
 });
