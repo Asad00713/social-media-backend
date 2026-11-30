@@ -120,6 +120,8 @@ function setup(
     timezone?: string;
     admins?: Array<(typeof PEOPLE)[string]>;
     emailPref?: boolean;
+    /** The member's in-app preference, for every event. Defaults to on. */
+    appPref?: boolean;
   } = {},
 ): Harness {
   const row: Record<string, any> = {
@@ -154,7 +156,7 @@ function setup(
   const prefs = {
     shouldSend: jest.fn(
       async (_u: string, _w: string | null, _e: string, ch: string) =>
-        ch === 'email' ? (opts.emailPref ?? true) : true,
+        ch === 'email' ? (opts.emailPref ?? true) : (opts.appPref ?? true),
     ),
   };
   const recipients = {
@@ -1000,6 +1002,21 @@ describe('DraftApprovalService emails', () => {
         reason: 'Wrong date',
         preview: 'Summer menu is here',
       });
+    });
+
+    it('still rings the bell when the requester has turned the app preference off', async () => {
+      // "Post approved" is good news people switch off; a sent-back draft is
+      // blocking, so it must not ride that switch (or any other).
+      const h = setup({ appPref: false });
+      pending(h);
+      await reject(h);
+      expect(h.bell.draftRejected).toHaveBeenCalledTimes(1);
+      expect(h.prefs.shouldSend).not.toHaveBeenCalledWith(
+        REQUESTER,
+        WS,
+        expect.anything(),
+        'app',
+      );
     });
 
     it('never fails the rejection when the bell is down', async () => {

@@ -555,6 +555,13 @@ export class DraftApprovalService {
    * Replaces a rejected request with the author's fresh one, and records it.
    * Conditional on the rejection still being there, so two clicks resubmit
    * (and notify) once. Like writeApproval, never touches `updated_at`.
+   *
+   * Guarded by the key being present, not by a `versionMicros` compare-and-
+   * set like approve/reject. That is deliberate, not an oversight: the write
+   * only resets the request and clears the rejection, never touches content,
+   * so it cannot approve or reject anything unseen. If an approve lands
+   * between our read and this write, the approval is dropped and the draft
+   * reads as pending again, which is the safe direction.
    */
   private async writeResubmission(
     workspaceId: string,
@@ -960,8 +967,8 @@ export class DraftApprovalService {
 
   /**
    * The bell, to whoever asked for the approval. No email: there is no
-   * designed rejection template yet. It rides the post_approved switch,
-   * because it answers the same request. Never throws.
+   * designed rejection template yet. Mandatory (no preference event): it is
+   * the one outcome the author has to act on. Never throws.
    */
   private async notifyRequesterOfRejection(
     workspaceId: string,
@@ -979,7 +986,10 @@ export class DraftApprovalService {
       await this.notify.notify({
         userId: requesterId,
         workspaceId,
-        event: 'post_approved',
+        // Null = mandatory: a sent-back draft is blocking and needs the
+        // author to act, so no preference may swallow it. In particular not
+        // "Post approved", which people reasonably turn off as good news.
+        event: null,
         bell: () =>
           this.notifications.draftRejected(requesterId, {
             workspaceId,
