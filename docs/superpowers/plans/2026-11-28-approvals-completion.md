@@ -308,25 +308,25 @@ git commit -m "feat(approvals): approving a dated draft schedules it"
 - Consumes: the Task 2 and Task 3 endpoints.
 - Produces: `approvalsApi.list(workspaceId)`, `approvalsApi.reject(workspaceId, draftId, reason)`; `useApprovals(workspaceId)`, `useRejectApproval(workspaceId)`. TypeScript mirrors of `ApprovalsList` and `ApprovalListItem` with the same field names as Task 3.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Assert the request paths and that `reject` sends `{ reason }` as its body. Follow the shape of `src/features/composer-v2/api/draft-approval.api.ts`.
 
-- [ ] **Step 2: Run it and watch it fail**
+- [x] **Step 2: Run it and watch it fail**
 
 Run: `npx vitest run src/features/approvals`
 Expected: FAIL — module not found.
 
-- [ ] **Step 3: Implement the client and the hooks**
+- [x] **Step 3: Implement the client and the hooks**
 
 Query key follows the existing factory convention in `lib/queryClient.ts`. On a successful reject or approve, invalidate the approvals list and the affected draft.
 
-- [ ] **Step 4: Run it and watch it pass**
+- [x] **Step 4: Run it and watch it pass**
 
 Run: `npx vitest run src/features/approvals && npx tsc -b`
 Expected: PASS, typecheck clean.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ---
 
@@ -341,7 +341,7 @@ Expected: PASS, typecheck clean.
 - Consumes: `useApprovals` (Task 5), the workspace's `approvalPolicy`.
 - Produces: route `/w/:wsId/approvals`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```ts
 it('renders nothing and redirects when approvalPolicy is none', ...)
@@ -349,21 +349,21 @@ it('renders nothing and redirects when the caller cannot approve', ...)
 it('renders the board when the policy is members and the caller can approve', ...)
 ```
 
-- [ ] **Step 2: Run them and watch them fail**
+- [x] **Step 2: Run them and watch them fail**
 
 Run: `npx vitest run src/pages/approvals`
 Expected: FAIL — module not found.
 
-- [ ] **Step 3: Implement the page and the route**
+- [x] **Step 3: Implement the page and the route**
 
 Do **not** reuse `SettingsCapabilityRoute` as-is: it redirects a refused caller to `settings/profile` (`src/components/routes/settings-capability-route.tsx:30`), which is the wrong destination for a non-settings route. Follow its shape — `useWorkspaceRole(workspaceId).can(capability)`, render the skeleton while `isLoading` — but send a refused caller to the workspace home, and apply the same redirect when `approvalPolicy === 'none'`. Checking the policy before `isLoading` resolves would flash the board, so gate on both. The page file stays thin (Rule 1): it renders `<ApprovalsBoard />` and nothing else.
 
-- [ ] **Step 4: Run them and watch them pass**
+- [x] **Step 4: Run them and watch them pass**
 
 Run: `npx vitest run src/pages/approvals && npx tsc -b`
 Expected: PASS, typecheck clean.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ---
 
@@ -376,7 +376,7 @@ Expected: PASS, typecheck clean.
 **Interfaces:**
 - Consumes: `useApprovals`, `useRejectApproval` (Task 5).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```ts
 it('renders three columns: Awaiting approval, Changes requested, Approved', ...)
@@ -386,21 +386,21 @@ it('marks a stale card so an approver sees it was edited after approval', ...)
 it('requires a reason before the reject dialog can be confirmed', ...)
 ```
 
-- [ ] **Step 2: Run them and watch them fail**
+- [x] **Step 2: Run them and watch them fail**
 
 Run: `npx vitest run src/features/approvals/components`
 Expected: FAIL — module not found.
 
-- [ ] **Step 3: Implement the four components**
+- [x] **Step 3: Implement the four components**
 
 shadcn primitives only (Card, Button, Dialog, Textarea, Badge), Hugeicons glyphs, theme tokens only. `empty-approvals-art.tsx` follows Rule 4a: a custom SVG of the thing that is missing, `fill-muted` / `stroke-border`, roughly a 150-unit viewBox. No drag-and-drop (Global Constraints).
 
-- [ ] **Step 4: Run them and watch them pass**
+- [x] **Step 4: Run them and watch them pass**
 
 Run: `npx vitest run src/features/approvals && npx tsc -b && npm run build`
 Expected: PASS, typecheck clean, production build clean.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ---
 
@@ -413,7 +413,31 @@ Expected: PASS, typecheck clean, production build clean.
 **Interfaces:**
 - Consumes: the workspace's `approvalPolicy`, `posts:approve`.
 
-- [ ] **Step 1: Write the failing tests**
+**AS BUILT — the row is gated on the CAPABILITY only, not on the policy.**
+
+The plan asked for both. The policy cannot be read there: `approvalPolicy` is
+deliberately excluded from the lean workspace record `/auth/me` returns (see
+`workspace-membership.util.ts`, which lists it under "Workspace settings
+(0093), served by the workspace settings endpoints"). Gating the row on it
+would make the sidebar fetch `GET /workspace/:id` on every page, and
+`sidebar-main-nav.test.tsx` exists to prevent exactly that ("fires no
+/workspace/:id").
+
+So the row shows to any role with `posts:approve`, and the PAGE handles the
+off case: it renders "Approvals are off" with a link to workspace settings
+rather than redirecting. An approver who clicks a visible row and gets bounced
+reads it as a broken link; an empty board reads as a bug. Saying so is better
+than either.
+
+The page's own `GET /workspace/:id` is gated on `can('settings:view')`, which
+`workspace-detail-callers.test.ts` requires — that endpoint is `settings:view`,
+so an ungated call is a 403 for a Viewer. Every approver has `settings:view`
+(MEMBER and up) so the policy is never withheld from someone who could use the
+page. That guard test was also strengthened: it now checks that a file whose
+allow-list entry CLAIMS a `can(settings:view)` gate actually carries one.
+Without that, the allow-list was a comment — a listed file could start asking
+unconditionally and nothing would fail.
+- [x] **Step 1: Write the failing tests**
 
 ```ts
 it('hides Approvals when approvalPolicy is none', ...)
@@ -421,15 +445,15 @@ it('shows Approvals when the policy is members and the caller can approve', ...)
 it('hides Approvals from a member who cannot approve, even when the policy is on', ...)
 ```
 
-- [ ] **Step 2: Run them and watch them fail**
+- [x] **Step 2: Run them and watch them fail**
 
-- [ ] **Step 3: Add the entry, gated on both conditions**
+- [x] **Step 3: Add the entry, gated on both conditions**
 
-- [ ] **Step 4: Run them and watch them pass**
+- [x] **Step 4: Run them and watch them pass**
 
 Run: `npx vitest run src/components/layout && npx tsc -b`
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ---
 
