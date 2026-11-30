@@ -47,6 +47,7 @@ import {
 } from '../../lib/draft-approval';
 import { readyPreview } from '../../services/post-drafts.service';
 import { ApprovalPolicyService } from './approval-policy.service';
+import { ComposerSchedulingService } from './composer-scheduling.service';
 import { livePosts } from '../../soft-delete/soft-delete';
 import { displayNameOrNull } from '../../../users/display-name';
 
@@ -79,6 +80,12 @@ export interface DraftApprovalView {
    * approver. The same rule setRequired enforces when it would write.
    */
   canRequest: boolean;
+  /**
+   * This call both granted the approval AND scheduled the draft, because it
+   * carried a time. False on every other read, including a draft with no
+   * time (which stays a draft) and a draft that was already approved.
+   */
+  scheduled: boolean;
 }
 
 type ApprovalRow = Pick<
@@ -165,6 +172,9 @@ export class DraftApprovalService {
     // Not @Optional: the module must provide it. Optional in the type only so
     // a unit test that never touches the policy can leave it out.
     private readonly approvalPolicy?: ApprovalPolicyService,
+    // Likewise: the module provides it, and approving a dated draft needs it.
+    // A test that only checks the grant can leave it out.
+    private readonly scheduling?: ComposerSchedulingService,
   ) {}
 
   /** A draft not saved to the server yet reads as "not required". */
@@ -389,11 +399,34 @@ export class DraftApprovalService {
       current.requestedById,
       granted.approvedAt ?? '',
     );
+
+    // A draft that already carries a time is scheduled by the approval, the
+    // way Buffer's "Schedule Post" does it. One with no time stays a draft:
+    // picking a time for the author would be inventing one.
+    //
+    // After the grant, never before: scheduling first would queue a post
+    // that nothing had approved. And through scheduleApproved rather than
+    // schedule(), because schedule() is a full upsert driven by a DTO we do
+    // not have — see the comment on that method.
+    //
+    // A refusal here is NOT swallowed. The grant stands (the draft really is
+    // approved, and rolling that back would discard a decision a person
+    // made), but the approver has to learn their post is not in the queue,
+    // so the refusal reaches them. scheduleApproved writes nothing before
+    // any of its own refusals, so the draft is left approved and unscheduled
+    // rather than half-scheduled.
+    let scheduled = false;
+    if (row.scheduledAt && this.scheduling) {
+      await this.scheduling.scheduleApproved(workspaceId, userId, postId);
+      scheduled = true;
+    }
+
     return this.view(
       workspaceId,
       await this.findRow(workspaceId, postId),
       userId,
       role,
+      scheduled,
     );
   }
 
@@ -662,6 +695,8 @@ export class DraftApprovalService {
     row: ApprovalRow | null,
     userId: string,
     role: CallerRole,
+    /** Only approve() passes true, and only when it scheduled the draft. */
+    scheduled = false,
   ): Promise<DraftApprovalView> {
     const approval = row ? readApproval(row.metadata) : null;
     const canTurnOff =
@@ -683,6 +718,7 @@ export class DraftApprovalService {
         canTurnOff,
         // Nothing saved yet: whoever saves it is its author.
         canRequest: !row || mayRequestApproval(row, userId, role),
+        scheduled,
       };
     }
     const state = approvalState(approval, contentFingerprint(row));
@@ -729,6 +765,7 @@ export class DraftApprovalService {
         (ALLOW_SELF_APPROVAL || approval.requestedById !== userId),
       canTurnOff,
       canRequest: mayRequestApproval(row, userId, role),
+      scheduled,
     };
   }
 

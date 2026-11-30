@@ -51,6 +51,8 @@ interface Harness {
   prefs: { shouldSend: jest.Mock };
   recipients: Record<string, jest.Mock>;
   tables: Map<unknown, any[]>;
+  /** The scheduling service approve() hands a granted, dated draft to. */
+  scheduling: { scheduleApproved: jest.Mock };
 }
 
 /**
@@ -196,6 +198,13 @@ function setup(
     planner: (ws: string, post: string) =>
       `https://app.test/w/${ws}/planner?post=${post}`,
   };
+  const scheduling = {
+    scheduleApproved: jest.fn(async () => ({
+      postId: POST,
+      scheduledAt: '2026-12-01T08:00:00.000Z',
+      status: 'scheduled' as const,
+    })),
+  };
   const service = new DraftApprovalService(
     fakeDb(tables, {
       // A write lands on the row, so the next read sees what was stored.
@@ -208,6 +217,8 @@ function setup(
     notify,
     recipients as any,
     links as any,
+    undefined,
+    scheduling as any,
   );
   return {
     service,
@@ -220,6 +231,7 @@ function setup(
     prefs,
     recipients,
     tables,
+    scheduling,
   };
 }
 
@@ -1072,5 +1084,117 @@ describe('DraftApprovalService emails', () => {
         ).toBe(false);
       });
     });
+  });
+});
+
+describe('approving a dated draft schedules it', () => {
+  let warn: jest.SpyInstance;
+
+  beforeEach(() => {
+    warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    jest.spyOn(Logger.prototype, 'log').mockImplementation();
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    warn.mockClear();
+  });
+
+  it('schedules a draft that carries a time, and says so on the view', async () => {
+    const h = setup();
+    pending(h);
+    const view = await approve(h);
+    expect(h.scheduling.scheduleApproved).toHaveBeenCalledWith(WS, ADMIN, POST);
+    expect(view.scheduled).toBe(true);
+  });
+
+  it('schedules only after the grant is written', async () => {
+    // The grant is what makes the schedule legitimate: scheduling first
+    // would put a post in the queue that nothing had approved.
+    const h = setup();
+    pending(h);
+    let approvalWrittenFirst = false;
+    h.scheduling.scheduleApproved.mockImplementationOnce(async () => {
+      approvalWrittenFirst = !!h.row.metadata?.approval?.approvedAt;
+      return {
+        postId: POST,
+        scheduledAt: '2026-12-01T08:00:00.000Z',
+        status: 'scheduled' as const,
+      };
+    });
+    await approve(h);
+    expect(approvalWrittenFirst).toBe(true);
+  });
+
+  it('leaves a draft with no time as a draft, and reports scheduled false', async () => {
+    const h = setup({ scheduledAt: null });
+    pending(h);
+    const view = await approve(h);
+    expect(h.scheduling.scheduleApproved).not.toHaveBeenCalled();
+    expect(view.scheduled).toBe(false);
+  });
+
+  it('lets a scheduling refusal reach the caller, and keeps the grant', async () => {
+    // The grant is already written and must not be rolled back: the draft
+    // IS approved. But the approver has to learn it was not scheduled, so
+    // the refusal is not swallowed.
+    const h = setup();
+    pending(h);
+    h.scheduling.scheduleApproved.mockRejectedValueOnce(
+      new BadRequestException(
+        'scheduledAt must be at least 5 seconds in the future',
+      ),
+    );
+    await expect(h.service.approve(WS, POST, ADMIN, 'ADMIN')).rejects.toThrow(
+      /5 seconds in the future/,
+    );
+    await settle();
+    expect(h.row.metadata.approval.approvedAt).toBeTruthy();
+    expect(h.row.metadata.approval.approvedById).toBe(ADMIN);
+  });
+
+  it('does not schedule when the compare-and-set lost the race', async () => {
+    const h = setup();
+    pending(h);
+    // A row that moved under us: the UPDATE matches nothing, approve()
+    // throws ConflictException before anything is scheduled.
+    h.tables.set(posts, []);
+    await expect(h.service.approve(WS, POST, ADMIN, 'ADMIN')).rejects.toThrow();
+    expect(h.scheduling.scheduleApproved).not.toHaveBeenCalled();
+  });
+
+  it('does not schedule a self-approval, which is refused first', async () => {
+    const h = setup();
+    pending(h);
+    await expect(
+      h.service.approve(WS, POST, REQUESTER, 'ADMIN'),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(h.scheduling.scheduleApproved).not.toHaveBeenCalled();
+  });
+
+  it('does not schedule again when the draft was already approved', async () => {
+    const h = setup();
+    pending(h);
+    h.row.metadata.approval = {
+      ...h.row.metadata.approval,
+      approvedById: ADMIN,
+      approvedAt: '2026-10-26T10:00:00.000Z',
+      approvedFingerprint: contentFingerprint(h.row as any),
+    };
+    const view = await approve(h, OWNER);
+    expect(h.scheduling.scheduleApproved).not.toHaveBeenCalled();
+    expect(view.scheduled).toBe(false);
+  });
+
+  it('still approves when the scheduling service is not wired in', async () => {
+    // Optional in the type so a unit test can leave it out; a missing
+    // dependency must not make approving throw.
+    const h = setup();
+    pending(h);
+    (h.service as any).scheduling = undefined;
+    const view = await h.service.approve(WS, POST, ADMIN, 'ADMIN');
+    await settle();
+    expect(view.state).toBe('approved');
+    expect(view.scheduled).toBe(false);
   });
 });

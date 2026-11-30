@@ -68,7 +68,7 @@
 **Interfaces:**
 - Produces: `DraftApproval` gains `rejectedById: string | null`, `rejectedAt: string | null`, `rejectionReason: string | null`. `newRejection(approval: DraftApproval, userId: string, reason: string, now?: Date): DraftApproval`. `clearRejection(approval: DraftApproval): DraftApproval`. `readApproval()` parses the three new fields, defaulting each to `null` when absent.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```ts
 describe('rejection', () => {
@@ -104,21 +104,21 @@ describe('rejection', () => {
 })
 ```
 
-- [ ] **Step 2: Run the tests and watch them fail**
+- [x] **Step 2: Run the tests and watch them fail**
 
 Run: `npm test -- draft-approval.spec`
 Expected: FAIL — `newRejection is not a function`.
 
-- [ ] **Step 3: Implement the three fields plus `newRejection` and `clearRejection` in `src/posts/lib/draft-approval.ts`**
+- [x] **Step 3: Implement the three fields plus `newRejection` and `clearRejection` in `src/posts/lib/draft-approval.ts`**
 
 `newRejection` sets the three fields and nulls `approvedById`/`approvedAt`/`approvedFingerprint` — a rejection withdraws any grant. Extend `readApproval`'s parsing the way it already parses `approvedById` (string or null).
 
-- [ ] **Step 4: Run the tests and watch them pass**
+- [x] **Step 4: Run the tests and watch them pass**
 
 Run: `npm test -- draft-approval.spec`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/posts/lib/draft-approval.ts src/posts/lib/draft-approval.spec.ts
@@ -138,7 +138,7 @@ git commit -m "feat(approvals): record a rejection on the draft's approval"
 - Consumes: `newRejection`, `clearRejection` from Task 1.
 - Produces: `DraftApprovalService.reject(workspaceId, postId, userId, role, reason): Promise<DraftApprovalView>`. `DraftApprovalView` gains `rejectedBy: ApprovalPerson | null`, `rejectedAt: string | null`, `rejectionReason: string | null`, `canReject: boolean`. `RejectApprovalDto { reason: string }` — required, trimmed, 1–500 characters.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```ts
 it('refuses a caller without posts:approve', ...)           // ForbiddenException
@@ -151,25 +151,25 @@ it('clears the rejection when the author requests approval again', ...) // setRe
 it('writes a post_history row with action "rejected"', ...)
 ```
 
-- [ ] **Step 2: Run the tests and watch them fail**
+- [x] **Step 2: Run the tests and watch them fail**
 
 Run: `npm test -- draft-approval.service.spec`
 Expected: FAIL — `reject is not a function`.
 
-- [ ] **Step 3: Implement `reject()` in `draft-approval.service.ts` and `RejectApprovalDto`**
+- [x] **Step 3: Implement `reject()` in `draft-approval.service.ts` and `RejectApprovalDto`**
 
 Mirror `approve()`: `assertRoleCan(role, APPROVE_CAPABILITY)`, load the row, require `status === 'draft'`, require an existing request, refuse self-rejection, then write `newRejection(...)` through the same `versionMicros` compare-and-set and the same `postHistory` insert with `action: 'rejected'`. Notify the requester the way `approve()` calls `notifyRequester`. In `setRequired()`, pass any existing approval through `clearRejection` when a fresh request is made.
 
-- [ ] **Step 4: Add the controller route**
+- [x] **Step 4: Add the controller route**
 
 `POST /composer/workspaces/:wsId/drafts/:draftId/approval/reject`, decorated `@RequireCapability('posts:approve')` and `@HttpCode(HttpStatus.OK)`, taking `RejectApprovalDto`. Place it directly after `approveDraft`.
 
-- [ ] **Step 5: Run the tests and watch them pass**
+- [x] **Step 5: Run the tests and watch them pass**
 
 Run: `npm test -- draft-approval.service.spec && npm run build`
 Expected: PASS, build clean.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/posts/composer src/posts/lib
@@ -209,7 +209,7 @@ export interface ApprovalsList {
 }
 ```
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```ts
 it('returns only drafts carrying an approval request', ...)
@@ -220,25 +220,25 @@ it('sets canApprove false on the caller\'s own request', ...)
 it('refuses a caller without posts:approve', ...)
 ```
 
-- [ ] **Step 2: Run the tests and watch them fail**
+- [x] **Step 2: Run the tests and watch them fail**
 
 Run: `npm test -- approvals-list.service.spec`
 Expected: FAIL — module not found.
 
-- [ ] **Step 3: Implement `ApprovalsListService`**
+- [x] **Step 3: Implement `ApprovalsListService`**
 
 One query over `posts` filtered by `workspaceId`, `status = 'draft'`, `livePosts()` and `metadata ? 'approval'`, then bucket in JS using the existing `readApproval()`, `contentFingerprint()` and `approvalState()`. Reuse `readyPreview` for `preview` and the service's existing `people()` pattern for author names. A granted approval whose fingerprint no longer matches belongs in `awaiting` with `stale: true` — it needs approving again.
 
-- [ ] **Step 4: Add the controller route**
+- [x] **Step 4: Add the controller route**
 
 `GET /composer/workspaces/:wsId/approvals`, decorated `@RequireCapability('posts:approve')`.
 
-- [ ] **Step 5: Run the tests and watch them pass**
+- [x] **Step 5: Run the tests and watch them pass**
 
 Run: `npm test -- approvals-list.service.spec && npm run build`
 Expected: PASS, build clean.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/posts/composer
@@ -254,12 +254,18 @@ git commit -m "feat(approvals): list the drafts waiting on an approver"
 - Test: `src/posts/composer/services/draft-approval.service.spec.ts`
 
 **Interfaces:**
-- Consumes: `ComposerSchedulingService.schedule(workspaceId, userId, dto: ScheduleDraftDto)` (`src/posts/composer/services/composer-scheduling.service.ts:303`).
+- Consumes: `ComposerSchedulingService.scheduleApproved(workspaceId, userId, draftId)` — added by this task. NOT `schedule()`; see the note below.
 - Produces: `DraftApprovalView` gains `scheduled: boolean` — true when this approval also scheduled the draft.
 
-**Read this before writing the step:** `ScheduleDraftDto` does **not** take a draft id alone. Its required fields are `draftId`, `scheduledAt`, `base!: BaseContent` and `channels!: ChannelTarget[]` (`src/posts/composer/dto/schedule-draft.dto.ts:32-49`). `BaseContent` is `{ text, mediaItems, hashtags, mentions, linkPreview? }`. The service's existing `ApprovalRow` selects `content`, `mediaItems`, `platformContent`, `targets` and `scheduledAt` but **not** `hashtags` or `mentions` — widen the `findRow` select, or read them off `metadata`, rather than sending `[]` and silently dropping the author's hashtags.
+**AS BUILT — the plan was wrong here.** It said to call `schedule()`. That cannot work, and the reason is worth keeping:
 
-- [ ] **Step 1: Write the failing tests**
+`schedule()` is a **full upsert**. It writes `content`, `mediaItems`, `targets`, `platformContent` and a freshly built `metadata`, all from its DTO. Approving has no DTO — only the stored row — so routing through it means rebuilding the DTO from the row and writing the row back over itself. Every field the rebuild missed (`labels`, `campaignId`, `recurrence`, `variationSources`, `scheduleMode`, `title`, `perPlatform`) would be **erased**. Worse, `schedule()` runs its own `assertApprovedFor` against the stored metadata, and `approvableMetadata()` is a **deny**-list: `hashtags`, `mentions` and `linkPreview` are not in `NON_VOIDING_METADATA_KEYS`, so they are inside the fingerprint. A near-miss rebuild would make `schedule()` reject the grant that had just been written.
+
+So a new, narrow method was added instead: `ComposerSchedulingService.scheduleApproved(workspaceId, userId, draftId)`. It touches `status`, `scheduledAt`, the publish job and `job_id` — never content — so no stored field can go missing and the fresh grant stays valid. It still enforces the per-channel queue ceiling (another path to `status: 'scheduled'`) and the composer's own five-second lead check, and every refusal happens before the first write.
+
+The plan's step also contradicted itself: "catch it, leave `scheduled: false`" **and** "let the refusal reach the caller" cannot both hold. As built, the refusal **reaches the caller** and the grant stands: the draft really is approved, discarding that would throw away a person's decision, but the approver has to learn their post is not in the queue.
+
+- [x] **Step 1: Write the failing tests**
 
 ```ts
 it('schedules a draft that has scheduledAt, after writing the grant', ...)
@@ -269,21 +275,21 @@ it('does not schedule when the compare-and-set lost the race', ...)  // Conflict
 it('still refuses self-approval before anything is written', ...)
 ```
 
-- [ ] **Step 2: Run the tests and watch them fail**
+- [x] **Step 2: Run the tests and watch them fail**
 
 Run: `npm test -- draft-approval.service.spec`
 Expected: FAIL — `scheduled` is not on the view.
 
-- [ ] **Step 3: Implement the scheduling step in `approve()`**
+- [x] **Step 3: Implement the scheduling step in `approve()`**
 
 After the transaction returns `changed === true` and only then, if `row.scheduledAt` is set, call `ComposerSchedulingService.schedule()` with the draft's own channels and `scheduledAt`. The grant is already written, so a scheduling refusal must not roll it back: catch it, leave `scheduled: false`, and let the refusal reach the caller. Inject `ComposerSchedulingService` through the module the way `ApprovalPolicyService` is injected today.
 
-- [ ] **Step 4: Run the tests and watch them pass**
+- [x] **Step 4: Run the tests and watch them pass**
 
 Run: `npm test -- draft-approval.service.spec && npm run build`
 Expected: PASS, build clean.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/posts/composer

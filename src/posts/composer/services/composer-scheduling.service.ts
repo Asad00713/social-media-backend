@@ -3,6 +3,7 @@ import {
   Inject,
   Injectable,
   Logger,
+  NotFoundException,
   Optional,
 } from '@nestjs/common';
 import { carryFirstWeekMeta } from '../../../first-week/lib/first-week-metadata';
@@ -730,6 +731,122 @@ export class ComposerSchedulingService {
         );
       }
     }
+  }
+
+  /**
+   * Schedules a draft an approver has just granted, at the time the draft
+   * already carries. Returns the same shape as {@link schedule}.
+   *
+   * Deliberately NOT `schedule()`. That method is a full upsert: it writes
+   * `content`, `mediaItems`, `targets`, `platformContent` and a freshly
+   * built `metadata`, all from its DTO. Approving has no DTO — only the
+   * stored row — so routing through it would mean rebuilding the DTO from
+   * the row and writing the row back over itself. Every field the rebuild
+   * missed (`labels`, `campaignId`, `recurrence`, `variationSources`,
+   * `scheduleMode`, `title`, `perPlatform`) would be erased, and
+   * `hashtags`, `mentions` and `linkPreview` are inside the approval
+   * fingerprint, so a near-miss would make `schedule()`'s own
+   * `assertApprovedFor` refuse the grant that had just been written.
+   *
+   * So this touches the schedule and nothing else: `status`, `scheduledAt`,
+   * the publish job and its id. The content is never rewritten, which is
+   * exactly why the fresh grant stays valid and no stored field can go
+   * missing.
+   *
+   * It runs no approval check of its own: the caller is the approval, and it
+   * holds the grant it just wrote. It DOES run the per-channel queue
+   * ceiling, because this is another path to `status: 'scheduled'` and a
+   * ceiling enforced on only the other one would be bypassable.
+   *
+   * Every refusal happens before the first write, so a draft that cannot be
+   * scheduled keeps its grant and stays a draft.
+   */
+  async scheduleApproved(
+    workspaceId: string,
+    userId: string,
+    draftId: string,
+  ): Promise<ScheduleResult> {
+    // Typed at the boundary. `this.db` is `any` throughout this service, so
+    // without this every field read below is an unsafe-member-access and the
+    // compiler cannot tell `scheduledAt` from a typo.
+    const [row] = (await this.db
+      .select()
+      .from(posts)
+      .where(
+        and(
+          eq(posts.id, draftId),
+          eq(posts.workspaceId, workspaceId),
+          livePosts(),
+        ),
+      )
+      .limit(1)) as Array<
+      Pick<
+        typeof posts.$inferSelect,
+        'id' | 'status' | 'scheduledAt' | 'targets' | 'jobId'
+      >
+    >;
+    if (!row) throw new NotFoundException('Post not found');
+    if (row.status !== 'draft') {
+      throw new BadRequestException('Only a draft can be scheduled');
+    }
+    if (!row.scheduledAt) {
+      throw new BadRequestException(
+        'This draft has no time set, so approving it cannot schedule it',
+      );
+    }
+    const channels = (row.targets ?? []) as unknown as ChannelTarget[];
+    if (channels.length === 0) {
+      throw new BadRequestException(
+        'Draft must have at least one channel selected',
+      );
+    }
+    // The composer's own time check and its wording: at least five seconds
+    // ahead. A draft whose time passed while it waited for an approver is
+    // refused here rather than published the instant it is granted.
+    const scheduledAt = groupByInstant(
+      'all_same_time',
+      new Date(row.scheduledAt).toISOString(),
+      channels,
+    )[0].at;
+
+    await this.postQueue.enforceQueueLimit(
+      workspaceId,
+      channels.map((c) => String(c.channelId)),
+    );
+
+    await this.db
+      .update(posts)
+      .set({ status: 'scheduled', scheduledAt, updatedAt: new Date() })
+      .where(and(eq(posts.id, draftId), eq(posts.workspaceId, workspaceId)));
+
+    // Any job already named for this draft would otherwise still fire.
+    const jobId = `composer-publish-${draftId}`;
+    await this.removeJobs(jobId, row.jobId);
+
+    const job = await this.publishingQueue.add(
+      'publish',
+      { postId: draftId },
+      { jobId, delay: scheduledAt.getTime() - Date.now(), attempts: 3 },
+    );
+
+    // PostService cancels by posts.job_id: an unrecorded job cannot be
+    // cancelled and would publish at its old time after the post is moved.
+    await this.db
+      .update(posts)
+      .set({ jobId: String(job?.id ?? jobId) })
+      .where(and(eq(posts.id, draftId), eq(posts.workspaceId, workspaceId)));
+
+    this.logger.log(
+      `Approved draft ${draftId} scheduled for ${scheduledAt.toISOString()} by ${userId}`,
+    );
+
+    this.syncCalendarForPost(draftId);
+
+    return {
+      postId: draftId,
+      scheduledAt: scheduledAt.toISOString(),
+      status: 'scheduled',
+    };
   }
 
   /** Cancels a scheduled draft — removes the BullMQ job and resets status. */
