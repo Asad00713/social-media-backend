@@ -1,8 +1,9 @@
 # Maestro — durable per-turn traces (audit item #8)
 
 Status: **BUILT, reviewed, verified against Postgres 17.** Migration `0102`,
-`TurnTraceService`, collection in `streamMessage`, **129 tests**, 10/10
-mutations killed. Decisions that changed during the build are marked 🔄.
+`TurnTraceService`, collection in `streamMessage`, **129 tests** over the
+trace itself plus a **33-test DI guard**, 10/10 mutations killed. Decisions
+that changed during the build are marked 🔄.
 Date: 2026-12-02. Written against `origin/main` (`cae8f1ca`), after #7 shipped.
 
 ## The gap, from the code
@@ -222,6 +223,22 @@ Plus two smaller ones: the size guard failed OPEN on an unmeasurable array
 (wrong default for a guard whose whole reason is the `error_logs` blowup), and
 `bytes: 0` could not be told apart from "unserialisable" — now carries a
 `reason`.
+
+## A DI guard came out of this
+
+`MaestroService`'s constructor now takes **31** services, and adding one is a
+one-line edit in two files. Forgetting the second compiles perfectly —
+`nest build` type-checks the constructor without knowing anything about DI,
+and every unit test passes because they all construct the service by hand.
+The failure surfaces only when Nest builds the container, at BOOT, in
+production. Same shape as the `workspacePurge` bug, so same remedy as
+`cron-providers.spec.ts`: walk the source.
+
+⚠ Reachability has three forms here, and a checker handling only the
+obvious two reports five FALSE failures: own `providers`; an imported
+module's `exports`; and an imported module RE-EXPORTING a module or spreading
+a `Provider[]` constant (`WorkspaceMembersModule` → `WorkspaceRoleModule`,
+`InboxModule` → `...CONVERSATION_API_EXPORTS`).
 
 ## Mutation testing
 
