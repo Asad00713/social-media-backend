@@ -167,6 +167,32 @@ describe('TurnTraceService.record', () => {
     expect(inserted[0].status).toBe('stopped');
   });
 
+  it('accepts a NULL messageId, for a turn whose row was deleted', async () => {
+    // The product deletes the turn row when a turn produced nothing a reader
+    // should see. The work still happened, so the trace still goes in — and it
+    // must NOT name the dead row: `ON DELETE SET NULL` fires only when the
+    // parent dies AFTER the child exists, so naming an already-deleted row is
+    // a plain foreign-key violation (verified against Postgres 17).
+    await expect(service.record(input({ messageId: null }))).resolves.toBe(
+      true,
+    );
+    expect(inserted[0].messageId).toBeNull();
+    // Still findable without it.
+    expect(inserted[0]).toMatchObject({
+      workspaceId: 'ws-1',
+      conversationId: 'conv-1',
+    });
+  });
+
+  it('still logs usefully when there is no message id to name', async () => {
+    const logged = jest
+      .spyOn(Logger.prototype, 'error')
+      .mockImplementation(() => undefined);
+    insertError = new Error('db down');
+    await service.record(input({ messageId: null }));
+    expect(logged).toHaveBeenCalledWith(expect.stringContaining('row deleted'));
+  });
+
   it('records a turn that called no tools at all', async () => {
     await service.record(input({ steps: [] }));
     expect(inserted[0].steps).toEqual([]);

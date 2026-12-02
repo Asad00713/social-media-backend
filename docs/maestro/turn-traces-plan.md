@@ -1,8 +1,8 @@
 # Maestro — durable per-turn traces (audit item #8)
 
-Status: **BUILT.** Migration `0102`, `TurnTraceService`, collection in
-`streamMessage`, 40 tests. Two decisions below changed during the build —
-both marked 🔄, both because a test proved the plan wrong.
+Status: **BUILT, reviewed, verified against Postgres 17.** Migration `0102`,
+`TurnTraceService`, collection in `streamMessage`, **129 tests**, 10/10
+mutations killed. Decisions that changed during the build are marked 🔄.
 Date: 2026-12-02. Written against `origin/main` (`cae8f1ca`), after #7 shipped.
 
 ## The gap, from the code
@@ -80,9 +80,29 @@ tools, then stopped before writing a word" is exactly that case, and it is
 also the single most diagnostic turn there is. Under CASCADE tracing it was
 impossible: the row it hung off was gone by design.
 
-SET NULL keeps it. What ran DID run, and that stays true once the bubble
-leaves the transcript; `workspace_id` and `conversation_id` keep the orphan
-findable.
+A nullable `message_id` keeps it. What ran DID run, and that stays true once
+the bubble leaves the transcript; `workspace_id` and `conversation_id` keep
+the orphan findable.
+
+#### 🔴 And SET NULL alone did NOT achieve that
+
+The review caught this, and it was my bug. `ON DELETE SET NULL` fires when the
+parent is deleted **after** the child exists. Here the row is deleted
+**before** the trace is inserted, so naming it is a plain foreign-key
+violation — and the turn the nullable column was introduced to rescue silently
+got no trace at all.
+
+Verified against Postgres 17 rather than reasoned about:
+
+| | result |
+|---|---|
+| parent deleted AFTER child exists | `message_id` nulled ✅ |
+| INSERT naming an already-deleted parent | **FK violation** ❌ |
+
+My test could not see it: `record` is a jest mock, and the test only asserted
+it had been *called*. Fixed by a `turnRowExists` flag — the WRITER passes
+null. SET NULL still earns its place for the other direction: a turn row
+deleted later leaves its trace behind rather than erasing it.
 
 `steps` holds one entry per tool call:
 
@@ -156,9 +176,29 @@ the next `error_logs` (738MB / 2.1M rows, [[project-error-logs-blowup]]).
 - **No retention/pruning job.** Worth having, but it needs a retention answer
   from Asad first, and the truncation caps keep growth bounded until then.
 
+## Verified against real Postgres, not just mocks
+
+Migration 0102 was executed verbatim against a throwaway local PG 17 database
+inside `BEGIN … ROLLBACK`, with stub parent tables. Each row is a thing a unit
+test cannot show:
+
+| | |
+|---|---|
+| migration applies | ✅ clean, 3 indexes |
+| `status = 'running'` | ✅ refused |
+| negative `duration_ms` | ✅ refused |
+| `steps` as a jsonb object | ✅ refused |
+| INSERT naming a deleted turn row | ✅ refused (the bug above) |
+| two orphan traces | ✅ both allowed |
+| a second trace for one turn | ✅ refused |
+| turn row deleted later | ✅ trace survives, id nulled |
+
+Schema and migration were also compared column by column: all 17 agree on
+name, order and nullability, and both index names match.
+
 ## Tests
 
-**40 written, all green** — 14 over the caps, 13 over the service, 13 over
+**129 written, all green** — 14 over the caps, 13 over the service, 13 over
 collection in `streamMessage`. Two found real bugs in my own first cut:
 
 - 🔴 **The trace cap undercounted by ~2 KB over 40 steps.** It summed each
@@ -166,6 +206,35 @@ collection in `streamMessage`. Two found real bugs in my own first cut:
   measure the serialised ARRAY on each step: strip every step to its identity
   first, then buy payloads back from the front.
 - 🔴 **A failing trace write emitted an `error` to the user** (the wrap above).
+
+A code review then found three more, all mine:
+
+- 🔴 **The FK violation above** — the most serious, and invisible to my tests.
+- 🔴 **Late steps lost their args.** Budget was traded a whole step at a time,
+  so 25 of 40 steps lost args that together cost 471 bytes of a 65,536-byte
+  budget. Now spent in two passes: args for every step (all or nothing), then
+  outputs from the front.
+- 🔴 **The preview sliced escaped JSON and split UTF-8.** `'é'.repeat(5000)`
+  came back starting with a stray `"` and ending in U+FFFD. Now cut by code
+  point from the value, then trimmed to a byte ceiling.
+
+Plus two smaller ones: the size guard failed OPEN on an unmeasurable array
+(wrong default for a guard whose whole reason is the `error_logs` blowup), and
+`bytes: 0` could not be told apart from "unserialisable" — now carries a
+`reason`.
+
+## Mutation testing
+
+10 mutations, **10 killed**. Two survived the first pass, and both meant a
+test was vacuous:
+
+- **matching steps by NAME instead of id survived** — my "same tool twice"
+  test emitted call/result pairs sequentially, so only one step was ever open
+  and a name lookup found the only candidate. Replaced with two calls to the
+  same tool open at once, resolving in reverse.
+- **the size guard failing OPEN survived** — nothing fed it an unmeasurable
+  array, because `capField` sanitises first. `overCap` is now exported so the
+  rule has a direct test.
 
 Then:
 

@@ -9,8 +9,17 @@ import { capSteps } from '../trace/truncate';
 
 /** Everything a turn knows about itself when it closes. */
 export interface TurnTraceInput {
-  /** The assistant row the turn opened — its identity everywhere else. */
-  messageId: string;
+  /**
+   * The assistant row the turn opened — its identity everywhere else.
+   *
+   * NULL when that row has already been deleted, which the product does for a
+   * turn that produced nothing a reader should see. The work still happened,
+   * so the trace still goes in; `workspaceId` and `conversationId` keep it
+   * findable. ⚠ It must be null rather than the dead id: naming a row that is
+   * already gone is a foreign-key violation, which `ON DELETE SET NULL` does
+   * not rescue — that fires only when the parent dies after the child exists.
+   */
+  messageId: string | null;
   workspaceId: string;
   userId: string;
   conversationId: string;
@@ -88,7 +97,7 @@ export class TurnTraceService {
       return true;
     } catch (error: unknown) {
       this.logger.error(
-        `Failed to record turn trace for message ${input.messageId}: ${
+        `Failed to record turn trace for message ${input.messageId ?? '(row deleted)'}: ${
           error instanceof Error ? error.message : String(error)
         }`,
       );

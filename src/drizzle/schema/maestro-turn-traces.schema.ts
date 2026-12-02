@@ -86,6 +86,13 @@ export const maestroTurnTraces = pgTable(
      * leaves the transcript; `workspaceId` and `conversationId` keep the
      * orphan findable.
      *
+     * ⚠ SET NULL alone does not rescue that turn — it fires when the parent is
+     * deleted AFTER the child exists, and there the delete comes FIRST, which
+     * Postgres rejects as a plain FK violation (verified on PG 17). The WRITER
+     * passes null; see `turnRowExists` in `MaestroService`. SET NULL covers
+     * the other direction: a turn row deleted later leaves its trace behind
+     * rather than erasing it.
+     *
      * Uniqueness is a PARTIAL unique index in the migration (`WHERE
      * message_id IS NOT NULL`): one trace per turn, any number of orphans.
      */

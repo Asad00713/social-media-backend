@@ -1,6 +1,8 @@
 import {
   capField,
   capSteps,
+  overCap,
+  PREVIEW_MAX_BYTES,
   STEP_FIELD_MAX_BYTES,
   TRACE_MAX_BYTES,
 } from './truncate';
@@ -126,11 +128,31 @@ describe('capSteps', () => {
     // A turn is diagnosed from where it started going wrong, so the first
     // steps are the ones worth paying for.
     const many = Array.from({ length: 40 }, (_, i) =>
+      step({ seq: i + 1, output: 'a'.repeat(3000) }),
+    );
+    const capped = capSteps(many);
+    expect(capped[0].output).toBe('a'.repeat(3000));
+    expect(capped[39].output).toMatchObject({ truncated: true });
+  });
+
+  it('refuses the args pass ALL OR NOTHING, rather than part way', () => {
+    // Args are bought for the whole array or not at all: if 40 steps' args do
+    // not fit together, no individual step's args are worth the space either,
+    // and a half-populated set reads as a turn that stopped sending arguments.
+    const many = Array.from({ length: 40 }, (_, i) =>
       step({ seq: i + 1, args: { blob: 'a'.repeat(3000) } }),
     );
     const capped = capSteps(many);
-    expect(capped[0].args).toEqual({ blob: 'a'.repeat(3000) });
-    expect(capped[39].args).toMatchObject({ truncated: true });
+    const kept = capped.filter(
+      (s) =>
+        !(
+          typeof s.args === 'object' &&
+          s.args !== null &&
+          'truncated' in s.args
+        ),
+    );
+    expect(kept).toHaveLength(0);
+    expect(bytes(capped)).toBeLessThanOrEqual(TRACE_MAX_BYTES);
   });
 
   it('keeps ok and durationMs on a stripped step', () => {
@@ -163,5 +185,128 @@ describe('capSteps', () => {
 
   it('returns an empty array for a turn that called no tools', () => {
     expect(capSteps([])).toEqual([]);
+  });
+});
+
+describe('what the trace cap spends its budget on', () => {
+  /** 40 steps with tiny args and a large output each. */
+  function bigOutputs(): TraceStep[] {
+    return Array.from({ length: 40 }, (_, i) => ({
+      seq: i + 1,
+      name: 'list_posts',
+      args: { page: i },
+      ok: true,
+      durationMs: 10,
+      output: 'z'.repeat(4000),
+    }));
+  }
+
+  it('keeps the args of EVERY step, even when the outputs blow the budget', () => {
+    // The first cut traded a whole step at a time, so 25 of 40 steps lost
+    // their args — all 40 of which together cost 471 bytes of a 65,536-byte
+    // budget. Args are what identify a call; trading them for one step's
+    // output is never the right exchange.
+    const capped = capSteps(bigOutputs());
+    expect(capped.map((st) => st.args)).toEqual(
+      bigOutputs().map((st) => st.args),
+    );
+  });
+
+  it('spends the REST of the budget on outputs, front first', () => {
+    const capped = capSteps(bigOutputs());
+    expect(capped[0].output).toBe('z'.repeat(4000));
+    expect(capped[39].output).toMatchObject({ truncated: true });
+    expect(bytes(capped)).toBeLessThanOrEqual(TRACE_MAX_BYTES);
+  });
+
+  it('says WHY a payload was dropped, so bytes: 0 is never ambiguous', () => {
+    // Three different cuts used to look identical to a reader: over the field
+    // cap, over the trace cap, and unserialisable.
+    const capped = capSteps(bigOutputs());
+    expect(capped[39].output).toMatchObject({
+      reason: 'trace-cap',
+      // The real size, so the marker cannot read as "the field was empty".
+      bytes: bytes('z'.repeat(4000)),
+    });
+  });
+
+  it('flags an unserialisable value as such, not as an oversized one', () => {
+    const circular: Record<string, unknown> = { name: 'loop' };
+    circular.self = circular;
+    expect(capField(circular)).toMatchObject({
+      truncated: true,
+      reason: 'unserialisable',
+    });
+  });
+
+  it('leaves no reason on a plain over-the-field-cap cut', () => {
+    const capped = capField('x'.repeat(STEP_FIELD_MAX_BYTES + 10)) as {
+      reason?: string;
+    };
+    expect(capped.reason).toBeUndefined();
+  });
+});
+
+describe('the preview of an oversized string', () => {
+  it('is the text itself, not its JSON encoding', () => {
+    // Slicing `JSON.stringify(value)` leaves the opening quote in the preview
+    // and turns every newline into a literal \\n.
+    const big = `line one\nline two\n${'x'.repeat(STEP_FIELD_MAX_BYTES)}`;
+    const capped = capField(big) as { preview: string };
+    expect(capped.preview.startsWith('line one')).toBe(true);
+    expect(capped.preview).toContain('\n');
+    expect(capped.preview).not.toContain('\\n');
+  });
+
+  it('never splits a multi-byte character', () => {
+    // A byte-wise cut through a 2-byte char yields U+FFFD. `é` is 2 bytes, so
+    // a 512-byte cut lands mid-character for some lengths.
+    const big = 'é'.repeat(STEP_FIELD_MAX_BYTES);
+    const capped = capField(big) as { preview: string };
+    expect(capped.preview).not.toContain('�');
+    expect(capped.preview.startsWith('é')).toBe(true);
+  });
+
+  it('never splits a surrogate pair', () => {
+    // An emoji is two UTF-16 code units; cutting between them is also a
+    // broken character, which a `.slice()` on the string would do.
+    const big = '👍'.repeat(STEP_FIELD_MAX_BYTES);
+    const capped = capField(big) as { preview: string };
+    expect(capped.preview).not.toContain('�');
+    expect([...capped.preview].every((ch) => ch === '👍')).toBe(true);
+  });
+
+  it('stays inside its byte ceiling for a multi-byte script', () => {
+    const big = 'ا'.repeat(STEP_FIELD_MAX_BYTES);
+    const capped = capField(big) as { preview: string };
+    expect(Buffer.byteLength(capped.preview, 'utf8')).toBeLessThanOrEqual(
+      PREVIEW_MAX_BYTES,
+    );
+  });
+});
+
+describe('overCap, the size guard itself', () => {
+  it('is false for an array that fits', () => {
+    expect(overCap([step()])).toBe(false);
+  });
+
+  it('is true for an array over the cap', () => {
+    const many = Array.from({ length: 40 }, (_, i) =>
+      step({ seq: i + 1, output: 'z'.repeat(4000) }),
+    );
+    expect(overCap(many)).toBe(true);
+  });
+
+  it('fails CLOSED on an array it cannot measure', () => {
+    // ⚠ `?? 0` here would make an unmeasurable trace look FREE — the exact
+    // shape of the error_logs blowup (738 MB / 2.1M rows) this file exists to
+    // avoid. Unreachable from capSteps, because capField sanitises first,
+    // which is precisely why it needs its own test: a mutation flipping the
+    // guard open otherwise survives the whole suite.
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    const unmeasurable = [step({ args: circular })];
+    expect(() => JSON.stringify(unmeasurable)).toThrow();
+    expect(overCap(unmeasurable)).toBe(true);
   });
 });

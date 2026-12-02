@@ -1131,6 +1131,15 @@ export class MaestroService {
     // to "the step with this name" would close the wrong one.
     const openSteps = new Map<string, { step: TraceStep; startedMs: number }>();
     const traceSteps: TraceStep[] = [];
+    /**
+     * Next step number. A plain counter on purpose.
+     *
+     * It was `openSteps.size + traceSteps.length + 1`, which is correct —
+     * every step sits in exactly one of the two at any moment — but it asks a
+     * reader to prove that before trusting a `seq`, and any later change to
+     * either collection breaks it silently. A counter cannot be wrong.
+     */
+    let nextSeq = 1;
     let thinkingChars = 0;
     // Set by `meterTurn`, so the trace records what was actually charged
     // rather than recomputing it and risking the two drifting apart.
@@ -1138,6 +1147,18 @@ export class MaestroService {
     // Guards `recordTrace` the way `metered` guards `meterTurn`: both the
     // success path and the `finally` call it, and only the first may write.
     let traced = false;
+    // Whether the turn row still EXISTS when the trace is written.
+    //
+    // ⚠ Both delete paths set this false, and the trace then goes in with a
+    // null `message_id`. `ON DELETE SET NULL` does NOT cover this: it fires
+    // when the parent is deleted AFTER the child exists, and both deletes
+    // here happen BEFORE the insert — so naming the dead row is a plain
+    // foreign-key violation. Verified against Postgres 17: inserting a child
+    // that names an already-deleted parent is rejected outright.
+    //
+    // Getting that wrong silently cost the trace of exactly the turn the
+    // nullable column was introduced to rescue.
+    let turnRowExists = true;
 
     /**
      * Persist what this turn did, once, whichever way it ended.
@@ -1150,11 +1171,11 @@ export class MaestroService {
      * Not called when the turn never opened a row (`turnId` null) — the
      * insert itself failed, so there is no turn to describe.
      *
-     * It IS called for a turn whose row was then deleted as empty. That turn —
-     * three tools run, then stopped before a word was written — is the most
-     * diagnostic kind there is, and the row is removed only so the transcript
-     * does not show an empty bubble. `message_id` is `ON DELETE SET NULL` for
-     * exactly this: the trace outlives the bubble.
+     * It IS called for a turn whose row was deleted as empty, with a null
+     * `messageId`. That turn — three tools run, then stopped before a word
+     * was written — is the most diagnostic kind there is, and its row is
+     * removed only so the transcript does not show an empty bubble. The
+     * workspace and conversation ids keep the orphan findable.
      */
     const recordTrace = async (status: TurnTraceStatus): Promise<void> => {
       if (traced || !turnId) return;
@@ -1174,7 +1195,8 @@ export class MaestroService {
       openSteps.clear();
       traceSteps.sort((a, b) => a.seq - b.seq);
       await this.traces.record({
-        messageId: turnId,
+        // Null when the row has already been deleted — see `turnRowExists`.
+        messageId: turnRowExists ? turnId : null,
         workspaceId: ctx.workspaceId,
         userId,
         conversationId,
@@ -1330,7 +1352,7 @@ export class MaestroService {
             // distinct — and so a result can never close the wrong step.
             openSteps.set(ev.id, {
               step: {
-                seq: openSteps.size + traceSteps.length + 1,
+                seq: nextSeq++,
                 name: ev.name,
                 args: ev.input,
                 ok: false,
@@ -1359,7 +1381,7 @@ export class MaestroService {
               // dropped: a trace missing a step it clearly took is worse to
               // read than one admitting it did not see the call.
               traceSteps.push({
-                seq: traceSteps.length + openSteps.size + 1,
+                seq: nextSeq++,
                 name: ev.name,
                 args: null,
                 ok: !ev.isError,
@@ -1538,6 +1560,8 @@ export class MaestroService {
         // from how this case behaved before the row existed at all.
         savedAssistant = true;
         await this.conversations.deleteMessage(rowId);
+        // The trace still goes in, but it can no longer name this row.
+        turnRowExists = false;
       }
       await meterTurn(displayText.length);
       // After metering, so `billedCredits` is on the trace.
@@ -1631,6 +1655,8 @@ export class MaestroService {
             // left as an empty bubble — the same outcome as before turn rows
             // existed, where nothing was saved in this case either.
             await this.conversations.deleteMessage(openRowId);
+            // Same as the success path: the trace below cannot name this row.
+            turnRowExists = false;
           }
         } catch (err) {
           // Never let the rescue break the teardown it is running inside.

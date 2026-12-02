@@ -1533,6 +1533,7 @@ describe('MaestroService.streamMessage', () => {
       ) as AsyncGenerator<unknown, void, unknown>;
       let seen = 0;
       for await (const _ev of gen) {
+        void _ev;
         if (++seen >= n) {
           controller.abort();
           break;
@@ -1583,6 +1584,66 @@ describe('MaestroService.streamMessage', () => {
       // Neither step is left unclosed, which is how the name-matching version
       // failed: it closed one twice and left the other reporting no result.
       expect(steps(h).every((st) => st.error === undefined)).toBe(true);
+    });
+
+    it('closes the right step when the SAME tool has two calls open at once', async () => {
+      // 🔴 The mutation this exists for: resolving a result by NAME instead of
+      // by id. The sequential "same tool twice" test above cannot catch it,
+      // because only one step is ever open at a time there — a name lookup
+      // finds the only candidate and happens to be right.
+      //
+      // Here BOTH calls to `list_posts` are open when the results arrive, and
+      // they arrive in REVERSE. A name lookup returns the first open step for
+      // both results, so step 1 gets closed twice with the wrong payload and
+      // step 2 is reported as never having returned.
+      const h = makeHarness([
+        {
+          type: 'tool_call',
+          id: 'tu_1',
+          name: 'list_posts',
+          input: { status: 'draft' },
+        } as AgentEvent,
+        {
+          type: 'tool_call',
+          id: 'tu_2',
+          name: 'list_posts',
+          input: { status: 'scheduled' },
+        } as AgentEvent,
+        {
+          type: 'tool_result',
+          id: 'tu_2',
+          name: 'list_posts',
+          output: [{ type: 'text', text: 'the SCHEDULED ones' }],
+          isError: false,
+        } as AgentEvent,
+        {
+          type: 'tool_result',
+          id: 'tu_1',
+          name: 'list_posts',
+          output: [{ type: 'text', text: 'the DRAFT ones' }],
+          isError: true,
+        } as AgentEvent,
+        ...textDeltas('Both.'),
+        DONE_EVENT,
+      ]);
+
+      await run(h);
+
+      const [first, second] = steps(h);
+      // Each call keeps its OWN args, outcome and output.
+      expect(first).toMatchObject({
+        args: { status: 'draft' },
+        ok: false,
+        output: [{ type: 'text', text: 'the DRAFT ones' }],
+      });
+      expect(second).toMatchObject({
+        args: { status: 'scheduled' },
+        ok: true,
+        output: [{ type: 'text', text: 'the SCHEDULED ones' }],
+      });
+      // And neither is left claiming it never returned.
+      expect(first.error).toBeUndefined();
+      expect(second.error).toBeUndefined();
     });
 
     it('closes results to their OWN call when they arrive out of order', async () => {
@@ -1648,11 +1709,8 @@ describe('MaestroService.streamMessage', () => {
       await run(h);
 
       expect(steps(h)).toHaveLength(1);
-      expect(steps(h)[0]).toMatchObject({
-        name: 'publish_post',
-        ok: false,
-        error: expect.stringContaining('no result'),
-      });
+      expect(steps(h)[0]).toMatchObject({ name: 'publish_post', ok: false });
+      expect(String(steps(h)[0].error)).toContain('no result');
     });
 
     it('MEASURES each step, rather than leaving the duration at zero', async () => {
@@ -1785,6 +1843,57 @@ describe('MaestroService.streamMessage', () => {
       await stopTurnAfter(h, 2);
 
       expect(h.recordTrace).toHaveBeenCalledTimes(1);
+    });
+
+    it('records a NULL messageId when the turn row was deleted', async () => {
+      // 🔴 The bug this exists for. The row is hard-deleted, and the trace was
+      // then inserted still NAMING it — which Postgres rejects outright:
+      // `ON DELETE SET NULL` fires when the parent dies AFTER the child
+      // exists, and here the delete comes FIRST. Verified against Postgres 17.
+      //
+      // So the turn the nullable column was introduced to rescue — "ran three
+      // tools, then stopped before a word" — silently got no trace at all,
+      // and the test below could not see it because `record` is a mock that
+      // was only asserted to have been CALLED.
+      const h = makeHarness([DONE_EVENT]);
+
+      await run(h);
+
+      expect(h.deleteMessage).toHaveBeenCalledWith(TURN_ID);
+      expect(trace(h).messageId).toBeNull();
+    });
+
+    it('records a NULL messageId when a STOPPED turn had written nothing', async () => {
+      // The same hazard on the `finally` path: stopped before any text, so the
+      // row is deleted there instead.
+      const h = makeHarness([
+        {
+          type: 'tool_call',
+          id: 'tu_1',
+          name: 'list_posts',
+          input: {},
+        } as AgentEvent,
+        ...textDeltas('late text'),
+        DONE_EVENT,
+      ]);
+
+      await stopTurnAfter(h, 2);
+
+      expect(h.deleteMessage).toHaveBeenCalledWith(TURN_ID);
+      expect(trace(h).messageId).toBeNull();
+      // And the work it DID do is still there — the whole point of keeping it.
+      expect(steps(h)[0]).toMatchObject({ name: 'list_posts' });
+    });
+
+    it('names the turn row when that row SURVIVES', async () => {
+      // The ordinary case, kept alongside the two above so a fix that simply
+      // nulled the id everywhere would fail here.
+      const h = makeHarness([...textDeltas('An answer.'), DONE_EVENT]);
+
+      await run(h);
+
+      expect(h.deleteMessage).not.toHaveBeenCalled();
+      expect(trace(h).messageId).toBe(TURN_ID);
     });
 
     it('STILL records a trace for a turn whose row was deleted', async () => {

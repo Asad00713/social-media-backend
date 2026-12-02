@@ -21,12 +21,21 @@
 --                   tools and was then stopped is exactly that case, and it
 --                   is also the single most diagnostic turn there is. Under
 --                   CASCADE, tracing it was impossible: the row it hung off
---                   was gone by design. SET NULL keeps the trace — what ran
+--                   was gone by design. NULLABLE keeps the trace — what ran
 --                   DID run, and that stays true once the bubble is removed
 --                   from the transcript — while workspace_id and
 --                   conversation_id keep it findable. The partial UNIQUE
 --                   index below then still forbids two traces per turn,
 --                   without forbidding many orphans.
+--                   ⚠ SET NULL alone is NOT what rescues that turn: it fires
+--                   when the parent is deleted AFTER the child exists, and
+--                   the delete here comes BEFORE the insert. Verified against
+--                   Postgres 17 — inserting a child that names an
+--                   already-deleted parent is rejected outright. So the
+--                   WRITER must pass NULL, which `MaestroService` does via
+--                   its `turnRowExists` flag. SET NULL covers the other
+--                   direction: a turn row deleted later (a conversation
+--                   tidy-up) leaves its trace behind instead of erasing it.
 --   status          complete | stopped | failed, mirroring
 --                   metadata.maestroTurn.status at close.
 --   duration_ms     measured, not derived at read time.
