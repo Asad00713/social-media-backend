@@ -104,7 +104,24 @@ export interface ChannelDayContentJson {
   threadParts: string[];
   poll?: ChannelDayContentPollJson;
   templateIds: string[];
-  aiSubState?: 'idle' | 'generating' | 'pending_review' | 'approved' | 'skipped';
+  /**
+   * Values for the `{{placeholders}}` in the template this slot was made from,
+   * keyed by placeholder name — `{ drink: 'Cold brew', price: 'Rs. 450' }`.
+   *
+   * Kept beside `templateIds` rather than baked into `caption`, because the
+   * fill-in table edits the blanks and not the sentence around them: the
+   * template can be reworded afterwards and each day's answers still apply.
+   *
+   * Absent on every slot written before blanks existed, and on any slot not
+   * made from a template — always read defensively.
+   */
+  templateValues?: Record<string, string>;
+  aiSubState?:
+    | 'idle'
+    | 'generating'
+    | 'pending_review'
+    | 'approved'
+    | 'skipped';
   platformSpecific?: Record<string, unknown>;
   /**
    * Sub-destination for chat/messaging platforms (Slack/Discord): which
