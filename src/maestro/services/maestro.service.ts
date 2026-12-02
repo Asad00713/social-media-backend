@@ -30,6 +30,7 @@ import {
   type AgentRuntimeKind,
 } from '../runtime/runtime-selector';
 import { MaestroKeyService } from './maestro-key.service';
+import { TurnTraceService } from './turn-trace.service';
 import { assembleMaestroTools } from '../tools/assemble';
 import { gateTools } from '../tools/capability-gate';
 import {
@@ -63,6 +64,10 @@ import {
   bridgeChannelPolicy,
 } from '../prompt/system-prompt';
 import { z } from 'zod';
+import type {
+  TraceStep,
+  TurnTraceStatus,
+} from '../../drizzle/schema/maestro-turn-traces.schema';
 import type {
   AgentRunInput,
   AgentToolDefinition,
@@ -253,6 +258,7 @@ export class MaestroService {
     private readonly drips: DripService,
     private readonly roles: WorkspaceRoleService,
     private readonly access: WorkspaceAccessService,
+    private readonly traces: TurnTraceService,
   ) {}
 
   /**
@@ -1113,6 +1119,80 @@ export class MaestroService {
     // as `savedAssistant` does for the text. See `meterTurn` below.
     let metered = false;
 
+    // The durable trace.
+    //
+    // Everything below lives out here for the same reason `partialText` does:
+    // a stopped turn is torn down at a `yield`, so the `finally` cannot see
+    // anything scoped inside the try. A turn the user stopped is exactly the
+    // one worth having a trace for.
+    //
+    // Steps are keyed by the runtime's tool_use id, NOT by name: `maxTurns: 8`
+    // means a turn can call the same tool several times, and matching a result
+    // to "the step with this name" would close the wrong one.
+    const openSteps = new Map<string, { step: TraceStep; startedMs: number }>();
+    const traceSteps: TraceStep[] = [];
+    let thinkingChars = 0;
+    // Set by `meterTurn`, so the trace records what was actually charged
+    // rather than recomputing it and risking the two drifting apart.
+    let billedCredits: number | null = null;
+    // Guards `recordTrace` the way `metered` guards `meterTurn`: both the
+    // success path and the `finally` call it, and only the first may write.
+    let traced = false;
+
+    /**
+     * Persist what this turn did, once, whichever way it ended.
+     *
+     * Mirrors `meterTurn`'s shape deliberately — that is the proven pattern
+     * here for "must happen exactly once, on every exit path". Fail-soft by
+     * contract: `record` never throws, because a turn that already answered
+     * the user must not fail over its own diagnostics.
+     *
+     * Not called when the turn never opened a row (`turnId` null) — the
+     * insert itself failed, so there is no turn to describe.
+     *
+     * It IS called for a turn whose row was then deleted as empty. That turn —
+     * three tools run, then stopped before a word was written — is the most
+     * diagnostic kind there is, and the row is removed only so the transcript
+     * does not show an empty bubble. `message_id` is `ON DELETE SET NULL` for
+     * exactly this: the trace outlives the bubble.
+     */
+    const recordTrace = async (status: TurnTraceStatus): Promise<void> => {
+      if (traced || !turnId) return;
+      traced = true;
+      // A step still open when the turn ended never got its result — the turn
+      // was stopped or died between the call and the result. Recorded as such
+      // rather than dropped: "it called this and we never heard back" is the
+      // most diagnostic thing a stopped turn has to say.
+      for (const { step, startedMs } of openSteps.values()) {
+        traceSteps.push({
+          ...step,
+          ok: false,
+          durationMs: Math.max(0, Date.now() - startedMs),
+          error: 'no result — turn ended first',
+        });
+      }
+      openSteps.clear();
+      traceSteps.sort((a, b) => a.seq - b.seq);
+      await this.traces.record({
+        messageId: turnId,
+        workspaceId: ctx.workspaceId,
+        userId,
+        conversationId,
+        model,
+        status,
+        startedAt: new Date(turnStartedAt),
+        endedAt: new Date(),
+        inputTokens: usage.inputTokens,
+        outputTokens: usage.outputTokens,
+        // The figure both runtimes compute and this codebase used to throw
+        // away. ⚠ A client-side estimate, not billing truth — see the column.
+        costUsd: usage.costUsd || null,
+        billedCredits,
+        thinkingChars,
+        steps: traceSteps,
+      });
+    };
+
     /**
      * Charge the workspace for what this turn really spent.
      *
@@ -1143,6 +1223,10 @@ export class MaestroService {
       // BYOK turns are LOGGED but not charged — the workspace already paid
       // Anthropic directly with its own key.
       const isByok = auth.keySource === 'byok';
+      // Recorded before the write, not after: `recordUsage` throwing must not
+      // leave the trace claiming a turn was free. It is what we charged, and a
+      // BYOK turn charges nothing.
+      billedCredits = isByok ? 0 : billedTokens;
       await this.tokens.recordUsage(
         ctx.workspaceId,
         userId,
@@ -1199,6 +1283,10 @@ export class MaestroService {
         if (signal.aborted) break;
         switch (ev.type) {
           case 'thinking_delta':
+            // Counted, not kept. The reasoning is already replayed to the
+            // model from history, so storing the text would double the trace
+            // row for something no operator query asks about.
+            thinkingChars += ev.text.length;
             yield { event: 'thinking', data: { text: ev.text } };
             break;
           case 'text_delta': {
@@ -1237,12 +1325,49 @@ export class MaestroService {
             break;
           }
           case 'tool_call':
+            // Opened here, closed by its matching `tool_result`. Keyed on the
+            // runtime's id so two calls to the same tool in one turn stay
+            // distinct — and so a result can never close the wrong step.
+            openSteps.set(ev.id, {
+              step: {
+                seq: openSteps.size + traceSteps.length + 1,
+                name: ev.name,
+                args: ev.input,
+                ok: false,
+                durationMs: 0,
+              },
+              startedMs: Date.now(),
+            });
             yield {
               event: 'tool_executing',
               data: { tool: ev.name, input: ev.input },
             };
             break;
           case 'tool_result': {
+            const open = openSteps.get(ev.id);
+            if (open) {
+              openSteps.delete(ev.id);
+              traceSteps.push({
+                ...open.step,
+                ok: !ev.isError,
+                durationMs: Math.max(0, Date.now() - open.startedMs),
+                output: ev.output,
+              });
+            } else {
+              // A result with no call recorded — a runtime that yields one
+              // without the other, or an id mismatch. Kept rather than
+              // dropped: a trace missing a step it clearly took is worse to
+              // read than one admitting it did not see the call.
+              traceSteps.push({
+                seq: traceSteps.length + openSteps.size + 1,
+                name: ev.name,
+                args: null,
+                ok: !ev.isError,
+                durationMs: 0,
+                output: ev.output,
+                error: 'result with no matching tool_call',
+              });
+            }
             const data = this.parseToolPayload(ev.output);
             if (data?.kind === 'media' && Array.isArray(data.items)) {
               maestroMedia = {
@@ -1415,6 +1540,19 @@ export class MaestroService {
         await this.conversations.deleteMessage(rowId);
       }
       await meterTurn(displayText.length);
+      // After metering, so `billedCredits` is on the trace.
+      //
+      // ⚠ Wrapped, even though `record` is fail-soft by contract. Without the
+      // wrapper a rejection here lands in this method's own `catch`, which
+      // yields an `error` event — so a user who already had their answer on
+      // screen would be told the turn failed, because its diagnostics did.
+      // Belt and braces deliberately: the contract lives in one class, the
+      // consequence of breaking it lives here.
+      try {
+        await recordTrace('complete');
+      } catch (err) {
+        this.logger.error(`failed to record turn trace: ${err}`);
+      }
 
       if (followups.length > 0) {
         yield { event: 'followups', data: { suggestions: followups } };
@@ -1463,6 +1601,8 @@ export class MaestroService {
       // and a yield in a finally during teardown is discarded anyway.
       // `turnId` is null when the turn never got as far as opening its row —
       // the insert itself failed. There is nothing to close in that case.
+      // What ended this turn, for both the row below and its trace.
+      const endStatus: TurnTraceStatus = signal.aborted ? 'stopped' : 'failed';
       if (!savedAssistant && turnId) {
         const openRowId = turnId;
         const rescued = partialText.trim();
@@ -1512,6 +1652,21 @@ export class MaestroService {
       } catch (err) {
         // Same rule as the save above: never break the teardown.
         this.logger.error(`failed to meter turn: ${err}`);
+      }
+
+      // And it still gets a TRACE. A turn the user stopped, or one that died
+      // mid-flight, is the single most useful kind to be able to look at
+      // afterwards — which tool it was sitting in, how long it had been
+      // there, what it had already spent. The success path records its own;
+      // `traced` makes this a no-op when it did.
+      //
+      // After the metering above, so `billedCredits` is on the trace.
+      // `record` is fail-soft by contract, but wrapped anyway: nothing in a
+      // `finally` may throw out of the teardown it runs inside.
+      try {
+        await recordTrace(endStatus);
+      } catch (err) {
+        this.logger.error(`failed to record turn trace: ${err}`);
       }
     }
   }

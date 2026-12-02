@@ -24,6 +24,7 @@ export * from './notification-routes.schema';
 export * from './telegram-bindings.schema';
 export * from './maestro-links.schema';
 export * from './maestro-bridge-threads.schema';
+export * from './maestro-turn-traces.schema';
 export * from './canva.schema';
 export * from './calendar-sync.schema';
 export * from './admin-login-challenge.schema';

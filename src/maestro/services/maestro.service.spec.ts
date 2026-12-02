@@ -83,6 +83,8 @@ interface Harness {
   };
   /** The live-workspace load the key routes make after the capability check. */
   findDetail: jest.Mock;
+  /** The durable trace this turn wrote. */
+  recordTrace: jest.Mock<Promise<boolean>, unknown[]>;
 }
 
 function makeHarness(
@@ -223,6 +225,13 @@ function makeHarness(
   };
   const findDetail = jest.fn().mockResolvedValue({ id: WORKSPACE_ID });
 
+  // The durable trace. Fail-soft in production, so the default resolves; a
+  // test that wants to prove the turn survives a trace failure overrides it.
+  const recordTrace = jest
+    .fn<Promise<boolean>, unknown[]>()
+    .mockResolvedValue(true);
+  const traces = { record: recordTrace };
+
   const service = new MaestroService(
     runtimes as never,
     conversations as never,
@@ -253,6 +262,7 @@ function makeHarness(
     stub, // drips
     roles,
     access,
+    traces as never,
   );
 
   jest
@@ -273,6 +283,7 @@ function makeHarness(
     listConversations,
     keys,
     findDetail,
+    recordTrace,
   };
 }
 
@@ -1476,6 +1487,341 @@ describe('MaestroService.streamMessage', () => {
       await run(h);
 
       expect(assistantSaves(h)).toHaveLength(1);
+    });
+  });
+
+  describe('the durable trace', () => {
+    /** What the turn recorded, as `TurnTraceService.record` received it. */
+    function trace(h: Harness): Record<string, unknown> {
+      expect(h.recordTrace).toHaveBeenCalledTimes(1);
+      return h.recordTrace.mock.calls[0][0] as Record<string, unknown>;
+    }
+
+    function steps(h: Harness): Record<string, unknown>[] {
+      return trace(h).steps as Record<string, unknown>[];
+    }
+
+    /** A tool_call / tool_result pair, carrying the id a runtime really sends. */
+    function toolPair(
+      id: string,
+      name: string,
+      opts: { input?: unknown; isError?: boolean; text?: string } = {},
+    ): AgentEvent[] {
+      return [
+        {
+          type: 'tool_call',
+          id,
+          name,
+          input: opts.input ?? {},
+        } as AgentEvent,
+        {
+          type: 'tool_result',
+          id,
+          name,
+          output: [{ type: 'text', text: opts.text ?? '{"ok":true}' }],
+          isError: Boolean(opts.isError),
+        } as AgentEvent,
+      ];
+    }
+
+    /** Stop the turn after n events, exactly as the controller does. */
+    async function stopTurnAfter(h: Harness, n: number): Promise<void> {
+      const controller = new AbortController();
+      const gen = h.service.streamMessage(
+        { conversationId: CONVERSATION_ID, userId: USER_ID, message: 'hi' },
+        controller.signal,
+      ) as AsyncGenerator<unknown, void, unknown>;
+      let seen = 0;
+      for await (const _ev of gen) {
+        if (++seen >= n) {
+          controller.abort();
+          break;
+        }
+      }
+    }
+
+    it('records a step per tool call, in order, with its name and outcome', async () => {
+      const h = makeHarness([
+        ...toolPair('tu_1', 'list_posts'),
+        ...toolPair('tu_2', 'send_slack_message', { isError: true }),
+        ...textDeltas('Done.'),
+        DONE_EVENT,
+      ]);
+
+      await run(h);
+
+      expect(steps(h)).toHaveLength(2);
+      expect(steps(h).map((st) => st.name)).toEqual([
+        'list_posts',
+        'send_slack_message',
+      ]);
+      expect(steps(h).map((st) => st.seq)).toEqual([1, 2]);
+      // `ok` is the INVERSE of isError — a tool that reported a failure must
+      // not read as a successful step.
+      expect(steps(h).map((st) => st.ok)).toEqual([true, false]);
+    });
+
+    it('keeps the SAME tool called twice as two distinct steps', async () => {
+      // The bug this exists for: matching a result to "the step with this
+      // name" closes whichever call happens to be found first, so one step
+      // gets two results and the other never closes. `maxTurns: 8` makes
+      // repeated calls to one tool ordinary, not exotic.
+      const h = makeHarness([
+        ...toolPair('tu_1', 'list_posts', { input: { status: 'draft' } }),
+        ...toolPair('tu_2', 'list_posts', { input: { status: 'scheduled' } }),
+        ...textDeltas('Both checked.'),
+        DONE_EVENT,
+      ]);
+
+      await run(h);
+
+      expect(steps(h)).toHaveLength(2);
+      expect(steps(h).map((st) => st.args)).toEqual([
+        { status: 'draft' },
+        { status: 'scheduled' },
+      ]);
+      // Neither step is left unclosed, which is how the name-matching version
+      // failed: it closed one twice and left the other reporting no result.
+      expect(steps(h).every((st) => st.error === undefined)).toBe(true);
+    });
+
+    it('closes results to their OWN call when they arrive out of order', async () => {
+      // Parallel tool calls: both calls are emitted, then both results, and
+      // the second result lands before the first. Positional matching would
+      // swap their args.
+      const h = makeHarness([
+        {
+          type: 'tool_call',
+          id: 'tu_1',
+          name: 'list_posts',
+          input: { a: 1 },
+        } as AgentEvent,
+        {
+          type: 'tool_call',
+          id: 'tu_2',
+          name: 'list_channels',
+          input: { b: 2 },
+        } as AgentEvent,
+        {
+          type: 'tool_result',
+          id: 'tu_2',
+          name: 'list_channels',
+          output: [{ type: 'text', text: 'channels' }],
+          isError: false,
+        } as AgentEvent,
+        {
+          type: 'tool_result',
+          id: 'tu_1',
+          name: 'list_posts',
+          output: [{ type: 'text', text: 'posts' }],
+          isError: false,
+        } as AgentEvent,
+        ...textDeltas('Done.'),
+        DONE_EVENT,
+      ]);
+
+      await run(h);
+
+      const bySeq = steps(h);
+      // Sorted by seq, so the trace reads in the order the agent CALLED them,
+      // not the order the results came back.
+      expect(bySeq.map((st) => st.seq)).toEqual([1, 2]);
+      expect(bySeq[0]).toMatchObject({ name: 'list_posts', args: { a: 1 } });
+      expect(bySeq[1]).toMatchObject({ name: 'list_channels', args: { b: 2 } });
+    });
+
+    it('records a step that never got a result, and says so', async () => {
+      // A turn stopped while a tool was still running. "It called this and we
+      // never heard back" is the most diagnostic thing such a turn has to say,
+      // so the step is kept rather than dropped.
+      const h = makeHarness([
+        {
+          type: 'tool_call',
+          id: 'tu_1',
+          name: 'publish_post',
+          input: {},
+        } as AgentEvent,
+        ...textDeltas('Working'),
+        DONE_EVENT,
+      ]);
+
+      await run(h);
+
+      expect(steps(h)).toHaveLength(1);
+      expect(steps(h)[0]).toMatchObject({
+        name: 'publish_post',
+        ok: false,
+        error: expect.stringContaining('no result'),
+      });
+    });
+
+    it('MEASURES each step, rather than leaving the duration at zero', async () => {
+      const h = makeHarness([
+        ...toolPair('tu_1', 'list_posts'),
+        ...textDeltas('Done.'),
+        DONE_EVENT,
+      ]);
+
+      await run(h);
+
+      // The field exists to answer "where did the turn spend its time"; a
+      // collector that forgot to stamp it would report every step as instant.
+      expect(typeof steps(h)[0].durationMs).toBe('number');
+      expect(steps(h)[0].durationMs).toBeGreaterThanOrEqual(0);
+    });
+
+    it('counts thinking without storing the text of it', async () => {
+      const h = makeHarness([
+        { type: 'thinking_delta', text: 'hmm, ' } as AgentEvent,
+        { type: 'thinking_delta', text: 'let me check' } as AgentEvent,
+        ...textDeltas('Checked.'),
+        DONE_EVENT,
+      ]);
+
+      await run(h);
+
+      expect(trace(h).thinkingChars).toBe(
+        'hmm, '.length + 'let me check'.length,
+      );
+      expect(JSON.stringify(trace(h))).not.toContain('let me check');
+    });
+
+    it('records the turn identity, model and token spend', async () => {
+      const h = makeHarness([...textDeltas('Hi.'), DONE_EVENT]);
+
+      await run(h);
+
+      expect(trace(h)).toMatchObject({
+        // The row the turn OPENED — the id every stop/continue/retry uses, and
+        // the one the trace CASCADEs off.
+        messageId: TURN_ID,
+        workspaceId: WORKSPACE_ID,
+        userId: USER_ID,
+        conversationId: CONVERSATION_ID,
+        status: 'complete',
+        inputTokens: 500,
+        outputTokens: 500,
+      });
+    });
+
+    it('keeps the cost estimate the service used to discard', async () => {
+      const h = makeHarness([...textDeltas('Hi.'), DONE_EVENT]);
+
+      await run(h);
+
+      // DONE_EVENT reports 0.01. Before this it was computed, transmitted and
+      // dropped on the floor.
+      expect(trace(h).costUsd).toBe(0.01);
+    });
+
+    it('records what the workspace was CHARGED, not a recomputation of it', async () => {
+      const h = makeHarness([...textDeltas('Hi.'), DONE_EVENT]);
+
+      await run(h);
+
+      // 1000 agent tokens at 100:1. Read from the metering itself, so the two
+      // numbers cannot drift apart.
+      const charged = h.recordUsage.mock.calls[0][2];
+      expect(trace(h).billedCredits).toBe(charged);
+    });
+
+    it('records zero credits for a BYOK turn, not null', async () => {
+      const h = makeHarness([...textDeltas('Hi.'), DONE_EVENT], {
+        byokKey: 'sk-ant-workspace-key',
+      });
+
+      await run(h);
+
+      // BYOK is charged nothing, which is a known amount — null would read as
+      // "never metered", the state of a turn that died before the model ran.
+      expect(trace(h).billedCredits).toBe(0);
+    });
+
+    it('records a STOPPED turn, with the work it had already done', async () => {
+      // The turn most worth being able to look at afterwards: which tool it
+      // was in, how long it had been there, what it had already spent.
+      const h = makeHarness([
+        ...toolPair('tu_1', 'list_posts'),
+        ...textDeltas('Half an ans', 'wer'),
+        DONE_EVENT,
+      ]);
+
+      await stopTurnAfter(h, 2);
+
+      expect(trace(h).status).toBe('stopped');
+      expect(steps(h)[0]).toMatchObject({ name: 'list_posts' });
+    });
+
+    it('records a turn the model FAILED, with that status', async () => {
+      const h = makeHarness([
+        ...textDeltas('Starting'),
+        { type: 'error', message: 'upstream exploded' } as AgentEvent,
+      ]);
+
+      await run(h);
+
+      // `failed`, not `stopped`: nobody pressed Stop. Keyed on the abort
+      // signal alone these two would be indistinguishable.
+      expect(trace(h).status).toBe('failed');
+    });
+
+    it('records the trace exactly ONCE for a completed turn', async () => {
+      // Both the success path and the `finally` call `recordTrace`. Without
+      // the `traced` guard, a turn would write two rows — and the second one
+      // would violate the message_id UNIQUE constraint on every single turn.
+      const h = makeHarness([...textDeltas('All done'), DONE_EVENT]);
+
+      await run(h);
+
+      expect(h.recordTrace).toHaveBeenCalledTimes(1);
+    });
+
+    it('records the trace exactly ONCE for a stopped turn', async () => {
+      const h = makeHarness([
+        ...textDeltas('one ', 'two ', 'three '),
+        DONE_EVENT,
+      ]);
+
+      await stopTurnAfter(h, 2);
+
+      expect(h.recordTrace).toHaveBeenCalledTimes(1);
+    });
+
+    it('STILL records a trace for a turn whose row was deleted', async () => {
+      // A turn that produced nothing visible has its row removed, so the
+      // transcript does not show an empty bubble. The work still happened —
+      // this is the "ran three tools, then stopped before a word" case, the
+      // most diagnostic kind there is. `message_id` is ON DELETE SET NULL for
+      // exactly this reason; under CASCADE such a turn was untraceable by
+      // design, which is what made this test fail first time round.
+      const h = makeHarness([DONE_EVENT]);
+
+      await run(h);
+
+      expect(h.deleteMessage).toHaveBeenCalledWith(TURN_ID);
+      expect(h.recordTrace).toHaveBeenCalledTimes(1);
+    });
+
+    it('still ANSWERS the user when the trace write fails', async () => {
+      // The contract: the answer is the product, the trace is diagnostics.
+      const h = makeHarness([...textDeltas('Here you go.'), DONE_EVENT]);
+      h.recordTrace.mockRejectedValue(new Error('table is gone'));
+
+      const events = await run(h);
+
+      expect(names(events)).not.toContain('error');
+      expect(names(events)).toContain('message_complete');
+      expect(streamedText(events)).toBe('Here you go.');
+    });
+
+    it('still SAVES and CHARGES the turn when the trace write fails', async () => {
+      const h = makeHarness([...textDeltas('Here you go.'), DONE_EVENT]);
+      h.recordTrace.mockRejectedValue(new Error('table is gone'));
+
+      await run(h);
+
+      expect(h.updateMessage).toHaveBeenCalled();
+      expect(h.recordUsage).toHaveBeenCalled();
     });
   });
 });
