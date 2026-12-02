@@ -19,6 +19,7 @@ import {
   type ChannelDayContentJson,
 } from '../drizzle/schema/campaigns.schema';
 import { socialMediaChannels } from '../drizzle/schema/channels.schema';
+import { mediaTemplates } from '../drizzle/schema/media-library.schema';
 import { posts } from '../drizzle/schema/posts.schema';
 import {
   addDays,
@@ -146,6 +147,9 @@ export interface UpdateCampaignDto {
   scheduleDefaultTime?: string;
   skipWeekends?: boolean;
   blackoutDates?: string[];
+  /** Library templates the campaign's days are written from. Real input, not
+   *  a derived cache — validated against the workspace before it is saved. */
+  libraryTemplateIds?: string[];
 }
 
 export interface CreateDripCampaignDto {
@@ -953,9 +957,9 @@ export class CampaignsService {
   }
 
   /**
-   * Patches name/description/contentSource/aiConfig + bulk-schedule fields
-   * (defaultTime/skipWeekends/blackoutDates). `channelIds`/`platforms` in the
-   * DTO are accepted but ignored — they're always recomputed by
+   * Patches name/description/contentSource/aiConfig/libraryTemplateIds +
+   * bulk-schedule fields (defaultTime/skipWeekends/blackoutDates).
+   * `channelIds`/`platforms` in the DTO are accepted but ignored — they're always recomputed by
    * `refreshChannelCache` on the next slot change, same as the mock store
    * (which only writes them from `addEvent`, never from `updateCampaign`
    * directly — the patch fields exist on the type but the caller-facing
@@ -975,6 +979,11 @@ export class CampaignsService {
     if (patch.description !== undefined) updates.description = patch.description;
     if (patch.contentSource !== undefined) updates.contentSource = patch.contentSource;
     if (patch.aiConfig !== undefined) updates.aiConfig = patch.aiConfig;
+
+    if (patch.libraryTemplateIds !== undefined) {
+      await this.assertTemplatesInWorkspace(workspaceId, patch.libraryTemplateIds);
+      updates.libraryTemplateIds = patch.libraryTemplateIds;
+    }
 
     if (existing.schedule.type === 'bulk') {
       const schedule: CampaignScheduleJson = { ...existing.schedule };
@@ -1925,6 +1934,46 @@ export class CampaignsService {
       .where(eq(campaigns.id, id));
 
     return this.assembleCampaign(id);
+  }
+
+  // ── Library templates ────────────────────────────────────────────────────
+
+  /**
+   * Rejects the patch unless every template id belongs to this workspace.
+   *
+   * The id is not inert: the builder turns it into a GET for that template and
+   * publishes the wording it finds, so an id from another workspace would make
+   * the campaign a read-hole into it. Checked by a single `inArray` count
+   * rather than per id.
+   *
+   * Soft-deleted (recycle-bin) templates are allowed on purpose: the
+   * media-library endpoint the builder reads the wording from does not filter
+   * `isDeleted` either, so rejecting them here would refuse to save an id that
+   * the very next request resolves fine — and would make a campaign
+   * un-patchable the moment somebody binned its template.
+   */
+  private async assertTemplatesInWorkspace(
+    workspaceId: string,
+    templateIds: string[],
+  ): Promise<void> {
+    const unique = [...new Set(templateIds)];
+    if (unique.length === 0) return;
+
+    const rows = await db
+      .select({ id: mediaTemplates.id })
+      .from(mediaTemplates)
+      .where(
+        and(
+          inArray(mediaTemplates.id, unique),
+          eq(mediaTemplates.workspaceId, workspaceId),
+        ),
+      );
+
+    if (rows.length !== unique.length) {
+      const found = new Set(rows.map((r) => r.id));
+      const missing = unique.filter((id) => !found.has(id));
+      throw new BadRequestException(`Unknown template: ${missing.join(', ')}`);
+    }
   }
 
   // ── Channel cache ────────────────────────────────────────────────────────

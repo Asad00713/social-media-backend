@@ -9,6 +9,8 @@ import {
   Matches,
   ValidateIf,
   ArrayNotEmpty,
+  ArrayMaxSize,
+  IsUUID,
   IsInt,
   Min,
   Max,
@@ -19,6 +21,13 @@ import type { ChannelDayContentJson } from '../../drizzle/schema/campaigns.schem
 // =============================================================================
 // Write DTOs
 // =============================================================================
+
+/**
+ * A campaign writes its days from one template; evergreen campaigns rotate a
+ * handful. The cap is here so an unbounded array cannot be posted into a jsonb
+ * column — it is not a product limit anybody is expected to reach.
+ */
+export const MAX_LIBRARY_TEMPLATES = 20;
 
 export class CreateSimpleCampaignDto {
   @IsString()
@@ -128,6 +137,22 @@ export class UpdateCampaignDto {
   @IsArray()
   @IsString({ each: true })
   blackoutDates?: string[];
+
+  /**
+   * The Library templates this campaign's days are written from.
+   *
+   * Real input, not a derived cache like `channelIds`/`platforms` — the
+   * builder's fill-in table reads the blanks out of the referenced template's
+   * own wording, so this is the only thing that tells it which wording to
+   * read. Each id is checked against the caller's workspace in the service:
+   * the id picks the text the campaign will publish, so an id from another
+   * workspace would otherwise be fetchable through the campaign.
+   */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(MAX_LIBRARY_TEMPLATES)
+  @IsUUID('4', { each: true })
+  libraryTemplateIds?: string[];
 }
 
 // =============================================================================

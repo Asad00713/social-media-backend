@@ -2560,3 +2560,290 @@ describe('CampaignsService write methods (mocked db)', () => {
   });
 });
 
+
+// ==========================================================================
+// update() — libraryTemplateIds.
+//
+// The id is not inert: the builder turns it into a GET for that template and
+// publishes the wording it finds, so the workspace check is the only thing
+// standing between a campaign and another workspace's text. These drive the
+// real guard through a table-routed fake db rather than asserting on a mock.
+// ==========================================================================
+
+
+/**
+ * Extracts column-name -> value equality pairs out of a drizzle
+ * `and(eq(...), ...)` / bare `eq(...)` condition tree. Same walker as
+ * `campaigns.controller.spec.ts` uses — kept local rather than exported so
+ * the two suites stay independent.
+ */
+function extractEqPairs(condition: unknown): Record<string, unknown> {
+  const pairs: Record<string, unknown> = {};
+  if (!condition || typeof condition !== 'object') return pairs;
+
+  const chunks = (condition as { queryChunks?: unknown[] }).queryChunks;
+  if (!Array.isArray(chunks)) return pairs;
+
+  for (let i = 0; i < chunks.length; i += 1) {
+    const chunk = chunks[i] as { name?: string; queryChunks?: unknown[] };
+    const isColumn =
+      chunk &&
+      typeof chunk === 'object' &&
+      'name' in chunk &&
+      typeof chunk.name === 'string' &&
+      'columnType' in (chunk as Record<string, unknown>);
+    if (isColumn) {
+      for (let j = i + 1; j < chunks.length; j += 1) {
+        const candidate = chunks[j] as { value?: unknown };
+        if (
+          candidate &&
+          typeof candidate === 'object' &&
+          'value' in candidate &&
+          !Array.isArray(candidate.value)
+        ) {
+          pairs[chunk.name as string] = candidate.value;
+          break;
+        }
+      }
+    }
+    if (
+      chunk &&
+      typeof chunk === 'object' &&
+      Array.isArray(chunk.queryChunks)
+    ) {
+      Object.assign(pairs, extractEqPairs(chunk));
+    }
+  }
+
+  return pairs;
+}
+
+describe('CampaignsService.update — libraryTemplateIds', () => {
+  const WORKSPACE_ID = 'ws-1';
+  const CAMPAIGN_ID = 'c-1';
+  const TEMPLATE_ID = '11111111-1111-4111-8111-111111111111';
+  const OTHER_TEMPLATE_ID = '22222222-2222-4222-8222-222222222222';
+
+  function loadServiceWithFakeDb(fakeDb: unknown) {
+    let ServiceCtor!: typeof CampaignsService;
+    jest.isolateModules(() => {
+      jest.doMock('../drizzle/db', () => ({ db: fakeDb }));
+      // The suite loads the service fresh per test so the db mock does not
+      // leak; that needs require(), not import. Matches the sibling helper
+      // in the write-methods describe above.
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      ServiceCtor = require('./campaigns.service').CampaignsService;
+    });
+    return new ServiceCtor(undefined as never, undefined as never);
+  }
+
+  afterEach(() => {
+    jest.dontMock('../drizzle/db');
+    jest.resetModules();
+  });
+
+  /**
+   * A table-routed fake.
+   *
+   * The media_templates branch deliberately does NOT filter `templateRows`
+   * itself — a fake that applies the workspace rule on the service's behalf
+   * passes just as happily when the real query has no workspace filter at
+   * all. Instead it answers from the condition it was handed, so the
+   * `workspace_id = ?` term has to really be in the query, and records that
+   * condition for `templateWhere()` to assert on.
+   */
+  function buildFakeDb(opts: {
+    campaignRow: Record<string, unknown>;
+    templateRows: { id: string; workspaceId: string }[];
+  }) {
+    const { campaignRow, templateRows } = opts;
+    // Captured so a test can assert what update() actually wrote.
+    const sets: Record<string, unknown>[] = [];
+    // The eq() pairs of the guard's where, or null if it never queried.
+    let templateWhere: Record<string, unknown> | null = null;
+
+    const rowsFor = (table: unknown): unknown[] => {
+      const name = getTableName(table as never);
+      if (name === 'campaigns') return [campaignRow];
+      // campaign_days / campaign_slot_content for the assemble step.
+      return [];
+    };
+
+    const db = {
+      select: (projection?: unknown) => ({
+        from: (table: unknown) => {
+          const name = getTableName(table as never);
+          if (name === 'media_templates') {
+            void projection;
+            return {
+              where: (condition: unknown) => {
+                const pairs = extractEqPairs(condition);
+                templateWhere = pairs;
+                // Answer from the query's OWN workspace term. A query that
+                // omits it scopes to nothing, so every row matches — which is
+                // exactly the bug, and the rows below then expose it.
+                const scoped =
+                  'workspace_id' in pairs
+                    ? templateRows.filter(
+                        (t) => t.workspaceId === pairs.workspace_id,
+                      )
+                    : templateRows;
+                return Promise.resolve(scoped.map((t) => ({ id: t.id })));
+              },
+            };
+          }
+          return {
+            where: () => Promise.resolve(rowsFor(table)),
+            orderBy: () => Promise.resolve(rowsFor(table)),
+          };
+        },
+      }),
+      update: (table: unknown) => ({
+        set: (set: Record<string, unknown>) => ({
+          where: () => {
+            if (getTableName(table as never) === 'campaigns') {
+              sets.push(set);
+              Object.assign(campaignRow, set);
+            }
+            return Promise.resolve();
+          },
+        }),
+      }),
+      insert: () => ({
+        values: () => ({ returning: () => Promise.resolve([{ id: 'x' }]) }),
+      }),
+      delete: () => ({ where: () => Promise.resolve() }),
+    };
+
+    return { db, sets, templateWhere: () => templateWhere, campaignRow };
+  }
+
+  function makeCampaignRow(overrides: Partial<Record<string, unknown>> = {}) {
+    return {
+      id: CAMPAIGN_ID,
+      workspaceId: WORKSPACE_ID,
+      createdById: 'user-1',
+      name: 'Launch week',
+      description: null,
+      type: 'bulk',
+      status: 'draft',
+      schedule: {
+        type: 'bulk',
+        startDate: '2026-08-01',
+        endDate: '2026-08-31',
+        defaultTime: '09:00',
+        timezone: 'UTC',
+        blackoutDates: [],
+        skipWeekends: false,
+      },
+      contentSource: 'manual',
+      aiConfig: null,
+      libraryTemplateIds: [],
+      channelIds: [],
+      platforms: [],
+      createdAt: new Date('2026-08-01T00:00:00Z'),
+      updatedAt: new Date('2026-08-01T00:00:00Z'),
+      ...overrides,
+    };
+  }
+
+  it('saves a template that belongs to the workspace', async () => {
+    const { db, sets } = buildFakeDb({
+      campaignRow: makeCampaignRow(),
+      templateRows: [{ id: TEMPLATE_ID, workspaceId: WORKSPACE_ID }],
+    });
+    const service = loadServiceWithFakeDb(db);
+
+    await service.update(WORKSPACE_ID, CAMPAIGN_ID, {
+      libraryTemplateIds: [TEMPLATE_ID],
+    });
+
+    const written = sets.find((s) => 'libraryTemplateIds' in s);
+    expect(written?.libraryTemplateIds).toEqual([TEMPLATE_ID]);
+  });
+
+  it('refuses a template from another workspace', async () => {
+    // The whole point of the guard: the id resolves, just not here.
+    const { db, sets, templateWhere } = buildFakeDb({
+      campaignRow: makeCampaignRow(),
+      templateRows: [{ id: OTHER_TEMPLATE_ID, workspaceId: 'ws-2' }],
+    });
+    const service = loadServiceWithFakeDb(db);
+
+    await expect(
+      service.update(WORKSPACE_ID, CAMPAIGN_ID, {
+        libraryTemplateIds: [OTHER_TEMPLATE_ID],
+      }),
+    ).rejects.toThrow(/Unknown template/);
+
+    // Nothing was written — a guard that threw after the update would still
+    // have put the foreign id in the row.
+    expect(sets.some((s) => 'libraryTemplateIds' in s)).toBe(false);
+
+    // And the refusal came from a workspace-scoped query, not from the test
+    // fixture happening to hold no matching row.
+    expect(templateWhere()).toMatchObject({ workspace_id: WORKSPACE_ID });
+  });
+
+  it('names the missing id in the message', async () => {
+    const { db } = buildFakeDb({
+      campaignRow: makeCampaignRow(),
+      templateRows: [{ id: TEMPLATE_ID, workspaceId: WORKSPACE_ID }],
+    });
+    const service = loadServiceWithFakeDb(db);
+
+    await expect(
+      service.update(WORKSPACE_ID, CAMPAIGN_ID, {
+        libraryTemplateIds: [TEMPLATE_ID, OTHER_TEMPLATE_ID],
+      }),
+    ).rejects.toThrow(OTHER_TEMPLATE_ID);
+  });
+
+  it('clears the selection with an empty array without querying templates', async () => {
+    // Unsetting must not be blocked by the guard — there is nothing to own.
+    const { db, sets, templateWhere } = buildFakeDb({
+      campaignRow: makeCampaignRow({ libraryTemplateIds: [TEMPLATE_ID] }),
+      templateRows: [],
+    });
+    const service = loadServiceWithFakeDb(db);
+
+    await service.update(WORKSPACE_ID, CAMPAIGN_ID, { libraryTemplateIds: [] });
+
+    expect(
+      sets.find((s) => 'libraryTemplateIds' in s)?.libraryTemplateIds,
+    ).toEqual([]);
+    expect(templateWhere()).toBeNull();
+  });
+
+  it('leaves the existing selection alone when the patch omits the field', async () => {
+    // `undefined` means "not mentioned", not "clear it" — a name-only rename
+    // must not wipe the campaign's template.
+    const { db, campaignRow } = buildFakeDb({
+      campaignRow: makeCampaignRow({ libraryTemplateIds: [TEMPLATE_ID] }),
+      templateRows: [{ id: TEMPLATE_ID, workspaceId: WORKSPACE_ID }],
+    });
+    const service = loadServiceWithFakeDb(db);
+
+    await service.update(WORKSPACE_ID, CAMPAIGN_ID, { name: 'Renamed' });
+
+    expect(campaignRow.libraryTemplateIds).toEqual([TEMPLATE_ID]);
+  });
+
+  it('accepts a duplicated id once', async () => {
+    // The guard de-dupes before counting; without that, two copies of one
+    // real id would look like one id missing and be refused.
+    const { db, sets } = buildFakeDb({
+      campaignRow: makeCampaignRow(),
+      templateRows: [{ id: TEMPLATE_ID, workspaceId: WORKSPACE_ID }],
+    });
+    const service = loadServiceWithFakeDb(db);
+
+    await service.update(WORKSPACE_ID, CAMPAIGN_ID, {
+      libraryTemplateIds: [TEMPLATE_ID, TEMPLATE_ID],
+    });
+
+    expect(
+      sets.find((s) => 'libraryTemplateIds' in s)?.libraryTemplateIds,
+    ).toEqual([TEMPLATE_ID, TEMPLATE_ID]);
+  });
+});
