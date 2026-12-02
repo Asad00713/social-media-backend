@@ -596,6 +596,80 @@ describe('CampaignsService write methods (mocked db)', () => {
     ).rejects.toThrow('Event not found');
   });
 
+  it('updateEvent rejects templateValues that are not a flat text map', async () => {
+    const campaignRow = makeCampaignRow();
+    let selectCall = 0;
+
+    const service = loadServiceWithFakeDb({
+      select: () => ({
+        from: () => ({
+          where: () => {
+            selectCall += 1;
+            if (selectCall === 1) return Promise.resolve([campaignRow]);
+            // The slot exists, so the request gets past the 404 and reaches
+            // the shape check — the point of this test.
+            return Promise.resolve([
+              {
+                id: 'slot-1',
+                time: '09:00',
+                slotStatus: 'pending',
+                jobId: null,
+                postId: null,
+                content: { mode: 'manual', postType: 'text', caption: '', media: [], threadParts: [], templateIds: [] },
+              },
+            ]);
+          },
+        }),
+      }),
+    });
+
+    // `patch` is only @IsObject() at the DTO, so a bad shape reaches the
+    // service; it must be refused rather than written into JSONB.
+    await expect(
+      service.updateEvent(WORKSPACE_ID, CAMPAIGN_ID, {
+        date: '2026-08-10',
+        channelId: '1',
+        patch: { templateValues: { price: 450 } } as never,
+      }, 'actor-1'),
+    ).rejects.toThrow(/must be text/);
+  });
+
+  it('updateEvent rejects a templateValues map with too many blanks', async () => {
+    const campaignRow = makeCampaignRow();
+    let selectCall = 0;
+    const tooMany: Record<string, string> = {};
+    for (let i = 0; i <= 50; i += 1) tooMany[`k${i}`] = 'v';
+
+    const service = loadServiceWithFakeDb({
+      select: () => ({
+        from: () => ({
+          where: () => {
+            selectCall += 1;
+            if (selectCall === 1) return Promise.resolve([campaignRow]);
+            return Promise.resolve([
+              {
+                id: 'slot-1',
+                time: '09:00',
+                slotStatus: 'pending',
+                jobId: null,
+                postId: null,
+                content: { mode: 'manual', postType: 'text', caption: '', media: [], threadParts: [], templateIds: [] },
+              },
+            ]);
+          },
+        }),
+      }),
+    });
+
+    await expect(
+      service.updateEvent(WORKSPACE_ID, CAMPAIGN_ID, {
+        date: '2026-08-10',
+        channelId: '1',
+        patch: { templateValues: tooMany },
+      }, 'actor-1'),
+    ).rejects.toThrow(/at most/);
+  });
+
   it('exposes per-slot runtime status + launchedAt in the assembled DTO', async () => {
     const campaignRow = makeCampaignRow({
       launchedAt: new Date('2026-09-01T09:00:00Z'),

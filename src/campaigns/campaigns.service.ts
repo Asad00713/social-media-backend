@@ -26,6 +26,7 @@ import {
   zonedClock,
 } from '../planner/lib/workspace-time';
 import { computeSlotSchedule } from './campaign-schedule.util';
+import { checkTemplateValues } from './template-values.util';
 import { cadenceOf, computeSpan, type Cadence } from './lib/campaign-span';
 import {
   CampaignPublishingService,
@@ -1655,6 +1656,14 @@ export class CampaignsService {
           'A post already exists for this channel at that time on this day.',
         );
       }
+    }
+
+    // `patch` is only @IsObject() at the DTO, which says nothing about what is
+    // inside it — and templateValues lands in a JSONB column straight from the
+    // fill-in table, so its shape is checked here rather than trusted.
+    const valuesProblem = checkTemplateValues(dto.patch?.templateValues);
+    if (valuesProblem) {
+      throw new BadRequestException(valuesProblem.reason);
     }
 
     const mergedContent: ChannelDayContentJson = { ...slot.content, ...dto.patch };
