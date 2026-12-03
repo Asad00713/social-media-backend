@@ -124,6 +124,10 @@ const EXPECTED: Array<
       // no member to check a capability against. The signature IS the
       // authentication, which `paddle-webhook.route.spec.ts` pins.
       handlePaddleWebhook: null,
+      // Same again for Polar. Its signature check is pinned by
+      // `polar-signature.util.spec.ts`, and the route itself by
+      // `billing.controller.spec.ts`.
+      handlePolarWebhook: null,
       getSubscription: 'team:view',
       getWorkspaceUsage: 'team:view',
       resetBillingState: 'billing:manage',

@@ -693,6 +693,14 @@ export type NewProviderPrice = typeof providerPrices.$inferInsert;
  * also a Merchant of Record, so it replaces Lemon Squeezy's role rather than
  * Stripe's. The same one-at-a-time migration applies: nobody moves mid-period.
  *
+ * Polar is the one that actually ships, and it is here because Paddle NEVER
+ * REPLIED to the account application while Lemon Squeezy's March 2027 closure
+ * kept approaching. It is a Merchant of Record too, so it stands in the same
+ * slot as Lemon Squeezy and Paddle — not Stripe's. The deciding property is
+ * payout: Polar pays out in Pakistan, where a plain Stripe account cannot be
+ * held at all, so Polar is not merely a tax convenience here, it is the
+ * difference between being paid and not.
+ *
  * `provider_subscriptions.provider` is a plain varchar, not a Postgres enum,
  * precisely so adding one of these needs no migration.
  */
@@ -700,6 +708,7 @@ export const PAYMENT_PROVIDERS = [
   'stripe',
   'lemonsqueezy',
   'paddle',
+  'polar',
 ] as const;
 export type PaymentProvider = (typeof PAYMENT_PROVIDERS)[number];
 

@@ -23,7 +23,7 @@ import { paddleSignedPayload } from './providers/paddle-signature.util';
  *    not a 500 that it retries into forever.
  *
  * The controller is constructed directly rather than through a Nest module:
- * `BillingController` takes twelve services, and this file is about four lines
+ * `BillingController` takes thirteen services, and this file is about four lines
  * of one route.
  */
 
@@ -36,6 +36,7 @@ function controllerWith(service: Partial<PaddleWebhookService>) {
     stub, // WebhookService
     stub, // LemonSqueezyWebhookService
     service as PaddleWebhookService,
+    stub, // PolarWebhookService
     stub, // UsageService
     stub, // AddonService
     stub, // PlanChangeService

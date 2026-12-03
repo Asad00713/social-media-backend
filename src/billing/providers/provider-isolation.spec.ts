@@ -91,4 +91,22 @@ describe('provider isolation', () => {
     );
     expect(offenders.map((f) => path.relative(SRC, f))).toEqual([]);
   });
+
+  it('has no Polar API call outside the adapters', () => {
+    // Added with the adapter, as Paddle's was, so Polar never gets the chance
+    // to leak before the rule exists.
+    //
+    // The host pattern catches BOTH of Polar's hosts on purpose:
+    // `sandbox-api.polar.sh` and `api.polar.sh` are separate environments with
+    // separate data, so a stray host anywhere outside this folder is the exact
+    // PINTEREST_USE_SANDBOX hazard the Paddle rule above names — and `polar.sh`
+    // alone matches either, which is why the key and base names are matched too
+    // rather than relying on the host text showing up at all.
+    const offenders = files.filter((f) =>
+      /api\.polar\.sh|POLAR_API_KEY|POLAR_API_BASE/.test(
+        fs.readFileSync(f, 'utf8'),
+      ),
+    );
+    expect(offenders.map((f) => path.relative(SRC, f))).toEqual([]);
+  });
 });

@@ -27,7 +27,10 @@ import { StripeAdapter } from './providers/stripe.adapter';
 import { LemonSqueezyAdapter } from './providers/lemonsqueezy.adapter';
 import { PaddleClient } from './providers/paddle.client';
 import { PaddleAdapter } from './providers/paddle.adapter';
+import { PolarClient } from './providers/polar.client';
+import { PolarAdapter } from './providers/polar.adapter';
 import { PaddleWebhookService } from './services/paddle-webhook.service';
+import { PolarWebhookService } from './services/polar-webhook.service';
 import { WorkspaceRoleModule } from '../workspace-members/workspace-role.module';
 import { EmailModule } from '../email/email.module';
 import { NotificationPreferencesModule } from '../notification-preferences/notification-preferences.module';
@@ -41,8 +44,8 @@ import { PlanFeatureGuard } from './plan/plan-feature.guard';
  *
  * Injecting them would invert the dependency the wrong way: the registry would
  * have to import every adapter, each adapter already depends on the catalogue
- * and its own client, and adding a third provider would mean editing the
- * registry. Nest resolves this factory only after both adapters are
+ * and its own client, and adding another provider would mean editing the
+ * registry. Nest resolves this factory only after ALL FOUR adapters are
  * constructed, so the map is complete before the first request.
  */
 const PROVIDER_ADAPTER_REGISTRATION = {
@@ -52,16 +55,19 @@ const PROVIDER_ADAPTER_REGISTRATION = {
     StripeAdapter,
     LemonSqueezyAdapter,
     PaddleAdapter,
+    PolarAdapter,
   ],
   useFactory: (
     registry: ProviderRegistryService,
     stripe: StripeAdapter,
     lemonsqueezy: LemonSqueezyAdapter,
     paddle: PaddleAdapter,
+    polar: PolarAdapter,
   ): true => {
     registry.register(stripe);
     registry.register(lemonsqueezy);
     registry.register(paddle);
+    registry.register(polar);
     return true;
   },
 };
@@ -100,9 +106,12 @@ const PROVIDER_ADAPTER_REGISTRATION = {
     LemonSqueezyClient,
     PaddleClient,
     PaddleWebhookService,
+    PolarClient,
+    PolarWebhookService,
     StripeAdapter,
     LemonSqueezyAdapter,
     PaddleAdapter,
+    PolarAdapter,
     PROVIDER_ADAPTER_REGISTRATION,
     // Not an APP_GUARD: plan gating is opt-in per controller via
     // @RequiresFeature. See requires-feature.decorator.ts for why a global
@@ -129,6 +138,7 @@ const PROVIDER_ADAPTER_REGISTRATION = {
     StripeAdapter,
     LemonSqueezyAdapter,
     PaddleAdapter,
+    PolarAdapter,
     PlanFeatureGuard,
   ],
 })

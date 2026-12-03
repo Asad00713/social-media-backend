@@ -10,6 +10,7 @@ import {
   Param,
   Query,
   Req,
+  ForbiddenException,
   Headers,
   HttpCode,
   HttpStatus,
@@ -19,6 +20,7 @@ import { SubscriptionService } from './services/subscription.service';
 import { WebhookService } from './services/webhook.service';
 import { LemonSqueezyWebhookService } from './services/lemonsqueezy-webhook.service';
 import { PaddleWebhookService } from './services/paddle-webhook.service';
+import { PolarWebhookService } from './services/polar-webhook.service';
 import { UsageService } from './services/usage.service';
 import { AddonService } from './services/addon.service';
 import type { PurchaseAddonOutcome } from './services/addon.service';
@@ -55,6 +57,7 @@ export class BillingController {
     private webhookService: WebhookService,
     private lemonSqueezyWebhookService: LemonSqueezyWebhookService,
     private paddleWebhookService: PaddleWebhookService,
+    private polarWebhookService: PolarWebhookService,
     private usageService: UsageService,
     private addonService: AddonService,
     private planChangeService: PlanChangeService,
@@ -626,6 +629,68 @@ export class BillingController {
     // `event_type` is top level on Paddle's envelope, not nested under `meta`
     // as Lemon Squeezy's `event_name` is.
     await this.paddleWebhookService.handleEvent(payload?.event_type ?? '', payload);
+
+    return { received: true };
+  }
+  /**
+   * Polar webhooks.
+   *
+   * Its own route with its own signature check, for the same reason the other
+   * three have theirs: no route can reach another provider's subscriptions,
+   * and the provider is known from the URL rather than guessed from a payload.
+   *
+   * `req.rawBody` is load-bearing. Polar signs
+   * `${webhook-id}.${webhook-timestamp}.${rawBody}`, so a re-serialised body —
+   * `JSON.parse` then `JSON.stringify` reorders keys and changes whitespace —
+   * would fail every genuine delivery, and the failure looks exactly like a
+   * wrong secret. Polar's own troubleshooting says it plainly: "Pass the raw
+   * body, byte for byte."
+   *
+   * THREE headers, not one. Polar uses Standard Webhooks, so the whole
+   * `req.headers` bag is handed to the verifier rather than a single named
+   * header: it needs `webhook-id`, `webhook-timestamp` and
+   * `webhook-signature` together, and the util lower-cases them itself
+   * because HTTP header case is not guaranteed.
+   *
+   * A failed verification is a 403 rather than the 400 the other routes
+   * return. That is Polar's own documented contract for a bad signature, and
+   * it matters here: Polar retries any non-2xx, and TEN CONSECUTIVE FAILED
+   * EVENTS DISABLE THE ENDPOINT outright. A forged body should not count
+   * toward that, and a 403 is what Polar expects for one.
+   */
+  @Post('webhooks/polar')
+  @HttpCode(HttpStatus.OK)
+  async handlePolarWebhook(@Req() req: RawBodyRequest<Request>) {
+    const rawBody = req.rawBody;
+
+    if (!rawBody) {
+      throw new BadRequestException(
+        'Raw body is required for webhook verification',
+      );
+    }
+
+    if (
+      !this.polarWebhookService.verifySignature(
+        rawBody,
+        req.headers as Record<string, string | string[] | undefined>,
+      )
+    ) {
+      throw new ForbiddenException('Invalid Polar signature');
+    }
+
+    // Parsed only AFTER the signature passed, so nothing unverified is ever
+    // interpreted.
+    let payload: { type?: string };
+    try {
+      payload = JSON.parse(rawBody.toString('utf8')) as { type?: string };
+    } catch {
+      throw new BadRequestException('Malformed Polar webhook body');
+    }
+
+    // `type` is top level on Polar's envelope — not `event_type` as Paddle
+    // spells it, and not nested under `meta` as Lemon Squeezy's `event_name`
+    // is. Three providers, three spellings.
+    await this.polarWebhookService.handleEvent(payload?.type ?? '', payload);
 
     return { received: true };
   }
