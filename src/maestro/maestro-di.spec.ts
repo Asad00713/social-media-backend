@@ -35,11 +35,31 @@ import { join } from 'path';
 const MAESTRO = __dirname;
 const SRC = join(__dirname, '..');
 
-function read(path: string): string | null {
+/**
+ * Read a file that is expected to be ABSENT or present — a missing file is a
+ * legitimate answer (`resolve` probes candidate paths that may not exist).
+ *
+ * ⚠ It does NOT swallow other errors. This guard performs ~420 reads while
+ * walking the module graph, and a blanket `catch { return null }` would turn a
+ * transient read failure (EMFILE under a full-suite run's parallel workers,
+ * a permissions blip) into "that service is not wired up" — a FALSE ALARM
+ * about production DI, reported as a plain assertion failure with nothing to
+ * say it was really an I/O problem. Same fail-open shape as `overCap` in
+ * `trace/truncate.ts`: when a guard cannot measure, it must not report "fine"
+ * OR "broken" — it must say it could not measure.
+ */
+export function read(path: string): string | null {
   try {
     return readFileSync(path, 'utf8');
-  } catch {
-    return null;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+    throw new Error(
+      `maestro-di guard could not read ${path} (${code ?? 'unknown'}). ` +
+        'This is an I/O failure, NOT a dependency-injection problem — do not ' +
+        'read it as a missing provider.',
+      { cause: err },
+    );
   }
 }
 
@@ -162,5 +182,29 @@ describe('MaestroService dependency injection', () => {
     // than through a module of its own — and a trace service the container
     // never builds would silently record nothing at all.
     expect(direct).toContain('TurnTraceService');
+  });
+});
+
+describe('the file reads the guard itself performs', () => {
+  it('treats a missing file as simply absent', () => {
+    // `resolve` probes candidate paths; most do not exist, and that is an
+    // answer, not a failure.
+    expect(read(join(MAESTRO, 'does-not-exist-at-all.ts'))).toBeNull();
+  });
+
+  it('THROWS on a read failure rather than reporting "not wired up"', () => {
+    // ⚠ The invariant this whole fix exists for. A blanket
+    // `catch { return null }` made every I/O failure indistinguishable from a
+    // missing provider: the guard does ~420 reads, so one EMFILE under a full
+    // suite's parallel workers produced a false "service is not reachable".
+    // Reading a DIRECTORY is a real non-ENOENT error (EISDIR), so this needs
+    // no mocking of fs.
+    expect(() => read(MAESTRO)).toThrow(/NOT a dependency-injection problem/);
+  });
+
+  it('names the path it could not read', () => {
+    // The message has to be actionable: an operator seeing this in CI needs to
+    // know WHICH read died, since the guard walks ~100 files.
+    expect(() => read(MAESTRO)).toThrow(/maestro-di guard could not read/);
   });
 });
