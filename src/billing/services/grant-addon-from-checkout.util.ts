@@ -5,8 +5,26 @@ import {
   addonPricing,
   subscriptionItems,
   subscriptions,
+  workspace,
+  workspaceUsage,
 } from '../../drizzle/schema';
+import { liveWorkspaces } from '../../posts/soft-delete/soft-delete';
 import { LimitsApplier } from './revoke-entitlements.util';
+import { pickPrimaryWorkspaceId, WorkspaceRef } from './usage-fanout.util';
+
+/**
+ * Which `workspace_usage` column records each add-on's purchased capacity.
+ *
+ * EXTRA_WORKSPACE is absent deliberately: it changes `maxWorkspaces`, which is
+ * computed live from plan + items and never materialized into a usage row.
+ * `addon.service.updateUsageLimitsForAddon` returns early for it for the same
+ * reason.
+ */
+const PURCHASED_COLUMN: Record<string, string> = {
+  EXTRA_CHANNEL: 'extraChannelsPurchased',
+  EXTRA_MEMBER: 'extraMembersPurchased',
+  EXTRA_AI_TOKENS: 'extraAiTokensPurchased',
+};
 
 const logger = new Logger('GrantAddonFromCheckout');
 
@@ -97,6 +115,7 @@ export async function grantAddonFromCheckout(input: {
       .select({
         pricePerUnitCents: addonPricing.pricePerUnitCents,
         stripePriceId: addonPricing.stripePriceId,
+        unitsPerQuantity: addonPricing.unitsPerQuantity,
       })
       .from(addonPricing)
       .where(
@@ -108,6 +127,7 @@ export async function grantAddonFromCheckout(input: {
       .limit(1)) as {
       pricePerUnitCents: number;
       stripePriceId: string | null;
+      unitsPerQuantity: number;
     }[];
 
     const price = priceRows[0];
@@ -162,6 +182,58 @@ export async function grantAddonFromCheckout(input: {
         `No addon_pricing row for ${account.planCode}/${itemType}; wrote the ` +
           'bookkeeping row with a zero unit price so the capacity still lands.',
       );
+    }
+
+    // THE SECOND COLUMN, and the one a mocked limits applier cannot prove.
+    //
+    // `workspace_usage` splits capacity in two: `channelsLimit`/`membersLimit`/
+    // `aiTokensLimit` hold the PLAN's base allowance, and `extra*Purchased`
+    // holds what was bought. The fan-out below writes only the first half —
+    // `resolveWorkspaceLimits` returns base limits and documents that it
+    // "deliberately EXCLUDE[s] purchased add-ons", because eight readers add
+    // the two together (`usage.service.ts:131`, `ai-token.service.ts:248`, …).
+    //
+    // So without this write the item row existed, the applier ran, and the
+    // customer still had their bare plan allowance.
+    // `revoke-entitlements.util.ts` states the invariant from the other
+    // direction: "these three columns are the only record of purchased
+    // capacity".
+    //
+    // Written on the PRIMARY workspace alone, matching both
+    // `addon.service.updateUsageLimitsForAddon` and `resolveWorkspaceLimits`,
+    // which grant channels and seats to the primary workspace only. Writing
+    // every row would multiply one purchase across the account's workspaces.
+    const column = PURCHASED_COLUMN[itemType];
+    if (column) {
+      const owned = (await db
+        .select({ id: workspace.id, createdAt: workspace.createdAt })
+        .from(workspace)
+        .where(and(eq(workspace.ownerId, account.userId), liveWorkspaces()))
+        .orderBy(workspace.createdAt, workspace.id)) as WorkspaceRef[];
+
+      const primaryId = pickPrimaryWorkspaceId(owned);
+
+      if (!primaryId) {
+        logger.error(
+          `Subscription ${subscriptionId} bought ${itemType} but user ` +
+            `${account.userId} owns no live workspace, so the purchased capacity has ` +
+            'nowhere to land.',
+        );
+      } else {
+        // ABSOLUTE, like the item row above: the quantity is what the provider
+        // is billing NOW, so a redelivered event recomputes the same number
+        // instead of stacking capacity. An AI-token pack grants
+        // `unitsPerQuantity` tokens per unit, not one.
+        const units =
+          itemType === 'EXTRA_AI_TOKENS'
+            ? quantity * (price?.unitsPerQuantity ?? 1)
+            : quantity;
+
+        await db
+          .update(workspaceUsage)
+          .set({ [column]: units, updatedAt: new Date() })
+          .where(eq(workspaceUsage.workspaceId, primaryId));
+      }
     }
 
     // Read back from the table rather than adding to what the event carried:

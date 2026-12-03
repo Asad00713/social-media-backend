@@ -46,6 +46,9 @@ const POLAR_SUB = 'polar_sub_01';
 const POLAR_ADDON_SUB = 'polar_sub_addon_02';
 const PRODUCT_BASE = 'prod_base_pro';
 const PRODUCT_CHANNEL = 'prod_extra_channel';
+const PRODUCT_MEMBER = 'prod_extra_member';
+const PRODUCT_TOKENS = 'prod_extra_ai_tokens';
+const PRODUCT_WORKSPACE = 'prod_extra_workspace';
 
 /**
  * A fixed "now" for the one assertion that needs a clock.
@@ -817,6 +820,266 @@ describe('PolarWebhookService: creating a provider row', () => {
       'PRO',
       expect.objectContaining({ extraChannels: 2 }),
     );
+  });
+
+  it('WRITES THE PURCHASED CAPACITY to workspace_usage, not just the item row', async () => {
+    // THE SECOND HALF OF THE SAME BUG, and asserting the call above could
+    // never catch it.
+    //
+    // `workspace_usage` splits capacity across TWO columns, and
+    // `limit-resolver.util.ts` says which is which: `channelsLimit` /
+    // `membersLimit` hold the PLAN's base allowance and deliberately exclude
+    // add-ons, while `extra*Purchased` holds what was bought. Every reader
+    // computes the ceiling as `limit + extraPurchased`
+    // (`usage.service.ts:131`, `ai-token.service.ts:248`, and six more).
+    //
+    // `applyLimitsToAllWorkspaces` fans out `buildUsageFanout`, which calls
+    // `resolveWorkspaceLimits` — and that returns the BASE limits only. It
+    // never touches `extra*Purchased`. So the grant wrote the bookkeeping row,
+    // called the limits applier, and the purchased column stayed 0:
+    // `revoke-entitlements.util.ts` states it outright — "these three columns
+    // are the only record of purchased capacity".
+    //
+    // `addon.service` gets this right on its OWN path
+    // (`updateUsageLimitsForAddon` writes `extraMembersPurchased`), which is
+    // exactly why the gap hid: the API path for an add-on that already has a
+    // row works, and only the CHECKOUT path — the one that reaches this
+    // webhook — was short.
+    //
+    // Verified on production after the first fix deployed: buying
+    // EXTRA_MEMBER through a real Polar checkout moved `nextInvoice` from
+    // $17 to $20 and created the `subscription_items` row, while
+    // `/overview` still reported `members: {used: 1, limit: 2}` — BASIC's
+    // bare two seats, with the paid-for third missing.
+    //
+    // This asserts the COLUMN, not the mock's arguments. A mocked writer
+    // asserted only to have been called proves nothing about what the row
+    // ends up holding.
+    const { service } = seed({
+      ...payingAccount(),
+      plans: [{ code: 'PRO' }],
+      // TWO workspaces, and the OLDEST is not the one listed first. Purchased
+      // seats land on the primary workspace only — `resolveWorkspaceLimits`
+      // gives channels and seats to the primary and zero to the rest, and
+      // `addon.service.updateUsageLimitsForAddon` writes
+      // `getPrimaryWorkspaceId` alone. A second workspace is what makes that
+      // choice observable: with one row, "the primary" and "the first row"
+      // are the same row and any implementation passes.
+      workspace: [
+        {
+          id: 'ws-new',
+          ownerId: 'user-1',
+          createdAt: new Date('2026-06-01T00:00:00Z'),
+          deletedAt: null,
+        },
+        {
+          id: 'ws-primary',
+          ownerId: 'user-1',
+          createdAt: new Date('2026-01-01T00:00:00Z'),
+          deletedAt: null,
+        },
+      ],
+      workspace_usage: [
+        {
+          id: 1,
+          workspaceId: 'ws-new',
+          channelsLimit: 0,
+          membersLimit: 0,
+          aiTokensLimit: 100000,
+          extraChannelsPurchased: 0,
+          extraMembersPurchased: 0,
+          extraAiTokensPurchased: 0,
+        },
+        {
+          id: 2,
+          workspaceId: 'ws-primary',
+          channelsLimit: 8,
+          membersLimit: 3,
+          aiTokensLimit: 100000,
+          extraChannelsPurchased: 0,
+          extraMembersPurchased: 0,
+          extraAiTokensPurchased: 0,
+        },
+      ],
+    });
+
+    await service.handleEvent(
+      'subscription.created',
+      subEvent('active', {
+        id: POLAR_ADDON_SUB,
+        productId: PRODUCT_MEMBER,
+        units: 2,
+        metadata: {
+          user_id: 'user-1',
+          item_type: 'EXTRA_MEMBER',
+          plan_code: 'PRO',
+        },
+      }),
+    );
+
+    const usage = store.rowsOf('workspace_usage');
+    const primary = usage.find((u) => u.workspaceId === 'ws-primary');
+    const other = usage.find((u) => u.workspaceId === 'ws-new');
+
+    // The purchased seats, on the column every reader adds to the base, and
+    // on the PRIMARY workspace — not merely on some row.
+    expect(primary?.extraMembersPurchased).toBe(2);
+
+    // And nowhere else. One purchase granted to every workspace would hand
+    // the account as many extra seats as it owns workspaces, for one payment.
+    expect(other?.extraMembersPurchased).toBe(0);
+
+    // The base allowance is NOT inflated by the same purchase: writing the
+    // total into both columns would double-count it, which is the precise
+    // failure `limit-resolver.util.ts` documents (PRO's 8 channels plus 3
+    // bought yielding 14 usable for 11 paid).
+    expect(primary?.membersLimit).toBe(3);
+  });
+
+  it('converts an AI-token pack into TOKENS, not a pack count', async () => {
+    // A pack is not a unit. `addon_pricing.unitsPerQuantity` is 1 for seats,
+    // channels and workspaces but 5000 for an AI-token pack, and
+    // `extraAiTokensPurchased` is read as a TOKEN count
+    // (`ai-token.service.ts:248` adds it straight onto the monthly quota).
+    //
+    // `addon.service` documents the same bug from its own path: "Without it
+    // the AI-token limit grew by the pack COUNT (e.g. +1) instead of +5000
+    // tokens." Two packs must land as 10000 tokens, so this asserts the
+    // multiplied number — a check for "not zero", or for the pack count,
+    // would pass while the customer silently got 1/5000th of what they
+    // bought.
+    const { service } = seed({
+      ...payingAccount(),
+      plans: [{ code: 'PRO' }],
+      addon_pricing: [
+        {
+          planCode: 'PRO',
+          addonType: 'EXTRA_AI_TOKENS',
+          pricePerUnitCents: 900,
+          unitsPerQuantity: 5000,
+          stripePriceId: null,
+        },
+      ],
+      workspace: [
+        {
+          id: 'ws-primary',
+          ownerId: 'user-1',
+          createdAt: new Date('2026-01-01T00:00:00Z'),
+          deletedAt: null,
+        },
+      ],
+      workspace_usage: [
+        {
+          id: 1,
+          workspaceId: 'ws-primary',
+          channelsLimit: 8,
+          membersLimit: 3,
+          aiTokensLimit: 100000,
+          extraChannelsPurchased: 0,
+          extraMembersPurchased: 0,
+          extraAiTokensPurchased: 0,
+        },
+      ],
+    });
+
+    await service.handleEvent(
+      'subscription.created',
+      subEvent('active', {
+        id: POLAR_ADDON_SUB,
+        productId: PRODUCT_TOKENS,
+        units: 2,
+        metadata: {
+          user_id: 'user-1',
+          item_type: 'EXTRA_AI_TOKENS',
+          plan_code: 'PRO',
+        },
+      }),
+    );
+
+    const primary = store
+      .rowsOf('workspace_usage')
+      .find((u) => u.workspaceId === 'ws-primary');
+
+    expect(primary?.extraAiTokensPurchased).toBe(10000);
+
+    // The item row keeps the PURCHASED quantity — packs, not tokens. The two
+    // columns count different things, and conflating them would make
+    // `getAddonQuantities` multiply by 5000 a second time.
+    const item = store
+      .rowsOf('subscription_items')
+      .find((i) => i.itemType === 'EXTRA_AI_TOKENS');
+    expect(item?.quantity).toBe(2);
+  });
+
+  it('grants EXTRA_WORKSPACE no usage column, because it has none', async () => {
+    // EXTRA_WORKSPACE raises `maxWorkspaces`, which `getWorkspaceLimits`
+    // computes LIVE from plan + items and never materializes into
+    // `workspace_usage`. `addon.service.updateUsageLimitsForAddon` returns
+    // early for it for exactly that reason.
+    //
+    // Giving it a column would be worse than useless. `limit-resolver.util.ts`
+    // keeps purchased workspaces at ZERO channels on purpose: "if a purchased
+    // workspace carried the tier's channel allowance, buying a workspace
+    // would be a cheaper route to channels whenever price(EXTRA_WORKSPACE) <
+    // channelsPerWorkspace x price(EXTRA_CHANNEL)". Writing this add-on into
+    // `extraChannelsPurchased` would open that arbitrage from the checkout
+    // path alone, while the API path stayed closed.
+    //
+    // The item row IS still written — `getAddonQuantities` folds it into
+    // `extraWorkspaces`, which is how the live ceiling is computed.
+    const { service } = seed({
+      ...payingAccount(),
+      plans: [{ code: 'PRO' }],
+      workspace: [
+        {
+          id: 'ws-primary',
+          ownerId: 'user-1',
+          createdAt: new Date('2026-01-01T00:00:00Z'),
+          deletedAt: null,
+        },
+      ],
+      workspace_usage: [
+        {
+          id: 1,
+          workspaceId: 'ws-primary',
+          channelsLimit: 8,
+          membersLimit: 3,
+          aiTokensLimit: 100000,
+          extraChannelsPurchased: 0,
+          extraMembersPurchased: 0,
+          extraAiTokensPurchased: 0,
+        },
+      ],
+    });
+
+    await service.handleEvent(
+      'subscription.created',
+      subEvent('active', {
+        id: POLAR_ADDON_SUB,
+        productId: PRODUCT_WORKSPACE,
+        units: 3,
+        metadata: {
+          user_id: 'user-1',
+          item_type: 'EXTRA_WORKSPACE',
+          plan_code: 'PRO',
+        },
+      }),
+    );
+
+    const primary = store
+      .rowsOf('workspace_usage')
+      .find((u) => u.workspaceId === 'ws-primary');
+
+    // Not one of the three purchased columns moved.
+    expect(primary?.extraChannelsPurchased).toBe(0);
+    expect(primary?.extraMembersPurchased).toBe(0);
+    expect(primary?.extraAiTokensPurchased).toBe(0);
+
+    // And the bookkeeping row, which is where a purchased workspace counts.
+    const item = store
+      .rowsOf('subscription_items')
+      .find((i) => i.itemType === 'EXTRA_WORKSPACE');
+    expect(item?.quantity).toBe(3);
   });
 
   it('attaches a Polar base plan beside a LIVE Lemon Squeezy default without violating the index', async () => {
