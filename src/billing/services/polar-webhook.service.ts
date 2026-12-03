@@ -17,6 +17,7 @@ import {
 } from '../providers/polar-signature.util';
 import type { PolarOrder, PolarSubscription } from '../providers/polar.types';
 import { rehomeDefault } from './rehome-default.util';
+import { applyScheduledDowngradeIfDue } from './scheduled-downgrade.util';
 import { revokeAddon, revokeBasePlan } from './revoke-entitlements.util';
 import { isLive } from './provider-subscription.util';
 import { SubscriptionLookupService } from './subscription-lookup.service';
@@ -543,6 +544,23 @@ export class PolarWebhookService {
     };
     if (sub.product_id) patch.providerPriceId = sub.product_id;
 
+    // The quantity Polar bills, taken from Polar.
+    //
+    // `changeAddonQuantity` writes this column optimistically, and on a
+    // DECREASE that write is a guess: `proration_behavior: 'next_period'`
+    // leaves the live `units` alone and records the cut as
+    // `pending_update.units` to apply at the period end (verified against the
+    // sandbox API). Since `providerQuantity` is the ONLY thing the adapter
+    // reads to decide whether the next change is a raise or a cut, a
+    // prematurely lowered number makes the next raise bill as a cut — which
+    // bills nothing, and hands out capacity for free.
+    //
+    // GUARDED, not written unconditionally. `units` is null for every
+    // non-unit subscription, the base plan included, so assigning it blindly
+    // would wipe a real add-on quantity on any unrelated lifecycle event —
+    // the same shape of bug as clearing `trial_end` above.
+    if (typeof sub.units === 'number') patch.providerQuantity = sub.units;
+
     if (terminal) {
       patch.isDefault = false;
       patch.renewsAt = null;
@@ -627,6 +645,29 @@ export class PolarWebhookService {
         )[0]?.planCode ?? null)
       : null;
 
+    // The pending downgrade, read BEFORE the patch below for the same reason
+    // `endedPlanCode` is: `applyScheduledDowngradeIfDue` needs the schedule as
+    // it stood when the event arrived, and a later read would see whatever
+    // this handler has already written.
+    const scheduled = terminal
+      ? null
+      : ((
+          (await db
+            .select({
+              id: subscriptions.id,
+              userId: subscriptions.userId,
+              scheduledPlanCode: subscriptions.scheduledPlanCode,
+              scheduledChangeAt: subscriptions.scheduledChangeAt,
+            })
+            .from(subscriptions)
+            .where(eq(subscriptions.id, target.subscriptionId))) as {
+            id: number;
+            userId: string;
+            scheduledPlanCode: string | null;
+            scheduledChangeAt: Date | null;
+          }[]
+        )[0] ?? null);
+
     // Only the base plan moves the ACCOUNT's status. An add-on is its own
     // Polar subscription here, and letting its lifecycle write
     // `subscriptions.status` would let one cancelled add-on mark the whole
@@ -668,6 +709,22 @@ export class PolarWebhookService {
         .update(subscriptions)
         .set(subPatch)
         .where(eq(subscriptions.id, target.subscriptionId));
+
+      // A paid->paid downgrade scheduled by `plan-change.service.ts` is
+      // APPLIED here, when the renewal event rolls the period over. Polar
+      // defers the product swap itself (`proration_behavior: 'next_period'`
+      // leaves a `pending_update` and keeps billing the old product until
+      // `applies_at`), so this event is the first moment the cheaper plan is
+      // real. Runs AFTER the patch above so `currentPeriodEnd` is already the
+      // new period's, and never on a terminal event — cancellation owns that
+      // path and revokes the add-ons with it.
+      if (scheduled) {
+        await applyScheduledDowngradeIfDue({
+          existing: scheduled,
+          newPeriodStart: dateOf(sub.current_period_start),
+          limits: this.lookup,
+        });
+      }
     }
 
     if (terminal) {

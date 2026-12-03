@@ -552,6 +552,29 @@ describe('PolarAdapter', () => {
       });
     });
 
+    it('does NOT record the new product on a downgrade, which Polar defers', async () => {
+      // Proven against the sandbox: PATCH with `proration_behavior:
+      // 'next_period'` returns 200 but keeps billing the OLD product and
+      // records the swap as a `pending_update` with `applies_at` at the period
+      // end. Writing `providerPriceId` now would make our row claim a product
+      // Polar is not billing yet, and the guard above (`providerPriceId ===
+      // newProductId`) reads that same column — so a customer whose BASIC
+      // downgrade is still pending would have a SECOND request to BASIC
+      // silently no-op, and the real `subscription.updated` writes the true
+      // product anyway when the period turns over.
+      const { adapter, patchCalls, updates } = makeAdapter({
+        rows: fiveRows(),
+      });
+      await adapter.changePlan(1, 'BASIC', 'down');
+
+      // The provider call still happens: the downgrade IS scheduled at Polar.
+      // (The `next_period` behaviour itself is asserted by 'bills NOTHING on
+      // a DOWNGRADE' above; what THIS test owns is the row write.)
+      expect(patchCalls()).toHaveLength(1);
+      // Our row is left alone for the webhook to write.
+      expect(updates).toEqual([]);
+    });
+
     it('does nothing when the account is already on the target product', async () => {
       // A no-op PATCH would raise a proration of zero and emit a
       // `subscription.updated` for a change that did not happen.
