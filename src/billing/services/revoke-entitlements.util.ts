@@ -11,6 +11,7 @@ import {
   PaymentProvider,
 } from '../../drizzle/schema';
 import { liveWorkspaces } from '../../posts/soft-delete/soft-delete';
+import { PURCHASED_CAPACITY_COLUMN } from './addon-capacity-columns.util';
 
 /**
  * Taking entitlements back when a provider stops billing for them.
@@ -213,6 +214,42 @@ export async function revokeAddon(input: {
 
   const account = sub[0];
   if (!account) return;
+
+  // THE PURCHASED COLUMN, and deleting the item row above is not enough.
+  //
+  // `revokeBasePlan` zeroes all three of these and says why, forty lines up:
+  // they "are the only record of purchased capacity — and they are always read
+  // ON TOP of the written limit". The fan-out below cannot take them back,
+  // because `applyLimitsToAllWorkspaces` writes the four BASE columns only.
+  // So an account that cancelled ONE add-on kept its purchased seats or AI
+  // credits forever, while the provider billed nothing for them.
+  //
+  // SCOPED TO THE ONE ITEM TYPE, never all three like the base-plan sweep:
+  // the account's other add-ons are still being paid for every month, and
+  // zeroing their columns here would strip capacity the customer holds a live
+  // invoice for. `revokeBasePlan`'s blanket zeroing is right only because the
+  // whole account is ending there.
+  const column = PURCHASED_CAPACITY_COLUMN[itemType];
+  if (column) {
+    const owned = (await db
+      .select({ id: workspace.id })
+      .from(workspace)
+      .where(and(eq(workspace.ownerId, account.userId), liveWorkspaces()))) as {
+      id: string;
+    }[];
+
+    if (owned.length > 0) {
+      await db
+        .update(workspaceUsage)
+        .set({ [column]: 0, updatedAt: new Date() })
+        .where(
+          inArray(
+            workspaceUsage.workspaceId,
+            owned.map((w) => w.id),
+          ),
+        );
+    }
+  }
 
   // Read AFTER the delete: the quantities that remain are what the account is
   // still entitled to.

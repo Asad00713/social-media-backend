@@ -74,6 +74,31 @@ export interface PolarSubscription {
   /** The ID of the subscribed product. One, not a list. */
   product_id: string;
   customer_id: string;
+
+  /**
+   * The customer, nested on every subscription event.
+   *
+   * `external_id` is THE AUTHORITATIVE LINK to our account, and the reason
+   * this is declared rather than left to `customer_id` alone. It holds what
+   * our adapter sent as `external_customer_id` on the checkout; Polar's spec
+   * says it "must be unique within the organization" and that "Once set, it
+   * can't be updated."
+   *
+   * That immutability is what makes it a security boundary. `metadata.user_id`
+   * names the same account but is set by whoever OPENED the checkout, so a
+   * customer crafting their own checkout against Polar's public API can put
+   * any uuid there — and the webhook that trusted it would attach their
+   * subscription to a stranger's account.
+   *
+   * Optional, and nullable, because Polar's schema does not list `external_id`
+   * as required: a subscription created outside our checkout flow (an operator
+   * in the dashboard) carries none.
+   */
+  customer?: {
+    id?: string;
+    email?: string | null;
+    external_id?: string | null;
+  } | null;
   /** Integer cents. */
   amount?: number;
   currency?: string;

@@ -5,6 +5,7 @@ import {
   plans,
   providerSubscriptions,
   subscriptions,
+  PROVIDER_ITEM_TYPES,
 } from '../../drizzle/schema';
 import { BillingEmailService, billingEmailKey } from './billing-email.service';
 import {
@@ -295,11 +296,76 @@ export class PolarWebhookService {
     polarId: string,
     sub: PolarSubscription,
   ): Promise<Target | null> {
-    const userId = strOf(sub.metadata?.['user_id']);
+    /**
+     * READ AS A STRING ONLY, unlike every other metadata field here.
+     *
+     * `strOf` deliberately coerces a NUMBER to a string, so that a value
+     * Polar's type permits as `string | number` does not orphan a paid
+     * subscription — the right trade for `provider_subscription_id`, a
+     * `varchar`. It is the wrong one here: `subscriptions.user_id` is `uuid`,
+     * so `eq(subscriptions.userId, '12345')` does not simply fail to match,
+     * it raises Postgres 22P02 `invalid input syntax for type uuid`. With no
+     * try/catch anywhere in `handleSubscription` that escapes as a 500 AFTER
+     * the money moved, and Polar retries it five times into the same shared
+     * endpoint's ten-failure auto-disable budget — one malformed delivery
+     * breaking webhooks for every other customer.
+     *
+     * A numeric `user_id` cannot name an account either way, since no uuid
+     * column can hold one. The choice is between orphaned quietly with an
+     * error a human can act on, and orphaned while taking the endpoint down.
+     *
+     * NOT a uuid-shape check: the id's FORMAT is the database's business, and
+     * a regex here would duplicate it. Only the coercion is refused.
+     */
+    const rawUserId = sub.metadata?.['user_id'];
+    if (rawUserId !== undefined && typeof rawUserId !== 'string') {
+      this.logger.error(
+        `REFUSING Polar subscription ${polarId}: metadata user_id is a ` +
+          `${typeof rawUserId}, not a string, so it cannot name an account ` +
+          'without risking a uuid parse error. Nothing has been attached.',
+      );
+      return null;
+    }
+
+    const userId = strOf(rawUserId);
     if (!userId) {
       this.logger.warn(
         `Polar subscription ${polarId} carries no user_id in metadata; ` +
           'cannot attach it to an account.',
+      );
+      return null;
+    }
+
+    /**
+     * THE ACCOUNT BOUNDARY, and metadata alone cannot be it.
+     *
+     * `metadata` is set by whoever OPENS the checkout, and Polar's checkout
+     * API is public: a paying customer can create their own checkout naming
+     * ANOTHER account's uuid, pay for our cheapest product, and have Polar
+     * deliver a genuinely signed `subscription.created` for that account.
+     * This method is the only place a Polar subscription is bound to one of
+     * ours, so trusting metadata here handed an attacker the victim's
+     * `plan_code`, their `workspace_usage` limits on every workspace they
+     * own, and — once `rehomeDefault` moved `is_default` to the attacker's
+     * row — their cancel and plan-change paths. Cancelling the attacker's own
+     * product would then drop the VICTIM to FREE.
+     *
+     * `customer.external_id` is the same claim made by POLAR rather than by
+     * the payload's author: it holds what `createCheckout` sent as
+     * `external_customer_id`, it is unique per organization, and the spec says
+     * "Once set, it can't be updated."
+     *
+     * ABSENT is not a mismatch. Polar does not mark `external_id` required —
+     * a subscription an operator creates in the dashboard carries none — and
+     * refusing those would strand a legitimate account with no way in. Only a
+     * value that DISAGREES is refused, which is the case metadata can forge.
+     */
+    const externalId = strOf(sub.customer?.external_id);
+    if (externalId && externalId !== userId) {
+      this.logger.error(
+        `REFUSING Polar subscription ${polarId}: its customer is ` +
+          `${externalId} but the checkout metadata names ${userId}. The ` +
+          'subscription has NOT been attached to any account.',
       );
       return null;
     }
@@ -321,7 +387,40 @@ export class PolarWebhookService {
     // that arrives through this same path, so assuming the base plan would
     // overwrite the plan row with an add-on's id and leave the account's real
     // plan pointing at the wrong product.
-    const itemType = strOf(sub.metadata?.['item_type']) ?? 'BASE_PLAN';
+    /**
+     * VALIDATED against our own list, not trusted and not defaulted.
+     *
+     * `item_type` shares the forgeable metadata with `user_id`, and unlike
+     * `plan_code` (checked against the `plans` table below) nothing checked
+     * it. Two consequences, both reachable with the attacker's OWN account,
+     * so the identity guard above does not cover them:
+     *
+     * - The grant looks this string up in `PURCHASED_CAPACITY_COLUMN`, so
+     *   `EXTRA_AI_TOKENS` on the CHEAPEST product writes that many credits.
+     *   The missing `addon_pricing` row is deliberately non-fatal there — the
+     *   right call for a real purchase, and what makes a forged one free.
+     * - The column is `varchar(30) NOT NULL`, so a longer string raises
+     *   Postgres 22001 on the INSERT. Nothing in `handleSubscription`
+     *   catches, so that is a 500 after the money moved, retried five times,
+     *   walking a SHARED endpoint toward its ten-failure auto-disable.
+     *
+     * Refused rather than defaulted to BASE_PLAN: defaulting would write an
+     * add-on's product id over the account's real plan row — the exact bug
+     * the comment below was written to prevent.
+     */
+    const rawItemType = strOf(sub.metadata?.['item_type']);
+    if (
+      rawItemType &&
+      !(PROVIDER_ITEM_TYPES as readonly string[]).includes(rawItemType)
+    ) {
+      this.logger.error(
+        `REFUSING Polar subscription ${polarId}: metadata item_type ` +
+          `"${rawItemType.slice(0, 40)}" is not one of ` +
+          `${PROVIDER_ITEM_TYPES.join(', ')}. Nothing has been attached.`,
+      );
+      return null;
+    }
+    const itemType = rawItemType ?? 'BASE_PLAN';
 
     // NEVER claimed on the INSERT, for the base plan or anything else.
     //
