@@ -629,7 +629,7 @@ export class LemonSqueezyAdapter implements PaymentProviderAdapter {
    * `subscriptions`, which holds a user and a plan but no workspace, and
    * `/settings/plans` only exists nested under `/w/:workspaceId` — a
    * workspace-less URL would 404. Threading the workspace down would change
-   * the shared `PaymentProvider` interface and both adapters, which is a
+   * the shared `PaymentProvider` interface and every adapter, which is a
    * larger change than this fix; an add-on then keeps today's behaviour rather
    * than gaining a broken redirect. Omitting the key entirely is what Lemon
    * Squeezy treats as "no redirect", so this must not fall back to a string.

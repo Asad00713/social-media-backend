@@ -44,8 +44,8 @@ import { PlanFeatureGuard } from './plan/plan-feature.guard';
  *
  * Injecting them would invert the dependency the wrong way: the registry would
  * have to import every adapter, each adapter already depends on the catalogue
- * and its own client, and adding a third provider would mean editing the
- * registry. Nest resolves this factory only after both adapters are
+ * and its own client, and adding another provider would mean editing the
+ * registry. Nest resolves this factory only after ALL FOUR adapters are
  * constructed, so the map is complete before the first request.
  */
 const PROVIDER_ADAPTER_REGISTRATION = {

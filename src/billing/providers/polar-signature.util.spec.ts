@@ -6,7 +6,9 @@ import {
   verifyPolarSignature,
 } from './polar-signature.util';
 
-const BODY = Buffer.from('{"type":"subscription.updated","data":{"id":"sub_1"}}');
+const BODY = Buffer.from(
+  '{"type":"subscription.updated","data":{"id":"sub_1"}}',
+);
 const ID = 'wh_01test';
 const NOW = new Date('2026-11-25T12:00:00.000Z');
 const TS = Math.floor(NOW.getTime() / 1000);
@@ -114,9 +116,9 @@ describe('polarHmacKeys', () => {
 
 describe('polarSignedPayload', () => {
   it('is id, timestamp and the RAW body, dot-separated in that order', () => {
-    expect(polarSignedPayload('wh_1', 1764000000, Buffer.from('{"a":1}'))).toEqual(
-      Buffer.from('wh_1.1764000000.{"a":1}'),
-    );
+    expect(
+      polarSignedPayload('wh_1', 1764000000, Buffer.from('{"a":1}')),
+    ).toEqual(Buffer.from('wh_1.1764000000.{"a":1}'));
   });
 
   it('preserves bytes a re-serialisation would change', () => {
@@ -132,9 +134,9 @@ describe('polarSignedPayload', () => {
   it('floors a fractional timestamp rather than rendering it', () => {
     // The INTEGER timestamp is what Polar signed. Re-rendering the fractional
     // part would change the signed string and so the HMAC.
-    expect(polarSignedPayload('wh_1', 1764000000.9, Buffer.alloc(0)).toString()).toBe(
-      'wh_1.1764000000.',
-    );
+    expect(
+      polarSignedPayload('wh_1', 1764000000.9, Buffer.alloc(0)).toString(),
+    ).toBe('wh_1.1764000000.');
   });
 });
 
@@ -389,9 +391,10 @@ describe('verifyPolarSignature', () => {
     // An unverified billing webhook can cancel a subscription or mark an
     // account paid. Dropping it and letting Polar retry is strictly safer
     // than trusting it because the server is misconfigured.
-    expect(
-      verifyPolarSignature(BODY, headers(signLegacy()), '', NOW),
-    ).toEqual({ ok: false, reason: 'no-secret' });
+    expect(verifyPolarSignature(BODY, headers(signLegacy()), '', NOW)).toEqual({
+      ok: false,
+      reason: 'no-secret',
+    });
     expect(
       verifyPolarSignature(BODY, headers(signLegacy()), undefined, NOW),
     ).toEqual({ ok: false, reason: 'no-secret' });
@@ -467,12 +470,7 @@ describe('verifyPolarSignature', () => {
       BODY.toString().replace('updated', 'canceled'),
     );
     expect(
-      verifyPolarSignature(
-        tampered,
-        headers(signLegacy()),
-        SECRET_LEGACY,
-        NOW,
-      ),
+      verifyPolarSignature(tampered, headers(signLegacy()), SECRET_LEGACY, NOW),
     ).toEqual({ ok: false, reason: 'mismatch' });
   });
 

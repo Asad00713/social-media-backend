@@ -1,0 +1,2360 @@
+/**
+ * Polar webhooks.
+ *
+ * Shaped on `paddle-webhook.service.spec.ts`, and the behaviours asserted are
+ * Lemon Squeezy's: Polar carries ONE PRODUCT PER SUBSCRIPTION, so an add-on is
+ * its own Polar subscription against its own `provider_subscriptions` row, and
+ * there is no items array to diff. Every test therefore asserts on the
+ * RESULTING STATE of both tables rather than on a function having been called —
+ * ts-jest runs transpile-only, so a type-level assertion would be vacuous at
+ * runtime and every assertion below is on a runtime value.
+ *
+ * The one thing this file exists to pin above all others: **`canceled` is not
+ * the end; `revoked` is.** `subscription.canceled` arrives with the status
+ * STILL `active` and `cancel_at_period_end: true`, and the customer keeps
+ * access to `current_period_end`. Treating it as terminal is the classic Polar
+ * integration bug and would drop a paying customer to FREE with weeks left.
+ *
+ * The fake database is the shared, table-aware one from `testing/fake-db.ts`: a
+ * positional queue would be table-blind, and a write/read mismatch is the exact
+ * class of bug these tests exist to catch.
+ *
+ * `polar-status.util.spec.ts` and `polar-signature.util.spec.ts` already cover
+ * those helpers exhaustively. Nothing here re-tests them; what is asserted is
+ * the SERVICE's use of them — which status it hands them, and what it does with
+ * the answer.
+ */
+
+/* eslint-disable @typescript-eslint/no-unsafe-member-access */
+/* eslint-disable @typescript-eslint/no-unsafe-assignment */
+
+import * as crypto from 'crypto';
+import { makeFakeDb, type Row } from './testing/fake-db';
+
+const { store, db: mockDb } = makeFakeDb();
+jest.mock('../../drizzle/db', () => ({ db: mockDb }));
+
+import { PolarWebhookService } from './polar-webhook.service';
+import { isLive } from './provider-subscription.util';
+import {
+  POLAR_WEBHOOK_SECRET_ENV,
+  polarHmacKeys,
+  polarSignedPayload,
+} from '../providers/polar-signature.util';
+
+const POLAR_SUB = 'polar_sub_01';
+const POLAR_ADDON_SUB = 'polar_sub_addon_02';
+const PRODUCT_BASE = 'prod_base_pro';
+const PRODUCT_CHANNEL = 'prod_extra_channel';
+
+/**
+ * A fixed "now" for the one assertion that needs a clock.
+ *
+ * `isLive` compares `endsAt` against `Date.now()` for a `cancelled` row, and
+ * the service stamps `updatedAt`/`canceledAt` with `new Date()`. A spec that
+ * hard-codes a wall-clock date rots the moment it passes; so where a clock
+ * matters it is PINNED with fake timers rather than written as a literal.
+ */
+const PINNED_NOW = new Date('2027-03-01T12:00:00.000Z');
+/** Comfortably after `PINNED_NOW`, so a period end is genuinely in the future. */
+const PERIOD_END = '2027-03-25T00:00:00.000Z';
+
+interface Harness {
+  service: PolarWebhookService;
+  limits: {
+    applyLimitsToAllWorkspaces: jest.Mock;
+    getAddonQuantities: jest.Mock;
+  };
+  alerts: { paymentFailed: jest.Mock; paymentSucceeded: jest.Mock };
+  emails: {
+    paymentFailed: jest.Mock;
+    planName: jest.Mock;
+    planChanged: jest.Mock;
+  };
+  /**
+   * The order load-bearing steps actually ran in, for the revoke sequence.
+   *
+   * On termination the service must run `revokeBasePlan` → `rehomeDefault` →
+   * `emailPlanEnded`, and the first two are ordered for a reason that only an
+   * ORDER assertion can catch: the sweep marks every sibling Polar row dead, so
+   * running `rehomeDefault` first would hand `is_default` to a row this same
+   * call is about to kill. Each step is observed through a mock or a db write it
+   * alone makes, and pushes its name here.
+   */
+  steps: string[];
+}
+
+function seed(tables: Record<string, Row[]>): Harness {
+  store.reset(tables);
+  const steps: string[] = [];
+
+  const limits = {
+    // `revokeBasePlan`'s first call, and `applyPurchasedPlan`'s only one. The
+    // plan code tells the two apart: 'FREE' is the revoke sweep.
+    applyLimitsToAllWorkspaces: jest
+      .fn()
+      .mockImplementation((_userId: string, planCode: string) => {
+        steps.push(planCode === 'FREE' ? 'revoke' : `apply:${planCode}`);
+        return Promise.resolve(undefined);
+      }),
+    getAddonQuantities: jest.fn().mockResolvedValue({
+      extraChannels: 0,
+      extraMembers: 0,
+      extraWorkspaces: 0,
+      extraAiTokens: 0,
+    }),
+  };
+  const alerts = {
+    paymentFailed: jest.fn().mockResolvedValue(true),
+    paymentSucceeded: jest.fn().mockResolvedValue(true),
+  };
+  const emails = {
+    paymentFailed: jest.fn().mockResolvedValue(undefined),
+    planName: jest.fn().mockResolvedValue('Pro'),
+    planChanged: jest.fn().mockImplementation(() => {
+      steps.push('email');
+      return Promise.resolve(undefined);
+    }),
+  };
+
+  const service = new PolarWebhookService(
+    limits as never,
+    alerts as never,
+    emails as never,
+  );
+  return { service, limits, alerts, emails, steps };
+}
+
+/** An account already billing through Polar, on a paid plan. */
+// The return type is STATED rather than inferred. From object literals TS
+// infers only the columns a fixture happens to set, so a test that writes a
+// column the service owns (`trialEnd`) would not typecheck against the
+// fixture it seeded — and `seed()` already takes `Record<string, Row[]>`.
+function payingAccount(extra: Partial<Row> = {}): Record<string, Row[]> {
+  return {
+    subscriptions: [
+      {
+        id: 42,
+        userId: 'user-1',
+        planCode: 'PRO',
+        status: 'active',
+        cancelAtPeriodEnd: false,
+      },
+    ],
+    provider_subscriptions: [
+      {
+        id: 1,
+        subscriptionId: 42,
+        provider: 'polar',
+        itemType: 'BASE_PLAN',
+        providerSubscriptionId: POLAR_SUB,
+        providerPriceId: PRODUCT_BASE,
+        providerQuantity: 1,
+        providerStatus: 'active',
+        isDefault: true,
+        endsAt: null,
+        ...extra,
+      },
+    ],
+    subscription_items: [],
+    workspace: [],
+    workspace_usage: [],
+  };
+}
+
+/** A fresh signup: on FREE, no provider row yet. */
+function freshSignup(plans: Row[] = [{ code: 'BASIC' }, { code: 'PRO' }]) {
+  return {
+    subscriptions: [
+      { id: 42, userId: 'user-1', planCode: 'FREE', status: 'active' },
+    ],
+    provider_subscriptions: [],
+    subscription_items: [],
+    workspace: [],
+    workspace_usage: [],
+    plans,
+  };
+}
+
+/**
+ * A Polar webhook envelope.
+ *
+ * Four fields, and `data` IS the entity — the same schema as the REST GET.
+ * `cancel_at_period_end` is REQUIRED in Polar's schema, so it is always
+ * present here rather than left off; `product_id` is SINGULAR, because a Polar
+ * subscription carries exactly one product.
+ */
+function subEvent(
+  status: string,
+  opts: {
+    id?: string;
+    productId?: string;
+    cancelAtPeriodEnd?: boolean;
+    currentPeriodEnd?: string | null;
+    endsAt?: string | null;
+    endedAt?: string | null;
+    canceledAt?: string | null;
+    trialEnd?: string | null;
+    metadata?: Record<string, unknown> | null;
+    amount?: number;
+    currency?: string;
+  } = {},
+) {
+  return {
+    type: 'ignored-by-caller',
+    timestamp: PINNED_NOW.toISOString(),
+    api_version: '2026-10',
+    data: {
+      id: opts.id ?? POLAR_SUB,
+      status,
+      product_id: opts.productId ?? PRODUCT_BASE,
+      customer_id: 'polar_cus_1',
+      amount: opts.amount ?? 2900,
+      currency: opts.currency ?? 'USD',
+      current_period_end:
+        opts.currentPeriodEnd === undefined
+          ? PERIOD_END
+          : opts.currentPeriodEnd,
+      cancel_at_period_end: opts.cancelAtPeriodEnd ?? false,
+      canceled_at: opts.canceledAt ?? null,
+      ends_at: opts.endsAt ?? null,
+      ended_at: opts.endedAt ?? null,
+      trial_end: opts.trialEnd ?? null,
+      metadata: opts.metadata ?? null,
+    },
+  };
+}
+
+/** An ORDER envelope. `data.id` is the ORDER's id, not the subscription's. */
+function orderEvent(
+  opts: {
+    orderId?: string;
+    subscriptionId?: string | null;
+    totalAmount?: number | null;
+    status?: string;
+  } = {},
+) {
+  return {
+    type: 'ignored-by-caller',
+    data: {
+      id: opts.orderId ?? 'polar_order_7',
+      status: opts.status ?? 'paid',
+      paid: true,
+      created_at: PINNED_NOW.toISOString(),
+      currency: 'USD',
+      total_amount: opts.totalAmount === undefined ? 2900 : opts.totalAmount,
+      subscription_id:
+        opts.subscriptionId === undefined ? POLAR_SUB : opts.subscriptionId,
+      customer_id: 'polar_cus_1',
+    },
+  };
+}
+
+const providerRows = () => store.rowsOf('provider_subscriptions');
+const baseRow = () =>
+  providerRows().find((r) => r.itemType === 'BASE_PLAN') as Row;
+const addonRow = () =>
+  providerRows().find((r) => r.itemType === 'EXTRA_CHANNEL') as Row;
+// `as Row` for the same reason `baseRow` and `addonRow` above carry it: the
+// fake store's rows are built from object literals, so TS infers only the
+// fields a given fixture happens to set and a later assertion on a column the
+// SERVICE wrote (`trialEnd`) would not typecheck.
+const subRow = () => store.rowsOf('subscriptions')[0];
+
+/**
+ * THE account-level invariant, stated once.
+ *
+ * Lifted from the Lemon Squeezy spec, where a defect walked straight through a
+ * test that asserted only the field it had CHANGED. The rule is not "the row I
+ * touched changed" but:
+ *
+ *   an account with anything live holds EXACTLY ONE `is_default` row,
+ *   an account with nothing live holds ZERO.
+ *
+ * Both halves fail in opposite directions. Zero on a live account is the
+ * double-billing path — `pickDefaultProvider` returns null, so `hasLiveBasePlan`
+ * answers FALSE for a paying customer and `plan-change.service.ts` opens a
+ * SECOND subscription. Two on any account is a 23505 on
+ * `provider_subscriptions_one_default_idx`, raised mid-webhook after the money
+ * is taken, against a state that can never converge because Polar retries into
+ * the same violation.
+ *
+ * `isLive` is the REAL util rather than a hand-rolled "status !== expired", so
+ * this cannot drift from the definition `hasLiveBasePlan` actually reads.
+ */
+function expectDefaultInvariant(): void {
+  const rows = providerRows();
+  const defaults = rows.filter((r) => r.isDefault === true);
+  expect(defaults.length).toBeLessThanOrEqual(1);
+
+  const live = rows.filter((r) => isLive(r as never));
+  if (live.length > 0) {
+    expect(defaults).toHaveLength(1);
+    // The flag must sit on a row that is actually live: parking it on a dead
+    // row satisfies "exactly one" while still reading as unbilled, because
+    // `findItem` scopes to the default and `isLive` then rejects it.
+    expect(isLive(defaults[0] as never)).toBe(true);
+  } else {
+    expect(defaults).toHaveLength(0);
+  }
+}
+
+// =========================================================== signature
+
+describe('PolarWebhookService.verifySignature', () => {
+  const OLD = process.env[POLAR_WEBHOOK_SECRET_ENV];
+  const SECRET = 'whsec_polar_test_secret';
+
+  afterEach(() => {
+    if (OLD === undefined) delete process.env[POLAR_WEBHOOK_SECRET_ENV];
+    else process.env[POLAR_WEBHOOK_SECRET_ENV] = OLD;
+  });
+
+  /** Standard Webhooks: three headers, and the body is signed with all three. */
+  function signedHeaders(raw: Buffer, secret: string, id = 'msg_1') {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const key = polarHmacKeys(secret)[0];
+    const digest = crypto
+      .createHmac('sha256', key)
+      .update(polarSignedPayload(id, timestamp, raw))
+      .digest('base64');
+    return {
+      'webhook-id': id,
+      'webhook-timestamp': String(timestamp),
+      'webhook-signature': `v1,${digest}`,
+    };
+  }
+
+  it('accepts a correctly signed body, reading the WHOLE header bag', () => {
+    // Three headers are needed, not one: the signed string is
+    // `${id}.${timestamp}.${rawBody}`. A method that took only the signature
+    // string — the shape Paddle and Lemon Squeezy use — could not verify a
+    // Polar delivery at all, so the signature taking a bag is load-bearing.
+    process.env[POLAR_WEBHOOK_SECRET_ENV] = SECRET;
+    const { service } = seed(payingAccount());
+    const raw = Buffer.from('{"type":"subscription.active"}');
+
+    expect(service.verifySignature(raw, signedHeaders(raw, SECRET))).toBe(true);
+  });
+
+  it('rejects when the secret is not configured, and says so loudly', () => {
+    // An unsigned, publicly reachable endpoint that mutates billing state is
+    // worse than a dropped webhook Polar will retry. Asserting only `false`
+    // here would be vacuous — a forged signature returns `false` too — so the
+    // assertion is on the GUARD's own observable effect, the error only the
+    // `no-secret` branch logs.
+    delete process.env[POLAR_WEBHOOK_SECRET_ENV];
+    const { service } = seed(payingAccount());
+    const raw = Buffer.from('{}');
+    const logged = jest
+      .spyOn(
+        (service as never as { logger: { error: () => void } }).logger,
+        'error',
+      )
+      .mockImplementation(() => undefined);
+
+    expect(service.verifySignature(raw, signedHeaders(raw, SECRET))).toBe(
+      false,
+    );
+    expect(logged).toHaveBeenCalledWith(
+      expect.stringContaining(`${POLAR_WEBHOOK_SECRET_ENV} is not set`),
+    );
+    logged.mockRestore();
+  });
+
+  it('rejects an EMPTY secret, which would otherwise fail OPEN', () => {
+    // The shape an unset deployment variable really takes. `''` is falsy, so
+    // the util's `no-secret` branch must catch it — without that guard an
+    // attacker who knows the secret is empty can sign their own body and drive
+    // billing state.
+    process.env[POLAR_WEBHOOK_SECRET_ENV] = '';
+    const { service } = seed(payingAccount());
+    const raw = Buffer.from('{}');
+    expect(service.verifySignature(raw, signedHeaders(raw, ''))).toBe(false);
+  });
+
+  it('rejects a forged signature and a tampered body', () => {
+    process.env[POLAR_WEBHOOK_SECRET_ENV] = SECRET;
+    const { service } = seed(payingAccount());
+    const raw = Buffer.from('{"a":1}');
+
+    // Signed with another secret.
+    expect(
+      service.verifySignature(raw, signedHeaders(raw, 'whsec_other')),
+    ).toBe(false);
+    // Correct signature, changed body.
+    expect(
+      service.verifySignature(
+        Buffer.from('{"a":2}'),
+        signedHeaders(raw, SECRET),
+      ),
+    ).toBe(false);
+  });
+
+  it('rejects a delivery missing the Standard Webhooks headers, without throwing', () => {
+    // A malformed delivery must be a quiet `false`, not a 500: ten consecutive
+    // failed events DISABLE the endpoint at Polar.
+    process.env[POLAR_WEBHOOK_SECRET_ENV] = SECRET;
+    const { service } = seed(payingAccount());
+    const raw = Buffer.from('{}');
+    const full = signedHeaders(raw, SECRET);
+
+    expect(service.verifySignature(raw, {})).toBe(false);
+    // Each header removed in turn — all three are required.
+    for (const drop of Object.keys(full)) {
+      const partial = { ...full } as Record<string, string | undefined>;
+      delete partial[drop];
+      expect(service.verifySignature(raw, partial)).toBe(false);
+    }
+  });
+
+  it('verifies the RAW bytes, not a re-serialised body', () => {
+    // `JSON.parse` then `JSON.stringify` reorders keys and drops whitespace, so
+    // a route verifying a re-serialised body would reject every genuine
+    // webhook. The signature only survives if the raw buffer reaches here.
+    process.env[POLAR_WEBHOOK_SECRET_ENV] = SECRET;
+    const { service } = seed(payingAccount());
+    const rawText = '{ "b":2,\n  "a":1 }';
+    const raw = Buffer.from(rawText);
+    const reserialised = Buffer.from(JSON.stringify(JSON.parse(rawText)));
+    expect(reserialised.toString()).not.toBe(rawText);
+
+    const headers = signedHeaders(raw, SECRET);
+    expect(service.verifySignature(raw, headers)).toBe(true);
+    expect(service.verifySignature(reserialised, headers)).toBe(false);
+  });
+});
+
+// ================================================= creating events
+
+describe('PolarWebhookService: creating a provider row', () => {
+  it('attaches a new subscription to the account named in METADATA', async () => {
+    // `createCheckout` writes no provider row — there is no subscription id
+    // until Polar makes one — so this event is where the first row appears.
+    // The account comes from metadata Polar copies off the checkout; nothing is
+    // inferred from the email, because two accounts can share one and billing
+    // the wrong one is not recoverable by a later event.
+    const { service } = seed(freshSignup());
+
+    await service.handleEvent(
+      'subscription.created',
+      subEvent('incomplete', {
+        metadata: { user_id: 'user-1', plan_code: 'BASIC' },
+      }),
+    );
+
+    expect(providerRows()).toHaveLength(1);
+    expect(providerRows()[0]).toMatchObject({
+      subscriptionId: 42,
+      provider: 'polar',
+      itemType: 'BASE_PLAN',
+      providerSubscriptionId: POLAR_SUB,
+      providerCustomerId: 'polar_cus_1',
+      // SINGULAR `product_id`, not an items array: one product per Polar
+      // subscription is the whole shape of this provider.
+      providerPriceId: PRODUCT_BASE,
+      // THE base plan carries the flag: it names the provider billing the
+      // account, and every liveness read funnels through it.
+      isDefault: true,
+    });
+    expectDefaultInvariant();
+  });
+
+  it('creates the row on subscription.ACTIVE too, not only on created', async () => {
+    // `mayCreate` is `created` OR `active`, and that is not belt-and-braces.
+    // Polar delivers OUT OF ORDER, so `active` can legitimately arrive first.
+    // Dropping `active` from `mayCreate` would leave a PAID subscription with
+    // no provider row at all — the account reads as unbilled, every later event
+    // finds nothing to update, and the customer is charged for nothing.
+    const { service } = seed(freshSignup());
+
+    await service.handleEvent(
+      'subscription.active',
+      subEvent('active', {
+        metadata: { user_id: 'user-1', plan_code: 'BASIC' },
+      }),
+    );
+
+    expect(providerRows()).toHaveLength(1);
+    expect(providerRows()[0]).toMatchObject({
+      providerSubscriptionId: POLAR_SUB,
+      isDefault: true,
+    });
+    // And the plan landed, which is the half that actually costs money.
+    expect(subRow().planCode).toBe('BASIC');
+  });
+
+  it('creates the row for a checkout still INCOMPLETE, because created fires before payment', async () => {
+    // Polar fires `subscription.created` while the subscription is still
+    // `incomplete` — the checkout is in flight and not yet paid. The row must
+    // exist so the `active` that follows has something to find; `incomplete` is
+    // not terminal, so nothing here is dead on arrival.
+    const { service } = seed(freshSignup());
+
+    await service.handleEvent(
+      'subscription.created',
+      subEvent('incomplete', { metadata: { user_id: 'user-1' } }),
+    );
+
+    expect(providerRows()).toHaveLength(1);
+    expect(providerRows()[0].providerStatus).toBe('incomplete');
+    expect(isLive(providerRows()[0] as never)).toBe(true);
+  });
+
+  it('reads item_type from the checkout metadata, so an add-on does not claim is_default', async () => {
+    // At Polar an add-on is its OWN subscription arriving through this same
+    // path. Assuming BASE_PLAN would overwrite the plan row with an add-on's
+    // product id, and an add-on insert claiming `is_default` would raise 23505
+    // against the partial unique index AFTER Polar had taken the money.
+    const { service } = seed({
+      ...payingAccount(),
+      plans: [{ code: 'PRO' }],
+    });
+
+    await service.handleEvent(
+      'subscription.created',
+      subEvent('active', {
+        id: POLAR_ADDON_SUB,
+        productId: PRODUCT_CHANNEL,
+        metadata: {
+          user_id: 'user-1',
+          item_type: 'EXTRA_CHANNEL',
+          plan_code: 'PRO',
+        },
+      }),
+    );
+
+    const addon = providerRows().find(
+      (r) => r.providerSubscriptionId === POLAR_ADDON_SUB,
+    );
+    expect(addon).toMatchObject({
+      itemType: 'EXTRA_CHANNEL',
+      isDefault: false,
+      providerPriceId: PRODUCT_CHANNEL,
+    });
+    // Exactly one default, still on the base plan.
+    expectDefaultInvariant();
+    expect(baseRow().isDefault).toBe(true);
+  });
+
+  it('refuses to create a row for any other event type', async () => {
+    // An event for a subscription we hold no row for must not claim
+    // `is_default` for an account whose provider is not yet decided. Only
+    // `created` and `active` may create.
+    const { service } = seed(freshSignup());
+
+    for (const eventType of [
+      'subscription.updated',
+      'subscription.canceled',
+      'subscription.revoked',
+      'subscription.past_due',
+      'subscription.cycled',
+    ]) {
+      await service.handleEvent(
+        eventType,
+        subEvent('active', { metadata: { user_id: 'user-1' } }),
+      );
+    }
+
+    expect(providerRows()).toHaveLength(0);
+    // ...and the plan was not granted either, since there was no row to carry
+    // it. An `updated` that could create one would be a free plan upgrade for
+    // anyone who can guess a subscription id.
+    expect(subRow().planCode).toBe('FREE');
+  });
+
+  it('writes nothing when metadata names no user', async () => {
+    const { service } = seed(freshSignup());
+    await service.handleEvent('subscription.created', subEvent('active'));
+    expect(providerRows()).toHaveLength(0);
+  });
+
+  it('writes nothing when the named user has no subscription row', async () => {
+    const { service } = seed({
+      subscriptions: [],
+      provider_subscriptions: [],
+      plans: [{ code: 'BASIC' }],
+    });
+    await service.handleEvent(
+      'subscription.created',
+      subEvent('active', {
+        metadata: { user_id: 'ghost', plan_code: 'BASIC' },
+      }),
+    );
+    expect(providerRows()).toHaveLength(0);
+  });
+
+  it('accepts a NUMERIC metadata value where a string was sent', async () => {
+    // Polar's metadata values come back as `string | number | boolean`, so a
+    // `user_id` we sent as a string is documented to return as one but the type
+    // permits a number. A `strOf` that accepted only strings would read `null`
+    // and ORPHAN the subscription from its account — the customer pays and no
+    // row is ever attached. (A bare `String(value)` is the opposite mistake:
+    // an object would become the literal '[object Object]' and be written into
+    // `provider_subscription_id`.)
+    const { service } = seed({
+      subscriptions: [
+        { id: 42, userId: '12345', planCode: 'FREE', status: 'active' },
+      ],
+      provider_subscriptions: [],
+      plans: [{ code: 'BASIC' }],
+      workspace: [],
+      workspace_usage: [],
+    });
+
+    await service.handleEvent(
+      'subscription.created',
+      subEvent('active', {
+        metadata: { user_id: 12345, plan_code: 'BASIC' },
+      }),
+    );
+
+    expect(providerRows()).toHaveLength(1);
+    expect(providerRows()[0].subscriptionId).toBe(42);
+  });
+
+  it('a redelivery UPSERTS onto the same row instead of duplicating it', async () => {
+    // Polar retries any non-2xx and delivers at-least-once. A second row would
+    // mean two live subscriptions on one account, and two rows both claiming
+    // `is_default` is a 23505 the retry can never resolve.
+    const { service } = seed(freshSignup());
+    const event = subEvent('active', {
+      metadata: { user_id: 'user-1', plan_code: 'BASIC' },
+    });
+
+    await service.handleEvent('subscription.created', event);
+    await service.handleEvent('subscription.created', event);
+    await service.handleEvent('subscription.active', event);
+
+    expect(providerRows()).toHaveLength(1);
+    expectDefaultInvariant();
+  });
+});
+
+// ================================================= the purchased plan
+
+describe('PolarWebhookService: the plan the checkout bought', () => {
+  it('puts the account on the plan the checkout named', async () => {
+    // THE point of the purchase. `applyStatus` carries the STATUS but never the
+    // plan, so without this the customer pays, the provider row is written, the
+    // status goes `active` — and `plan_code` stays FREE. They are billed for
+    // Basic and hold Free's limits.
+    //
+    // Seeded on FREE deliberately: an account already on a paid plan passes
+    // this test with the write deleted, which is how the same bug hid in the
+    // Paddle suite behind 33 green tests.
+    const { service } = seed(freshSignup());
+
+    await service.handleEvent(
+      'subscription.created',
+      subEvent('active', {
+        metadata: { user_id: 'user-1', plan_code: 'BASIC' },
+      }),
+    );
+
+    expect(subRow().planCode).toBe('BASIC');
+  });
+
+  it('refreshes the WORKSPACE LIMITS, not just the plan column', async () => {
+    // `plan_code` is what the UI shows; `workspace_usage` is what actually
+    // GATES. They are separate rows, and on the Paddle path nothing wrote the
+    // second — so an account read "Basic plan" while still holding Free's
+    // channel, seat, AI and storage limits, paying for a plan it could not use.
+    // Only plan CHANGES and the Stripe webhook refreshed limits; a first
+    // purchase through a hosted checkout had no such moment. This is it.
+    const { service, limits } = seed(freshSignup());
+
+    await service.handleEvent(
+      'subscription.created',
+      subEvent('active', {
+        metadata: { user_id: 'user-1', plan_code: 'BASIC' },
+      }),
+    );
+
+    // Exact arguments, and the add-ons are ZERO on purpose: this is the base
+    // plan arriving, and any add-on bought later fans its own limits out
+    // through `addon.service`. Passing anything else would count a purchase
+    // twice.
+    expect(limits.applyLimitsToAllWorkspaces).toHaveBeenCalledWith(
+      'user-1',
+      'BASIC',
+      {
+        extraChannels: 0,
+        extraMembers: 0,
+        extraWorkspaces: 0,
+        extraAiTokens: 0,
+      },
+    );
+  });
+
+  it('applies the plan on a REDELIVERED event, not just the one that creates the row', async () => {
+    // The bug this is written against actually shipped on Paddle. The plan
+    // write lived inside `createRowFromCheckout`, which runs only when no
+    // provider row exists yet — so a redelivery found the row, skipped the
+    // creation, and skipped the plan with it. The account stayed on FREE while
+    // paying for Basic, and no replay could repair it short of editing the
+    // database.
+    //
+    // Polar makes it worse: `subscription.active` fires AGAIN on every
+    // recovered payment, so this is not an edge case but the normal path.
+    //
+    // Seeded with the row ALREADY present, which is the state a redelivery
+    // meets.
+    const { service } = seed({
+      subscriptions: [
+        { id: 42, userId: 'user-1', planCode: 'FREE', status: 'active' },
+      ],
+      provider_subscriptions: [
+        {
+          id: 7,
+          subscriptionId: 42,
+          provider: 'polar',
+          itemType: 'BASE_PLAN',
+          providerSubscriptionId: POLAR_SUB,
+          providerStatus: 'active',
+          isDefault: true,
+          endsAt: null,
+        },
+      ],
+      plans: [{ code: 'BASIC' }],
+      subscription_items: [],
+      workspace: [],
+      workspace_usage: [],
+    });
+
+    await service.handleEvent(
+      'subscription.active',
+      subEvent('active', {
+        metadata: { user_id: 'user-1', plan_code: 'BASIC' },
+      }),
+    );
+
+    expect(subRow().planCode).toBe('BASIC');
+    // And no duplicate row: the event is idempotent, not additive.
+    expect(providerRows()).toHaveLength(1);
+  });
+
+  it('VALIDATES plan_code against the plans table and keeps the current plan when unknown', async () => {
+    // The code comes back over a public endpoint. An unvalidated value would
+    // put an arbitrary string in the column every limit check reads — and a
+    // plan nothing can resolve is worse than the plan they already had.
+    // (Signature verification proves the body is Polar's; this guards against
+    // our own stale or mistyped metadata.)
+    const { service, limits } = seed(freshSignup([{ code: 'BASIC' }]));
+
+    await service.handleEvent(
+      'subscription.created',
+      subEvent('active', {
+        metadata: { user_id: 'user-1', plan_code: 'ENTERPRISE_XL' },
+      }),
+    );
+
+    expect(subRow().planCode).toBe('FREE');
+    // No limits either: raising them for a plan nothing can resolve would hand
+    // out entitlements nobody bought.
+    expect(limits.applyLimitsToAllWorkspaces).not.toHaveBeenCalled();
+    // The attachment still happened: the payment is real and the row must not
+    // be lost over bad metadata. Throwing would 500 a delivery and lose both.
+    expect(providerRows()).toHaveLength(1);
+  });
+
+  it('keeps the current plan when the checkout carries no plan_code at all', async () => {
+    const { service, limits } = seed(freshSignup());
+
+    await service.handleEvent(
+      'subscription.created',
+      subEvent('active', { metadata: { user_id: 'user-1' } }),
+    );
+
+    expect(subRow().planCode).toBe('FREE');
+    expect(limits.applyLimitsToAllWorkspaces).not.toHaveBeenCalled();
+    expect(providerRows()).toHaveLength(1);
+  });
+
+  it('EARLY-RETURNS for a non-BASE_PLAN item, leaving the account plan alone', async () => {
+    // An add-on's checkout carries its own metadata through this path. Letting
+    // it write `plan_code` would be a no-op at best and a WRONG PLAN at worst —
+    // an account on PRO buying an extra channel would be moved to whatever the
+    // add-on's metadata happened to name.
+    const { service, limits } = seed({
+      ...payingAccount(),
+      plans: [{ code: 'PRO' }, { code: 'BASIC' }],
+    });
+
+    await service.handleEvent(
+      'subscription.created',
+      subEvent('active', {
+        id: POLAR_ADDON_SUB,
+        productId: PRODUCT_CHANNEL,
+        metadata: {
+          user_id: 'user-1',
+          item_type: 'EXTRA_CHANNEL',
+          // A plan code is present and must be IGNORED, not applied.
+          plan_code: 'BASIC',
+        },
+      }),
+    );
+
+    expect(subRow().planCode).toBe('PRO');
+    expect(limits.applyLimitsToAllWorkspaces).not.toHaveBeenCalled();
+  });
+
+  it('does NOT re-grant a plan to an account that has since been revoked', async () => {
+    // The guard is on a non-terminal STATUS. A replayed `subscription.active`
+    // carrying a terminal status — or a late delivery for a subscription Polar
+    // has already ended — must not resurrect the plan on a dead account.
+    const { service, limits } = seed({
+      subscriptions: [
+        { id: 42, userId: 'user-1', planCode: 'FREE', status: 'canceled' },
+      ],
+      provider_subscriptions: [
+        {
+          id: 7,
+          subscriptionId: 42,
+          provider: 'polar',
+          itemType: 'BASE_PLAN',
+          providerSubscriptionId: POLAR_SUB,
+          providerStatus: 'expired',
+          isDefault: false,
+          endsAt: null,
+        },
+      ],
+      plans: [{ code: 'BASIC' }],
+      subscription_items: [],
+      workspace: [],
+      workspace_usage: [],
+    });
+
+    await service.handleEvent(
+      'subscription.active',
+      subEvent('canceled', {
+        metadata: { user_id: 'user-1', plan_code: 'BASIC' },
+      }),
+    );
+
+    expect(subRow().planCode).toBe('FREE');
+    expect(limits.applyLimitsToAllWorkspaces).not.toHaveBeenCalledWith(
+      'user-1',
+      'BASIC',
+      expect.anything(),
+    );
+  });
+});
+
+// ============================================ 🔥 cancel is NOT revoke
+
+describe('PolarWebhookService: subscription.canceled is SCHEDULED, not terminal', () => {
+  it('keeps the customer LIVE: status active, cancelAtPeriodEnd true, is_default KEPT', async () => {
+    // 🔥 THE classic Polar integration bug, and the single most expensive thing
+    // this file pins. `subscription.canceled` arrives with the status STILL
+    // `active` and `cancel_at_period_end: true`: the customer has cancelled but
+    // keeps access until `current_period_end`. Treating the EVENT as terminal
+    // would drop someone to FREE with three paid weeks left, strip their
+    // channels and seats, and release the `is_default` slot that names who is
+    // billing them — and `subscription.uncanceled` exists precisely because
+    // they can change their mind.
+    const { service, limits, emails } = seed(payingAccount());
+
+    await service.handleEvent(
+      'subscription.canceled',
+      subEvent('active', {
+        cancelAtPeriodEnd: true,
+        // Non-null for the WHOLE remaining paid period, and deliberately set
+        // here: Polar's own field doc says "The subscription might still be
+        // active if `cancel_at_period_end` is `true`", so reading this field as
+        // terminal is the same bug by another route.
+        canceledAt: '2027-03-02T00:00:00.000Z',
+        endsAt: PERIOD_END,
+      }),
+    );
+
+    // Our own row: still active, with the pending cancellation recorded.
+    expect(subRow()).toMatchObject({
+      status: 'active',
+      cancelAtPeriodEnd: true,
+      planCode: 'PRO',
+    });
+    // The provider row: alive, still the account's default, with the end date.
+    const row = baseRow();
+    expect(row.providerStatus).toBe('active');
+    expect(row.isDefault).toBe(true);
+    expect(isLive(row as never)).toBe(true);
+    expect(row.endsAt).toEqual(new Date(PERIOD_END));
+    expectDefaultInvariant();
+
+    // Nothing was revoked and nobody was told their plan ended.
+    expect(limits.applyLimitsToAllWorkspaces).not.toHaveBeenCalled();
+    expect(emails.planChanged).not.toHaveBeenCalled();
+    expect(store.rowsOf('subscription_items')).toHaveLength(0);
+  });
+
+  it('a non-null canceled_at alone does not end anything', async () => {
+    // Stated separately from the test above because it is a DIFFERENT mistake:
+    // not "the event is terminal" but "the field is terminal". An ordinary
+    // `subscription.updated` on a cancelled-but-running subscription carries a
+    // non-null `canceled_at`, and a reader that gated on it would revoke a
+    // paying customer on an event that changed nothing.
+    const { service } = seed(payingAccount());
+
+    await service.handleEvent(
+      'subscription.updated',
+      subEvent('active', {
+        cancelAtPeriodEnd: true,
+        canceledAt: '2027-03-02T00:00:00.000Z',
+      }),
+    );
+
+    expect(subRow().status).toBe('active');
+    expect(subRow().planCode).toBe('PRO');
+    expect(isLive(baseRow() as never)).toBe(true);
+    expectDefaultInvariant();
+  });
+
+  it('subscription.uncanceled CLEARS endsAt, so the row does not read expired', async () => {
+    // A customer who changes their mind. Without clearing `ends_at` the row
+    // keeps a date that eventually falls into the past, and `isLive` then reads
+    // a `cancelled` row as dead while Polar is still charging them — the
+    // account loses its own default while being billed.
+    const { service } = seed(
+      payingAccount({ endsAt: new Date(PERIOD_END), providerStatus: 'active' }),
+    );
+    store.rowsOf('subscriptions')[0].cancelAtPeriodEnd = true;
+
+    await service.handleEvent(
+      'subscription.uncanceled',
+      subEvent('active', { cancelAtPeriodEnd: false }),
+    );
+
+    expect(baseRow().endsAt).toBeNull();
+    expect(subRow().cancelAtPeriodEnd).toBe(false);
+    expect(subRow().status).toBe('active');
+    expect(isLive(baseRow() as never)).toBe(true);
+    expectDefaultInvariant();
+  });
+});
+
+// ================================================= termination
+
+describe('PolarWebhookService: subscription.revoked is what ends access', () => {
+  it('writes the row dead AND releases is_default, and drops the account to FREE', async () => {
+    // Both halves matter. A dead row that keeps the flag makes the account read
+    // as paying while nothing bills it, and the partial unique index allows
+    // exactly one `is_default` row — so the customer could never re-subscribe.
+    const { service } = seed(payingAccount());
+
+    await service.handleEvent(
+      'subscription.revoked',
+      subEvent('canceled', {
+        endedAt: '2027-03-01T00:00:00.000Z',
+        currentPeriodEnd: PERIOD_END,
+      }),
+    );
+
+    const row = baseRow();
+    expect(row.isDefault).toBe(false);
+    expect(row.renewsAt).toBeNull();
+    expect(row.endsAt).toEqual(new Date('2027-03-01T00:00:00.000Z'));
+    expect(isLive(row as never)).toBe(false);
+    expectDefaultInvariant();
+
+    expect(subRow()).toMatchObject({
+      planCode: 'FREE',
+      status: 'canceled',
+      cancelAtPeriodEnd: false,
+    });
+  });
+
+  it('writes the LITERAL "expired", not the status Polar sent', async () => {
+    // `isLive` is a DENY-LIST that fails OPEN, and it does not know Polar's
+    // `trial_ended`. A terminated row left holding that word would read as
+    // STILL BILLING: it keeps the account's `is_default` slot, so a later real
+    // signup raises 23505 AFTER the money has been taken.
+    //
+    // Asserted on the exact spelling AND through the real predicate, because
+    // the spelling is the mechanism and the liveness is the invariant. Writing
+    // the mapped status (`canceled`) would pass the liveness half and still be
+    // the wrong fix — `trial_ended` is the case that proves it.
+    const { service } = seed(payingAccount({ providerStatus: 'trialing' }));
+
+    await service.handleEvent('subscription.updated', subEvent('trial_ended'));
+
+    expect(baseRow().providerStatus).toBe('expired');
+    expect(isLive(baseRow() as never)).toBe(false);
+    expectDefaultInvariant();
+  });
+
+  it('terminates on a revoked EVENT even when the payload status has not flipped', async () => {
+    // `terminal` is `eventType === 'subscription.revoked' || isPolarTerminal`.
+    // The event name is load-bearing on its own: a revocation whose payload
+    // status still reads `active` — out-of-order delivery, or Polar writing the
+    // status after firing — would otherwise be read as a mere update and leave a
+    // revoked customer fully entitled, billed by nobody and gated like a payer.
+    const { service, limits } = seed(payingAccount());
+
+    await service.handleEvent('subscription.revoked', subEvent('active'));
+
+    expect(baseRow().providerStatus).toBe('expired');
+    expect(baseRow().isDefault).toBe(false);
+    expect(subRow().planCode).toBe('FREE');
+    expect(limits.applyLimitsToAllWorkspaces).toHaveBeenCalledWith(
+      'user-1',
+      'FREE',
+      {
+        extraChannels: 0,
+        extraMembers: 0,
+        extraWorkspaces: 0,
+        extraAiTokens: 0,
+      },
+    );
+    expectDefaultInvariant();
+  });
+
+  it('terminates on a terminal STATUS even when the event is a plain update', async () => {
+    // The other half of the same `||`. `incomplete_expired` is a checkout that
+    // was never paid and can never complete; leaving it live keeps a
+    // non-paying row holding the account's single `is_default` slot.
+    const { service } = seed(payingAccount({ providerStatus: 'incomplete' }));
+
+    await service.handleEvent(
+      'subscription.updated',
+      subEvent('incomplete_expired'),
+    );
+
+    expect(baseRow().providerStatus).toBe('expired');
+    expect(baseRow().isDefault).toBe(false);
+    expectDefaultInvariant();
+  });
+
+  it('runs revoke → rehome → email in that ORDER', async () => {
+    // The order is the invariant, not merely that all three ran.
+    //
+    // `revokeBasePlan` sweeps EVERY Polar row of the account to `'expired'`, so
+    // `rehomeDefault`'s liveness filter then rejects them all and only a
+    // genuinely live row at ANOTHER provider can inherit. Running `rehomeDefault`
+    // FIRST would hand the flag to a sibling row this same call is about to
+    // kill — leaving a cutover account with zero live defaults while something
+    // actively bills it, which is the double-billing path.
+    //
+    // The email is last because it is the only step that is not a billing
+    // write: everything above it has to land even when the mail does not.
+    const { service, steps } = seed({
+      subscriptions: [
+        { id: 42, userId: 'user-1', planCode: 'PRO', status: 'active' },
+      ],
+      provider_subscriptions: [
+        ...payingAccount().provider_subscriptions,
+        {
+          id: 2,
+          subscriptionId: 42,
+          provider: 'polar',
+          itemType: 'EXTRA_CHANNEL',
+          providerSubscriptionId: POLAR_ADDON_SUB,
+          providerStatus: 'active',
+          isDefault: false,
+          endsAt: null,
+        },
+      ],
+      subscription_items: [],
+      workspace: [],
+      workspace_usage: [],
+    });
+
+    await service.handleEvent('subscription.revoked', subEvent('canceled'));
+
+    expect(steps).toEqual(['revoke', 'email']);
+
+    // And the sweep's EFFECT, which is what makes the order matter: the add-on
+    // sibling was marked dead, so it could not have inherited the flag.
+    expect(addonRow().providerStatus).toBe('expired');
+    expect(addonRow().isDefault).toBe(false);
+    expect(isLive(addonRow() as never)).toBe(false);
+    // Nothing live anywhere, so the slot is FREE for a re-subscribe.
+    expectDefaultInvariant();
+  });
+
+  it('the ORDER is what stops a dying Polar sibling inheriting is_default', async () => {
+    // THIS TEST EXISTS BECAUSE THE SUITE DID NOT CATCH THE SWAP.
+    //
+    // Swapping `revokeBasePlan` and `rehomeDefault` in the service left all
+    // 82 tests green. The test above asserts `steps` equals
+    // `['revoke', 'email']` — `'rehome'` is not recorded at all, so the
+    // sequence is blind to where rehome sits in it — and its scenario has no
+    // heir to compete for the flag, so both orders produce the same result.
+    //
+    // The order only bites when a LIVE POLAR SIBLING exists. Revoke-first
+    // marks that sibling `expired`, so `rehomeDefault`'s liveness filter
+    // rejects it and the flag goes to the genuinely live Stripe row.
+    // Rehome-first sees the sibling still `active` and hands it the flag —
+    // and the sweep that follows immediately marks it dead, leaving the
+    // account with ZERO defaults while Stripe actively bills it. That is the
+    // double-billing path: `hasLiveBasePlan` answers false for a payer and
+    // `plan-change.service.ts` opens a SECOND subscription.
+    //
+    // So the assertion is not "both ran" but WHICH row ended up holding the
+    // flag — the only thing that distinguishes the two orders.
+    const { service } = seed({
+      subscriptions: [
+        { id: 42, userId: 'user-1', planCode: 'PRO', status: 'active' },
+      ],
+      provider_subscriptions: [
+        ...payingAccount().provider_subscriptions,
+        // A live Polar sibling that is ALSO a BASE_PLAN, and that detail is
+        // the whole test. `rehomeDefault` prefers an `itemType === 'BASE_PLAN'`
+        // heir over anything else, so an add-on sibling here would lose to the
+        // Stripe base plan under BOTH orders and the test would pass either
+        // way — which is exactly how the first version of this test failed to
+        // catch the swap. As a BASE_PLAN it is a genuine rival, and only the
+        // ORDER decides whether it is still eligible when rehome looks.
+        {
+          id: 2,
+          subscriptionId: 42,
+          provider: 'polar',
+          itemType: 'BASE_PLAN',
+          providerSubscriptionId: 'polar_sub_sibling',
+          providerStatus: 'active',
+          isDefault: false,
+          endsAt: null,
+        },
+        // The right heir: live, and at another provider, so the Polar sweep
+        // cannot touch it.
+        {
+          id: 9,
+          subscriptionId: 42,
+          provider: 'stripe',
+          itemType: 'BASE_PLAN',
+          providerSubscriptionId: 'sub_stripe',
+          providerStatus: 'active',
+          isDefault: false,
+          endsAt: null,
+        },
+      ],
+      subscription_items: [],
+      workspace: [],
+      workspace_usage: [],
+    });
+
+    await service.handleEvent('subscription.revoked', subEvent('canceled'));
+
+    const stripeRow = providerRows().find((r) => r.provider === 'stripe');
+    const polarSibling = providerRows().find((r) => r.id === 2);
+
+    // The flag landed on the row that is actually still being billed.
+    expect(stripeRow).toMatchObject({
+      providerStatus: 'active',
+      isDefault: true,
+    });
+
+    // ...and NOT on the Polar sibling, which this same call killed. This is
+    // the assertion the swap fails: rehome-first gives it `isDefault: true`
+    // and then expires it, so the account holds a default on a dead row.
+    expect(polarSibling).toMatchObject({
+      providerStatus: 'expired',
+      isDefault: false,
+    });
+    expect(isLive(polarSibling as never)).toBe(false);
+
+    // Exactly one default, and it is live. Both halves matter: rehome-first
+    // leaves this count at ZERO once the sweep lands.
+    const defaults = providerRows().filter((r) => r.isDefault);
+    expect(defaults).toHaveLength(1);
+    expect(defaults[0]?.provider).toBe('stripe');
+    expectDefaultInvariant();
+  });
+
+  it('the sweep marks ALL provider rows expired, not only the one the event named', async () => {
+    // `revokeBasePlan` is scoped to (subscription, provider) and nothing else.
+    // An add-on row left alive after the base plan is revoked keeps granting
+    // capacity nobody pays for AND keeps a live-looking Polar row on an account
+    // Polar no longer bills.
+    const { service } = seed({
+      subscriptions: [
+        { id: 42, userId: 'user-1', planCode: 'PRO', status: 'active' },
+      ],
+      provider_subscriptions: [
+        ...payingAccount().provider_subscriptions,
+        {
+          id: 2,
+          subscriptionId: 42,
+          provider: 'polar',
+          itemType: 'EXTRA_CHANNEL',
+          providerSubscriptionId: POLAR_ADDON_SUB,
+          providerStatus: 'active',
+          isDefault: false,
+          endsAt: null,
+        },
+        {
+          id: 3,
+          subscriptionId: 42,
+          provider: 'polar',
+          itemType: 'EXTRA_MEMBER',
+          providerSubscriptionId: 'polar_sub_member_03',
+          providerStatus: 'past_due',
+          isDefault: false,
+          endsAt: null,
+        },
+      ],
+      subscription_items: [
+        { id: 1, subscriptionId: 42, itemType: 'EXTRA_CHANNEL', quantity: 3 },
+      ],
+      workspace: [],
+      workspace_usage: [],
+    });
+
+    await service.handleEvent('subscription.revoked', subEvent('canceled'));
+
+    for (const row of providerRows()) {
+      expect(row.providerStatus).toBe('expired');
+      expect(isLive(row as never)).toBe(false);
+    }
+    // And the add-on bookkeeping the app reads for quantities is gone: leaving
+    // it keeps granting capacity nobody pays for.
+    expect(store.rowsOf('subscription_items')).toHaveLength(0);
+    expectDefaultInvariant();
+  });
+
+  it('releases is_default in applyStatus ITSELF, before the sweep', async () => {
+    // `revokeBasePlan` also clears the flag as it sweeps, which MASKS this
+    // write — removing `patch.isDefault = false` from `applyStatus` leaves the
+    // whole suite green otherwise. It matters because the flag must be released
+    // BEFORE `rehomeDefault` looks for an heir, or the partial unique index
+    // raises 23505 mid-webhook and Polar retries forever against a state that
+    // can never converge.
+    //
+    // So the sweep is taken out of the picture: a provider row whose
+    // `subscriptions` row is MISSING makes `revokeBasePlan` return before it
+    // writes anything, leaving only `applyStatus`'s own patch to observe.
+    const { service, limits } = seed({
+      subscriptions: [],
+      provider_subscriptions: payingAccount().provider_subscriptions,
+      subscription_items: [],
+      workspace: [],
+      workspace_usage: [],
+    });
+
+    await service.handleEvent('subscription.revoked', subEvent('canceled'));
+
+    // Proof the sweep really did not run.
+    expect(limits.applyLimitsToAllWorkspaces).not.toHaveBeenCalled();
+    // ...so this is `applyStatus`'s write and nothing else.
+    expect(baseRow().isDefault).toBe(false);
+    expect(baseRow().providerStatus).toBe('expired');
+    expect(isLive(baseRow() as never)).toBe(false);
+  });
+
+  it('clears scheduled changes so a dead account does not act on them', async () => {
+    const { service } = seed({
+      subscriptions: [
+        {
+          id: 42,
+          userId: 'user-1',
+          planCode: 'PRO',
+          status: 'active',
+          cancelAtPeriodEnd: true,
+          scheduledPlanCode: 'BASIC',
+          scheduledChangeAt: new Date('2027-04-01T00:00:00.000Z'),
+        },
+      ],
+      provider_subscriptions: payingAccount().provider_subscriptions,
+      subscription_items: [],
+      workspace: [],
+      workspace_usage: [],
+    });
+
+    await service.handleEvent('subscription.revoked', subEvent('canceled'));
+
+    expect(subRow()).toMatchObject({
+      planCode: 'FREE',
+      status: 'canceled',
+      cancelAtPeriodEnd: false,
+      scheduledPlanCode: null,
+      scheduledChangeAt: null,
+    });
+    expect(subRow().canceledAt).toBeInstanceOf(Date);
+  });
+
+  it('hands is_default to a live row at ANOTHER provider', async () => {
+    // A cutover account can hold live rows elsewhere. A Polar plan lapsing
+    // after the customer moved must not leave the account with ZERO defaults
+    // while Stripe actively bills it — that reads as unbilled and lets
+    // `plan-change.service.ts` open a second subscription.
+    const { service } = seed({
+      subscriptions: [
+        { id: 42, userId: 'user-1', planCode: 'PRO', status: 'active' },
+      ],
+      provider_subscriptions: [
+        ...payingAccount().provider_subscriptions,
+        {
+          id: 9,
+          subscriptionId: 42,
+          provider: 'stripe',
+          itemType: 'BASE_PLAN',
+          providerSubscriptionId: 'sub_stripe',
+          providerStatus: 'active',
+          isDefault: false,
+          endsAt: null,
+        },
+      ],
+      subscription_items: [],
+      workspace: [],
+      workspace_usage: [],
+    });
+
+    await service.handleEvent('subscription.revoked', subEvent('canceled'));
+
+    const stripeRow = providerRows().find((r) => r.provider === 'stripe');
+    // Untouched by the Polar sweep, and now the account's default.
+    expect(stripeRow).toMatchObject({
+      providerStatus: 'active',
+      isDefault: true,
+    });
+    expect(baseRow().isDefault).toBe(false);
+    expectDefaultInvariant();
+  });
+
+  it('does NOT revive a row that is already terminal', async () => {
+    // Ordering is not guaranteed. A late `active` that overtook a revocation
+    // would otherwise restore the customer's limits and re-claim the
+    // `is_default` slot a fresh signup elsewhere may already hold.
+    //
+    // The seeded status is one `isPolarTerminal` RECOGNISES, because the guard
+    // is built from Polar's own vocabulary — see the test below for the word it
+    // does not know.
+    const { service, limits, emails } = seed(
+      payingAccount({ providerStatus: 'canceled', isDefault: false }),
+    );
+
+    await service.handleEvent('subscription.updated', subEvent('active'));
+
+    expect(baseRow().providerStatus).toBe('canceled');
+    expect(baseRow().isDefault).toBe(false);
+    // The early return happens before our own row is touched too.
+    expect(subRow().status).toBe('active');
+    expect(limits.applyLimitsToAllWorkspaces).not.toHaveBeenCalled();
+    expect(emails.planChanged).not.toHaveBeenCalled();
+  });
+
+  it('a row swept to the literal "expired" is NOT caught by the stale guard', async () => {
+    // Documented, not aspirational: `isPolarTerminal` knows only Polar's own
+    // three words, and `expired` is OURS — it is what `revokeBasePlan` sweeps
+    // every row to. So the guard does not recognise an already-swept row, and a
+    // late `active` falls straight through it and REVIVES the row.
+    //
+    // Two things keep that from being an outage, and this test pins both so a
+    // refactor cannot remove them silently:
+    //
+    //  1. `wasLive` uses `isLive`, which DOES deny `expired`, so the
+    //     plan-ended email is not sent a second time. That asymmetry is
+    //     deliberate and called out in `applyStatus`'s own comment.
+    //  2. The account's own row is what gates access, and a revoked account is
+    //     already on FREE.
+    //
+    // If the guard is ever widened to deny `expired` too, this test is the one
+    // that says so — and it should be changed deliberately, not by accident.
+    const { service, emails } = seed(
+      payingAccount({ providerStatus: 'expired', isDefault: false }),
+    );
+    store.rowsOf('subscriptions')[0].planCode = 'FREE';
+
+    await service.handleEvent('subscription.updated', subEvent('active'));
+
+    // The row IS revived — the guard did not fire.
+    expect(baseRow().providerStatus).toBe('active');
+    // But nobody was emailed about a plan ending, because `isLive` denied the
+    // pre-event row.
+    expect(emails.planChanged).not.toHaveBeenCalled();
+  });
+
+  it('a redelivered revocation is harmless and does not double-revoke', async () => {
+    // The stale-event guard does NOT cover this: it only returns early when a
+    // terminal ROW meets a NON-terminal EVENT, so a revocation arriving twice
+    // runs the whole method both times.
+    const { service } = seed(payingAccount());
+    const event = subEvent('canceled', { endedAt: '2027-03-01T00:00:00.000Z' });
+
+    await service.handleEvent('subscription.revoked', event);
+    await service.handleEvent('subscription.revoked', event);
+
+    expect(providerRows()).toHaveLength(1);
+    expect(baseRow().providerStatus).toBe('expired');
+    expect(subRow().planCode).toBe('FREE');
+    expectDefaultInvariant();
+  });
+});
+
+// ================================================= non-terminal statuses
+
+describe('PolarWebhookService: statuses that do NOT end access', () => {
+  it('past_due keeps the row live and the default flag', async () => {
+    // A customer whose card we are still retrying is still a customer; Polar
+    // dunning runs for days. Revoking here would cut off someone who is about
+    // to pay.
+    const { service, limits } = seed(payingAccount());
+
+    await service.handleEvent('subscription.past_due', subEvent('past_due'));
+
+    expect(subRow().status).toBe('past_due');
+    expect(subRow().planCode).toBe('PRO');
+    expect(baseRow().isDefault).toBe(true);
+    expect(isLive(baseRow() as never)).toBe(true);
+    expect(limits.applyLimitsToAllWorkspaces).not.toHaveBeenCalled();
+    expectDefaultInvariant();
+  });
+
+  it('paused keeps what the customer already paid for', async () => {
+    // Polar supports pause/resume, which Lemon Squeezy does not. A paused row
+    // KEEPS `is_default`: Polar is still this account's provider.
+    const { service } = seed(payingAccount());
+
+    await service.handleEvent('subscription.paused', subEvent('paused'));
+
+    expect(subRow().status).toBe('paused');
+    expect(subRow().planCode).toBe('PRO');
+    expect(baseRow().isDefault).toBe(true);
+    expect(isLive(baseRow() as never)).toBe(true);
+    expectDefaultInvariant();
+  });
+
+  it('resumed returns the account to active', async () => {
+    const { service } = seed(payingAccount({ providerStatus: 'paused' }));
+    store.rowsOf('subscriptions')[0].status = 'paused';
+
+    await service.handleEvent('subscription.resumed', subEvent('active'));
+
+    expect(subRow().status).toBe('active');
+    expect(baseRow().providerStatus).toBe('active');
+    expectDefaultInvariant();
+  });
+
+  it('unpaid folds into past_due rather than revoking', async () => {
+    // Dunning is exhausted, but Polar leaves the subscription in place. Our own
+    // `past_due` handling and grace period own that decision, and revoking here
+    // would bypass both.
+    const { service, limits } = seed(payingAccount());
+
+    await service.handleEvent('subscription.updated', subEvent('unpaid'));
+
+    expect(subRow().status).toBe('past_due');
+    expect(subRow().planCode).toBe('PRO');
+    expect(isLive(baseRow() as never)).toBe(true);
+    expect(limits.applyLimitsToAllWorkspaces).not.toHaveBeenCalled();
+    expectDefaultInvariant();
+  });
+
+  it('records the renewal date and the product the event carries', async () => {
+    const { service } = seed(payingAccount());
+
+    await service.handleEvent(
+      'subscription.cycled',
+      subEvent('active', {
+        productId: 'prod_base_max',
+        currentPeriodEnd: PERIOD_END,
+      }),
+    );
+
+    expect(baseRow().renewsAt).toEqual(new Date(PERIOD_END));
+    expect(baseRow().providerPriceId).toBe('prod_base_max');
+    expect(subRow().currentPeriodEnd).toEqual(new Date(PERIOD_END));
+  });
+});
+
+// ================================================= add-on isolation
+
+describe('PolarWebhookService: an add-on is its own subscription', () => {
+  /** A base plan plus one live add-on, each with its OWN Polar subscription id. */
+  function withAddon(addonStatus = 'active') {
+    return {
+      subscriptions: [
+        {
+          id: 42,
+          userId: 'user-1',
+          planCode: 'PRO',
+          status: 'active',
+          cancelAtPeriodEnd: false,
+        },
+      ],
+      provider_subscriptions: [
+        ...payingAccount().provider_subscriptions,
+        {
+          id: 2,
+          subscriptionId: 42,
+          provider: 'polar',
+          itemType: 'EXTRA_CHANNEL',
+          providerSubscriptionId: POLAR_ADDON_SUB,
+          providerPriceId: PRODUCT_CHANNEL,
+          providerQuantity: 1,
+          providerStatus: addonStatus,
+          isDefault: false,
+          endsAt: null,
+        },
+      ],
+      subscription_items: [
+        { id: 1, subscriptionId: 42, itemType: 'EXTRA_CHANNEL', quantity: 1 },
+      ],
+      workspace: [],
+      workspace_usage: [],
+    };
+  }
+
+  it('an add-on revocation does NOT move subscriptions.status', async () => {
+    // Only the BASE_PLAN moves the ACCOUNT's status. At Polar an add-on is its
+    // own subscription with its own lifecycle, so letting its events write
+    // `subscriptions.status` would let ONE cancelled add-on mark the whole
+    // account cancelled — and drop a paying customer to FREE.
+    const { service } = seed(withAddon());
+
+    await service.handleEvent(
+      'subscription.revoked',
+      subEvent('canceled', { id: POLAR_ADDON_SUB, productId: PRODUCT_CHANNEL }),
+    );
+
+    // The account is untouched by the add-on's death...
+    expect(subRow().status).toBe('active');
+    expect(subRow().canceledAt).toBeUndefined();
+    // ...and `applyStatus` wrote nothing to our own row at all.
+    expect(subRow().cancelAtPeriodEnd).toBe(false);
+  });
+
+  it('an add-on event never touches the base plan row', async () => {
+    // `findTarget` keys on the Polar subscription id, and each row carries its
+    // own. A lookup that matched the account rather than the id would apply an
+    // add-on's status to the plan.
+    const { service } = seed(withAddon());
+
+    await service.handleEvent(
+      'subscription.past_due',
+      subEvent('past_due', {
+        id: POLAR_ADDON_SUB,
+        productId: PRODUCT_CHANNEL,
+      }),
+    );
+
+    expect(addonRow().providerStatus).toBe('past_due');
+    // The plan is untouched — including its status, which only BASE_PLAN moves.
+    expect(baseRow().providerStatus).toBe('active');
+    expect(subRow().status).toBe('active');
+  });
+
+  it('findTarget is NOT scoped to BASE_PLAN, so an add-on event finds its row', async () => {
+    // Unlike Paddle's, where every row of an account shares one subscription
+    // id and the base plan had to be named to pick one. Here each row has its
+    // own id — and filtering on BASE_PLAN would make EVERY add-on's events find
+    // nothing at all, so an add-on could never be updated or revoked and would
+    // grant capacity forever, unpaid.
+    const { service } = seed(withAddon());
+
+    await service.handleEvent(
+      'subscription.updated',
+      subEvent('active', {
+        id: POLAR_ADDON_SUB,
+        productId: 'prod_extra_channel_v2',
+      }),
+    );
+
+    // Proof the add-on row was actually located and written.
+    expect(addonRow().providerPriceId).toBe('prod_extra_channel_v2');
+    expect(baseRow().providerPriceId).toBe(PRODUCT_BASE);
+  });
+
+  it('an add-on revocation leaves the live base plan alone', async () => {
+    // THIS TEST FOUND A REAL BUG, and it is the reason the add-on branch
+    // exists in the service.
+    //
+    // Before the fix, `applyStatus` called `revokeBasePlan` for ANY terminal
+    // row with no item-type check, and that sweep is scoped to
+    // (subscriptionId, provider) only — see
+    // `revoke-entitlements.util.ts:162-167`. So one revoked add-on marked
+    // EVERY Polar row of the account `expired`, including a BASE_PLAN row
+    // that was still active and still being billed.
+    //
+    // Three failures landed together:
+    //   1. The paying customer's limits were reset to FREE, stripping their
+    //      channels, seats, AI and storage while Polar still charged them.
+    //   2. The account was left with ZERO `is_default` rows under a live
+    //      subscription — the double-billing path, because
+    //      `hasLiveBasePlan` answers false for a payer and
+    //      `plan-change.service.ts` then opens a SECOND subscription.
+    //   3. `subscriptions.planCode` stayed 'PRO' and `status` 'active',
+    //      because only BASE_PLAN moves those, so the UI read "Pro, active"
+    //      over FREE's limits.
+    //
+    // Polar is exposed to this where Paddle is not: `findTarget` here does
+    // not filter `itemType`, because every Polar product is its own
+    // subscription. Paddle's does filter, so its `target` is always the base
+    // plan.
+    const { service, limits } = seed(withAddon());
+
+    await service.handleEvent(
+      'subscription.revoked',
+      subEvent('canceled', { id: POLAR_ADDON_SUB, productId: PRODUCT_CHANNEL }),
+    );
+
+    // The add-on's own row dies. That part was always right.
+    expect(isLive(addonRow() as never)).toBe(false);
+    expect(addonRow().isDefault).toBe(false);
+
+    // The base plan is UNTOUCHED: still live, still billing, still default.
+    expect(baseRow().providerStatus).toBe('active');
+    expect(isLive(baseRow() as never)).toBe(true);
+    expect(baseRow().isDefault).toBe(true);
+
+    // The customer keeps their PLAN's limits. Asserted as an equality against
+    // the surviving plan rather than as "not FREE": a "not FREE" assertion
+    // would pass on any stale value, including one written before the event.
+    // The add-on's own capacity is gone (extraChannels back to 0) because
+    // that is what was actually cancelled.
+    expect(limits.applyLimitsToAllWorkspaces).toHaveBeenCalledWith(
+      'user-1',
+      'PRO',
+      {
+        extraChannels: 0,
+        extraMembers: 0,
+        extraWorkspaces: 0,
+        extraAiTokens: 0,
+      },
+    );
+
+    // And it was never called with FREE — the specific regression.
+    expect(limits.applyLimitsToAllWorkspaces).not.toHaveBeenCalledWith(
+      'user-1',
+      'FREE',
+      expect.anything(),
+    );
+
+    // Our own row still reads as the paying Pro customer it is, and now that
+    // agrees with the limits above rather than contradicting them.
+    expect(subRow()).toMatchObject({ planCode: 'PRO', status: 'active' });
+
+    // Exactly one default, on the live base plan.
+    expectDefaultInvariant();
+  });
+
+  it('an add-on past_due sends no dunning notice', async () => {
+    // `notifyPastDue` early-returns for a non-BASE_PLAN row: an extra channel
+    // failing to bill is not "your subscription payment failed", and telling
+    // the customer otherwise would read as their whole plan lapsing.
+    const { service, alerts, emails } = seed(withAddon());
+
+    await service.handleEvent(
+      'subscription.past_due',
+      subEvent('past_due', {
+        id: POLAR_ADDON_SUB,
+        productId: PRODUCT_CHANNEL,
+      }),
+    );
+
+    expect(alerts.paymentFailed).not.toHaveBeenCalled();
+    expect(emails.paymentFailed).not.toHaveBeenCalled();
+  });
+
+  it('ignores an event for a subscription we hold no row for', async () => {
+    const { service } = seed(payingAccount());
+
+    await service.handleEvent(
+      'subscription.updated',
+      subEvent('canceled', { id: 'polar_sub_unknown' }),
+    );
+
+    expect(baseRow().providerStatus).toBe('active');
+    expect(subRow().planCode).toBe('PRO');
+    expectDefaultInvariant();
+  });
+});
+
+// ================================================= dunning
+
+describe('PolarWebhookService: subscription.past_due is the only failed-payment signal', () => {
+  it('sends the in-app ALERT and the EMAIL on past_due', async () => {
+    // Polar has NO `order.payment_failed` event — a declined card surfaces only
+    // as `subscription.past_due` — so this is the single place a failed payment
+    // can be noticed. This exact call was once written-but-never-called dead
+    // code on the Paddle path: a customer's card could fail, the provider could
+    // exhaust its retries, and the subscription could be revoked with the
+    // account dropping to FREE having been told NOTHING.
+    //
+    // The email is separate from the alert and is mandatory.
+    // `payment-alerts.service` says so in its own words: the alert rings a bell
+    // and is conditional on the user's `billing_alert` preference; the email is
+    // not, because a customer whose card declined has to find out while they
+    // are NOT logged in — the normal case during a dunning retry window.
+    const { service, alerts, emails } = seed(payingAccount());
+
+    await service.handleEvent(
+      'subscription.past_due',
+      subEvent('past_due', { amount: 2900, currency: 'USD' }),
+    );
+
+    expect(alerts.paymentFailed).toHaveBeenCalledTimes(1);
+    expect(alerts.paymentFailed.mock.calls[0][0]).toMatchObject({
+      userId: 'user-1',
+      provider: 'polar',
+      amountMinor: 2900,
+      // Polar does not put the declined card in the payload, so the alert falls
+      // back to the account's saved default rather than naming a card we are
+      // guessing at.
+      card: null,
+      reason: null,
+    });
+
+    expect(emails.paymentFailed).toHaveBeenCalledTimes(1);
+    expect(emails.paymentFailed.mock.calls[0][0]).toMatchObject({
+      userId: 'user-1',
+      // INTEGER CENTS throughout at Polar, unlike Paddle's decimal strings.
+      amountCents: 2900,
+      currency: 'usd',
+      cardLast4: null,
+      cardBrand: null,
+    });
+  });
+
+  it('writes the status BEFORE the alert, so the row and wasPastDue agree', async () => {
+    // The dunning notice runs after `applyStatus`. Sending it first would have
+    // the alert's reading of the account and the row disagree about where the
+    // account stands, and an alert service that re-reads the row would see the
+    // OLD status.
+    const { service, alerts } = seed(payingAccount());
+
+    alerts.paymentFailed.mockImplementation(() => {
+      // Observed from INSIDE the alert: by now the write must have landed.
+      expect(subRow().status).toBe('past_due');
+      return Promise.resolve(true);
+    });
+
+    await service.handleEvent('subscription.past_due', subEvent('past_due'));
+
+    expect(alerts.paymentFailed).toHaveBeenCalledTimes(1);
+  });
+
+  it('keys the alert on the subscription AND the period, so one cycle alerts once', async () => {
+    // Polar redelivers `past_due` through a dunning window that runs for days.
+    // A key without the period would mute the NEXT cycle's genuine failure; a
+    // key without the subscription would mute an add-on's.
+    const { service, alerts } = seed(payingAccount());
+
+    await service.handleEvent(
+      'subscription.past_due',
+      subEvent('past_due', { currentPeriodEnd: PERIOD_END }),
+    );
+
+    expect(alerts.paymentFailed).toHaveBeenCalledWith(
+      expect.objectContaining({
+        alertKey: `polar:failed:${POLAR_SUB}:${new Date(PERIOD_END).getTime()}`,
+      }),
+    );
+  });
+
+  it('does not send a dunning notice on any other event', async () => {
+    // The notice is bound to `subscription.past_due` alone. An `updated` that
+    // merely CARRIES a past_due status is Polar restating a state we already
+    // told the customer about, and alerting on it would email them on every
+    // delivery of the same unchanged fact.
+    const { service, alerts, emails } = seed(payingAccount());
+
+    await service.handleEvent('subscription.updated', subEvent('past_due'));
+
+    expect(subRow().status).toBe('past_due');
+    expect(alerts.paymentFailed).not.toHaveBeenCalled();
+    expect(emails.paymentFailed).not.toHaveBeenCalled();
+  });
+
+  it('still answers 2xx when the dunning alert or email throws', async () => {
+    // A 500 here is a Polar retry of an event already applied — and TEN
+    // consecutive failed events DISABLE the endpoint entirely.
+    const { service, emails } = seed(payingAccount());
+    emails.paymentFailed.mockRejectedValue(new Error('resend down'));
+
+    await expect(
+      service.handleEvent('subscription.past_due', subEvent('past_due')),
+    ).resolves.toBeUndefined();
+
+    // The billing write above it still landed.
+    expect(subRow().status).toBe('past_due');
+  });
+});
+
+// ================================================= the plan-ended email
+
+describe('PolarWebhookService: the plan-ended email', () => {
+  it('names the plan that ENDED, not the FREE it was just reset to', async () => {
+    // `applyStatus` overwrites `plan_code` with 'FREE' while terminating, so a
+    // naive read AFTER the write would mail the customer "your Free plan has
+    // ended" — true of nothing and useless to them. `endedPlanCode` is captured
+    // BEFORE that write for exactly this reason.
+    const { service, emails } = seed(payingAccount());
+
+    await service.handleEvent(
+      'subscription.revoked',
+      subEvent('canceled', { endedAt: '2027-03-01T00:00:00.000Z' }),
+    );
+
+    expect(emails.planChanged).toHaveBeenCalledTimes(1);
+    expect(emails.planChanged.mock.calls[0][0]).toMatchObject({
+      userId: 'user-1',
+      kind: 'ended',
+      toPlan: 'Free',
+      // Both null on purpose: the plan is already over, so there is no next
+      // charge and no end date still to come.
+      nextCharge: null,
+      endsOn: null,
+      billed: null,
+    });
+    // `planName` is stubbed, so the assertion is on the CODE handed to it —
+    // the one value the bug would have got wrong.
+    expect(emails.planName).toHaveBeenCalledWith('PRO');
+    // And the row really was reset, so the capture above was genuinely reading
+    // a value the write then destroyed.
+    expect(subRow().planCode).toBe('FREE');
+  });
+
+  it('reads wasLive BEFORE the writes that make it false', async () => {
+    // `wasLive = isLive(target)` is read at the top of `applyStatus`. Moving it
+    // after the writes would read the row the method just killed, so it would
+    // be FALSE on every termination and the plan-ended email would never send
+    // at all — a customer dropped to FREE with no notice.
+    //
+    // This test and the redelivery test below are the pair that pin it: this
+    // one fails if `wasLive` is read too late (no email ever), that one fails
+    // if the guard is dropped (two emails).
+    const { service, emails } = seed(payingAccount());
+
+    await service.handleEvent('subscription.revoked', subEvent('canceled'));
+
+    expect(emails.planChanged).toHaveBeenCalledTimes(1);
+    // The row it read is now dead, which is what makes the ordering matter.
+    expect(isLive(baseRow() as never)).toBe(false);
+  });
+
+  it('emails ONCE for a terminal event delivered twice', async () => {
+    // Polar delivers at-least-once. The stale-event guard does NOT cover this:
+    // it only returns early when a terminal ROW meets a NON-terminal EVENT, so
+    // a revocation arriving twice runs the whole method both times. `wasLive`
+    // is the liveness of the row BEFORE this event, so a second delivery —
+    // which finds a row the first one already killed — says nothing.
+    const { service, emails } = seed(payingAccount());
+    const event = subEvent('canceled', { endedAt: '2027-03-01T00:00:00.000Z' });
+
+    await service.handleEvent('subscription.revoked', event);
+    // The reset to FREE would MASK the guard under test — a second delivery
+    // reading a FREE row is refused by the already-on-FREE check whether the
+    // liveness guard exists or not. So the plan is put BACK, which is also the
+    // real state a replay meets after a human repair, or after a resubscribe
+    // that the replayed revocation then arrives behind.
+    store.rowsOf('subscriptions')[0].planCode = 'PRO';
+    await service.handleEvent('subscription.revoked', event);
+
+    expect(emails.planChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends nothing for an account already on FREE', async () => {
+    // Nothing ended. A never-paying account, or one an earlier delivery already
+    // reset, has nothing to be told.
+    const { service, emails } = seed({
+      subscriptions: [
+        { id: 42, userId: 'user-1', planCode: 'FREE', status: 'active' },
+      ],
+      provider_subscriptions: payingAccount().provider_subscriptions,
+      subscription_items: [],
+      workspace: [],
+      workspace_usage: [],
+    });
+
+    await service.handleEvent('subscription.revoked', subEvent('canceled'));
+
+    expect(emails.planChanged).not.toHaveBeenCalled();
+    // The billing writes still happened; only the email was suppressed.
+    expect(baseRow().isDefault).toBe(false);
+    expectDefaultInvariant();
+  });
+
+  it('sends nothing for an add-on ending', async () => {
+    // An extra channel lapsing is not "your plan has ended".
+    const { service, emails } = seed({
+      subscriptions: [
+        { id: 42, userId: 'user-1', planCode: 'PRO', status: 'active' },
+      ],
+      provider_subscriptions: [
+        ...payingAccount().provider_subscriptions,
+        {
+          id: 2,
+          subscriptionId: 42,
+          provider: 'polar',
+          itemType: 'EXTRA_CHANNEL',
+          providerSubscriptionId: POLAR_ADDON_SUB,
+          providerStatus: 'active',
+          isDefault: false,
+          endsAt: null,
+        },
+      ],
+      subscription_items: [],
+      workspace: [],
+      workspace_usage: [],
+    });
+
+    await service.handleEvent(
+      'subscription.revoked',
+      subEvent('canceled', { id: POLAR_ADDON_SUB, productId: PRODUCT_CHANNEL }),
+    );
+
+    expect(emails.planChanged).not.toHaveBeenCalled();
+  });
+
+  it('still answers 2xx when the plan-ended email throws, with every write applied', async () => {
+    // The mail is LAST because it is the only step that is not a billing write:
+    // everything above it has to land even when the mail does not. A dead mail
+    // provider must not fail the webhook — Polar would retry an event whose
+    // billing writes are already applied, and ten failures disable the
+    // endpoint.
+    const { service, emails } = seed(payingAccount());
+    emails.planChanged.mockRejectedValue(new Error('resend down'));
+
+    await expect(
+      service.handleEvent('subscription.revoked', subEvent('canceled')),
+    ).resolves.toBeUndefined();
+
+    expect(subRow().planCode).toBe('FREE');
+    expect(baseRow().isDefault).toBe(false);
+    expect(baseRow().providerStatus).toBe('expired');
+    expectDefaultInvariant();
+  });
+});
+
+// ================================================= orders
+
+describe('PolarWebhookService: order events', () => {
+  it('reads the subscription from subscription_id, NOT data.id', async () => {
+    // `data.id` on an order event is the ORDER's own id. Looking that up in the
+    // subscription column silently matches nothing — so a real payment would
+    // clear no dunning and alert nobody, and the failure is invisible.
+    const { service, alerts } = seed({
+      subscriptions: [
+        { id: 42, userId: 'user-1', planCode: 'PRO', status: 'past_due' },
+      ],
+      provider_subscriptions: payingAccount().provider_subscriptions,
+      subscription_items: [],
+      workspace: [],
+      workspace_usage: [],
+    });
+
+    await service.handleEvent(
+      'order.paid',
+      orderEvent({ orderId: 'polar_order_7', subscriptionId: POLAR_SUB }),
+    );
+
+    expect(subRow().status).toBe('active');
+    expect(alerts.paymentSucceeded).toHaveBeenCalledTimes(1);
+  });
+
+  it('recovers the account and reports it WAS past due', async () => {
+    // `wasPastDue` is the recovery alert's evidence there was something to
+    // recover from, and it must be read BEFORE the write that clears it.
+    // Reading it after would make every recovery look like an ordinary renewal
+    // and the customer would never be told their card went through.
+    const { service, alerts } = seed({
+      subscriptions: [
+        { id: 42, userId: 'user-1', planCode: 'PRO', status: 'past_due' },
+      ],
+      provider_subscriptions: payingAccount().provider_subscriptions,
+      subscription_items: [],
+      workspace: [],
+      workspace_usage: [],
+    });
+
+    await service.handleEvent('order.paid', orderEvent());
+
+    expect(subRow().status).toBe('active');
+    expect(alerts.paymentSucceeded).toHaveBeenCalledWith(
+      expect.objectContaining({
+        wasPastDue: true,
+        planCode: 'PRO',
+        provider: 'polar',
+        // `total_amount` is after discounts AND taxes: what the customer
+        // actually paid. Polar exposes seven amount fields and the others
+        // under-report.
+        amountMinor: 2900,
+      }),
+    );
+  });
+
+  it('an ordinary renewal reports no dunning', async () => {
+    const { service, alerts } = seed(payingAccount());
+
+    await service.handleEvent('order.paid', orderEvent());
+
+    expect(subRow().status).toBe('active');
+    expect(alerts.paymentSucceeded).toHaveBeenCalledWith(
+      expect.objectContaining({ wasPastDue: false }),
+    );
+  });
+
+  it('keys the alert on the ORDER, so a redelivery alerts once', async () => {
+    // Polar retries any non-2xx, and `billing_payment_alerts` claims this key
+    // atomically. Without an order-scoped key a retry storm is an email storm.
+    const { service, alerts } = seed(payingAccount());
+
+    await service.handleEvent('order.paid', orderEvent({ orderId: 'ord_99' }));
+
+    expect(alerts.paymentSucceeded).toHaveBeenCalledWith(
+      expect.objectContaining({ alertKey: 'polar:paid:ord_99' }),
+    );
+  });
+
+  it('an ADD-ON order paying does not make the account active', async () => {
+    // Only the base plan clears the account's dunning: an add-on invoice
+    // settling says nothing about whether the PLAN's card went through.
+    const { service, alerts } = seed({
+      subscriptions: [
+        { id: 42, userId: 'user-1', planCode: 'PRO', status: 'past_due' },
+      ],
+      provider_subscriptions: [
+        ...payingAccount().provider_subscriptions,
+        {
+          id: 2,
+          subscriptionId: 42,
+          provider: 'polar',
+          itemType: 'EXTRA_CHANNEL',
+          providerSubscriptionId: POLAR_ADDON_SUB,
+          providerStatus: 'active',
+          isDefault: false,
+          endsAt: null,
+        },
+      ],
+      subscription_items: [],
+      workspace: [],
+      workspace_usage: [],
+    });
+
+    await service.handleEvent(
+      'order.paid',
+      orderEvent({ subscriptionId: POLAR_ADDON_SUB }),
+    );
+
+    expect(subRow().status).toBe('past_due');
+    // The alert still goes out — the money was real — but it reports the
+    // dunning it did NOT end.
+    expect(alerts.paymentSucceeded).toHaveBeenCalledWith(
+      expect.objectContaining({ wasPastDue: true }),
+    );
+  });
+
+  it('order.refunded does not end the subscription and alerts nobody', async () => {
+    // A refund is usually something we did on purpose, and
+    // `payment-alerts.service` has no vocabulary for it: telling a customer
+    // their refund "failed" would be worse than silence.
+    const { service, alerts } = seed(payingAccount());
+
+    await service.handleEvent(
+      'order.refunded',
+      orderEvent({ status: 'refunded' }),
+    );
+
+    expect(subRow().status).toBe('active');
+    expect(subRow().planCode).toBe('PRO');
+    expect(alerts.paymentSucceeded).not.toHaveBeenCalled();
+    expect(alerts.paymentFailed).not.toHaveBeenCalled();
+    expect(isLive(baseRow() as never)).toBe(true);
+  });
+
+  it('a refund on a past_due account does NOT clear the dunning', async () => {
+    const { service } = seed({
+      subscriptions: [
+        { id: 42, userId: 'user-1', planCode: 'PRO', status: 'past_due' },
+      ],
+      provider_subscriptions: payingAccount().provider_subscriptions,
+      subscription_items: [],
+      workspace: [],
+      workspace_usage: [],
+    });
+
+    await service.handleEvent(
+      'order.refunded',
+      orderEvent({ status: 'refunded' }),
+    );
+
+    expect(subRow().status).toBe('past_due');
+  });
+
+  it('does NOT write the provider row status from an order event', async () => {
+    // Order events carry no subscription status; `subscription.updated` follows
+    // and is the authority for that. Writing one here would fight it — and an
+    // order settling for a subscription Polar has already revoked would revive
+    // a dead row.
+    const { service } = seed(payingAccount({ providerStatus: 'past_due' }));
+
+    await service.handleEvent('order.paid', orderEvent());
+
+    expect(baseRow().providerStatus).toBe('past_due');
+  });
+
+  it('ignores an order with no subscription_id', async () => {
+    // A one-off purchase with no subscription. Nothing here concerns it.
+    const { service, alerts } = seed(payingAccount());
+
+    await service.handleEvent(
+      'order.paid',
+      orderEvent({ subscriptionId: null }),
+    );
+
+    expect(alerts.paymentSucceeded).not.toHaveBeenCalled();
+    expect(subRow().status).toBe('active');
+  });
+
+  it('ignores an order for a subscription we hold no row for', async () => {
+    const { service, alerts } = seed(payingAccount());
+
+    await service.handleEvent(
+      'order.paid',
+      orderEvent({ subscriptionId: 'polar_sub_unknown' }),
+    );
+
+    expect(alerts.paymentSucceeded).not.toHaveBeenCalled();
+  });
+
+  it('still answers 2xx when the payment alert throws', async () => {
+    const { service, alerts } = seed({
+      subscriptions: [
+        { id: 42, userId: 'user-1', planCode: 'PRO', status: 'past_due' },
+      ],
+      provider_subscriptions: payingAccount().provider_subscriptions,
+      subscription_items: [],
+      workspace: [],
+      workspace_usage: [],
+    });
+    alerts.paymentSucceeded.mockRejectedValue(new Error('smtp down'));
+
+    await expect(
+      service.handleEvent('order.paid', orderEvent()),
+    ).resolves.toBeUndefined();
+
+    // The recovery write above the alert still landed.
+    expect(subRow().status).toBe('active');
+  });
+});
+
+// ================================================= trials
+
+describe('PolarWebhookService: trials', () => {
+  // `trial_end` is not cosmetic. `TrialEndingCron` is its only reader and
+  // filters on it (`> now` and `<= now + 3 days`), so a subscription that never
+  // records one is invisible to the sweep: no warning mail, then a charge.
+  // Nothing wrote this column on the Paddle path at all until review found it.
+
+  it('records the trial end a trialing subscription reports', async () => {
+    const { service } = seed(payingAccount({ providerStatus: 'trialing' }));
+
+    await service.handleEvent(
+      'subscription.updated',
+      subEvent('trialing', { trialEnd: '2027-03-15T09:00:00.000Z' }),
+    );
+
+    expect(subRow().status).toBe('trialing');
+    expect(subRow().trialEnd).toEqual(new Date('2027-03-15T09:00:00.000Z'));
+  });
+
+  it('records it on the creating event too', async () => {
+    // A trial that starts at checkout arrives on the creating event. If only
+    // `.updated` wrote the column, a trial shorter than Polar's next update
+    // would end before anything recorded it.
+    const { service } = seed(freshSignup([{ code: 'PRO' }]));
+
+    await service.handleEvent(
+      'subscription.created',
+      subEvent('trialing', {
+        trialEnd: '2027-03-15T09:00:00.000Z',
+        metadata: { user_id: 'user-1', plan_code: 'PRO' },
+      }),
+    );
+
+    expect(subRow().trialEnd).toEqual(new Date('2027-03-15T09:00:00.000Z'));
+  });
+
+  it('leaves a recorded trial end alone when a later event carries none', async () => {
+    // Polar CLEARS `trial_end` once a trial is over, and `subscription.updated`
+    // fires for reasons of its own. Clearing the column on an event that merely
+    // omits it would erase the date before the sweep next ran — the same outage
+    // by a different route.
+    const account = payingAccount({ providerStatus: 'trialing' });
+    account.subscriptions[0].trialEnd = new Date('2027-03-15T09:00:00.000Z');
+    const { service } = seed(account);
+
+    await service.handleEvent('subscription.updated', subEvent('active'));
+
+    expect(subRow().trialEnd).toEqual(new Date('2027-03-15T09:00:00.000Z'));
+  });
+
+  it('trial_ended is TERMINAL and writes the literal expired', async () => {
+    // A trial that lapsed WITHOUT converting. It will never become active on
+    // its own, so leaving it live keeps a non-paying row holding the account's
+    // single `is_default` slot — which is what makes a later real signup fail
+    // with 23505 after the money has been taken.
+    const { service, limits } = seed(
+      payingAccount({ providerStatus: 'trialing' }),
+    );
+    store.rowsOf('subscriptions')[0].status = 'trialing';
+
+    await service.handleEvent('subscription.updated', subEvent('trial_ended'));
+
+    expect(baseRow().providerStatus).toBe('expired');
+    expect(baseRow().isDefault).toBe(false);
+    expect(subRow()).toMatchObject({ planCode: 'FREE', status: 'canceled' });
+    expect(limits.applyLimitsToAllWorkspaces).toHaveBeenCalledWith(
+      'user-1',
+      'FREE',
+      expect.anything(),
+    );
+    expectDefaultInvariant();
+  });
+});
+
+// ================================================= malformed / unknown
+
+describe('PolarWebhookService: malformed and unhandled deliveries', () => {
+  it('ignores an event type it does not handle, without throwing', async () => {
+    const { service } = seed(payingAccount());
+
+    for (const eventType of [
+      'customer.created',
+      'checkout.created',
+      'order.created',
+      'benefit_grant.granted',
+    ]) {
+      await expect(
+        service.handleEvent(eventType, { data: { id: 'x' } }),
+      ).resolves.toBeUndefined();
+    }
+
+    expect(baseRow().providerStatus).toBe('active');
+    expect(subRow().planCode).toBe('PRO');
+  });
+
+  it('ignores a subscription event with no id', async () => {
+    const { service } = seed(payingAccount());
+
+    await expect(
+      service.handleEvent('subscription.revoked', { data: {} }),
+    ).resolves.toBeUndefined();
+
+    // Nothing was revoked on the strength of a payload naming no subscription.
+    expect(baseRow().providerStatus).toBe('active');
+    expect(subRow().planCode).toBe('PRO');
+    expectDefaultInvariant();
+  });
+
+  it('survives an empty or missing payload', async () => {
+    const { service } = seed(payingAccount());
+
+    await expect(
+      service.handleEvent('subscription.updated', undefined),
+    ).resolves.toBeUndefined();
+    await expect(
+      service.handleEvent('subscription.updated', {}),
+    ).resolves.toBeUndefined();
+    await expect(
+      service.handleEvent('order.paid', { data: null }),
+    ).resolves.toBeUndefined();
+
+    expect(baseRow().providerStatus).toBe('active');
+  });
+
+  it('there is no subscription.deleted: Polar has no such event', async () => {
+    // Named explicitly because it is the shape a Stripe or Paddle habit
+    // reaches for. An event that does not exist must not be routed as
+    // terminal — and if it ever did arrive, it is unhandled, not a revocation.
+    const { service, limits } = seed(payingAccount());
+
+    await service.handleEvent('subscription.deleted', subEvent('canceled'));
+
+    expect(baseRow().providerStatus).toBe('active');
+    expect(baseRow().isDefault).toBe(true);
+    expect(subRow().planCode).toBe('PRO');
+    expect(limits.applyLimitsToAllWorkspaces).not.toHaveBeenCalled();
+    expectDefaultInvariant();
+  });
+});
+
+// ================================================= clock-sensitive
+
+describe('PolarWebhookService: dates written on a pinned clock', () => {
+  // The only tests that need a clock, and it is PINNED rather than written as a
+  // literal: `isLive` compares `endsAt` against `Date.now()`, and a spec with a
+  // hard-coded wall-clock date rots the moment real time passes it.
+  beforeEach(() => {
+    jest.useFakeTimers().setSystemTime(PINNED_NOW);
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it('falls back to NOW for an ended_at and canceled_at the payload omits', async () => {
+    // A revocation must record WHEN even when Polar sends neither date: an
+    // `endsAt` left null on a terminal row reads as "no end recorded", and a
+    // `cancelled` row with no end date is judged LIVE by `isLive`.
+    const { service } = seed(payingAccount());
+
+    await service.handleEvent(
+      'subscription.revoked',
+      subEvent('canceled', { endedAt: null, canceledAt: null }),
+    );
+
+    expect(baseRow().endsAt).toEqual(PINNED_NOW);
+    expect(subRow().canceledAt).toEqual(PINNED_NOW);
+  });
+
+  it('prefers ended_at over canceled_at, which are not the same field', async () => {
+    // `ended_at` is a PAST FACT ("it did end"); `canceled_at` is when the
+    // customer pressed cancel, which can be weeks earlier. Recording the latter
+    // as the end would date the lapse to the cancellation and mis-order the
+    // account's history.
+    const { service } = seed(payingAccount());
+
+    await service.handleEvent(
+      'subscription.revoked',
+      subEvent('canceled', {
+        endedAt: '2027-03-01T00:00:00.000Z',
+        canceledAt: '2027-02-10T00:00:00.000Z',
+      }),
+    );
+
+    expect(baseRow().endsAt).toEqual(new Date('2027-03-01T00:00:00.000Z'));
+  });
+
+  it('falls back to current_period_end for a cancellation with no ends_at', async () => {
+    // A cancelled-but-running subscription must record when access actually
+    // stops. With neither date the row has no end at all, and a customer who
+    // cancelled would keep their entitlements indefinitely.
+    const { service } = seed(payingAccount());
+
+    await service.handleEvent(
+      'subscription.canceled',
+      subEvent('active', {
+        cancelAtPeriodEnd: true,
+        endsAt: null,
+        currentPeriodEnd: PERIOD_END,
+      }),
+    );
+
+    expect(baseRow().endsAt).toEqual(new Date(PERIOD_END));
+    // Still live: the end is in the future on the pinned clock.
+    expect(isLive(baseRow() as never)).toBe(true);
+    expectDefaultInvariant();
+  });
+
+  it('ignores an unparseable date rather than writing Invalid Date', async () => {
+    // `new Date('nonsense')` is an Invalid Date, not a throw. Writing one into
+    // a timestamp column makes every later comparison false, so a cron that
+    // filters on it silently skips the row forever.
+    const { service } = seed(payingAccount());
+
+    await service.handleEvent(
+      'subscription.updated',
+      subEvent('active', {
+        currentPeriodEnd: 'not-a-date',
+        trialEnd: 'also-not-a-date',
+      }),
+    );
+
+    expect(baseRow().renewsAt).toBeNull();
+    expect(subRow().trialEnd).toBeUndefined();
+    // `currentPeriodEnd` is written only when the date parses, so the column is
+    // left as it was rather than clobbered with an invalid value.
+    expect(subRow().currentPeriodEnd).toBeUndefined();
+  });
+});

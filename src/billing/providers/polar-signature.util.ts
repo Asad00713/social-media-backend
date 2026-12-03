@@ -189,10 +189,7 @@ export function verifyPolarSignature(
     if (!received) continue;
 
     for (const key of keys) {
-      const expected = crypto
-        .createHmac('sha256', key)
-        .update(signed)
-        .digest();
+      const expected = crypto.createHmac('sha256', key).update(signed).digest();
 
       // `timingSafeEqual` THROWS on a length mismatch rather than returning
       // false, so the lengths are compared first.

@@ -6,10 +6,7 @@ import {
   providerSubscriptions,
   subscriptions,
 } from '../../drizzle/schema';
-import {
-  BillingEmailService,
-  billingEmailKey,
-} from './billing-email.service';
+import { BillingEmailService, billingEmailKey } from './billing-email.service';
 import {
   isPolarTerminal,
   mapPolarStatus,
@@ -20,7 +17,7 @@ import {
 } from '../providers/polar-signature.util';
 import type { PolarOrder, PolarSubscription } from '../providers/polar.types';
 import { rehomeDefault } from './rehome-default.util';
-import { revokeBasePlan } from './revoke-entitlements.util';
+import { revokeAddon, revokeBasePlan } from './revoke-entitlements.util';
 import { isLive } from './provider-subscription.util';
 import { SubscriptionLookupService } from './subscription-lookup.service';
 import { PaymentAlertsService } from './payment-alerts.service';
@@ -49,10 +46,7 @@ const SUBSCRIPTION_EVENTS = new Set([
 ]);
 
 /** Events that carry an Order entity as `data`. */
-const ORDER_EVENTS = new Set([
-  'order.paid',
-  'order.refunded',
-]);
+const ORDER_EVENTS = new Set(['order.paid', 'order.refunded']);
 
 /**
  * Polar's envelope. Four fields, not two — `data` IS the entity, with the same
@@ -529,6 +523,51 @@ export class PolarWebhookService {
       .update(providerSubscriptions)
       .set(patch)
       .where(eq(providerSubscriptions.id, target.rowId));
+
+    // AN ADD-ON STOPS HERE. Everything below belongs to the base plan.
+    //
+    // This branch is the one structural difference from `paddle-webhook.
+    // service.ts`, and leaving it out was a real bug: Polar gives EVERY
+    // product its own subscription, so `findTarget` deliberately does NOT
+    // filter `itemType` the way Paddle's does (Paddle keeps one row for the
+    // whole account, so its `target` is always the base plan and the
+    // unguarded `revokeBasePlan` below is safe there). Here an add-on row
+    // reaches that same call — and `revokeBasePlan` sweeps by
+    // (subscription, provider) with no item-type filter, so ONE cancelled
+    // add-on marked every Polar row of the account `expired`, reset a paying
+    // customer to FREE limits, and left zero `is_default` rows while Polar
+    // was still billing them. `plan-change.service.ts` then reads
+    // `hasLiveBasePlan` as false and opens a SECOND subscription.
+    //
+    // `lemonsqueezy-webhook.service.ts` is the precedent and has the same
+    // shape, for the same reason: it is the other provider that gives an
+    // add-on its own row.
+    if (target.itemType !== 'BASE_PLAN') {
+      if (terminal) {
+        // The flag has just been released off a dead add-on row. Re-home it
+        // BEFORE anything else looks for an heir: unlike the base-plan path
+        // below there is no `revokeBasePlan` here to mark siblings dead
+        // first, and a live base plan is exactly who should inherit.
+        if (target.isDefault) {
+          await rehomeDefault({
+            subscriptionId: target.subscriptionId,
+            excludeRowId: target.rowId,
+          });
+        }
+
+        // An add-on that has genuinely ended stops entitling anything. Its
+        // `subscription_items` row is what the rest of the app reads for
+        // quantities, so leaving it would keep granting capacity nobody pays
+        // for. `revokeAddon` is scoped to ONE item type and re-applies the
+        // surviving plan's limits itself.
+        await revokeAddon({
+          subscriptionId: target.subscriptionId,
+          itemType: target.itemType,
+          limits: this.lookup,
+        });
+      }
+      return;
+    }
 
     // (b) our own subscription row.
     //

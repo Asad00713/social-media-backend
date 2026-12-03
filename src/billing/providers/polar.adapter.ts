@@ -744,9 +744,7 @@ export class PolarAdapter implements PaymentProviderAdapter {
     itemType: ProviderItemType,
   ): Promise<ProviderRow | undefined> {
     const rows = await this.rowsFor(subscriptionId);
-    return rows.find(
-      (r) => r.itemType === itemType && r.provider === PROVIDER,
-    );
+    return rows.find((r) => r.itemType === itemType && r.provider === PROVIDER);
   }
 
   /** Naming the item type matters: "not found" alone says nothing actionable. */

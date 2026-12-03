@@ -121,7 +121,7 @@ export class StripeAdapter implements PaymentProviderAdapter {
    * Stripe's proration is not decided in this call: the swap is always
    * `proration_behavior: 'none'`, and an UPGRADE is invoiced by
    * `invoiceStripeProrationsImmediately` in `plan-change.service.ts` right
-   * afterwards. Taking the argument keeps all three adapters to one signature
+   * afterwards. Taking the argument keeps all four adapters to one signature
    * — and a future change that moves the invoicing in here has the direction
    * already to hand instead of having to re-derive it.
    */
