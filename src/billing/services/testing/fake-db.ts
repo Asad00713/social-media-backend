@@ -20,7 +20,16 @@
  * - honours the declared CONFLICT TARGET, because a fake that ignores
  *   `onConflictDoUpdate` makes an insert and an upsert indistinguishable, so
  *   "the second delivery updates rather than duplicating" passes with the
- *   upsert deleted.
+ *   upsert deleted;
+ * - raises 23505 on `provider_subscriptions_one_default_idx`, because that
+ *   index is PARTIAL (`(subscription_id) WHERE is_default`) and so cannot be
+ *   named as an ON CONFLICT target by any of this table's writers. A fake
+ *   that lets a second `is_default` row land silently cannot catch the one
+ *   failure mode the index exists to prevent — which is exactly what
+ *   happened: the Polar webhook inserted `isDefault: true` beside a live
+ *   Lemon Squeezy default, every unit test passed because the row simply
+ *   appeared, and against real Postgres the insert raised 23505 and returned
+ *   a 500 to Polar AFTER the money was taken, five times per event.
  *
  * It THROWS on a clause it does not understand rather than matching
  * everything. A fake that silently widens is how a mutation check ends up
@@ -32,10 +41,43 @@
 /* eslint-disable @typescript-eslint/no-unsafe-return */
 /* eslint-disable @typescript-eslint/no-unsafe-assignment */
 /* eslint-disable @typescript-eslint/no-unsafe-member-access */
-/* eslint-disable @typescript-eslint/no-explicit-any */
 
 export interface Row {
   [column: string]: unknown;
+}
+
+/**
+ * `provider_subscriptions_one_default_idx`, as Postgres enforces it.
+ *
+ * ```sql
+ * CREATE UNIQUE INDEX provider_subscriptions_one_default_idx
+ *   ON provider_subscriptions (subscription_id) WHERE is_default;
+ * ```
+ *
+ * Raised as a 23505 `Error`, matching how the driver surfaces it, so a
+ * service's own try/catch behaves here as it does in production. Scoped to
+ * this one table: it is the only partial unique index these specs exercise,
+ * and a generic constraint engine would be a second implementation of
+ * Postgres to keep in step.
+ */
+function enforceOneDefault(table: string, rows: Row[]): void {
+  if (table !== 'provider_subscriptions') return;
+
+  const perSubscription = new Map<unknown, number>();
+  for (const row of rows) {
+    if (row.isDefault !== true) continue;
+    const key = row.subscriptionId;
+    const seen = (perSubscription.get(key) ?? 0) + 1;
+    perSubscription.set(key, seen);
+    if (seen > 1) {
+      const err = new Error(
+        'duplicate key value violates unique constraint ' +
+          '"provider_subscriptions_one_default_idx"',
+      );
+      (err as Error & { code?: string }).code = '23505';
+      throw err;
+    }
+  }
 }
 
 /**
@@ -77,9 +119,9 @@ export function tableName(t: unknown): string {
 function isColumn(chunk: unknown): chunk is { name: string; table: unknown } {
   return Boolean(
     chunk &&
-      typeof chunk === 'object' &&
-      typeof (chunk as any).name === 'string' &&
-      (chunk as any).table,
+    typeof chunk === 'object' &&
+    typeof (chunk as any).name === 'string' &&
+    (chunk as any).table,
   );
 }
 
@@ -150,7 +192,11 @@ export function predicateFrom(condition: unknown): Predicate {
       // built from these, so a fake that cannot read them cannot exercise any
       // query that excludes deleted rows.
       if (opText.includes('is not null')) {
-        pairs.push({ column: camel(chunk.name), value: null, nullCheck: 'not' });
+        pairs.push({
+          column: camel(chunk.name),
+          value: null,
+          nullCheck: 'not',
+        });
         i += 1;
         continue;
       }
@@ -435,6 +481,7 @@ export function makeFakeDb(): { store: FakeStore; db: any } {
             rowsOf(target).push(stored);
             last.push(stored);
           }
+          enforceOneDefault(target, rowsOf(target));
           return chain;
         },
         onConflictDoUpdate: (arg: {
@@ -463,6 +510,10 @@ export function makeFakeDb(): { store: FakeStore; db: any } {
               last.push(stored);
             }
           }
+          // The partial index is NOT the conflict target above, so an upsert
+          // gets no protection from it: a row that resolves its declared
+          // conflict can still land a second `is_default` and violate it.
+          enforceOneDefault(target, rowsOf(target));
           return chain;
         },
         onConflictDoNothing: () => chain,
@@ -485,6 +536,11 @@ export function makeFakeDb(): { store: FakeStore; db: any } {
       const apply = (): void => {
         matched = rowsOf(target).filter((row) => match(row));
         for (const row of matched) Object.assign(row, patch);
+        // An UPDATE can violate the partial index just as an INSERT can —
+        // `set({ isDefault: true })` on a row beside a live default is the
+        // same 23505, and it is how a re-home would fail if it ever stopped
+        // releasing the incumbent first.
+        enforceOneDefault(target, rowsOf(target));
       };
       const chain: any = {
         set: (v: Row) => {
