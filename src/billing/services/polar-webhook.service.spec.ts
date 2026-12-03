@@ -97,11 +97,36 @@ function seed(tables: Record<string, Row[]>): Harness {
         steps.push(planCode === 'FREE' ? 'revoke' : `apply:${planCode}`);
         return Promise.resolve(undefined);
       }),
-    getAddonQuantities: jest.fn().mockResolvedValue({
-      extraChannels: 0,
-      extraMembers: 0,
-      extraWorkspaces: 0,
-      extraAiTokens: 0,
+    // Derived from the FAKE TABLE, not a hardcoded zero.
+    //
+    // The real `getAddonQuantities` folds `subscription_items` into these
+    // numbers, so a mock that always answers zero cannot tell a service that
+    // writes the bookkeeping row from one that does not — the exact
+    // distinction that the add-on grant exists to make. Reading the table
+    // keeps the assertion about the SERVICE's writes rather than about the
+    // mock's configuration.
+    getAddonQuantities: jest.fn().mockImplementation((subId: number) => {
+      const quantities = {
+        extraChannels: 0,
+        extraMembers: 0,
+        extraWorkspaces: 0,
+        extraAiTokens: 0,
+      };
+      const perUnit: Record<string, number> = { EXTRA_AI_TOKENS: 5000 };
+      const byType: Record<string, keyof typeof quantities> = {
+        EXTRA_CHANNEL: 'extraChannels',
+        EXTRA_MEMBER: 'extraMembers',
+        EXTRA_WORKSPACE: 'extraWorkspaces',
+        EXTRA_AI_TOKENS: 'extraAiTokens',
+      };
+      for (const item of store.rowsOf('subscription_items')) {
+        if (item.subscriptionId !== subId) continue;
+        const key = byType[item.itemType as string];
+        if (!key) continue;
+        quantities[key] +=
+          (item.quantity as number) * (perUnit[item.itemType as string] ?? 1);
+      }
+      return Promise.resolve(quantities);
     }),
   };
   const alerts = {
@@ -715,6 +740,85 @@ describe('PolarWebhookService: creating a provider row', () => {
     expect(baseRow().isDefault).toBe(true);
   });
 
+  it('GRANTS THE CAPACITY an add-on checkout was paid for', async () => {
+    // THE BUG THIS TEST EXISTS FOR, and it is the customer-facing one: the
+    // money moves and the capacity does not.
+    //
+    // At Polar a first add-on purchase CANNOT complete through the API — the
+    // product is its own subscription, so `purchaseAddon` returns
+    // `checkout_required` and `addon.service` deliberately writes no
+    // bookkeeping:
+    //
+    //   "Nothing has been bought yet: return the url so the frontend can
+    //    redirect, and leave limits and bookkeeping to the webhook that fires
+    //    once the customer pays."
+    //
+    // That webhook is THIS one, and it wrote only `provider_subscriptions`.
+    // `applyPurchasedPlan` returns early on `itemType !== 'BASE_PLAN'`, and
+    // the BASE_PLAN limits call passes `extraChannels: 0` on the stated
+    // assumption that "any add-on bought later fans its own limits out
+    // through addon.service" — which, for a checkout, never runs.
+    //
+    // So the two sides each deferred to the other and nobody wrote the row.
+    // `getAddonQuantities` reads `subscription_items`, which is what every
+    // limit check and `applyLimitsToAllWorkspaces` derive capacity from, so an
+    // empty table means the customer keeps their plan's bare allowance while
+    // Polar bills them for the extra every month.
+    //
+    // Verified against production: `provider_subscriptions` holds a live
+    // EXTRA_CHANNEL row and two paid Polar orders exist, while
+    // `/billing/.../overview` still reports `channels: {used: 3, limit: 5}` —
+    // BASIC's plain seed limit, with nothing added for the add-on.
+    const { service, limits } = seed({
+      ...payingAccount(),
+      plans: [{ code: 'PRO' }],
+    });
+
+    await service.handleEvent(
+      'subscription.created',
+      subEvent('active', {
+        id: POLAR_ADDON_SUB,
+        productId: PRODUCT_CHANNEL,
+        units: 2,
+        metadata: {
+          user_id: 'user-1',
+          item_type: 'EXTRA_CHANNEL',
+          plan_code: 'PRO',
+        },
+      }),
+    );
+
+    // 1. The bookkeeping row every limit check reads must exist, and must
+    //    carry the units Polar is ACTUALLY billing — not a hardcoded 1.
+    const items = store.rowsOf('subscription_items');
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({
+      subscriptionId: 42,
+      itemType: 'EXTRA_CHANNEL',
+      quantity: 2,
+    });
+
+    // 2. The provider row must END this event agreeing with it. The INSERT
+    //    seeds 1 and `applyStatus` then writes Polar's real `units` in the
+    //    same event, so what is pinned here is the state the two writes leave
+    //    behind — the number `changeAddonQuantity` later reads to tell a
+    //    raise from a cut.
+    const addonRow = providerRows().find(
+      (r) => r.providerSubscriptionId === POLAR_ADDON_SUB,
+    );
+    expect(addonRow?.providerQuantity).toBe(2);
+
+    // 3. And the capacity must actually be applied. Asserting equality with
+    //    the purchased number, never merely "not zero": a stale or partial
+    //    value would satisfy a non-zero check while still short-changing the
+    //    customer.
+    expect(limits.applyLimitsToAllWorkspaces).toHaveBeenCalledWith(
+      'user-1',
+      'PRO',
+      expect.objectContaining({ extraChannels: 2 }),
+    );
+  });
+
   it('attaches a Polar base plan beside a LIVE Lemon Squeezy default without violating the index', async () => {
     // THE CUTOVER SHAPE, and the one this path actually met in the sandbox.
     //
@@ -1050,7 +1154,17 @@ describe('PolarWebhookService: the plan the checkout bought', () => {
     );
 
     expect(subRow().planCode).toBe('PRO');
-    expect(limits.applyLimitsToAllWorkspaces).not.toHaveBeenCalled();
+
+    // Limits ARE re-applied — the add-on grant has to fan its new capacity
+    // out — but they must be applied against the account's OWN plan. This
+    // assertion is the sharper form of the "not called at all" it replaced:
+    // that one passed for the wrong reason once the grant existed, and it
+    // could never have caught the failure actually worth catching here, which
+    // is the add-on's `plan_code` reaching the limits writer. A call naming
+    // BASIC would hand a PRO account Basic's allowances.
+    for (const call of limits.applyLimitsToAllWorkspaces.mock.calls) {
+      expect(call[1]).toBe('PRO');
+    }
   });
 
   it('does NOT re-grant a plan to an account that has since been revoked', async () => {

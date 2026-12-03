@@ -18,6 +18,7 @@ import {
 import type { PolarOrder, PolarSubscription } from '../providers/polar.types';
 import { rehomeDefault } from './rehome-default.util';
 import { applyScheduledDowngradeIfDue } from './scheduled-downgrade.util';
+import { grantAddonFromCheckout } from './grant-addon-from-checkout.util';
 import { revokeAddon, revokeBasePlan } from './revoke-entitlements.util';
 import { isLive } from './provider-subscription.util';
 import { SubscriptionLookupService } from './subscription-lookup.service';
@@ -233,6 +234,28 @@ export class PolarWebhookService {
      */
     if (target && mayCreate && !isPolarTerminal(sub.status)) {
       await this.applyPurchasedPlan(target.subscriptionId, sub.metadata ?? {});
+
+      // The ADD-ON half of the same purchase, and it belongs under exactly
+      // this guard for exactly the reasons above: idempotent, on every
+      // creating event, and never for a terminal status.
+      //
+      // `applyPurchasedPlan` returns early for anything that is not the base
+      // plan, so without this an add-on checkout wrote a provider row and
+      // stopped — no `subscription_items`, no limits, while Polar billed the
+      // customer monthly. The grant is ABSOLUTE and re-readable, so a
+      // redelivery recomputes the same state rather than stacking capacity.
+      if (target.itemType !== 'BASE_PLAN') {
+        await grantAddonFromCheckout({
+          subscriptionId: target.subscriptionId,
+          itemType: target.itemType,
+          // Polar reports `units` only for a unit-based subscription. An
+          // add-on bought as a single unit carries none, and 1 is what it is
+          // billing in that case.
+          quantity: typeof sub.units === 'number' ? sub.units : 1,
+          providerItemId: polarId,
+          limits: this.lookup,
+        });
+      }
     }
 
     if (!target) {
@@ -331,6 +354,10 @@ export class PolarWebhookService {
         providerSubscriptionId: polarId,
         providerCustomerId: strOf(sub.customer_id),
         providerPriceId: strOf(sub.product_id),
+        // A seed value only. `applyStatus` runs later in this same event and
+        // writes the real `units` Polar reports, so reading them here too
+        // would be a second source for one column with no test able to tell
+        // the two apart.
         providerQuantity: 1,
         providerStatus: sub.status ?? null,
         isDefault: false,
