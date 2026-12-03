@@ -228,6 +228,12 @@ function subEvent(
     amount?: number;
     currency?: string;
     units?: number | null;
+    /**
+     * `customer.external_id` — the id Polar holds for the account in OUR
+     * system. `undefined` means "the usual case": it agrees with the
+     * metadata's `user_id`. `null` means Polar reports none.
+     */
+    externalId?: string | null;
   } = {},
 ) {
   return {
@@ -254,6 +260,18 @@ function subEvent(
       trial_end: opts.trialEnd ?? null,
       metadata: opts.metadata ?? null,
       units: opts.units === undefined ? null : opts.units,
+      // Polar nests the customer on every subscription event, and
+      // `external_id` is the id WE gave it through `external_customer_id`.
+      // Unlike metadata it cannot be set by whoever opened the checkout, and
+      // Polar's spec says "Once set, it can't be updated."
+      customer: {
+        id: 'polar_cus_1',
+        email: 'rehman@example.com',
+        external_id:
+          opts.externalId === undefined
+            ? ((opts.metadata?.['user_id'] as string | undefined) ?? 'user-1')
+            : opts.externalId,
+      },
     },
   };
 }
@@ -1082,6 +1100,341 @@ describe('PolarWebhookService: creating a provider row', () => {
     expect(item?.quantity).toBe(3);
   });
 
+  it('TAKES BACK the purchased column when one add-on is revoked', async () => {
+    // THE OTHER HALF OF THE SAME COLUMN, and it only became reachable once
+    // the grant started writing it.
+    //
+    // `revokeBasePlan` zeroes all three `extra*Purchased` columns and says
+    // exactly why: "these three columns are the only record of purchased
+    // capacity — and they are always read ON TOP of the written limit
+    // (`usage.service.ts:131` for seats, `ai-token.service.ts:248` for the
+    // live AI quota). Re-applying FREE above therefore does NOT take them
+    // back: without this the account keeps every seat and AI credit it
+    // bought, for free, indefinitely."
+    //
+    // `revokeAddon` deleted the `subscription_items` row and did not. So an
+    // account that cancelled ONE add-on kept its purchased seats or AI
+    // credits forever while Polar billed nothing for them — and the
+    // re-applied limits cannot undo it, because
+    // `applyLimitsToAllWorkspaces` writes the four BASE columns only.
+    //
+    // Scoped to the ONE add-on being revoked, never all three columns: the
+    // account's other add-ons are still being paid for, and
+    // `revokeBasePlan`'s blanket zeroing is correct only because the whole
+    // account is ending there.
+    const { service } = seed({
+      ...payingAccount(),
+      plans: [{ code: 'PRO' }],
+      provider_subscriptions: [
+        {
+          id: 1,
+          subscriptionId: 42,
+          provider: 'polar',
+          itemType: 'BASE_PLAN',
+          providerSubscriptionId: POLAR_SUB,
+          providerPriceId: PRODUCT_BASE,
+          providerQuantity: 1,
+          providerStatus: 'active',
+          isDefault: true,
+          endsAt: null,
+        },
+        {
+          id: 2,
+          subscriptionId: 42,
+          provider: 'polar',
+          itemType: 'EXTRA_MEMBER',
+          providerSubscriptionId: POLAR_ADDON_SUB,
+          providerPriceId: PRODUCT_MEMBER,
+          providerQuantity: 4,
+          providerStatus: 'active',
+          isDefault: false,
+          endsAt: null,
+        },
+      ],
+      subscription_items: [
+        {
+          id: 10,
+          subscriptionId: 42,
+          itemType: 'EXTRA_MEMBER',
+          stripePriceId: '',
+          quantity: 4,
+          unitPriceCents: 300,
+        },
+        {
+          id: 11,
+          subscriptionId: 42,
+          itemType: 'EXTRA_CHANNEL',
+          stripePriceId: '',
+          quantity: 2,
+          unitPriceCents: 500,
+        },
+      ],
+      workspace: [
+        {
+          id: 'ws-primary',
+          ownerId: 'user-1',
+          createdAt: new Date('2026-01-01T00:00:00Z'),
+          deletedAt: null,
+        },
+      ],
+      workspace_usage: [
+        {
+          id: 1,
+          workspaceId: 'ws-primary',
+          channelsLimit: 8,
+          membersLimit: 3,
+          aiTokensLimit: 100000,
+          extraChannelsPurchased: 2,
+          extraMembersPurchased: 4,
+          extraAiTokensPurchased: 0,
+        },
+      ],
+    });
+
+    await service.handleEvent(
+      'subscription.revoked',
+      subEvent('revoked', {
+        id: POLAR_ADDON_SUB,
+        productId: PRODUCT_MEMBER,
+        metadata: { user_id: 'user-1', item_type: 'EXTRA_MEMBER' },
+      }),
+    );
+
+    const primary = store
+      .rowsOf('workspace_usage')
+      .find((u) => u.workspaceId === 'ws-primary');
+
+    // The revoked add-on's capacity is gone.
+    expect(primary?.extraMembersPurchased).toBe(0);
+
+    // The one still being PAID for is untouched. Zeroing all three — which is
+    // what `revokeBasePlan` does — would strip capacity the customer is still
+    // billed for every month.
+    expect(primary?.extraChannelsPurchased).toBe(2);
+
+    // And the surviving bookkeeping row proves the delete was scoped too.
+    const items = store.rowsOf('subscription_items');
+    expect(items.map((i) => i.itemType)).toEqual(['EXTRA_CHANNEL']);
+  });
+
+  it('REFUSES to attach a subscription whose customer is not the named user', async () => {
+    // THE ONE FINDING THAT CROSSES AN ACCOUNT BOUNDARY.
+    //
+    // `createRowFromCheckout` resolved our account from
+    // `metadata.user_id` alone, and metadata is set by whoever opens the
+    // checkout. Polar's public checkout API accepts client-supplied metadata,
+    // so a paying customer could create their OWN checkout naming SOMEONE
+    // ELSE's uuid, pay for our cheapest product, and have Polar deliver a
+    // GENUINELY SIGNED `subscription.created` for the victim's account.
+    //
+    // `applyPurchasedPlan` would then write the victim's `plan_code` and
+    // rewrite `workspace_usage` on every workspace they own; `rehomeDefault`
+    // could move `is_default` onto the attacker's row, which puts the
+    // victim's cancel and plan-change paths on the ATTACKER's Polar
+    // subscription; and the attacker cancelling their own $1 product would
+    // drop the victim to FREE and delete their `subscription_items`. Naming a
+    // CHEAPER plan is a downgrade attack on a paying customer for the price
+    // of one month of the cheapest tier.
+    //
+    // The authoritative identity was in the same payload all along:
+    // `customer.external_id` is what Polar stores from the
+    // `external_customer_id` our adapter sends on every checkout, it is
+    // unique per organization, and Polar's spec says "Once set, it can't be
+    // updated." Metadata is a hint; this is the fact.
+    //
+    // Asserts the victim is untouched, not merely that a warning was logged:
+    // a log line is not a security boundary.
+    const { service, limits } = seed({
+      subscriptions: [
+        {
+          id: 42,
+          userId: 'victim-user',
+          planCode: 'BASIC',
+          status: 'active',
+          cancelAtPeriodEnd: false,
+        },
+      ],
+      provider_subscriptions: [],
+      subscription_items: [],
+      workspace: [],
+      workspace_usage: [],
+      plans: [{ code: 'BASIC' }, { code: 'ENTERPRISE' }],
+    });
+
+    await service.handleEvent(
+      'subscription.created',
+      subEvent('active', {
+        id: 'polar_sub_attacker',
+        // Polar says this subscription belongs to the ATTACKER...
+        externalId: 'attacker-user',
+        // ...while the metadata claims the victim and a top tier.
+        metadata: {
+          user_id: 'victim-user',
+          item_type: 'BASE_PLAN',
+          plan_code: 'ENTERPRISE',
+        },
+      }),
+    );
+
+    // No row attached to the victim's subscription.
+    expect(store.rowsOf('provider_subscriptions')).toHaveLength(0);
+
+    // The victim's plan is untouched — not upgraded, and not downgraded.
+    expect(
+      store.rowsOf('subscriptions').find((r) => r.id === 42)?.planCode,
+    ).toBe('BASIC');
+
+    // And nothing rewrote the victim's limits.
+    expect(limits.applyLimitsToAllWorkspaces).not.toHaveBeenCalled();
+  });
+
+  it('REFUSES a subscription with NO external_id, because omitting it is the bypass', async () => {
+    // THIS TEST ASSERTED THE OPPOSITE, AND THE OPPOSITE WAS EXPLOITABLE.
+    //
+    // The guard above was first written as `externalId && externalId !== userId`
+    // — refuse a DISAGREEING id, allow an absent one — reasoning that Polar
+    // does not mark `external_id` required, so an operator-created dashboard
+    // subscription carries none and refusing it would strand a paying
+    // account.
+    //
+    // That reasoning ignored who controls the field. Polar's public
+    // `CheckoutProductsCreate` schema requires only `products` and accepts
+    // BOTH `external_customer_id` (nullable) and `metadata` from the client.
+    // So an attacker crafting their own checkout simply OMITS
+    // `external_customer_id` while setting `metadata.user_id` to the victim's
+    // uuid — the guard skips, and the cross-account attach works exactly as
+    // it did before the guard existed. A gate that an attacker can switch off
+    // by leaving a field out is not a gate.
+    //
+    // Fail CLOSED instead. This costs nothing for real traffic: both
+    // `v1/checkouts/` calls in `polar.adapter.ts` send
+    // `external_customer_id: userId`, and Polar's own semantics are an upsert
+    // ("Otherwise, a new customer will be created with this external ID
+    // set"), so every subscription born from our flow carries it. A
+    // dashboard-created subscription now needs an admin path rather than
+    // automatic attachment — which is the right place for a decision no
+    // payload can authenticate.
+    const { service, limits } = seed({
+      subscriptions: [
+        {
+          id: 42,
+          userId: 'user-1',
+          planCode: 'FREE',
+          status: 'active',
+          cancelAtPeriodEnd: false,
+        },
+      ],
+      provider_subscriptions: [],
+      subscription_items: [],
+      workspace: [],
+      workspace_usage: [],
+      plans: [{ code: 'FREE' }, { code: 'PRO' }],
+    });
+
+    await service.handleEvent(
+      'subscription.created',
+      subEvent('active', {
+        // Polar reports no external id at all...
+        externalId: null,
+        // ...while the metadata names an account and a paid plan.
+        metadata: {
+          user_id: 'user-1',
+          item_type: 'BASE_PLAN',
+          plan_code: 'PRO',
+        },
+      }),
+    );
+
+    expect(store.rowsOf('provider_subscriptions')).toHaveLength(0);
+
+    // The plan is NOT applied from an unauthenticated claim.
+    expect(
+      store.rowsOf('subscriptions').find((r) => r.id === 42)?.planCode,
+    ).toBe('FREE');
+    expect(limits.applyLimitsToAllWorkspaces).not.toHaveBeenCalled();
+  });
+
+  it('REFUSES an item_type that is not one of ours, instead of granting it', async () => {
+    // `item_type` came from the same forgeable metadata as `user_id` and was
+    // never checked against `PROVIDER_ITEM_TYPES` — unlike `revokeAddon`,
+    // which does guard, and unlike `plan_code`, which is validated against
+    // the `plans` table.
+    //
+    // Two consequences, both reachable with the attacker's OWN account, so
+    // the identity guard above does not close them:
+    //
+    // 1. UNPAID CAPACITY. The grant looks the string up in
+    //    `PURCHASED_CAPACITY_COLUMN`, so buying the CHEAPEST product with
+    //    `item_type: 'EXTRA_AI_TOKENS'` and `units: 500` writes 2,500,000
+    //    credits onto the workspace. The price lookup misses — there is no
+    //    `addon_pricing` row for that product — and the grant treats a
+    //    missing price as NON-FATAL on purpose ("the customer IS being
+    //    billed... Only the money figure is unknown"), which is right for a
+    //    real purchase and is exactly what makes a forged one land free.
+    //
+    // 2. A 500 LOOP. `item_type` is `varchar(30) NOT NULL`, so a 40-character
+    //    string raises Postgres 22001 on the INSERT. `handleSubscription` has
+    //    no try/catch, so that escapes as a 500 AFTER Polar took the money —
+    //    and Polar retries it five times, walking a shared endpoint toward
+    //    its ten-consecutive-failure auto-disable. One crafted payload would
+    //    then break webhooks for EVERY customer.
+    //
+    // Refused, not defaulted to BASE_PLAN: defaulting would write an add-on's
+    // product id over the account's real plan row.
+    const { service, limits } = seed({
+      ...payingAccount(),
+      plans: [{ code: 'PRO' }],
+      workspace: [
+        {
+          id: 'ws-primary',
+          ownerId: 'user-1',
+          createdAt: new Date('2026-01-01T00:00:00Z'),
+          deletedAt: null,
+        },
+      ],
+      workspace_usage: [
+        {
+          id: 1,
+          workspaceId: 'ws-primary',
+          channelsLimit: 8,
+          membersLimit: 3,
+          aiTokensLimit: 100000,
+          extraChannelsPurchased: 0,
+          extraMembersPurchased: 0,
+          extraAiTokensPurchased: 0,
+        },
+      ],
+    });
+
+    const before = providerRows().length;
+
+    await service.handleEvent(
+      'subscription.created',
+      subEvent('active', {
+        id: 'polar_sub_forged',
+        units: 500,
+        metadata: {
+          user_id: 'user-1',
+          item_type: 'EXTRA_AI_TOKENS_'.repeat(3),
+          plan_code: 'PRO',
+        },
+      }),
+    );
+
+    // No row written for the forged type.
+    expect(providerRows()).toHaveLength(before);
+    expect(store.rowsOf('subscription_items')).toHaveLength(0);
+
+    // And no capacity granted on any column.
+    const usage = store
+      .rowsOf('workspace_usage')
+      .find((u) => u.workspaceId === 'ws-primary');
+    expect(usage?.extraAiTokensPurchased).toBe(0);
+    expect(usage?.extraChannelsPurchased).toBe(0);
+    expect(usage?.extraMembersPurchased).toBe(0);
+    expect(limits.applyLimitsToAllWorkspaces).not.toHaveBeenCalled();
+  });
+
   it('attaches a Polar base plan beside a LIVE Lemon Squeezy default without violating the index', async () => {
     // THE CUTOVER SHAPE, and the one this path actually met in the sandbox.
     //
@@ -1205,14 +1558,30 @@ describe('PolarWebhookService: creating a provider row', () => {
     expect(providerRows()).toHaveLength(0);
   });
 
-  it('accepts a NUMERIC metadata value where a string was sent', async () => {
-    // Polar's metadata values come back as `string | number | boolean`, so a
-    // `user_id` we sent as a string is documented to return as one but the type
-    // permits a number. A `strOf` that accepted only strings would read `null`
-    // and ORPHAN the subscription from its account — the customer pays and no
-    // row is ever attached. (A bare `String(value)` is the opposite mistake:
-    // an object would become the literal '[object Object]' and be written into
-    // `provider_subscription_id`.)
+  it('REFUSES a numeric user_id rather than coercing it onto a uuid column', async () => {
+    // This test asserted the OPPOSITE until the uuid column was checked.
+    //
+    // The old reasoning was sound as far as it went: Polar's metadata values
+    // are typed `string | number | boolean`, and a `strOf` that accepted only
+    // strings would read `null` and ORPHAN a paid subscription. That is why
+    // `strOf` coerces a number, and for `provider_subscription_id` — a
+    // `varchar` — it is the right trade.
+    //
+    // What it missed is that `subscriptions.user_id` is `uuid`. So
+    // `eq(subscriptions.userId, '12345')` does not fail to match, it raises
+    // Postgres 22P02 `invalid input syntax for type uuid`. Nothing in
+    // `handleSubscription` catches, so that is a 500 AFTER the money moved,
+    // retried five times into the shared endpoint's ten-failure auto-disable
+    // budget — one malformed delivery breaking webhooks for every customer.
+    //
+    // The subscription is orphaned EITHER WAY, because no uuid column can
+    // hold `12345`. The old assertion only looked like an attachment because
+    // the `db` fake has no uuid parser and matched the seeded string
+    // `'12345'` — the shape of mistake this repo has already recorded once:
+    // a mocked writer proves nothing about what the database accepts.
+    //
+    // So the choice is between orphaned quietly with an error log a human can
+    // act on, and orphaned while taking the endpoint down for everybody.
     const { service } = seed({
       subscriptions: [
         { id: 42, userId: '12345', planCode: 'FREE', status: 'active' },
@@ -1230,8 +1599,31 @@ describe('PolarWebhookService: creating a provider row', () => {
       }),
     );
 
-    expect(providerRows()).toHaveLength(1);
-    expect(providerRows()[0].subscriptionId).toBe(42);
+    expect(providerRows()).toHaveLength(0);
+  });
+
+  it('still coerces a numeric metadata value where the column is a varchar', async () => {
+    // The HALF OF THE OLD TEST THAT WAS RIGHT, kept rather than deleted.
+    //
+    // `strOf`'s number handling must survive the guard above: a `varchar`
+    // column can hold `'12345'`, and refusing it there would orphan a
+    // subscription for a type Polar's own schema permits. Here `units`
+    // arrives as a number and `provider_quantity` must carry it.
+    //
+    // (A bare `String(value)` would be the opposite mistake: an object would
+    // become the literal '[object Object]' and be written into
+    // `provider_subscription_id`.)
+    const { service } = seed({
+      ...payingAccount(),
+      plans: [{ code: 'PRO' }],
+    });
+
+    await service.handleEvent(
+      'subscription.updated',
+      subEvent('active', { units: 7 }),
+    );
+
+    expect(subRow() && providerRows()[0].providerQuantity).toBe(7);
   });
 
   it('a redelivery UPSERTS onto the same row instead of duplicating it', async () => {

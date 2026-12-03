@@ -9,22 +9,9 @@ import {
   workspaceUsage,
 } from '../../drizzle/schema';
 import { liveWorkspaces } from '../../posts/soft-delete/soft-delete';
+import { PURCHASED_CAPACITY_COLUMN } from './addon-capacity-columns.util';
 import { LimitsApplier } from './revoke-entitlements.util';
 import { pickPrimaryWorkspaceId, WorkspaceRef } from './usage-fanout.util';
-
-/**
- * Which `workspace_usage` column records each add-on's purchased capacity.
- *
- * EXTRA_WORKSPACE is absent deliberately: it changes `maxWorkspaces`, which is
- * computed live from plan + items and never materialized into a usage row.
- * `addon.service.updateUsageLimitsForAddon` returns early for it for the same
- * reason.
- */
-const PURCHASED_COLUMN: Record<string, string> = {
-  EXTRA_CHANNEL: 'extraChannelsPurchased',
-  EXTRA_MEMBER: 'extraMembersPurchased',
-  EXTRA_AI_TOKENS: 'extraAiTokensPurchased',
-};
 
 const logger = new Logger('GrantAddonFromCheckout');
 
@@ -203,7 +190,7 @@ export async function grantAddonFromCheckout(input: {
     // `addon.service.updateUsageLimitsForAddon` and `resolveWorkspaceLimits`,
     // which grant channels and seats to the primary workspace only. Writing
     // every row would multiply one purchase across the account's workspaces.
-    const column = PURCHASED_COLUMN[itemType];
+    const column = PURCHASED_CAPACITY_COLUMN[itemType];
     if (column) {
       const owned = (await db
         .select({ id: workspace.id, createdAt: workspace.createdAt })
