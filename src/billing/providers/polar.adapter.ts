@@ -234,10 +234,35 @@ export class PolarAdapter implements PaymentProviderAdapter {
       proration_behavior: direction === 'up' ? PRORATION_UP : PRORATION_DOWN,
     });
 
-    await this.db
-      .update(providerSubscriptions)
-      .set({ providerPriceId: newProductId, updatedAt: new Date() })
-      .where(eq(providerSubscriptions.id, base.id));
+    // RECORDED ONLY ON AN UPGRADE, and the asymmetry is Polar's, not ours.
+    //
+    // `PRORATION_UP` is `invoice`, which applies the swap immediately — the
+    // response already carries the new product, so our row is simply catching
+    // up with a fact.
+    //
+    // `PRORATION_DOWN` is `next_period`, which DEFERS it. Verified against
+    // the sandbox API: the PATCH returns 200, the subscription keeps billing
+    // the OLD product, and the swap appears as `pending_update` with
+    // `applies_at` set to the period end. Writing `providerPriceId` here
+    // would make our row claim a product Polar is not billing yet, and two
+    // readers are wrong the moment it does:
+    //
+    //  - the guard above reads this very column, so a customer whose pending
+    //    downgrade has not applied yet would have a SECOND request to the
+    //    same plan silently return as "already on it";
+    //  - `listInvoices` and the reconciliation diff describe a product the
+    //    provider has no record of billing.
+    //
+    // Nothing is lost by waiting: `handleSubscriptionLifecycle` writes
+    // `providerPriceId` from `sub.product_id` on every non-terminal event, so
+    // the renewal that actually applies the downgrade records it from the
+    // provider's own payload — the one source that cannot be wrong.
+    if (direction === 'up') {
+      await this.db
+        .update(providerSubscriptions)
+        .set({ providerPriceId: newProductId, updatedAt: new Date() })
+        .where(eq(providerSubscriptions.id, base.id));
+    }
   }
 
   // ----------------------------------------------------------------- add-ons

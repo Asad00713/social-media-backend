@@ -97,11 +97,36 @@ function seed(tables: Record<string, Row[]>): Harness {
         steps.push(planCode === 'FREE' ? 'revoke' : `apply:${planCode}`);
         return Promise.resolve(undefined);
       }),
-    getAddonQuantities: jest.fn().mockResolvedValue({
-      extraChannels: 0,
-      extraMembers: 0,
-      extraWorkspaces: 0,
-      extraAiTokens: 0,
+    // Derived from the FAKE TABLE, not a hardcoded zero.
+    //
+    // The real `getAddonQuantities` folds `subscription_items` into these
+    // numbers, so a mock that always answers zero cannot tell a service that
+    // writes the bookkeeping row from one that does not — the exact
+    // distinction that the add-on grant exists to make. Reading the table
+    // keeps the assertion about the SERVICE's writes rather than about the
+    // mock's configuration.
+    getAddonQuantities: jest.fn().mockImplementation((subId: number) => {
+      const quantities = {
+        extraChannels: 0,
+        extraMembers: 0,
+        extraWorkspaces: 0,
+        extraAiTokens: 0,
+      };
+      const perUnit: Record<string, number> = { EXTRA_AI_TOKENS: 5000 };
+      const byType: Record<string, keyof typeof quantities> = {
+        EXTRA_CHANNEL: 'extraChannels',
+        EXTRA_MEMBER: 'extraMembers',
+        EXTRA_WORKSPACE: 'extraWorkspaces',
+        EXTRA_AI_TOKENS: 'extraAiTokens',
+      };
+      for (const item of store.rowsOf('subscription_items')) {
+        if (item.subscriptionId !== subId) continue;
+        const key = byType[item.itemType as string];
+        if (!key) continue;
+        quantities[key] +=
+          (item.quantity as number) * (perUnit[item.itemType as string] ?? 1);
+      }
+      return Promise.resolve(quantities);
     }),
   };
   const alerts = {
@@ -191,6 +216,7 @@ function subEvent(
     productId?: string;
     cancelAtPeriodEnd?: boolean;
     currentPeriodEnd?: string | null;
+    currentPeriodStart?: string | null;
     endsAt?: string | null;
     endedAt?: string | null;
     canceledAt?: string | null;
@@ -198,6 +224,7 @@ function subEvent(
     metadata?: Record<string, unknown> | null;
     amount?: number;
     currency?: string;
+    units?: number | null;
   } = {},
 ) {
   return {
@@ -215,12 +242,15 @@ function subEvent(
         opts.currentPeriodEnd === undefined
           ? PERIOD_END
           : opts.currentPeriodEnd,
+      current_period_start:
+        opts.currentPeriodStart === undefined ? null : opts.currentPeriodStart,
       cancel_at_period_end: opts.cancelAtPeriodEnd ?? false,
       canceled_at: opts.canceledAt ?? null,
       ends_at: opts.endsAt ?? null,
       ended_at: opts.endedAt ?? null,
       trial_end: opts.trialEnd ?? null,
       metadata: opts.metadata ?? null,
+      units: opts.units === undefined ? null : opts.units,
     },
   };
 }
@@ -501,6 +531,179 @@ describe('PolarWebhookService: creating a provider row', () => {
     expect(isLive(providerRows()[0] as never)).toBe(true);
   });
 
+  /**
+   * A paid->paid downgrade is recorded by `plan-change.service.ts` for EVERY
+   * provider and then has to be APPLIED when the period rolls over. That apply
+   * step lived as a private method on the Stripe-only `WebhookService`, so on
+   * Polar (and Lemon Squeezy, and Paddle) the schedule was written and nothing
+   * ever acted on it: the provider began billing BASIC while
+   * `subscriptions.planCode` kept saying PRO, and `workspace_usage` kept PRO's
+   * limits — forever, because `scheduledPlanCode` is only cleared on the
+   * terminal path.
+   *
+   * The renewal event is the trigger: its `current_period_start` is at or past
+   * `scheduledChangeAt`, which is what tells the apply step the period has
+   * actually turned over.
+   */
+  it('applies a scheduled downgrade when the renewal event rolls the period over', async () => {
+    const tables = payingAccount();
+    tables.subscriptions = [
+      {
+        id: 42,
+        userId: 'user-1',
+        planCode: 'PRO',
+        status: 'active',
+        cancelAtPeriodEnd: false,
+        scheduledPlanCode: 'BASIC',
+        scheduledChangeAt: new Date('2027-03-01T00:00:00.000Z'),
+      },
+    ];
+    tables.plans = [{ code: 'BASIC' }, { code: 'PRO' }];
+    const { service, limits } = seed(tables);
+
+    await service.handleEvent(
+      'subscription.updated',
+      subEvent('active', {
+        currentPeriodStart: '2027-03-01T00:00:00.000Z',
+        currentPeriodEnd: '2027-04-01T00:00:00.000Z',
+      }),
+    );
+
+    const sub = subRow();
+    expect(sub.planCode).toBe('BASIC');
+    // Cleared, so the next renewal does not apply it a second time.
+    expect(sub.scheduledPlanCode).toBeNull();
+    expect(sub.scheduledChangeAt).toBeNull();
+
+    // The plan column alone is half the job: `workspace_usage` CACHES the
+    // limits, so without this the account reads as BASIC and still behaves
+    // as PRO.
+    expect(limits.applyLimitsToAllWorkspaces).toHaveBeenCalledWith(
+      'user-1',
+      'BASIC',
+      {
+        extraChannels: 0,
+        extraMembers: 0,
+        extraWorkspaces: 0,
+        extraAiTokens: 0,
+      },
+    );
+  });
+
+  it('leaves a scheduled downgrade alone until the period actually turns over', async () => {
+    // The immediate price-swap `subscription.updated` carries the OLD period
+    // start. Applying on that event would drop the customer to BASIC limits
+    // mid-period, after they paid for PRO.
+    const tables = payingAccount();
+    tables.subscriptions = [
+      {
+        id: 42,
+        userId: 'user-1',
+        planCode: 'PRO',
+        status: 'active',
+        cancelAtPeriodEnd: false,
+        scheduledPlanCode: 'BASIC',
+        scheduledChangeAt: new Date('2027-03-25T00:00:00.000Z'),
+      },
+    ];
+    tables.plans = [{ code: 'BASIC' }, { code: 'PRO' }];
+    const { service, limits } = seed(tables);
+
+    await service.handleEvent(
+      'subscription.updated',
+      subEvent('active', {
+        currentPeriodStart: '2027-02-25T00:00:00.000Z',
+        currentPeriodEnd: '2027-03-25T00:00:00.000Z',
+      }),
+    );
+
+    const sub = subRow();
+    expect(sub.planCode).toBe('PRO');
+    expect(sub.scheduledPlanCode).toBe('BASIC');
+    expect(limits.applyLimitsToAllWorkspaces).not.toHaveBeenCalled();
+  });
+
+  it('does not apply a scheduled downgrade to FREE, which cancellation owns', async () => {
+    // `downgradeToFree` schedules 'FREE' and the provider sends a
+    // cancellation at period end. That terminal path revokes the add-ons too,
+    // so applying FREE here as an ordinary plan flip would grant the account
+    // FREE limits while leaving purchased capacity behind.
+    const tables = payingAccount();
+    tables.subscriptions = [
+      {
+        id: 42,
+        userId: 'user-1',
+        planCode: 'PRO',
+        status: 'active',
+        cancelAtPeriodEnd: false,
+        scheduledPlanCode: 'FREE',
+        scheduledChangeAt: new Date('2027-03-01T00:00:00.000Z'),
+      },
+    ];
+    tables.plans = [{ code: 'BASIC' }, { code: 'PRO' }];
+    const { service, limits } = seed(tables);
+
+    await service.handleEvent(
+      'subscription.updated',
+      subEvent('active', {
+        currentPeriodStart: '2027-03-01T00:00:00.000Z',
+        currentPeriodEnd: '2027-04-01T00:00:00.000Z',
+      }),
+    );
+
+    const sub = subRow();
+    expect(sub.planCode).toBe('PRO');
+    expect(sub.scheduledPlanCode).toBe('FREE');
+    expect(limits.applyLimitsToAllWorkspaces).not.toHaveBeenCalled();
+  });
+
+  /**
+   * The quantity Polar actually bills, recorded from Polar's own payload.
+   *
+   * `changeAddonQuantity` is the only other writer, and on a DECREASE it
+   * cannot be trusted as the truth: verified against the sandbox API, a PATCH
+   * with `proration_behavior: 'next_period'` leaves the live `units` alone and
+   * records the cut as `pending_update.units`, to apply at the period end. So
+   * the adapter's optimistic write claims a quantity Polar is not billing for
+   * yet, and `providerQuantity` is what the adapter reads NEXT time to decide
+   * whether a change is a raise or a cut — a stale low number makes the next
+   * raise bill as a cut, which bills nothing at all.
+   *
+   * Reading it here is the fix: every non-terminal lifecycle event carries the
+   * live figure, so the provider's own number wins over our guess.
+   */
+  it('records the unit count Polar reports, which is what it actually bills', async () => {
+    const tables = payingAccount({
+      itemType: 'EXTRA_CHANNEL',
+      providerQuantity: 1,
+      isDefault: false,
+    });
+    const { service } = seed(tables);
+
+    await service.handleEvent(
+      'subscription.updated',
+      subEvent('active', { units: 4 }),
+    );
+
+    expect(providerRows()[0].providerQuantity).toBe(4);
+  });
+
+  it('leaves the recorded quantity alone when the event carries no units', async () => {
+    // `units` is null for every non-unit subscription — the base plan included.
+    // Clearing the column on those events would wipe a real add-on quantity
+    // the moment any unrelated lifecycle event arrived.
+    const tables = payingAccount({
+      itemType: 'EXTRA_CHANNEL',
+      providerQuantity: 3,
+      isDefault: false,
+    });
+    const { service } = seed(tables);
+
+    await service.handleEvent('subscription.updated', subEvent('active'));
+
+    expect(providerRows()[0].providerQuantity).toBe(3);
+  });
+
   it('reads item_type from the checkout metadata, so an add-on does not claim is_default', async () => {
     // At Polar an add-on is its OWN subscription arriving through this same
     // path. Assuming BASE_PLAN would overwrite the plan row with an add-on's
@@ -535,6 +738,85 @@ describe('PolarWebhookService: creating a provider row', () => {
     // Exactly one default, still on the base plan.
     expectDefaultInvariant();
     expect(baseRow().isDefault).toBe(true);
+  });
+
+  it('GRANTS THE CAPACITY an add-on checkout was paid for', async () => {
+    // THE BUG THIS TEST EXISTS FOR, and it is the customer-facing one: the
+    // money moves and the capacity does not.
+    //
+    // At Polar a first add-on purchase CANNOT complete through the API — the
+    // product is its own subscription, so `purchaseAddon` returns
+    // `checkout_required` and `addon.service` deliberately writes no
+    // bookkeeping:
+    //
+    //   "Nothing has been bought yet: return the url so the frontend can
+    //    redirect, and leave limits and bookkeeping to the webhook that fires
+    //    once the customer pays."
+    //
+    // That webhook is THIS one, and it wrote only `provider_subscriptions`.
+    // `applyPurchasedPlan` returns early on `itemType !== 'BASE_PLAN'`, and
+    // the BASE_PLAN limits call passes `extraChannels: 0` on the stated
+    // assumption that "any add-on bought later fans its own limits out
+    // through addon.service" — which, for a checkout, never runs.
+    //
+    // So the two sides each deferred to the other and nobody wrote the row.
+    // `getAddonQuantities` reads `subscription_items`, which is what every
+    // limit check and `applyLimitsToAllWorkspaces` derive capacity from, so an
+    // empty table means the customer keeps their plan's bare allowance while
+    // Polar bills them for the extra every month.
+    //
+    // Verified against production: `provider_subscriptions` holds a live
+    // EXTRA_CHANNEL row and two paid Polar orders exist, while
+    // `/billing/.../overview` still reports `channels: {used: 3, limit: 5}` —
+    // BASIC's plain seed limit, with nothing added for the add-on.
+    const { service, limits } = seed({
+      ...payingAccount(),
+      plans: [{ code: 'PRO' }],
+    });
+
+    await service.handleEvent(
+      'subscription.created',
+      subEvent('active', {
+        id: POLAR_ADDON_SUB,
+        productId: PRODUCT_CHANNEL,
+        units: 2,
+        metadata: {
+          user_id: 'user-1',
+          item_type: 'EXTRA_CHANNEL',
+          plan_code: 'PRO',
+        },
+      }),
+    );
+
+    // 1. The bookkeeping row every limit check reads must exist, and must
+    //    carry the units Polar is ACTUALLY billing — not a hardcoded 1.
+    const items = store.rowsOf('subscription_items');
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({
+      subscriptionId: 42,
+      itemType: 'EXTRA_CHANNEL',
+      quantity: 2,
+    });
+
+    // 2. The provider row must END this event agreeing with it. The INSERT
+    //    seeds 1 and `applyStatus` then writes Polar's real `units` in the
+    //    same event, so what is pinned here is the state the two writes leave
+    //    behind — the number `changeAddonQuantity` later reads to tell a
+    //    raise from a cut.
+    const addonRow = providerRows().find(
+      (r) => r.providerSubscriptionId === POLAR_ADDON_SUB,
+    );
+    expect(addonRow?.providerQuantity).toBe(2);
+
+    // 3. And the capacity must actually be applied. Asserting equality with
+    //    the purchased number, never merely "not zero": a stale or partial
+    //    value would satisfy a non-zero check while still short-changing the
+    //    customer.
+    expect(limits.applyLimitsToAllWorkspaces).toHaveBeenCalledWith(
+      'user-1',
+      'PRO',
+      expect.objectContaining({ extraChannels: 2 }),
+    );
   });
 
   it('attaches a Polar base plan beside a LIVE Lemon Squeezy default without violating the index', async () => {
@@ -872,7 +1154,17 @@ describe('PolarWebhookService: the plan the checkout bought', () => {
     );
 
     expect(subRow().planCode).toBe('PRO');
-    expect(limits.applyLimitsToAllWorkspaces).not.toHaveBeenCalled();
+
+    // Limits ARE re-applied — the add-on grant has to fan its new capacity
+    // out — but they must be applied against the account's OWN plan. This
+    // assertion is the sharper form of the "not called at all" it replaced:
+    // that one passed for the wrong reason once the grant existed, and it
+    // could never have caught the failure actually worth catching here, which
+    // is the add-on's `plan_code` reaching the limits writer. A call naming
+    // BASIC would hand a PRO account Basic's allowances.
+    for (const call of limits.applyLimitsToAllWorkspaces.mock.calls) {
+      expect(call[1]).toBe('PRO');
+    }
   });
 
   it('does NOT re-grant a plan to an account that has since been revoked', async () => {

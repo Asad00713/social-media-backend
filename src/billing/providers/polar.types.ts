@@ -127,6 +127,17 @@ export interface PolarSubscription {
    */
   metadata?: Record<string, unknown> | null;
 
+  /**
+   * Unit count for a unit-based subscription; null for every other kind.
+   *
+   * Quoted from the API schema: "The number of units for unit-based
+   * subscriptions. None for non-unit subscriptions." Our add-ons ARE
+   * unit-based — `purchaseAddon` sends `units` on the checkout and
+   * `changeAddonQuantity` PATCHes it — so this is the provider's own record
+   * of the quantity it bills, and the only trustworthy source for it.
+   */
+  units?: number | null;
+
   /** Present when a change is deferred to the next period. */
   pending_update?: {
     applies_at?: string | null;
