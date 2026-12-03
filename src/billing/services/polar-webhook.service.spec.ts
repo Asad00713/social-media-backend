@@ -537,6 +537,82 @@ describe('PolarWebhookService: creating a provider row', () => {
     expect(baseRow().isDefault).toBe(true);
   });
 
+  it('attaches a Polar base plan beside a LIVE Lemon Squeezy default without violating the index', async () => {
+    // THE CUTOVER SHAPE, and the one this path actually met in the sandbox.
+    //
+    // An account already billed by another provider holds a live
+    // `is_default` row. `provider_subscriptions_one_default_idx` is partial
+    // (`(subscription_id) WHERE is_default`), so the ON CONFLICT target —
+    // `(subscription_id, provider, item_type)` — cannot absorb it: a Polar
+    // BASE_PLAN insert that hardcodes `isDefault: true` resolves no conflict
+    // and raises 23505 instead. That escaped `handleEvent` as a 500 AFTER
+    // Polar had charged the card, and Polar retried the same event five
+    // times into the same violation, driving the endpoint toward its
+    // ten-consecutive-failure auto-disable.
+    //
+    // The add-on test above does NOT cover this: there the incumbent default
+    // is Polar's own base plan and the arriving row is an add-on, which asks
+    // for no flag. Here the arriving row is itself a base plan and the
+    // incumbent belongs to a DIFFERENT provider.
+    const { service } = seed({
+      subscriptions: [
+        {
+          id: 42,
+          userId: 'user-1',
+          planCode: 'PRO',
+          status: 'active',
+          cancelAtPeriodEnd: false,
+        },
+      ],
+      provider_subscriptions: [
+        {
+          id: 1,
+          subscriptionId: 42,
+          provider: 'lemonsqueezy',
+          itemType: 'BASE_PLAN',
+          providerSubscriptionId: 'ls_sub_1',
+          providerQuantity: 1,
+          providerStatus: 'active',
+          isDefault: true,
+          endsAt: null,
+        },
+      ],
+      subscription_items: [],
+      workspace: [],
+      workspace_usage: [],
+      plans: [{ code: 'BASIC' }, { code: 'PRO' }],
+    });
+
+    await service.handleEvent(
+      'subscription.created',
+      subEvent('active', {
+        metadata: {
+          user_id: 'user-1',
+          workspace_id: 'ws-1',
+          item_type: 'BASE_PLAN',
+          plan_code: 'BASIC',
+        },
+      }),
+    );
+
+    // The row LANDED: a swallowed 23505 would leave Polar charging an
+    // account that holds no record of it.
+    const polarRow = providerRows().find((r) => r.provider === 'polar');
+    expect(polarRow).toMatchObject({
+      itemType: 'BASE_PLAN',
+      providerSubscriptionId: POLAR_SUB,
+    });
+
+    // And the incumbent KEEPS the flag: Lemon Squeezy is still the provider
+    // that can actually be cancelled, so `rehomeDefault` must not hand the
+    // slot to Polar while that row is live.
+    expectDefaultInvariant();
+    expect(polarRow?.isDefault).toBe(false);
+    expect(
+      providerRows().find((r) => r.provider === 'lemonsqueezy')?.isDefault,
+    ).toBe(true);
+  });
+
   it('refuses to create a row for any other event type', async () => {
     // An event for a subscription we hold no row for must not claim
     // `is_default` for an account whose provider is not yet decided. Only

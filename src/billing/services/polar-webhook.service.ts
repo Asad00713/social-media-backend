@@ -299,10 +299,28 @@ export class PolarWebhookService {
     // plan pointing at the wrong product.
     const itemType = strOf(sub.metadata?.['item_type']) ?? 'BASE_PLAN';
 
-    // `isDefault` TRUE only for the base plan: the flag names the provider
-    // billing the ACCOUNT, and the partial unique index allows exactly one
-    // row to carry it. An add-on insert claiming it would raise 23505 AFTER
-    // Polar had already taken the money.
+    // NEVER claimed on the INSERT, for the base plan or anything else.
+    //
+    // `is_default` names the provider billing the ACCOUNT, and
+    // `provider_subscriptions_one_default_idx` is a PARTIAL unique index on
+    // `(subscription_id) WHERE is_default` — which the ON CONFLICT target
+    // below cannot absorb, because that target is the
+    // `(subscription_id, provider, item_type)` constraint. So hardcoding
+    // `true` here raises 23505 against a live default held by ANOTHER
+    // provider, and the throw escapes as a 500 AFTER Polar has already taken
+    // the money. Polar then retries the same event five times, each one
+    // failing identically, pushing the endpoint toward the ten-consecutive-
+    // failure auto-disable.
+    //
+    // This is not hypothetical and it is not only an add-on problem: the
+    // original comment here anticipated a second ADD-ON claiming the flag,
+    // but the account arriving mid-cutover from another provider hits it
+    // first. `writeStripeBasePlanRow` carries the same warning from having
+    // shipped exactly this bug against a live Lemon Squeezy default, and
+    // `LemonSqueezyWebhookService` inserts `false` for the same reason.
+    //
+    // The claim is delegated to `rehomeDefault` after the write, which takes
+    // the flag only when nothing live already holds it.
     const inserted = (await db
       .insert(providerSubscriptions)
       .values({
@@ -314,7 +332,7 @@ export class PolarWebhookService {
         providerPriceId: strOf(sub.product_id),
         providerQuantity: 1,
         providerStatus: sub.status ?? null,
-        isDefault: itemType === 'BASE_PLAN',
+        isDefault: false,
       })
       .onConflictDoUpdate({
         target: [
@@ -338,12 +356,35 @@ export class PolarWebhookService {
         endsAt: providerSubscriptions.endsAt,
       })) as Target[];
 
+    const row = inserted[0];
+    if (!row) return null;
+
+    // AFTER the row exists, never as part of it. Claims `is_default` only
+    // when nothing live already holds the slot, so an account still being
+    // billed by Lemon Squeezy or Stripe keeps its default on the row that
+    // can actually be cancelled, and Polar inherits it when that row lapses.
+    // Idempotent, non-throwing and safe under Polar's concurrent, out-of-
+    // order redeliveries; it is also what claims the flag in the ordinary
+    // case where this is the account's only live row.
+    await rehomeDefault({ subscriptionId });
+
     this.logger.log(
       `Attached Polar subscription ${polarId} (${itemType}) to subscription ` +
         `${subscriptionId} for user ${userId}`,
     );
 
-    return inserted[0] ?? null;
+    // Re-read the flag rather than trusting the INSERT's `false`:
+    // `rehomeDefault` may have just claimed it, and callers branch on this
+    // value (`applyStatus` and the termination paths both ask whether this
+    // row is the account's default).
+    const claimed = (await db
+      .select({ isDefault: providerSubscriptions.isDefault })
+      .from(providerSubscriptions)
+      .where(eq(providerSubscriptions.id, row.rowId))) as {
+      isDefault: boolean;
+    }[];
+
+    return { ...row, isDefault: Boolean(claimed[0]?.isDefault) };
   }
 
   /**
