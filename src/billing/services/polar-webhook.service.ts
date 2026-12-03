@@ -337,7 +337,7 @@ export class PolarWebhookService {
     }
 
     /**
-     * THE ACCOUNT BOUNDARY, and metadata alone cannot be it.
+     * THE ACCOUNT BOUNDARY, and metadata cannot be it.
      *
      * `metadata` is set by whoever OPENS the checkout, and Polar's checkout
      * API is public: a paying customer can create their own checkout naming
@@ -355,17 +355,32 @@ export class PolarWebhookService {
      * `external_customer_id`, it is unique per organization, and the spec says
      * "Once set, it can't be updated."
      *
-     * ABSENT is not a mismatch. Polar does not mark `external_id` required —
-     * a subscription an operator creates in the dashboard carries none — and
-     * refusing those would strand a legitimate account with no way in. Only a
-     * value that DISAGREES is refused, which is the case metadata can forge.
+     * FAIL CLOSED — absent is refused, not waved through.
+     *
+     * This guard was first written to refuse only a DISAGREEING id, on the
+     * reasoning that Polar does not mark `external_id` required and a
+     * dashboard-created subscription carries none. That ignored who controls
+     * the field: Polar's public `CheckoutProductsCreate` requires only
+     * `products` and accepts BOTH `external_customer_id` (nullable) AND
+     * `metadata` from the client. An attacker therefore just OMITS the
+     * external id while forging the metadata, and a gate that an attacker can
+     * switch off by leaving a field out is not a gate.
+     *
+     * Failing closed costs legitimate traffic nothing: both `v1/checkouts/`
+     * calls in `polar.adapter.ts` send `external_customer_id: userId`, and
+     * Polar upserts on it ("Otherwise, a new customer will be created with
+     * this external ID set"), so every subscription born from our flow
+     * carries it. A subscription created by hand in the Polar dashboard now
+     * needs an admin path instead of automatic attachment — the right place
+     * for a decision no payload can authenticate.
      */
     const externalId = strOf(sub.customer?.external_id);
-    if (externalId && externalId !== userId) {
+    if (externalId !== userId) {
       this.logger.error(
-        `REFUSING Polar subscription ${polarId}: its customer is ` +
-          `${externalId} but the checkout metadata names ${userId}. The ` +
-          'subscription has NOT been attached to any account.',
+        `REFUSING Polar subscription ${polarId}: its customer reports ` +
+          `external_id ${externalId ?? 'NONE'} but the checkout metadata ` +
+          `names ${userId}. The subscription has NOT been attached to any ` +
+          'account.',
       );
       return null;
     }

@@ -1288,22 +1288,33 @@ describe('PolarWebhookService: creating a provider row', () => {
     expect(limits.applyLimitsToAllWorkspaces).not.toHaveBeenCalled();
   });
 
-  it('still attaches when Polar reports NO external_id, which is not a mismatch', async () => {
-    // THE OTHER HALF OF THE GUARD, and the half that decides whether it is
-    // safe to ship.
+  it('REFUSES a subscription with NO external_id, because omitting it is the bypass', async () => {
+    // THIS TEST ASSERTED THE OPPOSITE, AND THE OPPOSITE WAS EXPLOITABLE.
     //
-    // Polar's schema does not list `external_id` as required: a subscription
-    // created by an operator in the Polar dashboard, or any flow that did not
-    // go through `createCheckout`'s `external_customer_id`, carries none.
-    // Refusing those would strand a paying account with no provider row and
-    // no way in — a worse failure than the one the guard prevents, and one
-    // that would show up only in production.
+    // The guard above was first written as `externalId && externalId !== userId`
+    // — refuse a DISAGREEING id, allow an absent one — reasoning that Polar
+    // does not mark `external_id` required, so an operator-created dashboard
+    // subscription carries none and refusing it would strand a paying
+    // account.
     //
-    // So the guard refuses a value that DISAGREES, never a value that is
-    // absent. Without this test, tightening `externalId && ...` into a plain
-    // `externalId !== userId` would pass the attack test and silently lock
-    // out every dashboard-created subscription.
-    const { service } = seed({
+    // That reasoning ignored who controls the field. Polar's public
+    // `CheckoutProductsCreate` schema requires only `products` and accepts
+    // BOTH `external_customer_id` (nullable) and `metadata` from the client.
+    // So an attacker crafting their own checkout simply OMITS
+    // `external_customer_id` while setting `metadata.user_id` to the victim's
+    // uuid — the guard skips, and the cross-account attach works exactly as
+    // it did before the guard existed. A gate that an attacker can switch off
+    // by leaving a field out is not a gate.
+    //
+    // Fail CLOSED instead. This costs nothing for real traffic: both
+    // `v1/checkouts/` calls in `polar.adapter.ts` send
+    // `external_customer_id: userId`, and Polar's own semantics are an upsert
+    // ("Otherwise, a new customer will be created with this external ID
+    // set"), so every subscription born from our flow carries it. A
+    // dashboard-created subscription now needs an admin path rather than
+    // automatic attachment — which is the right place for a decision no
+    // payload can authenticate.
+    const { service, limits } = seed({
       subscriptions: [
         {
           id: 42,
@@ -1323,7 +1334,9 @@ describe('PolarWebhookService: creating a provider row', () => {
     await service.handleEvent(
       'subscription.created',
       subEvent('active', {
+        // Polar reports no external id at all...
         externalId: null,
+        // ...while the metadata names an account and a paid plan.
         metadata: {
           user_id: 'user-1',
           item_type: 'BASE_PLAN',
@@ -1332,14 +1345,13 @@ describe('PolarWebhookService: creating a provider row', () => {
       }),
     );
 
-    const rows = store.rowsOf('provider_subscriptions');
-    expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ subscriptionId: 42, provider: 'polar' });
+    expect(store.rowsOf('provider_subscriptions')).toHaveLength(0);
 
-    // And the plan the checkout paid for was applied.
+    // The plan is NOT applied from an unauthenticated claim.
     expect(
       store.rowsOf('subscriptions').find((r) => r.id === 42)?.planCode,
-    ).toBe('PRO');
+    ).toBe('FREE');
+    expect(limits.applyLimitsToAllWorkspaces).not.toHaveBeenCalled();
   });
 
   it('REFUSES an item_type that is not one of ours, instead of granting it', async () => {
