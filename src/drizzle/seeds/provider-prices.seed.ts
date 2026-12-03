@@ -193,6 +193,127 @@ export const PADDLE_PRICES: readonly PlannedPrice[] = [
   },
 ] as const;
 
+/**
+ * The fifteen rows Polar can serve: the same whole-catalogue shape as Paddle,
+ * a base plan plus four add-ons on each of BASIC, PRO and MAX.
+ *
+ * The variables say PRODUCT rather than PRICE, and that is the API's own
+ * vocabulary rather than a rename for its own sake: what a Polar checkout is
+ * created against is a PRODUCT id (a uuid), not a price id, so naming these
+ * `POLAR_PRICE_*` would send whoever fills them in looking for an object Polar
+ * does not expose here.
+ *
+ * Every id comes from the environment for a reason stronger than Paddle's.
+ * Polar runs sandbox and production as SEPARATE HOSTS with separate data
+ * (`sandbox-api.polar.sh` vs `api.polar.sh`), so a product created in sandbox
+ * simply does not exist in production — a committed id would not be merely
+ * stale, it would point production at a sandbox product and fail, or worse
+ * resolve to something unrelated. The env var is what lets one seed be correct
+ * in both places.
+ *
+ * As with Paddle, the add-on rows are per PLAN rather than shared, and that is
+ * not redundancy: the same add-on costs different money on different tiers (a
+ * channel is $5 on BASIC and PRO but $3 on MAX), so each tier needs its own
+ * Polar product. The unique constraint is `(provider, plan_code, item_type)`,
+ * so these fifteen are fifteen distinct keys rather than five with three
+ * spellings.
+ */
+export const POLAR_PRICES: readonly PlannedPrice[] = [
+  // BASIC
+  {
+    provider: 'polar',
+    planCode: 'BASIC',
+    itemType: 'BASE_PLAN',
+    envVar: 'POLAR_PRODUCT_BASIC',
+  },
+  {
+    provider: 'polar',
+    planCode: 'BASIC',
+    itemType: 'EXTRA_CHANNEL',
+    envVar: 'POLAR_PRODUCT_BASIC_EXTRA_CHANNEL',
+  },
+  {
+    provider: 'polar',
+    planCode: 'BASIC',
+    itemType: 'EXTRA_MEMBER',
+    envVar: 'POLAR_PRODUCT_BASIC_EXTRA_MEMBER',
+  },
+  {
+    provider: 'polar',
+    planCode: 'BASIC',
+    itemType: 'EXTRA_WORKSPACE',
+    envVar: 'POLAR_PRODUCT_BASIC_EXTRA_WORKSPACE',
+  },
+  {
+    provider: 'polar',
+    planCode: 'BASIC',
+    itemType: 'EXTRA_AI_TOKENS',
+    envVar: 'POLAR_PRODUCT_BASIC_EXTRA_AI_TOKENS',
+  },
+  // PRO
+  {
+    provider: 'polar',
+    planCode: 'PRO',
+    itemType: 'BASE_PLAN',
+    envVar: 'POLAR_PRODUCT_PRO',
+  },
+  {
+    provider: 'polar',
+    planCode: 'PRO',
+    itemType: 'EXTRA_CHANNEL',
+    envVar: 'POLAR_PRODUCT_PRO_EXTRA_CHANNEL',
+  },
+  {
+    provider: 'polar',
+    planCode: 'PRO',
+    itemType: 'EXTRA_MEMBER',
+    envVar: 'POLAR_PRODUCT_PRO_EXTRA_MEMBER',
+  },
+  {
+    provider: 'polar',
+    planCode: 'PRO',
+    itemType: 'EXTRA_WORKSPACE',
+    envVar: 'POLAR_PRODUCT_PRO_EXTRA_WORKSPACE',
+  },
+  {
+    provider: 'polar',
+    planCode: 'PRO',
+    itemType: 'EXTRA_AI_TOKENS',
+    envVar: 'POLAR_PRODUCT_PRO_EXTRA_AI_TOKENS',
+  },
+  // MAX
+  {
+    provider: 'polar',
+    planCode: 'MAX',
+    itemType: 'BASE_PLAN',
+    envVar: 'POLAR_PRODUCT_MAX',
+  },
+  {
+    provider: 'polar',
+    planCode: 'MAX',
+    itemType: 'EXTRA_CHANNEL',
+    envVar: 'POLAR_PRODUCT_MAX_EXTRA_CHANNEL',
+  },
+  {
+    provider: 'polar',
+    planCode: 'MAX',
+    itemType: 'EXTRA_MEMBER',
+    envVar: 'POLAR_PRODUCT_MAX_EXTRA_MEMBER',
+  },
+  {
+    provider: 'polar',
+    planCode: 'MAX',
+    itemType: 'EXTRA_WORKSPACE',
+    envVar: 'POLAR_PRODUCT_MAX_EXTRA_WORKSPACE',
+  },
+  {
+    provider: 'polar',
+    planCode: 'MAX',
+    itemType: 'EXTRA_AI_TOKENS',
+    envVar: 'POLAR_PRODUCT_MAX_EXTRA_AI_TOKENS',
+  },
+] as const;
+
 /** A row whose env var resolved to a usable provider id. */
 export interface ResolvedPrice extends PlannedPrice {
   providerRef: string;
@@ -372,12 +493,12 @@ export async function missingCatalogueRows(
  * The account is ECHOED but the key never is. `stripe-provision.ts` does the
  * same: a seed that writes payment ids should say out loud which account it is
  * pointed at, because the failure mode of getting it wrong is billing real
- * people against the wrong store. For Paddle the account is implied by the API
- * BASE rather than a store id — sandbox and live are different hosts — so that
- * is what gets printed.
+ * people against the wrong store. For Paddle and Polar the account is implied
+ * by the API BASE rather than a store id — sandbox and live are different
+ * hosts — so that is what gets printed.
  */
 const PROVIDER_PLANS: Record<
-  'lemonsqueezy' | 'paddle',
+  'lemonsqueezy' | 'paddle' | 'polar',
   { rows: readonly PlannedPrice[]; account: () => string }
 > = {
   lemonsqueezy: {
@@ -388,26 +509,30 @@ const PROVIDER_PLANS: Record<
     rows: PADDLE_PRICES,
     account: () => `api ${process.env.PADDLE_API_BASE ?? '(unset)'}`,
   },
+  polar: {
+    rows: POLAR_PRICES,
+    account: () => `api ${process.env.POLAR_API_BASE ?? '(unset)'}`,
+  },
 };
 
 /**
  * Seed one provider's prices.
  *
- * The provider comes from argv so the same script serves both, rather than a
- * second copy of this reporting drifting away from the first:
+ * The provider comes from argv so the same script serves all of them, rather
+ * than a second copy of this reporting drifting away from the first:
  *
- *   npx ts-node src/drizzle/seeds/provider-prices.seed.ts paddle
+ *   npx ts-node src/drizzle/seeds/provider-prices.seed.ts polar
  *
  * It defaults to lemonsqueezy, which is what every existing invocation of this
  * file means.
  */
 export async function seedProviderPrices(
-  provider: 'lemonsqueezy' | 'paddle' = 'lemonsqueezy',
+  provider: 'lemonsqueezy' | 'paddle' | 'polar' = 'lemonsqueezy',
 ): Promise<void> {
   const plan = PROVIDER_PLANS[provider];
   if (!plan) {
     throw new Error(
-      `Unknown provider "${provider}". Expected lemonsqueezy or paddle.`,
+      `Unknown provider "${provider}". Expected lemonsqueezy, paddle or polar.`,
     );
   }
 
@@ -460,13 +585,13 @@ export async function seedProviderPrices(
 
 if (require.main === module) {
   const arg = process.argv[2];
-  if (arg && arg !== 'lemonsqueezy' && arg !== 'paddle') {
+  if (arg && arg !== 'lemonsqueezy' && arg !== 'paddle' && arg !== 'polar') {
     console.error(
-      `Unknown provider "${arg}". Expected lemonsqueezy or paddle.`,
+      `Unknown provider "${arg}". Expected lemonsqueezy, paddle or polar.`,
     );
     process.exit(1);
   }
-  seedProviderPrices(arg as 'lemonsqueezy' | 'paddle' | undefined)
+  seedProviderPrices(arg as 'lemonsqueezy' | 'paddle' | 'polar' | undefined)
     .then(() => process.exit(0))
     .catch((error) => {
       console.error('provider_prices seed failed:', error);

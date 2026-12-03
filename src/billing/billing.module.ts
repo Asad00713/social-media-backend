@@ -27,7 +27,10 @@ import { StripeAdapter } from './providers/stripe.adapter';
 import { LemonSqueezyAdapter } from './providers/lemonsqueezy.adapter';
 import { PaddleClient } from './providers/paddle.client';
 import { PaddleAdapter } from './providers/paddle.adapter';
+import { PolarClient } from './providers/polar.client';
+import { PolarAdapter } from './providers/polar.adapter';
 import { PaddleWebhookService } from './services/paddle-webhook.service';
+import { PolarWebhookService } from './services/polar-webhook.service';
 import { WorkspaceRoleModule } from '../workspace-members/workspace-role.module';
 import { EmailModule } from '../email/email.module';
 import { NotificationPreferencesModule } from '../notification-preferences/notification-preferences.module';
@@ -52,16 +55,19 @@ const PROVIDER_ADAPTER_REGISTRATION = {
     StripeAdapter,
     LemonSqueezyAdapter,
     PaddleAdapter,
+    PolarAdapter,
   ],
   useFactory: (
     registry: ProviderRegistryService,
     stripe: StripeAdapter,
     lemonsqueezy: LemonSqueezyAdapter,
     paddle: PaddleAdapter,
+    polar: PolarAdapter,
   ): true => {
     registry.register(stripe);
     registry.register(lemonsqueezy);
     registry.register(paddle);
+    registry.register(polar);
     return true;
   },
 };
@@ -100,9 +106,12 @@ const PROVIDER_ADAPTER_REGISTRATION = {
     LemonSqueezyClient,
     PaddleClient,
     PaddleWebhookService,
+    PolarClient,
+    PolarWebhookService,
     StripeAdapter,
     LemonSqueezyAdapter,
     PaddleAdapter,
+    PolarAdapter,
     PROVIDER_ADAPTER_REGISTRATION,
     // Not an APP_GUARD: plan gating is opt-in per controller via
     // @RequiresFeature. See requires-feature.decorator.ts for why a global
@@ -129,6 +138,7 @@ const PROVIDER_ADAPTER_REGISTRATION = {
     StripeAdapter,
     LemonSqueezyAdapter,
     PaddleAdapter,
+    PolarAdapter,
     PlanFeatureGuard,
   ],
 })

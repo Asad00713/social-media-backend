@@ -1,0 +1,918 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { and, eq } from 'drizzle-orm';
+import { db } from '../../drizzle/db';
+import {
+  plans,
+  providerSubscriptions,
+  subscriptions,
+} from '../../drizzle/schema';
+import {
+  BillingEmailService,
+  billingEmailKey,
+} from './billing-email.service';
+import {
+  isPolarTerminal,
+  mapPolarStatus,
+} from '../providers/polar-status.util';
+import {
+  verifyPolarSignature,
+  POLAR_WEBHOOK_SECRET_ENV,
+} from '../providers/polar-signature.util';
+import type { PolarOrder, PolarSubscription } from '../providers/polar.types';
+import { rehomeDefault } from './rehome-default.util';
+import { revokeBasePlan } from './revoke-entitlements.util';
+import { isLive } from './provider-subscription.util';
+import { SubscriptionLookupService } from './subscription-lookup.service';
+import { PaymentAlertsService } from './payment-alerts.service';
+
+const PROVIDER = 'polar' as const;
+
+/**
+ * Events that carry a Subscription entity as `data`.
+ *
+ * `subscription.revoked` and `subscription.canceled` are BOTH here but mean
+ * very different things — see the class comment. There is deliberately no
+ * `subscription.deleted`: Polar has no such event.
+ */
+const SUBSCRIPTION_EVENTS = new Set([
+  'subscription.created',
+  'subscription.active',
+  'subscription.updated',
+  'subscription.canceled',
+  'subscription.uncanceled',
+  'subscription.revoked',
+  'subscription.past_due',
+  'subscription.paused',
+  'subscription.resumed',
+  'subscription.cycled',
+  'subscription.migrated',
+]);
+
+/** Events that carry an Order entity as `data`. */
+const ORDER_EVENTS = new Set([
+  'order.paid',
+  'order.refunded',
+]);
+
+/**
+ * Polar's envelope. Four fields, not two — `data` IS the entity, with the same
+ * schema as the REST GET, so one parser serves both.
+ */
+interface PolarEnvelope<T = unknown> {
+  type?: string;
+  timestamp?: string;
+  api_version?: string;
+  data?: T;
+}
+
+/** The provider row an event is about. */
+interface Target {
+  rowId: number;
+  subscriptionId: number;
+  /** Read from the ROW, never inferred from a product id. */
+  itemType: string;
+  isDefault: boolean;
+  providerStatus: string | null;
+  /** Selected so `isLive` can judge the row as it stood before an event. */
+  endsAt: Date | null;
+}
+
+/**
+ * Polar webhooks.
+ *
+ * Shaped on `PaddleWebhookService`, and the two hard-won rules carry over
+ * unchanged:
+ *
+ * 1. **Ordering is not guaranteed.** A row already terminal refuses to leave
+ *    that state, so a late `subscription.updated` carrying `active` that
+ *    overtook a revocation cannot resurrect a dead account, restore its
+ *    limits, or re-claim the single `is_default` slot a fresh signup at
+ *    another provider may already hold.
+ *
+ * 2. **Anything that ends a subscription must leave `provider_subscriptions`
+ *    telling the truth** — the row written dead AND `is_default` released, or
+ *    the account reads as paying while nothing bills it and can never
+ *    re-subscribe, because the partial unique index allows exactly one
+ *    `is_default` row and a dead one keeps the slot.
+ *
+ * What is specific to Polar, and each of these is a way to lose money or cut
+ * off a paying customer:
+ *
+ * - **🔥 `canceled` is NOT the end; `revoked` is.** This is the classic Polar
+ *   integration bug. `subscription.canceled` means SCHEDULED to end: the
+ *   status stays `active`, `cancel_at_period_end` flips true, and the customer
+ *   keeps access until `current_period_end`. Only `subscription.revoked` ends
+ *   access now. Treating `canceled` as terminal would drop someone to FREE
+ *   with three paid weeks left, and `subscription.uncanceled` exists precisely
+ *   because they can change their mind.
+ *
+ * - **`canceled_at` is not a terminal signal either.** Polar's own field doc:
+ *   "The subscription might still be active if `cancel_at_period_end` is
+ *   `true`." So it is non-null for the whole remaining paid period. Nothing
+ *   here reads it to decide access; only `status` does.
+ *
+ * - **One product per subscription.** An add-on is its own Polar subscription,
+ *   so unlike Paddle there is no "items array no longer lists that price"
+ *   signal to interpret — each add-on fires its own lifecycle events against
+ *   its own row.
+ *
+ * - **`subscription.active` fires more than once.** Polar: "whether because
+ *   it's a new paid subscription or because payment was recovered." So it must
+ *   be idempotent, which is why the plan is applied on it rather than only on
+ *   a row's creation.
+ *
+ * - **`order.paid`, not `order.created`, is the money signal.** Polar: "When
+ *   you receive this event, the order is fully processed and payment has been
+ *   received."
+ */
+@Injectable()
+export class PolarWebhookService {
+  private readonly logger = new Logger(PolarWebhookService.name);
+
+  constructor(
+    private readonly lookup: SubscriptionLookupService,
+    private readonly paymentAlerts: PaymentAlertsService,
+    private readonly billingEmail: BillingEmailService,
+  ) {}
+
+  // --------------------------------------------------------------- signature
+
+  /**
+   * Whether this body really came from Polar.
+   *
+   * The work is in `polar-signature.util.ts`; this reads the secret and logs.
+   * Returns FALSE when the secret is unset — an unsigned, publicly reachable
+   * endpoint that mutates billing state is worse than a dropped webhook Polar
+   * will retry.
+   */
+  verifySignature(
+    raw: Buffer,
+    headers: Record<string, string | string[] | undefined>,
+  ): boolean {
+    const result = verifyPolarSignature(
+      raw,
+      headers,
+      process.env[POLAR_WEBHOOK_SECRET_ENV],
+    );
+    if (!result.ok) {
+      if (result.reason === 'no-secret') {
+        this.logger.error(
+          `${POLAR_WEBHOOK_SECRET_ENV} is not set; rejecting the webhook ` +
+            'rather than trusting an unverified body.',
+        );
+      } else {
+        this.logger.warn(`Rejected a Polar webhook: ${result.reason}`);
+      }
+    }
+    return result.ok;
+  }
+
+  // ------------------------------------------------------------------ events
+
+  async handleEvent(eventType: string, payload: unknown): Promise<void> {
+    const envelope = (payload ?? {}) as PolarEnvelope;
+
+    if (SUBSCRIPTION_EVENTS.has(eventType)) {
+      await this.handleSubscription(
+        eventType,
+        (envelope.data ?? {}) as PolarSubscription,
+      );
+      return;
+    }
+    if (ORDER_EVENTS.has(eventType)) {
+      await this.handleOrder(eventType, (envelope.data ?? {}) as PolarOrder);
+      return;
+    }
+
+    this.logger.log(`Ignoring unhandled Polar event ${eventType}`);
+  }
+
+  // ----------------------------------------------------------- subscriptions
+
+  private async handleSubscription(
+    eventType: string,
+    sub: PolarSubscription,
+  ): Promise<void> {
+    const polarId = strOf(sub.id);
+    if (!polarId) {
+      this.logger.warn(`${eventType} arrived with no subscription id`);
+      return;
+    }
+
+    let target = await this.findTarget(polarId);
+
+    /**
+     * Which events may CREATE a row.
+     *
+     * Both `subscription.created` and `subscription.active` can, and that is
+     * not belt-and-braces. Polar delivers out of order, so `active` can
+     * legitimately arrive first; and `created` fires for a subscription that
+     * is not yet paid (`incomplete`), so treating only `created` as the birth
+     * would attach a row for a checkout that may never complete, while
+     * treating only `active` would miss the creation entirely if `created`
+     * landed second and found no row.
+     */
+    const mayCreate =
+      eventType === 'subscription.created' ||
+      eventType === 'subscription.active';
+
+    if (!target && mayCreate) {
+      target = await this.createRowFromCheckout(polarId, sub);
+    }
+
+    /**
+     * The plan the checkout bought, applied on EVERY creating event rather
+     * than only the one that creates the row.
+     *
+     * Putting it inside `createRowFromCheckout` looked equivalent on Paddle
+     * and was not: that runs only when no row exists yet. Polar delivers
+     * at-least-once and out of order, and `subscription.active` fires again on
+     * every recovered payment — so a redelivered event finds the row already
+     * there, skips the creation, and would skip the plan with it, leaving an
+     * account paying for Basic on Free's limits with no way to recover short
+     * of editing the database. Writing it here makes the event idempotent in
+     * the way Polar's delivery guarantees require.
+     *
+     * Guarded on a non-terminal status so a replayed `active` cannot re-grant
+     * a plan to an account that has since been revoked.
+     */
+    if (target && mayCreate && !isPolarTerminal(sub.status)) {
+      await this.applyPurchasedPlan(target.subscriptionId, sub.metadata ?? {});
+    }
+
+    if (!target) {
+      this.logger.warn(
+        `No Polar provider row for subscription ${polarId} (${eventType}); ` +
+          'nothing to update.',
+      );
+      return;
+    }
+
+    await this.applyStatus(target, sub, eventType);
+
+    // Dunning, AFTER the status is written so the alert's `wasPastDue` read
+    // and the row both agree about where the account stands.
+    //
+    // Polar has no `order.payment_failed` event — a declined card surfaces
+    // only as `subscription.past_due` — so this is the single place a failed
+    // payment can be noticed. Without it a customer's card could fail, Polar
+    // could exhaust its retries, and the subscription could be revoked with
+    // the account dropping to FREE having been told nothing. That exact gap
+    // shipped on the Paddle path.
+    if (eventType === 'subscription.past_due') {
+      await this.notifyPastDue(target, sub);
+    }
+  }
+
+  /**
+   * The first provider row for a subscription Polar has just created.
+   *
+   * The account is found through the metadata the checkout set — Polar copies
+   * a checkout's metadata onto the resulting subscription, which is the whole
+   * reason `createCheckout` puts `user_id` and `workspace_id` there. Nothing
+   * is inferred from the email: two accounts can share one, and billing the
+   * wrong one is not recoverable by a later event.
+   */
+  private async createRowFromCheckout(
+    polarId: string,
+    sub: PolarSubscription,
+  ): Promise<Target | null> {
+    const userId = strOf(sub.metadata?.['user_id']);
+    if (!userId) {
+      this.logger.warn(
+        `Polar subscription ${polarId} carries no user_id in metadata; ` +
+          'cannot attach it to an account.',
+      );
+      return null;
+    }
+
+    const ours = (await db
+      .select({ id: subscriptions.id })
+      .from(subscriptions)
+      .where(eq(subscriptions.userId, userId))) as { id: number }[];
+    const subscriptionId = ours[0]?.id;
+    if (!subscriptionId) {
+      this.logger.warn(
+        `No subscription row for user ${userId} (Polar ${polarId}).`,
+      );
+      return null;
+    }
+
+    // The item type comes from the checkout's own metadata rather than being
+    // assumed to be BASE_PLAN: at Polar an add-on is a separate subscription
+    // that arrives through this same path, so assuming the base plan would
+    // overwrite the plan row with an add-on's id and leave the account's real
+    // plan pointing at the wrong product.
+    const itemType = strOf(sub.metadata?.['item_type']) ?? 'BASE_PLAN';
+
+    // `isDefault` TRUE only for the base plan: the flag names the provider
+    // billing the ACCOUNT, and the partial unique index allows exactly one
+    // row to carry it. An add-on insert claiming it would raise 23505 AFTER
+    // Polar had already taken the money.
+    const inserted = (await db
+      .insert(providerSubscriptions)
+      .values({
+        subscriptionId,
+        provider: PROVIDER,
+        itemType,
+        providerSubscriptionId: polarId,
+        providerCustomerId: strOf(sub.customer_id),
+        providerPriceId: strOf(sub.product_id),
+        providerQuantity: 1,
+        providerStatus: sub.status ?? null,
+        isDefault: itemType === 'BASE_PLAN',
+      })
+      .onConflictDoUpdate({
+        target: [
+          providerSubscriptions.subscriptionId,
+          providerSubscriptions.provider,
+          providerSubscriptions.itemType,
+        ],
+        set: {
+          providerSubscriptionId: polarId,
+          providerCustomerId: strOf(sub.customer_id),
+          providerStatus: sub.status ?? null,
+          updatedAt: new Date(),
+        },
+      })
+      .returning({
+        rowId: providerSubscriptions.id,
+        subscriptionId: providerSubscriptions.subscriptionId,
+        itemType: providerSubscriptions.itemType,
+        isDefault: providerSubscriptions.isDefault,
+        providerStatus: providerSubscriptions.providerStatus,
+        endsAt: providerSubscriptions.endsAt,
+      })) as Target[];
+
+    this.logger.log(
+      `Attached Polar subscription ${polarId} (${itemType}) to subscription ` +
+        `${subscriptionId} for user ${userId}`,
+    );
+
+    return inserted[0] ?? null;
+  }
+
+  /**
+   * Put the account on the plan its checkout named.
+   *
+   * The code is read from the subscription's metadata, which we set when
+   * creating the checkout — but it arrives back over a public endpoint, so it
+   * is validated against the `plans` table before it reaches the column every
+   * limit check reads. (Signature verification already proves the body is
+   * Polar's; this guards against our own stale or mistyped metadata.)
+   *
+   * A code we cannot place is logged and skipped rather than thrown. The
+   * payment has already happened and the provider row is already written;
+   * throwing would 500 a delivery and lose the attachment too, which is
+   * strictly worse than an account on the wrong plan that a human can fix.
+   */
+  private async applyPurchasedPlan(
+    subscriptionId: number,
+    metadata: Record<string, unknown>,
+  ): Promise<void> {
+    // Only the base plan sets the account's plan. An add-on's checkout carries
+    // its own metadata through this path, and letting it write `plan_code`
+    // would be a no-op at best and a wrong plan at worst.
+    const itemType = strOf(metadata['item_type']) ?? 'BASE_PLAN';
+    if (itemType !== 'BASE_PLAN') return;
+
+    const planCode = strOf(metadata['plan_code']);
+    if (!planCode) {
+      this.logger.error(
+        `Polar checkout for account ${subscriptionId} carried no plan_code; ` +
+          'the account keeps its current plan.',
+      );
+      return;
+    }
+
+    const known = (await db
+      .select({ code: plans.code })
+      .from(plans)
+      .where(eq(plans.code, planCode))) as { code: string }[];
+
+    if (known.length === 0) {
+      this.logger.error(
+        `Polar checkout for account ${subscriptionId} named plan ` +
+          `"${planCode}", which is not in the plans table; ignoring it.`,
+      );
+      return;
+    }
+
+    await db
+      .update(subscriptions)
+      .set({ planCode, updatedAt: new Date() })
+      .where(eq(subscriptions.id, subscriptionId));
+
+    // `plan_code` is what the UI shows; `workspace_usage` is what actually
+    // GATES. They are separate rows, and on the Paddle path nothing wrote the
+    // second one — so the account read "Basic plan" while still holding Free's
+    // channel, seat, AI and storage limits, paying for a plan it could not
+    // use. Only plan CHANGES and the Stripe webhook refreshed limits; a first
+    // purchase through a hosted checkout had no such moment. This is it.
+    //
+    // Add-ons are zero here on purpose: this is the base plan arriving, and
+    // any add-on bought later fans its own limits out through
+    // `addon.service`. Passing anything else would count a purchase twice.
+    const owner = (await db
+      .select({ userId: subscriptions.userId })
+      .from(subscriptions)
+      .where(eq(subscriptions.id, subscriptionId))) as { userId: string }[];
+    const userId = owner[0]?.userId;
+
+    if (userId) {
+      await this.lookup.applyLimitsToAllWorkspaces(userId, planCode, {
+        extraChannels: 0,
+        extraMembers: 0,
+        extraWorkspaces: 0,
+        extraAiTokens: 0,
+      });
+    }
+
+    this.logger.log(
+      `Account ${subscriptionId} is now on ${planCode} (Polar checkout).`,
+    );
+  }
+
+  /**
+   * Write what the event says, refusing to move a dead row back to life.
+   *
+   * Two tables: the provider row (what Polar is doing) and our own
+   * subscription row (what the customer is entitled to).
+   */
+  private async applyStatus(
+    target: Target,
+    sub: PolarSubscription,
+    eventType: string,
+  ): Promise<void> {
+    const status = (sub.status ?? '').toLowerCase();
+
+    // ORDERING IS NOT GUARANTEED. A terminal row must not be revived by a
+    // stale event delivered late: a revocation then an `active` arriving out
+    // of order would restore the customer's limits and re-claim an
+    // `is_default` slot something else may already hold.
+    const current = (target.providerStatus ?? '').toLowerCase();
+
+    // Whether the row was still entitling anything BEFORE this event. The
+    // plan-ended email keys on it, and it has to be read here: the writes
+    // below are what make it false.
+    //
+    // `isLive` rather than `isPolarTerminal`, which is NOT the same question.
+    // `isPolarTerminal` knows only Polar's own vocabulary, but the status a
+    // terminated row ends up holding is `expired` — that is what
+    // `revokeBasePlan` sweeps every row of the provider to. So a redelivered
+    // revocation meets `expired`, which `isPolarTerminal` does not recognise
+    // and would have emailed a second time. `isLive` denies both words.
+    const wasLive = isLive(target as never);
+
+    if (isPolarTerminal(current) && !isPolarTerminal(status)) {
+      this.logger.warn(
+        `Ignoring a stale Polar event: provider row ${target.rowId} is ` +
+          `already ${current} and the event carries ${status || 'no status'}.`,
+      );
+      return;
+    }
+
+    /**
+     * 🔥 The cancel/revoke distinction, and the reason this is not just
+     * `isPolarTerminal(status)`.
+     *
+     * `subscription.canceled` arrives with the status STILL `active` and
+     * `cancel_at_period_end: true` — the customer has cancelled but keeps
+     * access until the period ends. So the status alone correctly says "not
+     * terminal", and that is what we want.
+     *
+     * `subscription.revoked` is the one that ends access. Polar sets the
+     * status to `canceled` on it, so the status alone would usually be
+     * enough — but the EVENT is named here as well, because a revocation
+     * whose payload status had not yet flipped would otherwise be read as a
+     * mere update and leave a revoked customer fully entitled.
+     */
+    const terminal =
+      eventType === 'subscription.revoked' || isPolarTerminal(status);
+
+    // (a) the provider row. On termination `is_default` is RELEASED, so the
+    // single slot the partial unique index allows is free for whatever bills
+    // this account next. A `paused` or `past_due` row KEEPS it: Polar is still
+    // this account's provider.
+    const patch: Record<string, unknown> = {
+      // `expired` rather than Polar's own word when terminal.
+      //
+      // `isLive` is a DENY-LIST that fails OPEN, and it does not know Polar's
+      // `trial_ended` — so a row left holding that word would read as STILL
+      // BILLING, keeping the account's `is_default` slot and making a later
+      // real signup raise 23505 after the money had been taken. `expired` is
+      // a word every liveness check already denies. One spelling per fact.
+      providerStatus: terminal ? 'expired' : (sub.status ?? null),
+      renewsAt: dateOf(sub.current_period_end),
+      updatedAt: new Date(),
+    };
+    if (sub.product_id) patch.providerPriceId = sub.product_id;
+
+    if (terminal) {
+      patch.isDefault = false;
+      patch.renewsAt = null;
+      patch.endsAt =
+        dateOf(sub.ended_at) ?? dateOf(sub.canceled_at) ?? new Date();
+    } else if (sub.cancel_at_period_end) {
+      // Cancelled but still running: record when it ends. Our own row's
+      // `cancelAtPeriodEnd` is set below from the same flag.
+      patch.endsAt =
+        dateOf(sub.ends_at) ?? dateOf(sub.current_period_end) ?? null;
+    } else {
+      // Un-cancelled (`subscription.uncanceled`), or simply still running:
+      // clear a previously recorded end date, or a row that changed its mind
+      // keeps an `ends_at` in the past and reads as expired to `isLive`.
+      patch.endsAt = null;
+    }
+
+    await db
+      .update(providerSubscriptions)
+      .set(patch)
+      .where(eq(providerSubscriptions.id, target.rowId));
+
+    // (b) our own subscription row.
+    //
+    // Read the plan BEFORE the write below, which replaces it with 'FREE':
+    // the email names the plan that ENDED, and after the write there is
+    // nothing left to say was lost. `webhook.service.ts` keeps the same
+    // `endedPlanCode` for the same reason.
+    const endedPlanCode = terminal
+      ? ((
+          (await db
+            .select({ planCode: subscriptions.planCode })
+            .from(subscriptions)
+            .where(eq(subscriptions.id, target.subscriptionId))) as {
+            planCode: string | null;
+          }[]
+        )[0]?.planCode ?? null)
+      : null;
+
+    // Only the base plan moves the ACCOUNT's status. An add-on is its own
+    // Polar subscription here, and letting its lifecycle write
+    // `subscriptions.status` would let one cancelled add-on mark the whole
+    // account cancelled.
+    if (target.itemType === 'BASE_PLAN') {
+      const mapped = mapPolarStatus(sub.status, sub.cancel_at_period_end);
+      const subPatch: Record<string, unknown> = {
+        status: terminal ? 'canceled' : mapped.status,
+        cancelAtPeriodEnd: mapped.cancelAtPeriodEnd,
+        updatedAt: new Date(),
+      };
+      const periodEnd = dateOf(sub.current_period_end);
+      if (periodEnd) subPatch.currentPeriodEnd = periodEnd;
+
+      // The trial end, which `TrialEndingCron` is the only reader of.
+      //
+      // It filters on `subscriptions.trial_end` (`> now` and `<= now + 3
+      // days`), so a subscription that never records one is invisible to the
+      // sweep: no warning mail, then a charge. Nothing wrote this column on
+      // the Paddle path at all until it was found in review.
+      //
+      // Written only when the event actually carries a date. Polar clears
+      // `trial_end` once a trial is over and `subscription.updated` fires for
+      // reasons of its own, so clearing the column on an event that merely
+      // omits it would erase the date before the sweep next ran: the same
+      // outage by a different route.
+      const trialEnd = dateOf(sub.trial_end);
+      if (trialEnd) subPatch.trialEnd = trialEnd;
+
+      if (terminal) {
+        subPatch.planCode = 'FREE';
+        subPatch.cancelAtPeriodEnd = false;
+        subPatch.scheduledPlanCode = null;
+        subPatch.scheduledChangeAt = null;
+        subPatch.canceledAt = new Date();
+      }
+
+      await db
+        .update(subscriptions)
+        .set(subPatch)
+        .where(eq(subscriptions.id, target.subscriptionId));
+    }
+
+    if (terminal) {
+      await revokeBasePlan({
+        provider: PROVIDER,
+        subscriptionId: target.subscriptionId,
+        limits: this.lookup,
+      });
+
+      // AFTER `revokeBasePlan`, never before. That call marks every Polar
+      // sibling row dead, so `rehomeDefault`'s liveness filter rejects them
+      // all and only a genuinely live row at ANOTHER provider can inherit.
+      // Running it first would hand the flag to a row this same call is about
+      // to kill — and a cutover account whose Polar plan lapses after the
+      // customer moved elsewhere would otherwise be left with zero defaults
+      // while something actively bills it.
+      if (target.isDefault) {
+        await rehomeDefault({
+          subscriptionId: target.subscriptionId,
+          excludeRowId: target.rowId,
+        });
+      }
+
+      // Last, because it is the only step here that is not a billing write:
+      // everything above has to land even when the mail does not.
+      await this.emailPlanEnded(target, sub, wasLive, endedPlanCode);
+    }
+  }
+
+  /**
+   * Tell the customer their plan ended and they are back on Free.
+   *
+   * Three things decide whether it goes out, and all three are load-bearing:
+   *
+   * - **The plan that ENDED, not the one we just wrote.** `applyStatus`
+   *   overwrites `plan_code` with 'FREE' as it terminates, so `endedPlanCode`
+   *   is captured before that write and passed in.
+   * - **Nothing ended for an account already on FREE.** A never-paying
+   *   account, or one an earlier delivery already reset, has nothing to be
+   *   told.
+   * - **A redelivered terminal event emails once.** The stale-event guard at
+   *   the top of `applyStatus` does NOT cover this: it only returns early
+   *   when a terminal ROW meets a non-terminal EVENT, so a revocation
+   *   arriving twice runs the whole method both times. `wasLive` is the
+   *   liveness of the row BEFORE this event, so a second delivery — which
+   *   finds a row the first one already killed — says nothing.
+   *
+   * Failures are swallowed: the webhook must answer 2xx within Polar's ten
+   * seconds or the event is retried, and ten consecutive failed events
+   * DISABLE the endpoint entirely.
+   */
+  private async emailPlanEnded(
+    target: Target,
+    sub: PolarSubscription,
+    wasLive: boolean,
+    endedPlanCode: string | null,
+  ): Promise<void> {
+    try {
+      if (target.itemType !== 'BASE_PLAN') return;
+      if (!wasLive) return;
+      if (!endedPlanCode || endedPlanCode === 'FREE') return;
+
+      const account = await this.accountFor(target.subscriptionId);
+      if (!account) return;
+
+      const endedAt = dateOf(sub.ended_at) ?? dateOf(sub.canceled_at);
+      await this.billingEmail.planChanged({
+        userId: account.userId,
+        kind: 'ended',
+        fromPlan: await this.billingEmail.planName(endedPlanCode),
+        toPlan: 'Free',
+        billed: null,
+        // Both null on purpose: the plan is already over, so there is no next
+        // charge and no end date still to come.
+        nextCharge: null,
+        endsOn: null,
+        dedupeKey: billingEmailKey(
+          'plan-changed',
+          account.userId,
+          'ended',
+          strOf(sub.id) ?? String(target.subscriptionId),
+          endedAt?.getTime() ?? Date.now(),
+        ),
+      });
+    } catch (error) {
+      this.logger.warn(
+        `Billing email (plan ended) skipped: ` +
+          `${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  // -------------------------------------------------------------- payments
+
+  /**
+   * Order events carry an ORDER, so the provider subscription id is
+   * `data.subscription_id` — `data.id` is the order's own id. Reading
+   * `data.id` here would look an order id up in the subscription column and
+   * silently match nothing.
+   *
+   * They carry no subscription status, so they never write the provider row's
+   * status: `subscription.updated` follows and is the authority for that.
+   * What they move is our own dunning state.
+   *
+   * `order.paid` is the money-received signal — Polar: "the order is fully
+   * processed and payment has been received". There is no `payment_failed`
+   * order event; a failure surfaces as `subscription.past_due`, which is
+   * handled on the subscription path and is where the dunning email is sent
+   * from.
+   */
+  private async handleOrder(
+    eventType: string,
+    order: PolarOrder,
+  ): Promise<void> {
+    const polarId = strOf(order.subscription_id);
+    if (!polarId) {
+      // A one-off purchase with no subscription. Nothing here concerns it.
+      this.logger.log(`${eventType} carries no subscription_id; ignoring.`);
+      return;
+    }
+
+    const target = await this.findTarget(polarId);
+    if (!target) {
+      this.logger.warn(
+        `No Polar provider row for subscription ${polarId} (${eventType}).`,
+      );
+      return;
+    }
+
+    const refunded = eventType === 'order.refunded';
+    // `total_amount` is after discounts AND taxes: what the customer actually
+    // paid. Polar exposes seven amount fields and the others under-report.
+    const amountMinor = order.total_amount ?? null;
+    // Keyed on the ORDER, so a redelivery of the same event alerts once.
+    // Polar retries any non-2xx, and `billing_payment_alerts` claims this key
+    // atomically — without it a retry storm is an email storm.
+    const alertKey = `${PROVIDER}:${refunded ? 'refunded' : 'paid'}:${order.id}`;
+
+    const account = await this.accountFor(target.subscriptionId);
+    // Read BEFORE the write: `wasPastDue` is the recovery alert's evidence
+    // that there was something to recover from, and the write below is what
+    // destroys it.
+    const wasPastDue = account?.status === 'past_due';
+
+    // A successful payment clears dunning. Only on the base plan: an add-on
+    // order paying does not make the account's plan active.
+    if (!refunded && target.itemType === 'BASE_PLAN' && wasPastDue) {
+      await db
+        .update(subscriptions)
+        .set({ status: 'active', updatedAt: new Date() })
+        .where(eq(subscriptions.id, target.subscriptionId));
+    }
+
+    if (!account) return;
+
+    try {
+      if (refunded) {
+        // Logged, not alerted: a refund is usually something we did on
+        // purpose, and `payment-alerts.service` has no vocabulary for it.
+        // Telling a customer their refund "failed" would be worse than
+        // silence.
+        this.logger.log(
+          `Polar refunded order ${order.id} on subscription ` +
+            `${target.subscriptionId} (${amountMinor ?? 'unknown'} minor units).`,
+        );
+        return;
+      }
+
+      await this.paymentAlerts.paymentSucceeded({
+        userId: account.userId,
+        provider: PROVIDER,
+        alertKey,
+        amountMinor,
+        planCode: account.planCode,
+        wasPastDue,
+      });
+    } catch (error) {
+      // The webhook must answer 2xx whatever happens to an alert: a 500 here
+      // is a Polar retry of an event already applied, and ten consecutive
+      // failed events disable the endpoint.
+      this.logger.warn(
+        `Polar payment alert (${eventType}) skipped: ` +
+          `${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  /**
+   * The payment-failed alert and email, sent from the subscription path.
+   *
+   * Polar has no `order.payment_failed`: a failed charge surfaces as
+   * `subscription.past_due`. So this is reached from `applyStatus`'s caller
+   * rather than from an order event — which is why it takes the subscription.
+   *
+   * The EMAIL is mandatory and separate from the in-app alert.
+   * `payment-alerts.service` says so in its own words: the alert rings a bell
+   * and is conditional on the user's `billing_alert` preference; the email is
+   * not, because a customer whose card declined has to find out even when
+   * they are not logged in — which is the normal case during a dunning retry
+   * window.
+   */
+  private async notifyPastDue(
+    target: Target,
+    sub: PolarSubscription,
+  ): Promise<void> {
+    if (target.itemType !== 'BASE_PLAN') return;
+
+    const account = await this.accountFor(target.subscriptionId);
+    if (!account) return;
+
+    // Keyed on the subscription plus the period, so one dunning cycle alerts
+    // once however many times Polar redelivers `past_due`.
+    const alertKey =
+      `${PROVIDER}:failed:${strOf(sub.id) ?? target.subscriptionId}:` +
+      `${dateOf(sub.current_period_end)?.getTime() ?? 0}`;
+
+    try {
+      await this.paymentAlerts.paymentFailed({
+        userId: account.userId,
+        provider: PROVIDER,
+        alertKey,
+        amountMinor: sub.amount ?? null,
+        // Polar does not put the declined card in the payload, so the alert
+        // falls back to the account's saved default rather than naming a card
+        // we are guessing at.
+        card: null,
+        reason: null,
+      });
+
+      await this.billingEmail.paymentFailed({
+        userId: account.userId,
+        planName: await this.billingEmail.planName(account.planCode ?? 'FREE'),
+        amountCents: sub.amount ?? 0,
+        currency: (sub.currency ?? 'usd').toLowerCase(),
+        cardLast4: null,
+        cardBrand: null,
+        reason: null,
+        nextAttempt: null,
+        dedupeKey: billingEmailKey('payment-failed', PROVIDER, alertKey, 0),
+      });
+    } catch (error) {
+      this.logger.warn(
+        `Polar dunning notice skipped: ` +
+          `${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  // ---------------------------------------------------------------- helpers
+
+  /**
+   * The provider row for a Polar subscription id.
+   *
+   * NOT scoped to BASE_PLAN, unlike the Paddle version. There, every row of an
+   * account shares one Paddle subscription id, so the base plan had to be
+   * named to pick one. Here each row has its own id, so the id alone
+   * identifies exactly one row — and filtering on BASE_PLAN would make every
+   * add-on's events find nothing.
+   */
+  private async findTarget(polarId: string): Promise<Target | null> {
+    const rows = (await db
+      .select({
+        rowId: providerSubscriptions.id,
+        subscriptionId: providerSubscriptions.subscriptionId,
+        itemType: providerSubscriptions.itemType,
+        isDefault: providerSubscriptions.isDefault,
+        providerStatus: providerSubscriptions.providerStatus,
+        endsAt: providerSubscriptions.endsAt,
+      })
+      .from(providerSubscriptions)
+      .where(
+        and(
+          eq(providerSubscriptions.provider, PROVIDER),
+          eq(providerSubscriptions.providerSubscriptionId, polarId),
+        ),
+      )) as Target[];
+
+    return rows[0] ?? null;
+  }
+
+  /** The billing owner, and the dunning state an alert needs. */
+  private async accountFor(subscriptionId: number): Promise<{
+    userId: string;
+    status: string | null;
+    planCode: string | null;
+  } | null> {
+    const rows = (await db
+      .select({
+        userId: subscriptions.userId,
+        status: subscriptions.status,
+        planCode: subscriptions.planCode,
+      })
+      .from(subscriptions)
+      .where(eq(subscriptions.id, subscriptionId))) as {
+      userId: string;
+      status: string | null;
+      planCode: string | null;
+    }[];
+
+    return rows[0] ?? null;
+  }
+}
+
+/**
+ * A string value, or null.
+ *
+ * Narrowed to primitives on purpose: a bare `String(value)` turns an object
+ * into the literal `'[object Object]'`, which would then be written into
+ * `provider_subscription_id` and looked up by later webhooks as a real id — a
+ * lookup that silently matches nothing, or collides with another account that
+ * suffered the same coercion.
+ *
+ * Numbers are accepted because Polar's metadata values come back as
+ * `string | number | boolean`: a `workspace_id` we sent as a string is
+ * documented to return as one, but the type permits a number and a silent
+ * null here would orphan the subscription from its account.
+ */
+function strOf(value: unknown): string | null {
+  if (typeof value === 'string') return value.length > 0 ? value : null;
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return null;
+}
+
+function dateOf(value: string | null | undefined): Date | null {
+  if (!value) return null;
+  const d = new Date(value);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
