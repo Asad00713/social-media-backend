@@ -69,6 +69,7 @@ interface Harness {
     getAddonQuantities: jest.Mock;
   };
   alerts: { paymentFailed: jest.Mock; paymentSucceeded: jest.Mock };
+  polarAdapter: { cancelAddonsAtProvider: jest.Mock };
   emails: {
     paymentFailed: jest.Mock;
     planName: jest.Mock;
@@ -145,12 +146,24 @@ function seed(tables: Record<string, Row[]>): Harness {
     }),
   };
 
+  // The Polar adapter, as a spy. Only `cancelAddonsAtProvider` is reachable
+  // from the webhook, and it is pushed onto `steps` so a test can assert it
+  // runs BEFORE the local revoke rather than after — the ordering is what
+  // keeps a crash mid-way visible to reconciliation.
+  const polarAdapter = {
+    cancelAddonsAtProvider: jest.fn().mockImplementation(() => {
+      steps.push('cancel-addons-at-provider');
+      return Promise.resolve(undefined);
+    }),
+  };
+
   const service = new PolarWebhookService(
     limits as never,
     alerts as never,
     emails as never,
+    polarAdapter as never,
   );
-  return { service, limits, alerts, emails, steps };
+  return { service, limits, alerts, emails, steps, polarAdapter };
 }
 
 /** An account already billing through Polar, on a paid plan. */
@@ -952,6 +965,209 @@ describe('PolarWebhookService: creating a provider row', () => {
     // failure `limit-resolver.util.ts` documents (PRO's 8 channels plus 3
     // bought yielding 14 usable for 11 paid).
     expect(primary?.membersLimit).toBe(3);
+  });
+
+  it('APPLIES A DEFERRED CUT from Polar units on a live event', async () => {
+    // THE HALF THAT MAKES THE DEFERRAL SAFE.
+    //
+    // `addon.service.removeAddon` now leaves `subscription_items.quantity`
+    // and `extra*Purchased` ALONE when the adapter reports
+    // `defersAddonDecrease` — Polar's `PRORATION_DOWN` is `next_period`, so
+    // it keeps billing the OLD units until the period ends and parks the new
+    // number in `pending_update.units`.
+    //
+    // That is only correct if something later applies the cut. Without this
+    // re-grant the trade would be strictly WORSE than the bug it replaced:
+    // instead of losing capacity early, the customer would keep it for free
+    // forever.
+    //
+    // Driven by Polar's own `units`, never by a number of ours, and ABSOLUTE
+    // rather than additive — so the same event redelivered converges instead
+    // of stacking.
+    const { service } = seed({
+      ...payingAccount(),
+      plans: [{ code: 'PRO' }],
+      provider_subscriptions: [
+        {
+          id: 1,
+          subscriptionId: 42,
+          provider: 'polar',
+          itemType: 'BASE_PLAN',
+          providerSubscriptionId: POLAR_SUB,
+          providerStatus: 'active',
+          isDefault: true,
+          endsAt: null,
+        },
+        {
+          id: 2,
+          subscriptionId: 42,
+          provider: 'polar',
+          itemType: 'EXTRA_MEMBER',
+          providerSubscriptionId: POLAR_ADDON_SUB,
+          providerStatus: 'active',
+          isDefault: false,
+          endsAt: null,
+          providerQuantity: 3,
+        },
+      ],
+      // Three seats were bought and are still entitled: the customer asked to
+      // drop to one, and Polar bills three until the period ends.
+      subscription_items: [
+        {
+          id: 1,
+          subscriptionId: 42,
+          itemType: 'EXTRA_MEMBER',
+          quantity: 3,
+          unitPriceCents: 300,
+          stripePriceId: PRODUCT_MEMBER,
+        },
+      ],
+      workspace: [
+        {
+          id: 'ws-primary',
+          ownerId: 'user-1',
+          createdAt: new Date('2026-01-01T00:00:00Z'),
+          deletedAt: null,
+        },
+      ],
+      workspace_usage: [
+        {
+          id: 1,
+          workspaceId: 'ws-primary',
+          channelsLimit: 8,
+          membersLimit: 3,
+          aiTokensLimit: 100000,
+          extraChannelsPurchased: 0,
+          extraMembersPurchased: 3,
+          extraAiTokensPurchased: 0,
+        },
+      ],
+    });
+
+    // The renewal that actually applies the cut: Polar now reports ONE unit.
+    await service.handleEvent(
+      'subscription.updated',
+      subEvent('active', {
+        id: POLAR_ADDON_SUB,
+        productId: PRODUCT_MEMBER,
+        units: 1,
+        metadata: {
+          user_id: 'user-1',
+          item_type: 'EXTRA_MEMBER',
+          plan_code: 'PRO',
+        },
+      }),
+    );
+
+    // The entitlement follows the provider down.
+    const usage = store.rowsOf('workspace_usage');
+    expect(
+      usage.find((u) => u.workspaceId === 'ws-primary')?.extraMembersPurchased,
+    ).toBe(1);
+
+    // And the bookkeeping row the rest of the app reads for quantities.
+    const item = store
+      .rowsOf('subscription_items')
+      .find((i) => i.itemType === 'EXTRA_MEMBER');
+    expect(item?.quantity).toBe(1);
+  });
+
+  it('does NOT touch add-on capacity when Polar reports no units', async () => {
+    // `units` is null for every non-unit subscription, so a missing value must
+    // never be read as a quantity.
+    //
+    // DEFENDED TWICE, and this test is honest about which layer it pins.
+    // Removing the webhook's own `typeof sub.units === 'number'` guard does
+    // NOT change the outcome, because `grantAddonFromCheckout` refuses a
+    // non-positive quantity itself ("refusing to write a bookkeeping row").
+    // Mutation-tested: the call-site guard is unobservable from here.
+    //
+    // So what this pins is the OUTCOME both layers exist to protect — a live
+    // add-on survives an event that carries no units — rather than claiming
+    // to prove the guard. Kept because that outcome is the thing that would
+    // cost a customer their capacity, and it would otherwise be untested.
+    const { service } = seed({
+      ...payingAccount(),
+      plans: [{ code: 'PRO' }],
+      provider_subscriptions: [
+        {
+          id: 1,
+          subscriptionId: 42,
+          provider: 'polar',
+          itemType: 'BASE_PLAN',
+          providerSubscriptionId: POLAR_SUB,
+          providerStatus: 'active',
+          isDefault: true,
+          endsAt: null,
+        },
+        {
+          id: 2,
+          subscriptionId: 42,
+          provider: 'polar',
+          itemType: 'EXTRA_MEMBER',
+          providerSubscriptionId: POLAR_ADDON_SUB,
+          providerStatus: 'active',
+          isDefault: false,
+          endsAt: null,
+          providerQuantity: 2,
+        },
+      ],
+      subscription_items: [
+        {
+          id: 1,
+          subscriptionId: 42,
+          itemType: 'EXTRA_MEMBER',
+          quantity: 2,
+          unitPriceCents: 300,
+          stripePriceId: PRODUCT_MEMBER,
+        },
+      ],
+      workspace: [
+        {
+          id: 'ws-primary',
+          ownerId: 'user-1',
+          createdAt: new Date('2026-01-01T00:00:00Z'),
+          deletedAt: null,
+        },
+      ],
+      workspace_usage: [
+        {
+          id: 1,
+          workspaceId: 'ws-primary',
+          channelsLimit: 8,
+          membersLimit: 3,
+          aiTokensLimit: 100000,
+          extraChannelsPurchased: 0,
+          extraMembersPurchased: 2,
+          extraAiTokensPurchased: 0,
+        },
+      ],
+    });
+
+    await service.handleEvent(
+      'subscription.updated',
+      subEvent('active', {
+        id: POLAR_ADDON_SUB,
+        productId: PRODUCT_MEMBER,
+        units: null,
+        metadata: {
+          user_id: 'user-1',
+          item_type: 'EXTRA_MEMBER',
+          plan_code: 'PRO',
+        },
+      }),
+    );
+
+    // Untouched, both halves.
+    const usage = store.rowsOf('workspace_usage');
+    expect(
+      usage.find((u) => u.workspaceId === 'ws-primary')?.extraMembersPurchased,
+    ).toBe(2);
+    expect(
+      store
+        .rowsOf('subscription_items')
+        .find((i) => i.itemType === 'EXTRA_MEMBER')?.quantity,
+    ).toBe(2);
   });
 
   it('converts an AI-token pack into TOKENS, not a pack count', async () => {
@@ -2084,7 +2300,11 @@ describe('PolarWebhookService: subscription.revoked is what ends access', () => 
 
     await service.handleEvent('subscription.revoked', subEvent('canceled'));
 
-    expect(steps).toEqual(['revoke', 'email']);
+    // The provider-side add-on cancel runs FIRST, before our own rows are
+    // marked dead. Asserted by POSITION, not merely by having been called:
+    // doing it after `revokeBasePlan` would leave rows reading `expired`
+    // while Polar still billed them — a leak nothing would look for.
+    expect(steps).toEqual(['cancel-addons-at-provider', 'revoke', 'email']);
 
     // And the sweep's EFFECT, which is what makes the order matter: the add-on
     // sibling was marked dead, so it could not have inherited the flag.

@@ -863,6 +863,47 @@ describe('PolarAdapter', () => {
       expect(updates[0].set).toMatchObject({ providerQuantity: 9 });
     });
 
+    it('does NOT record a LOWERED quantity, because Polar defers the cut', async () => {
+      // THE MONEY BUG THIS GUARDS.
+      //
+      // `PRORATION_DOWN` is `next_period`: the PATCH returns 200, Polar keeps
+      // billing the OLD units, and the new number waits in
+      // `pending_update.units` until `applies_at`. Writing the lower number
+      // here made our row claim a quantity Polar was not billing yet — and
+      // `providerQuantity` is the ONLY thing the direction read above uses, so
+      // the NEXT raise would be computed against a number too low and billed
+      // as a CUT. A cut bills nothing, so the customer would get the capacity
+      // for free.
+      //
+      // The webhook records it instead, from Polar's own `units`, on the
+      // renewal that actually applies the change.
+      const { adapter, patchCalls, updates } = makeAdapter({
+        rows: fiveRows(),
+      });
+      await adapter.changeAddonQuantity(1, 'EXTRA_CHANNEL', 2);
+
+      // The intent still reached Polar.
+      expect(patchCalls()).toHaveLength(1);
+      expect((patchCalls()[0].body as { units: number }).units).toBe(2);
+
+      // But our row did not move.
+      expect(updates).toEqual([]);
+    });
+
+    it('prefers the units POLAR confirms on a raise over our argument', async () => {
+      // A raise applies immediately, so the 200's `units` is the provider's
+      // own record of the fact. Taking it from the response rather than from
+      // the argument means a Polar-side clamp cannot leave our row claiming
+      // capacity nobody is billed for.
+      const { adapter, updates, polar } = makeAdapter({ rows: fiveRows() });
+      polar.patch.mockResolvedValue({ status: 'active', units: 7 });
+
+      await adapter.changeAddonQuantity(1, 'EXTRA_CHANNEL', 9);
+
+      expect(updates).toHaveLength(1);
+      expect(updates[0].set).toMatchObject({ providerQuantity: 7 });
+    });
+
     it('rejects a quantity below 1, before calling Polar', async () => {
       // `units: 0` is not "remove": at Polar it is a subscription billing for
       // nothing, which still renews and still holds a row. `removeAddon` is the
@@ -1340,6 +1381,89 @@ describe('PolarAdapter', () => {
       const { adapter, patchCalls } = makeAdapter({ rows: [] });
       await expect(adapter.cancel(1, true)).rejects.toThrow(/no provider rows/);
       expect(patchCalls()).toEqual([]);
+    });
+  });
+
+  describe('cancelAddonsAtProvider', () => {
+    it('revokes EVERY add-on and leaves the base plan alone', async () => {
+      // THE LEAK THIS CLOSES.
+      //
+      // At Polar an add-on IS its own subscription. A revocation that
+      // originates AT POLAR — dunning after a card fails, the common case —
+      // ends only the base plan, and `revokeBasePlan` then marks our add-on
+      // rows `expired`. So the app stops showing them while Polar goes on
+      // charging monthly, with no in-app route left to stop it.
+      //
+      // The base plan is skipped because the event that triggered this is
+      // the base plan already ending.
+      const { adapter, patchCalls } = makeAdapter({ rows: fiveRows() });
+
+      await adapter.cancelAddonsAtProvider(1);
+
+      const paths = patchCalls().map((c) => c.path);
+      expect(paths).toEqual([
+        'v1/subscriptions/sub_channel',
+        'v1/subscriptions/sub_member',
+        'v1/subscriptions/sub_workspace',
+        'v1/subscriptions/sub_tokens',
+      ]);
+      expect(paths).not.toContain('v1/subscriptions/sub_base');
+    });
+
+    it('revokes NOW rather than at the period end', async () => {
+      // `cancel_at_period_end` would keep billing them for a period the base
+      // plan no longer covers. There is no period left to run out.
+      const { adapter, patchCalls } = makeAdapter({ rows: fiveRows() });
+
+      await adapter.cancelAddonsAtProvider(1);
+
+      for (const call of patchCalls()) {
+        expect(call.body).toEqual({ revoke: true });
+      }
+    });
+
+    it('NEVER THROWS when Polar rejects one, and still tries the rest', async () => {
+      // THE CONTRACT, and the reason this method exists separately from
+      // `cancel()`. The caller is a webhook handler running after Polar has
+      // already moved the money, and `PolarClient` throws on ANY non-2xx —
+      // including the 404 an add-on that is already gone returns. A throw here
+      // would become a webhook 500; Polar retries that five times and
+      // disables the endpoint after ten consecutive failures, which would
+      // take billing down for every customer on the shared endpoint.
+      const { adapter, polar, patchCalls } = makeAdapter({ rows: fiveRows() });
+      polar.patch.mockRejectedValueOnce(new Error('404 Not Found'));
+
+      await expect(adapter.cancelAddonsAtProvider(1)).resolves.toBeUndefined();
+
+      // The first one failed; the other three were still attempted.
+      expect(patchCalls()).toHaveLength(4);
+    });
+
+    it('does not throw when the account has NO provider rows', async () => {
+      // `rowsFor` throws a BadRequestException on an empty result. Inside a
+      // webhook that would be a 500 for an account that simply has nothing to
+      // cancel.
+      const { adapter, patchCalls } = makeAdapter({ rows: [] });
+
+      await expect(adapter.cancelAddonsAtProvider(1)).resolves.toBeUndefined();
+      expect(patchCalls()).toEqual([]);
+    });
+
+    it('skips rows of ANOTHER provider and rows with no provider id', async () => {
+      // A cutover account can hold a live row elsewhere; revoking it here
+      // would cancel a subscription this provider does not own. A row with no
+      // provider id has nothing to call.
+      const rows = fiveRows();
+      rows[1].provider = 'paddle';
+      rows[2].providerSubscriptionId = null;
+      const { adapter, patchCalls } = makeAdapter({ rows });
+
+      await adapter.cancelAddonsAtProvider(1);
+
+      expect(patchCalls().map((c) => c.path)).toEqual([
+        'v1/subscriptions/sub_workspace',
+        'v1/subscriptions/sub_tokens',
+      ]);
     });
   });
 

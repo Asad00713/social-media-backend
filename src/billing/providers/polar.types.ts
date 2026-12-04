@@ -163,10 +163,27 @@ export interface PolarSubscription {
    */
   units?: number | null;
 
-  /** Present when a change is deferred to the next period. */
+  /**
+   * Present when a change is deferred to the next period.
+   *
+   * `units` is declared here because a DECREASE is the common deferred case
+   * and this is the only record of it. `changeAddonQuantity` sends
+   * `proration_behavior: 'next_period'` on a cut, which leaves the live
+   * `units` untouched and parks the new number here until `applies_at` —
+   * verified against `PendingSubscriptionUpdate` in the 2026-10 schema, where
+   * `units` is a REQUIRED (nullable) field, and against the sandbox API.
+   *
+   * Reading it is what lets the renewal event apply a cut the customer has
+   * already been billed through, instead of our own tables taking the
+   * capacity away the moment they asked for it. Null means \"this field is
+   * not changing\" — NOT zero, so every reader checks the TYPE, never the
+   * truthiness.
+   */
   pending_update?: {
     applies_at?: string | null;
     product_id?: string | null;
+    units?: number | null;
+    seats?: number | null;
   } | null;
 }
 

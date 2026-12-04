@@ -510,19 +510,27 @@ export class AddonService {
     if (remainingQuantity === 0) {
       await adapter.removeAddon(sub.id, addonType);
 
-      await db
-        .delete(subscriptionItems)
-        .where(eq(subscriptionItems.id, item.id));
+      // The item row is what the rest of the app reads for quantities, so on
+      // a provider that keeps billing to the period end it must SURVIVE the
+      // request — see the deferral note below. The terminal webhook
+      // (`revokeAddon`) deletes it when the subscription actually ends.
+      if (!adapter.defersAddonDecrease) {
+        await db
+          .delete(subscriptionItems)
+          .where(eq(subscriptionItems.id, item.id));
+      }
     } else {
       await adapter.changeAddonQuantity(sub.id, addonType, remainingQuantity);
 
-      await db
-        .update(subscriptionItems)
-        .set({
-          quantity: remainingQuantity,
-          updatedAt: new Date(),
-        })
-        .where(eq(subscriptionItems.id, item.id));
+      if (!adapter.defersAddonDecrease) {
+        await db
+          .update(subscriptionItems)
+          .set({
+            quantity: remainingQuantity,
+            updatedAt: new Date(),
+          })
+          .where(eq(subscriptionItems.id, item.id));
+      }
     }
 
     // 6. Update workspace usage limits. Look up the pack size so AI-token
@@ -538,13 +546,40 @@ export class AddonService {
       )
       .limit(1);
 
-    await this.updateUsageLimitsForAddon(
-      userId,
-      sub.planCode,
-      addonType,
-      remainingQuantity,
-      removePricing?.unitsPerQuantity ?? 1,
-    );
+    // DEFERRED WHERE THE PROVIDER DEFERS THE BILLING.
+    //
+    // Polar's `PRORATION_DOWN` is `next_period`: it keeps billing the OLD
+    // quantity to the period end and parks the new one in
+    // `pending_update.units`. Writing the lower capacity here would take away
+    // seats, channels or credits the customer is still being charged for —
+    // and `subscription_items.quantity` above has the same problem, which is
+    // why both are held back together.
+    //
+    // This is the shape `plan-change.service.ts` already uses for a plan
+    // downgrade: record the intent, keep the entitlement, let the renewal
+    // event apply it. `handleSubscriptionLifecycle` re-grants from Polar's
+    // own `units` on every non-terminal event, so the cut lands when Polar
+    // actually makes it.
+    //
+    // Providers that apply a decrease immediately (Paddle's `do_not_bill`,
+    // Stripe) keep today's behaviour: the capacity goes now and the month is
+    // not refunded, which is the industry default.
+    if (adapter.defersAddonDecrease) {
+      this.logger.log(
+        `Add-on decrease DEFERRED for ${addonType} on subscription ` +
+          `${sub.id}: ${adapter.name} bills the old quantity until the ` +
+          `period ends, so ${remainingQuantity} applies at renewal. ` +
+          'Capacity and the item row are unchanged for now.',
+      );
+    } else {
+      await this.updateUsageLimitsForAddon(
+        userId,
+        sub.planCode,
+        addonType,
+        remainingQuantity,
+        removePricing?.unitsPerQuantity ?? 1,
+      );
+    }
 
     // 7. Log change
     await db.insert(subscriptionChanges).values({
