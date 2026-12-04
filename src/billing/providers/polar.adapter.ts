@@ -125,6 +125,25 @@ interface ProviderRow {
  * see `docs/billing/polar-account-settings.md`, where the silent failure that
  * setting produces is written down.
  */
+/**
+ * The same portal session, opened on another of its pages. The portal's pages
+ * are siblings under `/{org}/portal/` and the session token rides in the
+ * query, so it is valid on any of them. A URL of any other shape comes back
+ * untouched: the overview is a worse landing than the page, never a broken one.
+ */
+export function polarPortalPage(url: string, page: 'settings'): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return url;
+  }
+  const match = /^(.*\/portal)(\/[^/]*)?\/?$/.exec(parsed.pathname);
+  if (!match) return url;
+  parsed.pathname = `${match[1]}/${page}`;
+  return parsed.toString();
+}
+
 @Injectable()
 export class PolarAdapter implements PaymentProviderAdapter {
   readonly name = PROVIDER;
@@ -634,11 +653,10 @@ export class PolarAdapter implements PaymentProviderAdapter {
    * than storing it". A cached URL is a dead link to a customer who opens
    * billing the next day.
    *
-   * `update_payment_method` falls back to the portal overview. Polar documents
-   * no deep link to the card form — the first-party route is
-   * `/v1/customer-portal/customers/me/payment-methods` driven from our own UI
-   * with the session token — so sending them to the overview is honest, where
-   * inventing a `#payment-method` fragment would just look broken.
+   * `update_payment_method` opens the portal's Billing page, where the cards
+   * and billing details live, instead of the overview — from which a customer
+   * who pressed "Update card" had to find that page themselves. There is no
+   * deep link to the add-card modal itself; the page is as close as it goes.
    */
   async createPortalLink(
     subscriptionId: number,
@@ -670,7 +688,12 @@ export class PolarAdapter implements PaymentProviderAdapter {
         message: 'The billing portal is not available right now.',
       });
     }
-    return { url };
+    return {
+      url:
+        intent === 'update_payment_method'
+          ? polarPortalPage(url, 'settings')
+          : url,
+    };
   }
 
   /**

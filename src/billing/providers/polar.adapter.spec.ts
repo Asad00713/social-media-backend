@@ -1,5 +1,5 @@
 import { Logger } from '@nestjs/common';
-import { PolarAdapter } from './polar.adapter';
+import { PolarAdapter, polarPortalPage } from './polar.adapter';
 import type { PolarOrder, PolarSubscription } from './polar.types';
 
 /**
@@ -1653,6 +1653,33 @@ describe('PolarAdapter', () => {
 
   // ------------------------------------------- portal, invoices, profile
 
+  describe('polarPortalPage', () => {
+    it('swaps the overview for the named page and keeps the token', () => {
+      expect(
+        polarPortalPage(
+          'https://polar.sh/acme/portal/overview?customer_session_token=t',
+          'settings',
+        ),
+      ).toBe('https://polar.sh/acme/portal/settings?customer_session_token=t');
+    });
+
+    it('adds the page to a bare portal root', () => {
+      expect(
+        polarPortalPage(
+          'https://polar.sh/acme/portal?customer_session_token=t',
+          'settings',
+        ),
+      ).toBe('https://polar.sh/acme/portal/settings?customer_session_token=t');
+    });
+
+    it('leaves any other shape, and junk, untouched', () => {
+      expect(
+        polarPortalPage('https://portal.polar.test/cs_1', 'settings'),
+      ).toBe('https://portal.polar.test/cs_1');
+      expect(polarPortalPage('not a url', 'settings')).toBe('not a url');
+    });
+  });
+
   describe('createPortalLink', () => {
     it('mints a customer session and returns its PORTAL url', async () => {
       // `customer_portal_url`, NOT `url` — the checkout response uses `url`,
@@ -1685,15 +1712,29 @@ describe('PolarAdapter', () => {
       expect(postCalls()[0].body).toEqual({ external_customer_id: 'u1' });
     });
 
-    it('opens the same overview for update_payment_method', async () => {
-      // Polar documents no deep link to the card form — the first-party route
-      // is `/v1/customer-portal/customers/me/payment-methods` driven from our
-      // own UI with the session token. Sending them to the overview is honest;
-      // inventing a `#payment-method` fragment would just look broken.
-      const { adapter } = makeAdapter({ rows: fiveRows() });
+    it('opens the Billing page, where the cards are, for update_payment_method', async () => {
+      // The real shape: the overview, with the session token in the query.
+      const portal =
+        'https://sandbox.polar.sh/schedura/portal/overview?customer_session_token=polar_cst_x&email=a%40b.c';
+      const { adapter } = makeAdapter({
+        rows: fiveRows(),
+        post: jest.fn((path: string) =>
+          Promise.resolve(
+            path === 'v1/customer-sessions/'
+              ? { id: 'cs_1', customer_portal_url: portal }
+              : {},
+          ),
+        ),
+      });
       await expect(
         adapter.createPortalLink(1, 'update_payment_method'),
-      ).resolves.toEqual({ url: 'https://portal.polar.test/cs_1' });
+      ).resolves.toEqual({
+        url: 'https://sandbox.polar.sh/schedura/portal/settings?customer_session_token=polar_cst_x&email=a%40b.c',
+      });
+      // The plain portal button still opens the overview.
+      await expect(adapter.createPortalLink(1, 'portal')).resolves.toEqual({
+        url: portal,
+      });
     });
 
     it('mints a session per call, never caching one', async () => {
