@@ -61,7 +61,48 @@ export interface BillingProfile {
     name: string | null;
     email: string | null;
     country: string | null;
+    /**
+     * The full address and tax ID, where the provider hands them over. Only
+     * an adapter that can also WRITE them (`updateBillingDetails`) fills
+     * these; the others leave them out, and the overview reads that as null.
+     */
+    address?: BillingAddress | null;
+    taxId?: string | null;
   } | null;
+}
+
+/** A postal address as the invoice prints it. `country` is ISO 3166-1 alpha-2. */
+export interface BillingAddress {
+  line1: string | null;
+  line2: string | null;
+  city: string | null;
+  state: string | null;
+  postalCode: string | null;
+  country: string;
+}
+
+/** What the settings page's "Billing details" dialog saves. */
+export interface BillingDetailsUpdate {
+  /** The name printed on invoices, e.g. a company name. */
+  name: string;
+  address: BillingAddress;
+  /** VAT/GST/EIN number; null clears it. */
+  taxId: string | null;
+}
+
+/**
+ * The provider refused the details: a field it validates (a tax ID that does
+ * not match the country, say). `field` names which, when the provider said;
+ * the service turns this into a 422 the dialog can pin to that field.
+ */
+export class BillingDetailsRejectedError extends Error {
+  constructor(
+    readonly field: 'name' | 'address' | 'taxId' | null,
+    readonly detail: string,
+  ) {
+    super(`Billing details rejected${field ? ` (${field})` : ''}: ${detail}`);
+    this.name = 'BillingDetailsRejectedError';
+  }
 }
 
 export function isCheckoutRequired(
@@ -203,4 +244,17 @@ export interface PaymentProviderAdapter {
   ): Promise<ProviderInvoice[]>;
 
   getBillingProfile(subscriptionId: number): Promise<BillingProfile>;
+
+  /**
+   * Save the invoice name, address and tax ID at the provider, so they can be
+   * edited in our settings page instead of the provider's portal.
+   *
+   * Optional: a provider without it keeps the portal as the only way to edit
+   * them, and the overview says so (`billingDetailsEditable: false`). Throws
+   * `BillingDetailsRejectedError` when the provider refuses a value.
+   */
+  updateBillingDetails?(
+    subscriptionId: number,
+    details: BillingDetailsUpdate,
+  ): Promise<void>;
 }

@@ -1,10 +1,12 @@
 import type { PaymentProvider } from '../../drizzle/schema';
 import {
   BadGatewayException,
+  ConflictException,
   Inject,
   Injectable,
   Logger,
   NotFoundException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import { and, desc, eq, gte, notLike, sql } from 'drizzle-orm';
 import { DRIZZLE } from '../../drizzle/drizzle.module';
@@ -16,11 +18,14 @@ import {
 } from '../../drizzle/schema';
 import { BestTimesCache } from '../../planner/lib/best-times-cache';
 import { isWorkspaceLive } from '../../posts/soft-delete/soft-delete';
-import type {
-  BillingProfile,
-  PaymentProviderAdapter,
-  PortalIntent,
-  ProviderInvoice,
+import {
+  BillingDetailsRejectedError,
+  type BillingAddress,
+  type BillingDetailsUpdate,
+  type BillingProfile,
+  type PaymentProviderAdapter,
+  type PortalIntent,
+  type ProviderInvoice,
 } from '../providers/payment-provider.interface';
 import { ProviderRegistryService } from '../providers/provider-registry.service';
 import { DashboardService } from './dashboard.service';
@@ -56,8 +61,16 @@ export interface BillingOverview {
     name: string | null;
     email: string | null;
     country: string | null;
+    address: BillingAddress | null;
+    taxId: string | null;
   } | null;
   profileUnavailable: boolean;
+  /**
+   * True when the details can be edited in our settings page
+   * (`PATCH .../billing-details`); false sends the person to the provider's
+   * portal instead, as before.
+   */
+  billingDetailsEditable: boolean;
   paymentFailure: {
     amountCents: number;
     currency: string;
@@ -216,8 +229,9 @@ export class BillingOverviewService {
       renewsAt: paidSub && !cancelling ? periodEnd : null,
       endsAt: cancelling ? periodEnd : null,
       card: profile.profile?.card ?? null,
-      billingDetails: profile.profile?.billingDetails ?? null,
+      billingDetails: detailsOf(profile.profile),
       profileUnavailable: profile.unavailable,
+      billingDetailsEditable: writesDetails(adapter),
       paymentFailure,
       nextInvoice:
         paidSub && !cancelling && periodEnd
@@ -308,6 +322,69 @@ export class BillingOverviewService {
         message: 'The billing portal is not available right now.',
       });
     }
+  }
+
+  /**
+   * Saves the invoice name, address and tax ID at the provider, then drops
+   * the cached profile so the page's next read shows them — not the copy from
+   * up to ten minutes ago.
+   */
+  async updateBillingDetails(
+    workspaceId: string,
+    details: BillingDetailsUpdate,
+  ): Promise<void> {
+    await this.assertLive(workspaceId);
+    const sub = await this.lookup.findByWorkspaceId(workspaceId);
+    if (!sub || sub.planCode === 'FREE') {
+      throw new NotFoundException({
+        statusCode: 404,
+        error: 'Not Found',
+        code: 'NO_SUBSCRIPTION',
+        message: 'This account has no paid plan to manage.',
+      });
+    }
+
+    const adapter = await this.registry.adapterForSubscription(sub.id);
+    if (!writesDetails(adapter)) {
+      throw new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        code: 'BILLING_DETAILS_NOT_EDITABLE',
+        message:
+          'Billing details for this plan are edited in the billing portal.',
+      });
+    }
+
+    try {
+      await withProviderTimeout('Billing details update', () =>
+        adapter.updateBillingDetails(sub.id, details),
+      );
+    } catch (err) {
+      if (err instanceof BillingDetailsRejectedError) {
+        this.logger.warn(
+          `Billing details for subscription ${sub.id} rejected: ${err.message}`,
+        );
+        throw new UnprocessableEntityException({
+          statusCode: 422,
+          error: 'Unprocessable Entity',
+          code: 'BILLING_DETAILS_INVALID',
+          field: err.field,
+          message: rejectionMessage(err.field),
+        });
+      }
+      if (err instanceof ProviderTimeoutError) {
+        // The write may still land; dropping the cache below is still right.
+        this.profileCache.delete(String(sub.id));
+        throw new BadGatewayException({
+          statusCode: 502,
+          error: 'Bad Gateway',
+          code: 'BILLING_DETAILS_UNAVAILABLE',
+          message: 'Billing details cannot be saved right now.',
+        });
+      }
+      throw err;
+    }
+    this.profileCache.delete(String(sub.id));
   }
 
   // ------------------------------------------------------------------ helpers
@@ -470,6 +547,45 @@ export class BillingOverviewService {
 export function clampLimit(limit: number): number {
   if (!Number.isFinite(limit)) return DEFAULT_INVOICE_LIMIT;
   return Math.min(MAX_INVOICE_LIMIT, Math.max(1, Math.floor(limit)));
+}
+
+/** An adapter that can save billing details in our page. */
+type DetailsWriter = PaymentProviderAdapter &
+  Required<Pick<PaymentProviderAdapter, 'updateBillingDetails'>>;
+
+function writesDetails(
+  adapter: PaymentProviderAdapter | null,
+): adapter is DetailsWriter {
+  return adapter !== null && 'updateBillingDetails' in adapter;
+}
+
+/** The provider's profile in the page's shape; address and tax ID default to null. */
+function detailsOf(
+  profile: BillingProfile | null,
+): BillingOverview['billingDetails'] {
+  const d = profile?.billingDetails;
+  if (!d) return null;
+  return {
+    name: d.name,
+    email: d.email,
+    country: d.country,
+    address: d.address ?? null,
+    taxId: d.taxId ?? null,
+  };
+}
+
+/** What the dialog shows under the field the provider refused. */
+function rejectionMessage(field: BillingDetailsRejectedError['field']): string {
+  switch (field) {
+    case 'taxId':
+      return 'This tax ID is not valid for the country you picked. Check it, or leave it empty.';
+    case 'address':
+      return 'This address could not be saved. Check the country, city and postal code.';
+    case 'name':
+      return 'This name could not be saved. Use 256 characters or fewer.';
+    default:
+      return 'These billing details could not be saved. Check them and try again.';
+  }
 }
 
 function describe(err: unknown): string {

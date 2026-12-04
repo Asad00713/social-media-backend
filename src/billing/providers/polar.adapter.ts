@@ -18,7 +18,7 @@ import {
   ProviderItemType,
 } from '../../drizzle/schema';
 import { CatalogueService } from './catalogue.service';
-import { PolarClient } from './polar.client';
+import { PolarClient, PolarValidationError } from './polar.client';
 import { mapPolarOrderStatus } from './polar-status.util';
 import type {
   PolarCheckout,
@@ -29,6 +29,9 @@ import type {
   PolarSubscription,
 } from './polar.types';
 import {
+  BillingAddress,
+  BillingDetailsRejectedError,
+  BillingDetailsUpdate,
   BillingProfile,
   PaymentProviderAdapter,
   PlanChangeDirection,
@@ -663,15 +666,7 @@ export class PolarAdapter implements PaymentProviderAdapter {
     intent: PortalIntent,
     _opts?: { workspaceId?: string },
   ): Promise<{ url: string }> {
-    const base = await this.requireRow(subscriptionId, 'BASE_PLAN');
-    const { userId } = await this.accountOf(subscriptionId);
-
-    const res = await this.polar.post<PolarCustomerSession>(
-      'v1/customer-sessions/',
-      base.providerCustomerId
-        ? { customer_id: base.providerCustomerId }
-        : { external_customer_id: userId },
-    );
+    const res = await this.customerSession(subscriptionId);
 
     // `customer_portal_url`, not `url` — the checkout response uses `url` and
     // reading the wrong one here returns undefined, which would surface as a
@@ -775,7 +770,8 @@ export class PolarAdapter implements PaymentProviderAdapter {
       email?: string | null;
       name?: string | null;
       billing_name?: string | null;
-      billing_address?: { country?: string | null } | null;
+      billing_address?: PolarAddress | null;
+      tax_id?: [string, string] | null;
     }>(path);
 
     return {
@@ -784,11 +780,84 @@ export class PolarAdapter implements PaymentProviderAdapter {
         name: customer?.billing_name ?? customer?.name ?? null,
         email: customer?.email ?? null,
         country: customer?.billing_address?.country ?? null,
+        address: toAddress(customer?.billing_address),
+        // Polar answers `[value, format]`, e.g. ["FR61954506077", "eu_vat"];
+        // the format is Polar's to infer, the value is what a person typed.
+        taxId: customer?.tax_id?.[0] ?? null,
       },
     };
   }
 
+  /**
+   * Invoice name, address and tax ID, written AS THE CUSTOMER through
+   * `PATCH /v1/customer-portal/customers/me` — the same call Polar's own portal
+   * makes.
+   *
+   * Not the organization's `PATCH /v1/customers/{id}`: that one has no
+   * `billing_name`, only `name`, and Polar prints `billing_name` on invoices
+   * whenever it is set. A customer who once typed a company name in the portal
+   * would see our edit "save" and their invoices carry on with the old name.
+   *
+   * The session is minted per call, like the portal link's; the token is never
+   * logged or returned.
+   */
+  async updateBillingDetails(
+    subscriptionId: number,
+    details: BillingDetailsUpdate,
+  ): Promise<void> {
+    const session = await this.customerSession(subscriptionId);
+    if (!session?.token) {
+      throw new BadGatewayException({
+        statusCode: 502,
+        error: 'Bad Gateway',
+        code: 'BILLING_DETAILS_UNAVAILABLE',
+        message: 'Billing details cannot be saved right now.',
+      });
+    }
+
+    const a = details.address;
+    try {
+      await this.polar.patchAsCustomer(
+        'v1/customer-portal/customers/me',
+        {
+          billing_name: details.name,
+          billing_address: {
+            line1: a.line1,
+            line2: a.line2,
+            city: a.city,
+            state: a.state,
+            postal_code: a.postalCode,
+            country: a.country,
+          },
+          tax_id: details.taxId,
+        },
+        session.token,
+      );
+    } catch (err) {
+      if (!(err instanceof PolarValidationError)) throw err;
+      const first = err.fields[0];
+      throw new BillingDetailsRejectedError(
+        fieldOf(first?.loc ?? []),
+        first?.msg ?? err.message,
+      );
+    }
+  }
+
   // ------------------------------------------------------------------ shared
+
+  /** A customer session for the account's Polar customer. */
+  private async customerSession(
+    subscriptionId: number,
+  ): Promise<PolarCustomerSession> {
+    const base = await this.requireRow(subscriptionId, 'BASE_PLAN');
+    const { userId } = await this.accountOf(subscriptionId);
+    return this.polar.post<PolarCustomerSession>(
+      'v1/customer-sessions/',
+      base.providerCustomerId
+        ? { customer_id: base.providerCustomerId }
+        : { external_customer_id: userId },
+    );
+  }
 
   private toInvoice(order: PolarOrder, description: string): ProviderInvoice {
     return {
@@ -1035,4 +1104,38 @@ function dateOf(value: string | null | undefined): Date | null {
   if (!value) return null;
   const d = new Date(value);
   return Number.isNaN(d.getTime()) ? null : d;
+}
+
+/** Polar's address shape, as read and written. */
+interface PolarAddress {
+  line1?: string | null;
+  line2?: string | null;
+  postal_code?: string | null;
+  city?: string | null;
+  state?: string | null;
+  country?: string | null;
+}
+
+/** Ours, or null when Polar has none (an address without a country is none). */
+function toAddress(a: PolarAddress | null | undefined): BillingAddress | null {
+  if (!a?.country) return null;
+  return {
+    line1: a.line1 ?? null,
+    line2: a.line2 ?? null,
+    city: a.city ?? null,
+    state: a.state ?? null,
+    postalCode: a.postal_code ?? null,
+    country: a.country,
+  };
+}
+
+/**
+ * Which of our fields a Polar 422 `loc` points at, e.g.
+ * `["body", "billing_address", "postal_code"]` → `address`.
+ */
+function fieldOf(loc: string[]): BillingDetailsRejectedError['field'] {
+  if (loc.includes('tax_id')) return 'taxId';
+  if (loc.includes('billing_address')) return 'address';
+  if (loc.includes('billing_name')) return 'name';
+  return null;
 }

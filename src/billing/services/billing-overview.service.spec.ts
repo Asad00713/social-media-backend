@@ -16,9 +16,11 @@ import {
   workspace,
 } from '../../drizzle/schema';
 import type { BillingDashboard } from './dashboard.service';
-import type {
-  BillingProfile,
-  ProviderInvoice,
+import {
+  BillingDetailsRejectedError,
+  type BillingDetailsUpdate,
+  type BillingProfile,
+  type ProviderInvoice,
 } from '../providers/payment-provider.interface';
 
 const NOW = new Date('2026-11-17T12:00:00.000Z');
@@ -249,7 +251,13 @@ describe('BillingOverviewService', () => {
         interval: 'month',
       });
       expect(out.card).toEqual({ brand: 'visa', last4: '4242' });
-      expect(out.billingDetails).toEqual(PROFILE.billingDetails);
+      // An adapter that hands over no address or tax ID reads as null for both.
+      expect(out.billingDetails).toEqual({
+        ...PROFILE.billingDetails,
+        address: null,
+        taxId: null,
+      });
+      expect(out.billingDetailsEditable).toBe(false);
       expect(out.renewsAt).toBe(PERIOD_END.toISOString());
       expect(out.endsAt).toBeNull();
       expect(out.nextInvoice).toEqual({
@@ -660,6 +668,149 @@ describe('BillingOverviewService', () => {
       });
       expect(adapter.createPortalLink).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe('BillingOverviewService.updateBillingDetails', () => {
+  const DETAILS: BillingDetailsUpdate = {
+    name: 'Ada Lovelace Ltd',
+    address: {
+      line1: '1 Analytical St',
+      line2: null,
+      city: 'London',
+      state: null,
+      postalCode: 'N1 9GU',
+      country: 'GB',
+    },
+    taxId: 'GB123456789',
+  };
+
+  beforeEach(() => {
+    jest.useFakeTimers({ now: NOW, doNotFake: ['nextTick', 'setImmediate'] });
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
+
+  async function responseOf(p: Promise<unknown>) {
+    const err = (await p.catch((e: unknown) => e)) as {
+      getStatus(): number;
+      getResponse(): unknown;
+    };
+    return { status: err.getStatus(), body: err.getResponse() };
+  }
+
+  it('saves through the adapter and says the page can edit', async () => {
+    const updateBillingDetails = jest.fn().mockResolvedValue(undefined);
+    const { service } = build({ adapter: { updateBillingDetails } });
+
+    expect((await service.overview(WS)).billingDetailsEditable).toBe(true);
+    await service.updateBillingDetails(WS, DETAILS);
+
+    expect(updateBillingDetails).toHaveBeenCalledWith(7, DETAILS);
+  });
+
+  it('drops the cached profile, so the next overview shows the saved values', async () => {
+    // Without this the page re-reads the 10-minute-old copy and the edit
+    // looks like it did not save.
+    const updateBillingDetails = jest.fn().mockResolvedValue(undefined);
+    const { service, adapter } = build({ adapter: { updateBillingDetails } });
+
+    await service.overview(WS);
+    await service.overview(WS);
+    expect(adapter.getBillingProfile).toHaveBeenCalledTimes(1);
+
+    await service.updateBillingDetails(WS, DETAILS);
+    await service.overview(WS);
+    expect(adapter.getBillingProfile).toHaveBeenCalledTimes(2);
+  });
+
+  it('answers 422 naming the field the provider refused, and keeps the cache', async () => {
+    const updateBillingDetails = jest
+      .fn()
+      .mockRejectedValue(
+        new BillingDetailsRejectedError('taxId', 'Invalid tax ID'),
+      );
+    const { service, adapter } = build({ adapter: { updateBillingDetails } });
+    await service.overview(WS);
+
+    const { status, body } = await responseOf(
+      service.updateBillingDetails(WS, DETAILS),
+    );
+
+    expect(status).toBe(422);
+    expect(body).toMatchObject({
+      code: 'BILLING_DETAILS_INVALID',
+      field: 'taxId',
+    });
+    expect((body as { message: string }).message).toMatch(
+      /tax ID is not valid/,
+    );
+    await service.overview(WS);
+    expect(adapter.getBillingProfile).toHaveBeenCalledTimes(1);
+  });
+
+  it('answers 409 when the provider has no way to save them here', async () => {
+    // The default fake adapter has no `updateBillingDetails`.
+    const { service } = build();
+    const { status, body } = await responseOf(
+      service.updateBillingDetails(WS, DETAILS),
+    );
+    expect(status).toBe(409);
+    expect(body).toMatchObject({ code: 'BILLING_DETAILS_NOT_EDITABLE' });
+  });
+
+  it('answers 404 NO_SUBSCRIPTION on Free, without a provider call', async () => {
+    const updateBillingDetails = jest.fn();
+    const { service, registry } = build({
+      sub: null,
+      adapter: { updateBillingDetails },
+    });
+    const { status, body } = await responseOf(
+      service.updateBillingDetails(WS, DETAILS),
+    );
+    expect(status).toBe(404);
+    expect(body).toMatchObject({ code: 'NO_SUBSCRIPTION' });
+    expect(registry.adapterForSubscription).not.toHaveBeenCalled();
+    expect(updateBillingDetails).not.toHaveBeenCalled();
+  });
+
+  it('answers 502 when the provider hangs, and drops the cache in case it landed', async () => {
+    const updateBillingDetails = jest.fn(() => new Promise(() => undefined));
+    const { service, adapter } = build({ adapter: { updateBillingDetails } });
+    await service.overview(WS);
+
+    const caught = responseOf(service.updateBillingDetails(WS, DETAILS));
+    await jest.advanceTimersByTimeAsync(PROVIDER_TIMEOUT_MS);
+    const { status, body } = await caught;
+
+    expect(status).toBe(502);
+    expect(body).toMatchObject({ code: 'BILLING_DETAILS_UNAVAILABLE' });
+    await service.overview(WS);
+    expect(adapter.getBillingProfile).toHaveBeenCalledTimes(2);
+  });
+
+  it('lets any other provider error through unchanged', async () => {
+    const boom = new Error('Polar 500');
+    const { service } = build({
+      adapter: { updateBillingDetails: jest.fn().mockRejectedValue(boom) },
+    });
+    await expect(service.updateBillingDetails(WS, DETAILS)).rejects.toBe(boom);
+  });
+
+  it('refuses a soft-deleted workspace before any provider call', async () => {
+    const updateBillingDetails = jest.fn();
+    const { service } = build({
+      deleted: true,
+      adapter: { updateBillingDetails },
+    });
+    await expect(service.updateBillingDetails(WS, DETAILS)).rejects.toThrow(
+      'Workspace not found',
+    );
+    expect(updateBillingDetails).not.toHaveBeenCalled();
   });
 });
 

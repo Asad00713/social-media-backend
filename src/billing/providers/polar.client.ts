@@ -50,6 +50,30 @@ interface PolarErrorBody {
   detail?: unknown;
 }
 
+/** One entry of a FastAPI 422 body: where (`loc`) and what (`msg`). */
+export interface PolarFieldError {
+  loc: string[];
+  msg: string;
+}
+
+/**
+ * Polar answered 422: it refused a value we sent.
+ *
+ * Still a 500 to any caller that does not catch it (the same as every other
+ * Polar failure), because almost every body we send is built by us, not typed
+ * by a person. A caller that forwards what a person typed (billing details)
+ * catches this one and reports the field instead.
+ */
+export class PolarValidationError extends InternalServerErrorException {
+  constructor(
+    message: string,
+    readonly fields: PolarFieldError[],
+  ) {
+    super(message);
+    this.name = 'PolarValidationError';
+  }
+}
+
 /**
  * Thin HTTP client for the Polar API.
  *
@@ -100,6 +124,7 @@ export class PolarClient {
     method: string,
     path: string,
     body?: unknown,
+    bearer?: string,
   ): Promise<T> {
     const url = `${this.base()}/${path.replace(/^\/+/, '')}`;
     let res: Response;
@@ -109,7 +134,7 @@ export class PolarClient {
         headers: {
           Accept: 'application/json',
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${this.key()}`,
+          Authorization: `Bearer ${bearer ?? this.key()}`,
           'Polar-Version': POLAR_API_VERSION,
         },
         body: body === undefined ? undefined : JSON.stringify(body),
@@ -152,6 +177,13 @@ export class PolarClient {
         );
       }
 
+      if (res.status === 422) {
+        throw new PolarValidationError(
+          `Polar ${method} ${path} failed: ${detail}`,
+          fieldErrorsOf(parsed),
+        );
+      }
+
       throw new InternalServerErrorException(
         `Polar ${method} ${path} failed: ${detail}`,
       );
@@ -172,6 +204,30 @@ export class PolarClient {
   delete<T>(path: string): Promise<T> {
     return this.request<T>('DELETE', path);
   }
+
+  /**
+   * A PATCH made AS THE CUSTOMER, with a customer-session token instead of
+   * the organization key: the `/v1/customer-portal/*` routes accept nothing
+   * else, and they are the only ones that can set `billing_name`.
+   */
+  patchAsCustomer<T>(
+    path: string,
+    body: unknown,
+    customerToken: string,
+  ): Promise<T> {
+    return this.request<T>('PATCH', path, body, customerToken);
+  }
+}
+
+/** The per-field entries of a FastAPI 422 body; empty when it has none. */
+function fieldErrorsOf(parsed: unknown): PolarFieldError[] {
+  const detail = (parsed as PolarErrorBody | null)?.detail;
+  if (!Array.isArray(detail)) return [];
+  return detail.flatMap((entry) => {
+    const e = entry as { loc?: unknown; msg?: unknown } | null;
+    if (!Array.isArray(e?.loc) || typeof e?.msg !== 'string') return [];
+    return [{ loc: e.loc.map(String), msg: e.msg }];
+  });
 }
 
 /**
