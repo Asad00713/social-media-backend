@@ -1,4 +1,5 @@
 import { PaymentProvider, ProviderItemType } from '../../drizzle/schema';
+import type { CheckoutReturn } from '../dto/billing.dto';
 
 /**
  * Buying an add-on does not mean the same thing at every provider.
@@ -99,11 +100,20 @@ export const PROVIDER_ITEM_ORDER: ProviderItemType[] = [
 export interface PaymentProviderAdapter {
   readonly name: PaymentProvider;
 
-  /** Hosted checkout for a new paid subscription. */
+  /**
+   * Hosted checkout for a new paid subscription.
+   *
+   * `options.returnTo` picks the page the customer lands on after paying:
+   * the workspace's plans page (default) or the signup flow's plan step.
+   * Polar honours it. Stripe, Lemon Squeezy and Paddle ignore it and return
+   * to the plans page, from which the app's onboarding guard routes an
+   * un-onboarded user back into onboarding.
+   */
   createCheckout(
     userId: string,
     planCode: string,
     workspaceId: string,
+    options?: { returnTo?: CheckoutReturn },
   ): Promise<{ url: string }>;
 
   /**

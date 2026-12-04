@@ -116,6 +116,7 @@ export class BillingController {
       workspaceId,
       userId: user.userId,
       planCode: body.planCode,
+      returnTo: body.returnTo,
     });
   }
 

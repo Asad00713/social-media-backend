@@ -9,6 +9,7 @@ import {
 import { eq } from 'drizzle-orm';
 import { DRIZZLE } from '../../drizzle/drizzle.module';
 import type { DbType } from '../../drizzle/db';
+import type { CheckoutReturn } from '../dto/billing.dto';
 import { rehomeDefault } from '../services/rehome-default.util';
 import {
   providerSubscriptions,
@@ -159,6 +160,7 @@ export class PolarAdapter implements PaymentProviderAdapter {
     userId: string,
     planCode: string,
     workspaceId: string,
+    options: { returnTo?: CheckoutReturn } = {},
   ): Promise<{ url: string }> {
     const productId = await this.catalogue.resolveRef(
       PROVIDER,
@@ -183,7 +185,7 @@ export class PolarAdapter implements PaymentProviderAdapter {
       // updated" once set, and people change their email addresses.
       external_customer_id: userId,
       customer_email: email,
-      success_url: this.successUrl(workspaceId),
+      success_url: this.successUrl(workspaceId, options.returnTo),
       // Read back by the webhook service: this is the only place that knows
       // which workspace asked for the checkout. Polar copies checkout metadata
       // onto the resulting order AND subscription, so it rides through to
@@ -987,8 +989,18 @@ export class PolarAdapter implements PaymentProviderAdapter {
    * whichever provider billed. `{CHECKOUT_ID}` is a literal template token
    * Polar substitutes — it is not an interpolation bug.
    */
-  private successUrl(workspaceId: string): string {
+  private successUrl(workspaceId: string, returnTo?: CheckoutReturn): string {
     const frontendUrl = process.env.FRONTEND_URL ?? 'http://localhost:3001';
+    // The signup flow's plan step. Not under `/w/:workspaceId`: the user has
+    // not finished onboarding, and the app keeps them out of workspace routes
+    // until they do. The step reads `?checkout=success` and waits for the
+    // webhook to flip the plan before moving on.
+    if (returnTo === 'onboarding') {
+      return (
+        `${frontendUrl}/onboarding/plan` +
+        `?checkout=success&checkout_id={CHECKOUT_ID}`
+      );
+    }
     return (
       `${frontendUrl}/w/${workspaceId}/settings/plans` +
       `?checkout=success&checkout_id={CHECKOUT_ID}`

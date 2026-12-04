@@ -446,6 +446,29 @@ describe('PolarAdapter', () => {
       expect(url).toContain('/settings/plans');
     });
 
+    it('returns a signup-flow checkout to the onboarding plan step', async () => {
+      // Not under /w/:workspaceId: the app keeps an un-onboarded user out of
+      // workspace routes, so a /w/... return would bounce and drop the param.
+      const { adapter, postCalls } = makeAdapter();
+      await adapter.createCheckout('u1', 'PRO', 'ws-9', {
+        returnTo: 'onboarding',
+      });
+      expect((postCalls()[0].body as { success_url: string }).success_url).toBe(
+        'https://app.test/onboarding/plan' +
+          '?checkout=success&checkout_id={CHECKOUT_ID}',
+      );
+    });
+
+    it('treats an explicit billing return like the default', async () => {
+      const { adapter, postCalls } = makeAdapter();
+      await adapter.createCheckout('u1', 'PRO', 'ws-9', {
+        returnTo: 'billing',
+      });
+      expect(
+        String((postCalls()[0].body as { success_url: string }).success_url),
+      ).toContain('/w/ws-9/settings/plans');
+    });
+
     it('falls back to localhost when FRONTEND_URL is unset', async () => {
       delete process.env.FRONTEND_URL;
       const { adapter, postCalls } = makeAdapter();
