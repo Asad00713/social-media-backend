@@ -3,6 +3,7 @@ import {
   Logger,
   NotFoundException,
   BadRequestException,
+  ConflictException,
   InternalServerErrorException,
 } from '@nestjs/common';
 import { eq, and, sql } from 'drizzle-orm';
@@ -37,7 +38,26 @@ import {
   NewWorkspaceUsage,
 } from '../../drizzle/schema';
 import { liveWorkspaces } from '../../posts/soft-delete/soft-delete';
-import type { CancelReason } from '../dto/billing.dto';
+import type { CancelReason, CheckoutReturn } from '../dto/billing.dto';
+
+/** Statuses after which a paid subscription no longer bills. */
+const ENDED_STATUSES = new Set([
+  'canceled',
+  'cancelled',
+  'expired',
+  'incomplete_expired',
+]);
+
+/**
+ * Whether the account's subscription row is a paid plan that is still billing
+ * (active, trialing, past due, paused): a second checkout would double-charge.
+ */
+export function isPayingSubscription(
+  row: { planCode: string | null; status: string } | undefined,
+): boolean {
+  if (!row?.planCode || row.planCode === 'FREE') return false;
+  return !ENDED_STATUSES.has(row.status.toLowerCase());
+}
 
 /**
  * Local `subscriptions.status` values after which nothing bills: Stripe's
@@ -544,6 +564,7 @@ export class SubscriptionService {
     workspaceId: string;
     userId: string;
     planCode: string;
+    returnTo?: CheckoutReturn;
   }): Promise<{ url: string }> {
     // 1. Validate workspace exists and user is owner (mirror createSubscription).
     const ws = await db
@@ -579,7 +600,27 @@ export class SubscriptionService {
       throw new BadRequestException('FREE plan does not require checkout');
     }
 
-    // 3. Hand off to whichever provider bills this account. The Stripe
+    // 3. Never sell a second base plan. A checkout creates a NEW subscription
+    //    at the provider, and Polar accounts allow several at once, so an
+    //    account already paying would be charged twice — and the onboarding
+    //    plan step makes that reachable: the webhook that flips the plan lands
+    //    seconds after the redirect back, and a reload in that gap shows the
+    //    pay button again. Moving between paid plans is a plan change.
+    const current = await db
+      .select({
+        planCode: subscriptions.planCode,
+        status: subscriptions.status,
+      })
+      .from(subscriptions)
+      .where(eq(subscriptions.userId, dto.userId))
+      .limit(1);
+    if (isPayingSubscription(current[0])) {
+      throw new ConflictException(
+        'This account already has a paid plan. Change plans from Billing instead.',
+      );
+    }
+
+    // 4. Hand off to whichever provider bills this account. The Stripe
     //    customer is created inside `StripeAdapter.createCheckout` and ONLY
     //    there — it used to be created unconditionally right here, which meant
     //    a Lemon Squeezy signup silently got a `stripe_customer_id`.
@@ -588,6 +629,7 @@ export class SubscriptionService {
       dto.userId,
       dto.planCode,
       dto.workspaceId,
+      { returnTo: dto.returnTo },
     );
   }
 

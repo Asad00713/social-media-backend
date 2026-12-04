@@ -56,10 +56,23 @@ export class CreateSubscriptionBodyDto {
   trialPeriodDays?: number;
 }
 
+/** Where a paid checkout sends the customer back to. */
+export const CHECKOUT_RETURNS = ['billing', 'onboarding'] as const;
+export type CheckoutReturn = (typeof CHECKOUT_RETURNS)[number];
+
 export class CreateCheckoutSessionBodyDto {
   @IsString()
   @IsNotEmpty()
   planCode: string;
+
+  /**
+   * `onboarding`: the checkout was started from the signup flow's plan step
+   * (a visitor who picked a paid plan on the marketing site), so it returns
+   * there to finish onboarding. Defaults to `billing`.
+   */
+  @IsOptional()
+  @IsIn(CHECKOUT_RETURNS)
+  returnTo?: CheckoutReturn;
 }
 
 /** Why the owner cancelled: one of the four choices the cancel dialog offers. */
