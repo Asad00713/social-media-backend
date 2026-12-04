@@ -1,4 +1,4 @@
-import type { Workspace } from '../drizzle/schema';
+import type { ApprovalPolicy, Workspace } from '../drizzle/schema';
 
 export type WorkspaceRoleLabel = 'OWNER' | 'ADMIN' | 'MEMBER' | 'GUEST';
 
@@ -33,6 +33,29 @@ export type PublicWorkspace = Omit<
 >;
 
 export type WorkspaceWithRole = PublicWorkspace & { role: WorkspaceRoleLabel };
+
+/**
+ * A workspace as /auth/me lists it. `approvalsActive` is what the app shell
+ * needs to show or lock the Approvals board, without fetching each
+ * workspace's settings on every page.
+ */
+export type MeWorkspace = WorkspaceWithRole & { approvalsActive: boolean };
+
+/**
+ * Whether the Approvals board means anything in a workspace: the policy is
+ * switched on AND someone besides the owner has joined. The owner is never
+ * covered by the policy, so with nobody else in the workspace there is no
+ * post that could ever wait for an approval.
+ *
+ * `teammates` counts accepted members other than the owner; pending invites
+ * do not count until they are accepted.
+ */
+export function approvalsActive(
+  policy: ApprovalPolicy,
+  teammates: number,
+): boolean {
+  return policy !== 'none' && teammates > 0;
+}
 
 export function mergeWorkspacesWithRoles(
   owned: PublicWorkspace[],

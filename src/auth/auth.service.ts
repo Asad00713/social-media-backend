@@ -33,12 +33,13 @@ import {
 import { DRIZZLE } from '../drizzle/drizzle.module';
 import { LoginActivityService } from './services/login-activity.service';
 import type { DbType } from '../drizzle/db';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, inArray, ne, sql } from 'drizzle-orm';
 import { NotificationEmitterService } from '../notifications/notification-emitter.service';
 import { AdminChallengeService } from './admin-challenge.service';
 import {
+  approvalsActive,
   mergeWorkspacesWithRoles,
-  type WorkspaceWithRole,
+  type MeWorkspace,
   type PublicWorkspace,
 } from './workspace-membership.util';
 import { isEmailAllowlisted } from './allowlist';
@@ -77,7 +78,7 @@ const RESEND_COOLDOWN_MS = 60 * 1000;
 
 export interface MeResponse {
   user: PublicUser;
-  workspaces: WorkspaceWithRole[];
+  workspaces: MeWorkspace[];
   lastAccessedWorkspace: PublicWorkspace | null;
   isAllowlisted: boolean;
 }
@@ -253,6 +254,9 @@ export class AuthService {
         role: r.role as 'ADMIN' | 'MEMBER' | 'GUEST',
       }));
     const merged = mergeWorkspacesWithRoles(workspaces, memberships);
+    const active = await this.approvalsActiveByWorkspace(
+      merged.map((w) => w.id),
+    );
 
     // Get last accessed workspace if exists
     let lastAccessedWorkspace: PublicWorkspace | null = null;
@@ -269,10 +273,48 @@ export class AuthService {
 
     return {
       user,
-      workspaces: merged,
+      workspaces: merged.map((w) => ({
+        ...w,
+        approvalsActive: active.get(w.id) ?? false,
+      })),
       lastAccessedWorkspace,
       isAllowlisted: isEmailAllowlisted(user.email, user.role),
     };
+  }
+
+  /**
+   * `approvalsActive` for each workspace, in one query: its approval policy
+   * and how many accepted members it has besides the owner. A membership
+   * row naming the owner is not counted, so an owner listed twice still
+   * reads as alone.
+   */
+  private async approvalsActiveByWorkspace(
+    ids: string[],
+  ): Promise<Map<string, boolean>> {
+    if (ids.length === 0) return new Map();
+    const rows = await this.db
+      .select({
+        id: workspace.id,
+        approvalPolicy: workspace.approvalPolicy,
+        teammates: sql<number>`count(distinct ${workspaceInvitation.userId})::int`,
+      })
+      .from(workspace)
+      .leftJoin(
+        workspaceInvitation,
+        and(
+          eq(workspaceInvitation.workspaceId, workspace.id),
+          eq(workspaceInvitation.status, 'ACCEPTED'),
+          ne(workspaceInvitation.userId, workspace.ownerId),
+        ),
+      )
+      .where(inArray(workspace.id, ids))
+      .groupBy(workspace.id);
+    return new Map(
+      rows.map((r) => [
+        r.id,
+        approvalsActive(r.approvalPolicy, Number(r.teammates)),
+      ]),
+    );
   }
 
   /**
