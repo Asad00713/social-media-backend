@@ -579,3 +579,82 @@ describe('AuthService.whoAmI memberships', () => {
     );
   });
 });
+
+describe('AuthService.whoAmI approvalsActive', () => {
+  /** A select chain that records the join condition and resolves `rows`. */
+  function selectReturning(rows: unknown[]) {
+    const calls: { join?: SQL } = {};
+    const chain = {
+      from: () => chain,
+      leftJoin: (_table: unknown, on: SQL) => {
+        calls.join = on;
+        return chain;
+      },
+      where: () => chain,
+      groupBy: () => Promise.resolve(rows),
+    };
+    return { select: jest.fn(() => chain), calls };
+  }
+
+  function serviceWith(rows: unknown[]) {
+    const owned = [
+      { id: 'ws-team', name: 'Team' },
+      { id: 'ws-solo', name: 'Solo' },
+      { id: 'ws-off', name: 'Off' },
+      { id: 'ws-missing', name: 'Missing' },
+    ];
+    const { select, calls } = selectReturning(rows);
+    const db = {
+      select,
+      query: {
+        workspace: {
+          findMany: jest.fn().mockResolvedValue(owned),
+          findFirst: jest.fn(),
+        },
+        workspaceInvitation: { findMany: jest.fn().mockResolvedValue([]) },
+      },
+    };
+    const usersService = {
+      findOne: jest
+        .fn()
+        .mockResolvedValue({ id: 'u-1', email: 'a@b.test', role: 'USER' }),
+    };
+    const { service } = makeAuthService({ db, usersService });
+    return { service, calls };
+  }
+
+  it('marks each workspace from its policy and its teammates', async () => {
+    const { service } = serviceWith([
+      { id: 'ws-team', approvalPolicy: 'members', teammates: 2 },
+      { id: 'ws-solo', approvalPolicy: 'everyone', teammates: 0 },
+      { id: 'ws-off', approvalPolicy: 'none', teammates: 5 },
+    ]);
+
+    const me = await service.whoAmI('u-1');
+
+    expect(
+      Object.fromEntries(me.workspaces.map((w) => [w.id, w.approvalsActive])),
+    ).toEqual({
+      'ws-team': true,
+      'ws-solo': false,
+      'ws-off': false,
+      // No row back for it: locked rather than guessed open.
+      'ws-missing': false,
+    });
+  });
+
+  it('counts only accepted members who are not the owner', async () => {
+    const { service, calls } = serviceWith([]);
+
+    await service.whoAmI('u-1');
+
+    const { sql, params } = new PgDialect().sqlToQuery(calls.join!);
+    expect(sql).toContain('"workspace_invitations"."status" = $');
+    expect(params).toContain('ACCEPTED');
+    // Without this an owner who also holds a membership row reads as a
+    // teammate, and a solo workspace shows the board.
+    expect(sql).toContain(
+      '"workspace_invitations"."user_id" <> "workspace"."owner_id"',
+    );
+  });
+});
