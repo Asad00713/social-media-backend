@@ -17,6 +17,7 @@ import {
   POLAR_WEBHOOK_SECRET_ENV,
 } from '../providers/polar-signature.util';
 import type { PolarOrder, PolarSubscription } from '../providers/polar.types';
+import { PolarAdapter } from '../providers/polar.adapter';
 import { rehomeDefault } from './rehome-default.util';
 import { applyScheduledDowngradeIfDue } from './scheduled-downgrade.util';
 import { grantAddonFromCheckout } from './grant-addon-from-checkout.util';
@@ -130,6 +131,7 @@ export class PolarWebhookService {
     private readonly lookup: SubscriptionLookupService,
     private readonly paymentAlerts: PaymentAlertsService,
     private readonly billingEmail: BillingEmailService,
+    private readonly polarAdapter: PolarAdapter,
   ) {}
 
   // --------------------------------------------------------------- signature
@@ -765,6 +767,36 @@ export class PolarWebhookService {
           itemType: target.itemType,
           limits: this.lookup,
         });
+        return;
+      }
+
+      // STILL LIVE: re-grant from the quantity POLAR reports it is billing.
+      //
+      // This is the half that makes a deferred decrease land. `removeAddon`
+      // deliberately leaves `subscription_items.quantity` and
+      // `extra*Purchased` alone when the provider defers the cut
+      // (`defersAddonDecrease`), because Polar goes on billing the OLD units
+      // until the period ends. Without this call nothing would ever apply the
+      // reduction: the customer would keep the capacity for free, which is a
+      // worse bug than the premature cut it replaced.
+      //
+      // Driven by `sub.units`, never by a number of ours. On the renewal that
+      // applies the cut, Polar's payload reports the NEW units, and
+      // `grantAddonFromCheckout` writes capacity ABSOLUTELY from it — so this
+      // converges whether the event is the cut itself, a redelivery, or any
+      // later lifecycle event. It also self-heals a raise our optimistic
+      // write missed.
+      //
+      // GUARDED on a numeric `units`: it is null for every non-unit
+      // subscription, and a missing value must not be read as a quantity.
+      if (typeof sub.units === 'number' && sub.units >= 1) {
+        await grantAddonFromCheckout({
+          subscriptionId: target.subscriptionId,
+          itemType: target.itemType,
+          quantity: sub.units,
+          providerItemId: sub.id ?? null,
+          limits: this.lookup,
+        });
       }
       return;
     }
@@ -869,6 +901,25 @@ export class PolarWebhookService {
     }
 
     if (terminal) {
+      // STOP BILLING THE ADD-ONS AT POLAR, before our own rows are touched.
+      //
+      // Each add-on is its own Polar subscription, and a revocation that
+      // originates AT POLAR — dunning after a card fails, which is the common
+      // case — ends only the base plan. `revokeBasePlan` below then marks our
+      // add-on rows `expired`, so the app stops showing them while Polar goes
+      // on charging for them every month, with no in-app route left to stop
+      // it. The in-app cancel path never had this gap (`cancel()` iterates
+      // every row); only the provider-originated one did.
+      //
+      // FIRST, not after: if this process dies midway, our rows still read as
+      // live billing, which is what reconciliation needs to find them. Doing
+      // it after the revoke could leave rows saying `expired` while Polar
+      // still bills — a leak nothing would look for.
+      //
+      // `cancelAddonsAtProvider` never throws; a webhook 500 here would be
+      // retried by Polar and eventually disable the shared endpoint.
+      await this.polarAdapter.cancelAddonsAtProvider(target.subscriptionId);
+
       await revokeBasePlan({
         provider: PROVIDER,
         subscriptionId: target.subscriptionId,

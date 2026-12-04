@@ -117,16 +117,25 @@ interface ProviderRow {
  * - **Cancel vs revoke as separate intents**, so `atPeriodEnd: false` can
  *   actually be honoured rather than logged as unsupported.
  *
- * ADD-ONS ARE NOT IMPLEMENTED YET. The three add-on methods throw a clean
- * BadRequestException rather than half-working: each add-on is a separate
- * Polar subscription born at its own hosted checkout, which is the same
- * fan-out machinery as Lemon Squeezy's and is being built as its own change.
- * Throwing keeps the failure a 400 that charges nobody; returning a wrong
- * `PurchaseResult` would grant capacity that is never billed.
+ * ADD-ONS ARE IMPLEMENTED. Each one is a separate Polar subscription born at
+ * its own hosted checkout — the same fan-out machinery as Lemon Squeezy's —
+ * so the account holds one BASE_PLAN subscription plus one per add-on type.
+ * This requires the organization's `allow_multiple_subscriptions` to be ON;
+ * see `docs/billing/polar-account-settings.md`, where the silent failure that
+ * setting produces is written down.
  */
 @Injectable()
 export class PolarAdapter implements PaymentProviderAdapter {
   readonly name = PROVIDER;
+
+  /**
+   * Polar DEFERS a decrease: `PRORATION_DOWN` is `next_period`, so a lower
+   * quantity is parked in `pending_update.units` and the OLD quantity keeps
+   * billing until the period ends. `addon.service.removeAddon` reads this and
+   * leaves the entitlement in place, so the customer keeps the capacity they
+   * are still paying for; the renewal webhook applies the cut.
+   */
+  readonly defersAddonDecrease = true;
 
   private readonly logger = new Logger(PolarAdapter.name);
 
@@ -406,15 +415,46 @@ export class PolarAdapter implements PaymentProviderAdapter {
       return;
     }
 
-    await this.polar.patch<PolarSubscription>(`v1/subscriptions/${polarId}`, {
-      units: quantity,
-      proration_behavior: isRaise ? PRORATION_UP : PRORATION_DOWN,
-    });
+    const res = await this.polar.patch<PolarSubscription>(
+      `v1/subscriptions/${polarId}`,
+      {
+        units: quantity,
+        proration_behavior: isRaise ? PRORATION_UP : PRORATION_DOWN,
+      },
+    );
 
-    await this.db
-      .update(providerSubscriptions)
-      .set({ providerQuantity: quantity, updatedAt: new Date() })
-      .where(eq(providerSubscriptions.id, row.id));
+    // RECORDED ONLY ON A RAISE, for exactly the reason `changePlan` above
+    // records `providerPriceId` only on an upgrade: `PRORATION_DOWN` is
+    // `next_period`, so Polar DEFERS a cut. The PATCH returns 200, the
+    // subscription keeps billing the OLD units, and the new number appears as
+    // `pending_update.units` with `applies_at` at the period end — verified
+    // against the sandbox API and against `PendingSubscriptionUpdate` in the
+    // 2026-10 schema.
+    //
+    // Writing the lowered number here made our row claim a quantity Polar was
+    // not billing yet, and `polar-webhook.service.ts` names the consequence
+    // in its own comment: `providerQuantity` is the ONLY thing this method
+    // reads to decide whether the NEXT change is a raise or a cut, so a
+    // prematurely lowered number makes the next raise bill as a cut — which
+    // bills nothing and hands out the capacity for free.
+    //
+    // Nothing is lost by waiting. `handleSubscriptionLifecycle` writes
+    // `providerQuantity` from the payload's own `units` on every non-terminal
+    // event, so the renewal that actually applies the cut records it from the
+    // provider's record rather than from our guess.
+    //
+    // The response is still trusted over our own argument on a raise: Polar
+    // applies it immediately, and `units` on the 200 is that fact.
+    if (isRaise) {
+      await this.db
+        .update(providerSubscriptions)
+        .set({
+          providerQuantity:
+            typeof res?.units === 'number' ? res.units : quantity,
+          updatedAt: new Date(),
+        })
+        .where(eq(providerSubscriptions.id, row.id));
+    }
   }
 
   /**
@@ -742,6 +782,74 @@ export class PolarAdapter implements PaymentProviderAdapter {
   }
 
   /** Every provider row for one of our subscriptions. */
+  /**
+   * Stop billing every ADD-ON subscription of this account at Polar, leaving
+   * the base plan alone.
+   *
+   * WHY THIS EXISTS, and why the webhook is the caller.
+   *
+   * At Polar an add-on IS its own subscription. `cancel()` above handles the
+   * in-app path correctly — it iterates every row with BASE_PLAN last. But a
+   * revocation that ORIGINATES AT POLAR (dunning after a card fails, which is
+   * the common case, or an operator revoking in the dashboard) ends only the
+   * subscription it happened to, and ours is the base plan. The add-ons go on
+   * billing monthly, and `revokeBasePlan` has just marked our rows `expired`,
+   * so the app no longer shows them: the customer is charged for capacity
+   * they cannot see, with no in-app route to stop it.
+   *
+   * NEVER THROWS, and that is the whole contract. The caller is a webhook
+   * handler running after Polar has already moved the money, and
+   * `PolarClient` throws on ANY non-2xx — including the 404 an add-on that is
+   * already gone returns. A throw here would turn a leaked add-on into a 500;
+   * Polar retries that five times and disables the endpoint after ten
+   * consecutive failures, which would take down billing for every customer on
+   * the shared endpoint. So each row is attempted independently and failures
+   * are logged LOUDLY for reconciliation to repair.
+   *
+   * `revoke: true` rather than `cancel_at_period_end`: the base plan has
+   * already ended, so there is no period left to run out.
+   */
+  async cancelAddonsAtProvider(subscriptionId: number): Promise<void> {
+    let rows: ProviderRow[];
+    try {
+      rows = await this.rowsFor(subscriptionId);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.logger.error(
+        `Could not read provider rows for subscription ${subscriptionId} ` +
+          `while cancelling its Polar add-ons: ${message}. Any add-on is ` +
+          'STILL BILLING at Polar.',
+      );
+      return;
+    }
+
+    for (const row of rows) {
+      if (row.itemType === 'BASE_PLAN') continue;
+      if (row.provider !== PROVIDER) continue;
+      if (!row.providerSubscriptionId) continue;
+
+      try {
+        await this.polar.patch<PolarSubscription>(
+          `v1/subscriptions/${row.providerSubscriptionId}`,
+          { revoke: true },
+        );
+        this.logger.log(
+          `Revoked Polar add-on ${row.itemType} ` +
+            `(${row.providerSubscriptionId}) after the base plan ended for ` +
+            `subscription ${subscriptionId}.`,
+        );
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.logger.error(
+          `FAILED to revoke Polar add-on ${row.itemType} ` +
+            `(${row.providerSubscriptionId}) for subscription ` +
+            `${subscriptionId}: ${message}. It may STILL BE BILLING at ` +
+            'Polar and needs manual cancellation.',
+        );
+      }
+    }
+  }
+
   private async rowsFor(subscriptionId: number): Promise<ProviderRow[]> {
     const rows = (await this.db
       .select()

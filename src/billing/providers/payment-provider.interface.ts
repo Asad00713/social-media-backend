@@ -143,6 +143,29 @@ export interface PaymentProviderAdapter {
     quantity: number,
   ): Promise<void>;
 
+  /**
+   * Whether a DECREASE (a lower quantity, or a removal) takes effect only at
+   * the period end rather than now.
+   *
+   * Absent/false means the provider applies the smaller quantity immediately
+   * and simply does not bill for the difference — Paddle's `do_not_bill`,
+   * Stripe's default. There the customer bought the month, the month is not
+   * refunded, and taking the capacity away at once is the industry default.
+   *
+   * TRUE means the provider goes on billing the OLD quantity until the period
+   * ends — Polar's `next_period`, which parks the new number in
+   * `pending_update.units` and applies it at `applies_at`. There, taking the
+   * capacity away when the customer asks charges them for capacity they no
+   * longer have. `addon.service.removeAddon` reads this to leave the
+   * entitlement alone and let the renewal webhook apply the cut, which is the
+   * same shape `plan-change.service.ts` already uses for a plan downgrade.
+   *
+   * A capability flag rather than a provider-name check in the service: the
+   * service decides WHAT the customer asked for, and each adapter owns what
+   * its provider does about it.
+   */
+  readonly defersAddonDecrease?: boolean;
+
   removeAddon(
     subscriptionId: number,
     itemType: ProviderItemType,
