@@ -1,5 +1,7 @@
 import { Logger } from '@nestjs/common';
 import { PolarAdapter, polarPortalPage } from './polar.adapter';
+import { PolarValidationError } from './polar.client';
+import { BillingDetailsRejectedError } from './payment-provider.interface';
 import type { PolarOrder, PolarSubscription } from './polar.types';
 
 /**
@@ -49,6 +51,8 @@ interface Options {
   get?: jest.Mock;
   /** Replaces the whole POST fake, for checkout/portal failure tests. */
   post?: jest.Mock;
+  /** Replaces the customer-token PATCH fake, for billing-details tests. */
+  patchAsCustomer?: jest.Mock;
 }
 
 /**
@@ -172,6 +176,7 @@ function makeAdapter(opts: Options = {}) {
         patches.push({ path, body });
         return Promise.resolve({ id: 'sub_x', status: 'active' });
       }),
+    patchAsCustomer: opts.patchAsCustomer ?? jest.fn().mockResolvedValue({}),
   };
 
   const catalogue = {
@@ -2069,7 +2074,20 @@ describe('PolarAdapter', () => {
 
       await expect(adapter.getBillingProfile(1)).resolves.toEqual({
         card: null,
-        billingDetails: { name: 'Ada', email: 'ada@x.test', country: 'GB' },
+        billingDetails: {
+          name: 'Ada',
+          email: 'ada@x.test',
+          country: 'GB',
+          address: {
+            line1: null,
+            line2: null,
+            city: null,
+            state: null,
+            postalCode: null,
+            country: 'GB',
+          },
+          taxId: null,
+        },
       });
       expect(getPaths()).toEqual(['v1/customers/cus_1']);
     });
@@ -2115,8 +2133,46 @@ describe('PolarAdapter', () => {
       });
       await expect(adapter.getBillingProfile(1)).resolves.toEqual({
         card: null,
-        billingDetails: { name: null, email: null, country: null },
+        billingDetails: {
+          name: null,
+          email: null,
+          country: null,
+          address: null,
+          taxId: null,
+        },
       });
+    });
+
+    it('reads the full address and the tax ID value for the edit dialog', async () => {
+      // Polar answers tax_id as [value, format]; the dialog shows the value a
+      // person typed, never "eu_vat".
+      const { adapter } = makeAdapter({
+        rows: fiveRows(),
+        get: jest.fn().mockResolvedValue({
+          email: 'ada@x.test',
+          billing_name: 'Ada Ltd',
+          billing_address: {
+            line1: '1 Rue X',
+            line2: 'Floor 2',
+            postal_code: '75001',
+            city: 'Paris',
+            state: null,
+            country: 'FR',
+          },
+          tax_id: ['FR61954506077', 'eu_vat'],
+        }),
+      });
+
+      const out = await adapter.getBillingProfile(1);
+      expect(out.billingDetails?.address).toEqual({
+        line1: '1 Rue X',
+        line2: 'Floor 2',
+        city: 'Paris',
+        state: null,
+        postalCode: '75001',
+        country: 'FR',
+      });
+      expect(out.billingDetails?.taxId).toBe('FR61954506077');
     });
 
     it('refuses when the account has no polar BASE_PLAN row', async () => {
@@ -2135,6 +2191,102 @@ describe('PolarAdapter', () => {
         /no polar BASE_PLAN/i,
       );
       expect(getPaths()).toEqual([]);
+    });
+  });
+
+  describe('updateBillingDetails', () => {
+    const DETAILS = {
+      name: 'Ada Lovelace Ltd',
+      address: {
+        line1: '1 Analytical St',
+        line2: null,
+        city: 'London',
+        state: null,
+        postalCode: 'N1 9GU',
+        country: 'GB',
+      },
+      taxId: 'GB123456789',
+    };
+
+    it('writes AS THE CUSTOMER, with billing_name, through a fresh session', async () => {
+      // The org route (`PATCH /v1/customers/{id}`) has no billing_name, and
+      // Polar prints billing_name on invoices whenever it is set — so an edit
+      // there would "save" and change nothing a customer sees.
+      const { adapter, polar, postCalls } = makeAdapter({ rows: fiveRows() });
+
+      await adapter.updateBillingDetails(1, DETAILS);
+
+      expect(postCalls()).toEqual([
+        { path: 'v1/customer-sessions/', body: { customer_id: 'cus_1' } },
+      ]);
+      expect(polar.patchAsCustomer).toHaveBeenCalledWith(
+        'v1/customer-portal/customers/me',
+        {
+          billing_name: 'Ada Lovelace Ltd',
+          billing_address: {
+            line1: '1 Analytical St',
+            line2: null,
+            city: 'London',
+            state: null,
+            postal_code: 'N1 9GU',
+            country: 'GB',
+          },
+          tax_id: 'GB123456789',
+        },
+        'tok',
+      );
+      expect(polar.patch).not.toHaveBeenCalled();
+    });
+
+    it('sends a null tax ID to clear it', async () => {
+      const { adapter, polar } = makeAdapter({ rows: fiveRows() });
+      await adapter.updateBillingDetails(1, { ...DETAILS, taxId: null });
+      const body = (polar.patchAsCustomer.mock.calls[0] as unknown[])[1];
+      expect(body).toMatchObject({ tax_id: null });
+    });
+
+    it.each([
+      [['body', 'tax_id'], 'taxId'],
+      [['body', 'billing_address', 'postal_code'], 'address'],
+      [['body', 'billing_name'], 'name'],
+      [['body'], null],
+    ])('turns a Polar 422 at %j into a rejection of %s', async (loc, field) => {
+      const { adapter } = makeAdapter({
+        rows: fiveRows(),
+        patchAsCustomer: jest
+          .fn()
+          .mockRejectedValue(
+            new PolarValidationError('422', [{ loc, msg: 'Invalid value' }]),
+          ),
+      });
+
+      const err = (await adapter
+        .updateBillingDetails(1, DETAILS)
+        .catch((e: unknown) => e)) as BillingDetailsRejectedError;
+
+      expect(err).toBeInstanceOf(BillingDetailsRejectedError);
+      expect(err.field).toBe(field);
+      expect(err.detail).toBe('Invalid value');
+    });
+
+    it('lets any other Polar failure through unchanged', async () => {
+      const boom = new Error('Polar 500');
+      const { adapter } = makeAdapter({
+        rows: fiveRows(),
+        patchAsCustomer: jest.fn().mockRejectedValue(boom),
+      });
+      await expect(adapter.updateBillingDetails(1, DETAILS)).rejects.toBe(boom);
+    });
+
+    it('answers 502 without writing when Polar returns no session token', async () => {
+      const { adapter, polar } = makeAdapter({
+        rows: fiveRows(),
+        post: jest.fn().mockResolvedValue({ id: 'cs_1' }),
+      });
+      await expect(adapter.updateBillingDetails(1, DETAILS)).rejects.toThrow(
+        /cannot be saved right now/,
+      );
+      expect(polar.patchAsCustomer).not.toHaveBeenCalled();
     });
   });
 });

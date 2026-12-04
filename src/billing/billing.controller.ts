@@ -4,6 +4,7 @@ import {
   BadRequestException,
   Controller,
   Post,
+  Patch,
   Delete,
   Get,
   Body,
@@ -41,6 +42,7 @@ import {
 } from './dto/billing.dto';
 import type { AddonTypeDto } from './dto/billing.dto';
 import { PortalLinkDto } from './dto/portal-link.dto';
+import { UpdateBillingDetailsDto } from './dto/billing-details.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { SkipSuspendCheck } from '../auth/decorators/skip-suspend-check.decorator';
@@ -370,6 +372,19 @@ export class BillingController {
       workspaceId,
       body.intent,
     );
+  }
+
+  // The invoice name, address and tax ID, edited in our page instead of the
+  // provider's portal. 204: the page refetches the overview for the new values.
+  @Patch('workspaces/:workspaceId/billing-details')
+  @RequireCapability('billing:manage')
+  @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
+  @HttpCode(HttpStatus.NO_CONTENT)
+  async updateBillingDetails(
+    @Param('workspaceId') workspaceId: string,
+    @Body() body: UpdateBillingDetailsDto,
+  ): Promise<void> {
+    await this.billingOverviewService.updateBillingDetails(workspaceId, body);
   }
 
   // Invoice endpoints
