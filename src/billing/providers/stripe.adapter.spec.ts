@@ -15,6 +15,7 @@ import {
 // status STRING alone would pass for a spelling the deny-list ignores, which
 // is exactly how `removed` shipped.
 import { isLive } from '../services/provider-subscription.util';
+import { STRIPE_CHARGE_REFUSED_MESSAGE } from './stripe-payment-error.util';
 
 /**
  * The `id` a drizzle `eq(column, value)` binds, so the update fake can land
@@ -316,12 +317,167 @@ describe('StripeAdapter', () => {
     ]);
     catalogue.resolveRef.mockResolvedValue('price_pro');
 
-    await adapter.changePlan(1, 'PRO');
+    await adapter.changePlan(1, 'PRO', 'down');
 
     expect(stripe.updateSubscription).toHaveBeenCalledWith('sub_1', {
       items: [{ id: 'si_base', price: 'price_pro' }],
       proration_behavior: 'none',
     });
+  });
+
+  // Basic on the 1st, Max on the 15th: the customer pays the difference for
+  // the half month left, now — not a full month, and not nothing until the
+  // renewal. `always_invoice` makes Stripe compute that split and collect it
+  // in the same call; `error_if_incomplete` makes the swap all-or-nothing, so
+  // a declined card leaves the customer on Basic instead of on unpaid Max.
+  it('charges an upgrade now and refuses it whole if payment fails', async () => {
+    const { adapter, stripe } = makeAdapter([
+      {
+        id: 1,
+        itemType: 'BASE_PLAN',
+        providerSubscriptionId: 'sub_1',
+        providerItemId: 'si_base',
+        provider: 'stripe',
+      },
+    ]);
+
+    await adapter.changePlan(1, 'MAX', 'up');
+
+    expect(stripe.updateSubscription).toHaveBeenCalledWith(
+      'sub_1',
+      expect.objectContaining({
+        proration_behavior: 'always_invoice',
+        payment_behavior: 'error_if_incomplete',
+      }),
+    );
+  });
+
+  // The period was invoiced at the old price and the customer keeps the old
+  // plan until it ends, so a downgrade must neither charge nor credit now.
+  it('bills nothing now on a downgrade', async () => {
+    const { adapter, stripe } = makeAdapter([
+      {
+        id: 1,
+        itemType: 'BASE_PLAN',
+        providerSubscriptionId: 'sub_1',
+        providerItemId: 'si_base',
+        provider: 'stripe',
+      },
+    ]);
+
+    await adapter.changePlan(1, 'BASIC', 'down');
+
+    const params = stripe.updateSubscription.mock.calls[0][1] as Record<
+      string,
+      unknown
+    >;
+    expect(params.proration_behavior).toBe('none');
+    expect(params).not.toHaveProperty('payment_behavior');
+  });
+
+  // Add-ons are priced per plan (a Max channel is cheaper than a Basic one),
+  // so a plan change that moved only the base line left every add-on billing
+  // at the old plan's price forever.
+  it('swaps live add-on prices to the new plan in the same call', async () => {
+    const { adapter, stripe, catalogue, rows } = makeAdapter([
+      {
+        id: 1,
+        itemType: 'BASE_PLAN',
+        providerSubscriptionId: 'sub_1',
+        providerItemId: 'si_base',
+        provider: 'stripe',
+        isDefault: true,
+      },
+      {
+        id: 2,
+        itemType: 'EXTRA_CHANNEL',
+        providerSubscriptionId: 'sub_1',
+        providerItemId: 'si_ch',
+        provider: 'stripe',
+        providerStatus: 'active',
+      },
+      {
+        id: 3,
+        itemType: 'EXTRA_MEMBER',
+        providerSubscriptionId: 'sub_1',
+        providerItemId: 'si_mem',
+        provider: 'stripe',
+        providerStatus: 'canceled',
+      },
+    ]);
+    catalogue.resolveRef.mockImplementation(
+      (_p: string, plan: string, item: string) =>
+        Promise.resolve(`price_${plan}_${item}`),
+    );
+
+    await adapter.changePlan(1, 'MAX', 'up');
+
+    expect(stripe.updateSubscription).toHaveBeenCalledTimes(1);
+    expect(stripe.updateSubscription.mock.calls[0][1].items).toEqual([
+      { id: 'si_base', price: 'price_MAX_BASE_PLAN' },
+      { id: 'si_ch', price: 'price_MAX_EXTRA_CHANNEL' },
+    ]);
+    expect(rows.find((r) => r.id === 1)?.providerPriceId).toBe(
+      'price_MAX_BASE_PLAN',
+    );
+    expect(rows.find((r) => r.id === 2)?.providerPriceId).toBe(
+      'price_MAX_EXTRA_CHANNEL',
+    );
+    expect(rows.find((r) => r.id === 3)?.providerPriceId).toBeUndefined();
+  });
+
+  // Swapping the base alone and then failing on an add-on price would leave
+  // the account half-moved. Every price is looked up before Stripe is called.
+  it('resolves every price before touching Stripe', async () => {
+    const { adapter, stripe, catalogue } = makeAdapter([
+      {
+        id: 1,
+        itemType: 'BASE_PLAN',
+        providerSubscriptionId: 'sub_1',
+        providerItemId: 'si_base',
+        provider: 'stripe',
+      },
+      {
+        id: 2,
+        itemType: 'EXTRA_CHANNEL',
+        providerSubscriptionId: 'sub_1',
+        providerItemId: 'si_ch',
+        provider: 'stripe',
+        providerStatus: 'active',
+      },
+    ]);
+    catalogue.resolveRef.mockImplementation(
+      (_p: string, _plan: string, item: string) =>
+        item === 'EXTRA_CHANNEL'
+          ? Promise.reject(new Error('no price for MAX/EXTRA_CHANNEL'))
+          : Promise.resolve('price_base'),
+    );
+
+    await expect(adapter.changePlan(1, 'MAX', 'up')).rejects.toThrow(
+      'no price for MAX/EXTRA_CHANNEL',
+    );
+    expect(stripe.updateSubscription).not.toHaveBeenCalled();
+  });
+
+  it('turns a refused charge into the fixed message and writes nothing', async () => {
+    const { adapter, stripe, updates } = makeAdapter([
+      {
+        id: 1,
+        itemType: 'BASE_PLAN',
+        providerSubscriptionId: 'sub_1',
+        providerItemId: 'si_base',
+        provider: 'stripe',
+      },
+    ]);
+    stripe.updateSubscription.mockRejectedValue({
+      statusCode: 402,
+      type: 'StripeCardError',
+    });
+
+    await expect(adapter.changePlan(1, 'MAX', 'up')).rejects.toThrow(
+      STRIPE_CHARGE_REFUSED_MESSAGE,
+    );
+    expect(updates).toHaveLength(0);
   });
 
   // The migration-window hazard: during the LS -> Stripe cutover an account

@@ -64,15 +64,6 @@ jest.mock('../providers/stripe-provider-row.util', () => ({
     actualProviderRowUtil.expireStripeProviderRows(subscriptionId),
 }));
 
-/**
- * Stripe-only proration plumbing that runs AFTER the routing decision under
- * test. Stubbed because it reaches for a real Stripe client; reaching it at
- * all already proves the upgrade took the correct paid→paid branch.
- */
-jest.mock('../providers/stripe-immediate-invoice.util', () => ({
-  invoiceStripeProrationsImmediately: jest.fn().mockResolvedValue(undefined),
-}));
-
 import { PlanChangeService } from './plan-change.service';
 
 /* The fakes below stand in for drizzle's fluent builders, whose chain types are

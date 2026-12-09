@@ -27,7 +27,6 @@ import { ProviderRegistryService } from '../providers/provider-registry.service'
 import { createStripeSubscriptionDirect } from '../providers/stripe-direct-subscribe.util';
 import { writeStripeBasePlanRow } from '../providers/stripe-provider-row.util';
 import { clearStaleStripeSubscription } from '../providers/stripe-stale-subscription.util';
-import { invoiceStripeProrationsImmediately } from '../providers/stripe-immediate-invoice.util';
 import {
   BillingEmailService,
   billingEmailKey,
@@ -381,28 +380,15 @@ export class PlanChangeService {
 
     if (isAlreadyPaying && isTargetPaid) {
       // An existing paid subscription: one abstracted operation. The adapter
-      // owns the provider-specific shape of it - Stripe swaps the price on the
-      // BASE_PLAN line item, Lemon Squeezy PATCHes the subscription's variant.
+      // owns the provider-specific shape of it, including the money: an
+      // upgrade is prorated and collected inside that same call (Stripe's
+      // `always_invoice`), and a refused charge throws before anything here
+      // is written.
       await adapter.changePlan(
         sub.id,
         newPlanCode,
         preview.isUpgrade ? 'up' : 'down',
       );
-
-      // Upgrades charge immediately (industry standard). This is Stripe-only
-      // proration plumbing with no Lemon Squeezy equivalent - LS invoices the
-      // change itself via `invoice_immediately` inside its own adapter - so it
-      // is gated rather than abstracted.
-      if (
-        preview.isUpgrade &&
-        adapter.name === 'stripe' &&
-        sub.stripeSubscriptionId
-      ) {
-        await invoiceStripeProrationsImmediately(
-          this.stripeService,
-          sub.stripeSubscriptionId,
-        );
-      }
     } else if (!isAlreadyPaying && isTargetPaid) {
       // FREE -> paid with a card already on file. Like
       // `SubscriptionService.createSubscription`, this is a Stripe-only path:
