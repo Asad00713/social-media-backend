@@ -82,9 +82,9 @@ describe('template registry', () => {
     expect(() => getTemplate('nope')).toThrow('Unknown email template "nope"');
   });
 
-  it('TEMPLATE_IDS lists the 29 ids from the spec plus channel-connect-link, sign-in-method-changed and the five two-step emails, once each', () => {
-    expect(TEMPLATE_IDS).toHaveLength(36);
-    expect(new Set(TEMPLATE_IDS).size).toBe(36);
+  it('TEMPLATE_IDS lists the 29 ids from the spec plus channel-connect-link, sign-in-method-changed, the five two-step emails and ai-credits-alert, once each', () => {
+    expect(TEMPLATE_IDS).toHaveLength(37);
+    expect(new Set(TEMPLATE_IDS).size).toBe(37);
     expect(TEMPLATE_IDS).toContain('sign-in-method-changed');
   });
 

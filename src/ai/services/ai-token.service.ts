@@ -18,6 +18,16 @@ import {
 } from '../../drizzle/schema';
 import { and, eq, sql } from 'drizzle-orm';
 import { liveWorkspaces } from '../../posts/soft-delete/soft-delete';
+import { EventEmitter2 } from '@nestjs/event-emitter';
+import {
+  AI_CREDITS_CHARGED,
+  type AiCreditsCharged,
+} from '../../ai-usage/charge-events';
+import {
+  assessAllowance,
+  refusalMessage,
+  utcDay,
+} from '../../ai-usage/daily-cap';
 
 // Token costs per operation.
 //
@@ -109,6 +119,11 @@ export interface TokenCheckResult {
   usedThisMonth: number;
   extraPurchased: number;
   resetsAt: Date | null;
+  /** The day's limit (audit #9); 0 when the plan has no AI. */
+  dailyLimit: number;
+  usedToday: number;
+  /** Which limit refused the request; null when it has access. */
+  limitedBy: 'monthly' | 'daily' | null;
   message?: string;
 }
 
@@ -138,7 +153,10 @@ export interface LogUsageParams {
 export class AiTokenService {
   private readonly logger = new Logger(AiTokenService.name);
 
-  constructor(@Inject(DRIZZLE) private db: DbType) {}
+  constructor(
+    @Inject(DRIZZLE) private db: DbType,
+    private readonly events: EventEmitter2,
+  ) {}
 
   /**
    * The account that pays for this workspace. Null when the workspace is gone,
@@ -190,6 +208,9 @@ export class AiTokenService {
         usedThisMonth: 0,
         extraPurchased: 0,
         resetsAt: null,
+        dailyLimit: 0,
+        usedToday: 0,
+        limitedBy: 'monthly',
         message: 'No active subscription found',
       };
     }
@@ -204,6 +225,9 @@ export class AiTokenService {
         usedThisMonth: 0,
         extraPurchased: 0,
         resetsAt: null,
+        dailyLimit: 0,
+        usedToday: 0,
+        limitedBy: 'monthly',
         message:
           'Your plan does not include AI features. Please upgrade to Pro or Max.',
       };
@@ -243,23 +267,46 @@ export class AiTokenService {
       });
     }
 
-    const totalAvailable =
-      (usage?.aiTokensLimit || 0) +
-      (usage?.extraAiTokensPurchased || 0) -
-      (usage?.aiTokensUsedThisMonth || 0);
+    const allowance = assessAllowance(
+      {
+        aiTokensLimit: usage?.aiTokensLimit || 0,
+        extraAiTokensPurchased: usage?.extraAiTokensPurchased || 0,
+        aiTokensUsedThisMonth: usage?.aiTokensUsedThisMonth || 0,
+        aiTokensUsedToday: usage?.aiTokensUsedToday || 0,
+        aiTokensDay: usage?.aiTokensDay ?? null,
+        aiTokensResetDate: usage?.aiTokensResetDate ?? null,
+      },
+      new Date(),
+    );
+    // `tokensAvailable` is the smaller of the month's and the day's room.
+    // ⚠ Drip reads THIS field, not `hasAccess` — capping only `hasAccess`
+    // would have left drip spending past the daily limit.
+    const monthlyAvailable = allowance.monthly.remaining;
+    const tokensAvailable = allowance.remaining;
+    const hasAccess = tokensAvailable >= tokensRequired;
+    const limitedBy = hasAccess
+      ? null
+      : monthlyAvailable < tokensRequired
+        ? 'monthly'
+        : 'daily';
 
     return {
-      hasAccess: totalAvailable >= tokensRequired,
-      tokensAvailable: Math.max(0, totalAvailable),
+      hasAccess,
+      tokensAvailable,
       tokensRequired,
       monthlyLimit: usage?.aiTokensLimit || 0,
       usedThisMonth: usage?.aiTokensUsedThisMonth || 0,
       extraPurchased: usage?.extraAiTokensPurchased || 0,
       resetsAt: usage?.aiTokensResetDate || null,
+      dailyLimit: allowance.daily.limit,
+      usedToday: allowance.daily.used,
+      limitedBy,
       message:
-        totalAvailable < tokensRequired
-          ? `Insufficient tokens. You need ${tokensRequired} tokens but only have ${totalAvailable} available.`
-          : undefined,
+        limitedBy === 'daily'
+          ? refusalMessage({ ...allowance, reason: 'daily' })
+          : limitedBy === 'monthly'
+            ? `Insufficient tokens. You need ${tokensRequired} tokens but only have ${monthlyAvailable} available.`
+            : undefined,
     };
   }
 
@@ -274,11 +321,15 @@ export class AiTokenService {
   ): Promise<TokenDeductResult> {
     const tokens = tokensUsed || this.getOperationCost(operation);
 
-    // Update workspace usage
+    // Update workspace usage. The day's counter moves in the SAME statement
+    // as the month's, so the two can never drift (audit #9).
+    const today = utcDay(new Date());
     const [updated] = await this.db
       .update(workspaceUsage)
       .set({
         aiTokensUsedThisMonth: sql`${workspaceUsage.aiTokensUsedThisMonth} + ${tokens}`,
+        aiTokensUsedToday: sql`CASE WHEN ${workspaceUsage.aiTokensDay} = ${today}::date THEN ${workspaceUsage.aiTokensUsedToday} + ${tokens} ELSE ${tokens} END`,
+        aiTokensDay: today,
         updatedAt: new Date(),
       })
       .where(eq(workspaceUsage.workspaceId, workspaceId))
@@ -295,6 +346,13 @@ export class AiTokenService {
       triggeredByUserId: userId,
       metadata: { operation },
     });
+
+    // The alerts listen (AiUsageAlertsService); they run after this returns
+    // and never fail the AI call that just succeeded.
+    this.events.emit(AI_CREDITS_CHARGED, {
+      workspaceId,
+      counters: updated,
+    } satisfies AiCreditsCharged);
 
     const tokensRemaining =
       updated.aiTokensLimit +

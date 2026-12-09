@@ -870,8 +870,9 @@ export class MaestroService {
       yield {
         event: 'error',
         data: {
-          message:
-            "You've used all your AI tokens for this period. Upgrade your plan or wait for the monthly reset to continue.",
+          // Names the limit that bound and when it lifts: "wait for the
+          // monthly reset" was false on a day the DAILY cap bound (audit #9).
+          message: preBudget.message ?? 'You have no AI credits left.',
         },
       };
       return;

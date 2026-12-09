@@ -6,13 +6,31 @@ import {
   workspaceUsage,
   aiUsageLog,
 } from '../../drizzle/schema/billing.schema';
+import { EventEmitter2 } from '@nestjs/event-emitter';
+import {
+  AI_CREDITS_CHARGED,
+  type AiCreditsCharged,
+} from '../../ai-usage/charge-events';
+import {
+  assessAllowance,
+  refusalMessage,
+  utcDay,
+  type Allowance,
+} from '../../ai-usage/daily-cap';
 
 export interface TokenBudgetStatus {
+  /** The MONTH's numbers — what the usage meter shows. */
   used: number;
   limit: number;
   remaining: number;
+  /** True when EITHER the month or the day is out (audit #9). */
   exceeded: boolean;
   resetDate: Date | null;
+  daily: { used: number; limit: number; remaining: number; resetsAt: Date };
+  /** Which limit is binding when exceeded. */
+  reason: 'monthly' | 'daily' | null;
+  /** What to tell the person when refused; names the limit and when it lifts. */
+  message: string | null;
 }
 
 export interface UsageSummary extends TokenBudgetStatus {
@@ -23,7 +41,10 @@ export interface UsageSummary extends TokenBudgetStatus {
 export class TokenTrackingService {
   private readonly logger = new Logger(TokenTrackingService.name);
 
-  constructor(@Inject(DRIZZLE) private readonly db: DbType) {}
+  constructor(
+    @Inject(DRIZZLE) private readonly db: DbType,
+    private readonly events: EventEmitter2,
+  ) {}
 
   /**
    * Check whether the workspace still has AI token budget remaining.
@@ -53,29 +74,12 @@ export class TokenTrackingService {
     if (!usage) {
       // No usage record = nothing has been provisioned for this workspace, so
       // there is no budget to spend. See the note above: this used to allow.
-      return {
-        used: 0,
-        limit: 0,
-        remaining: 0,
-        exceeded: true,
-        resetDate: null,
-      };
+      return noBudget();
     }
 
-    const totalLimit = usage.aiTokensLimit + usage.extraAiTokensPurchased;
-    const used = usage.aiTokensUsedThisMonth;
-    const remaining = Math.max(0, totalLimit - used);
-
-    // A zero limit is no budget, not an unlimited one.
-    const exceeded = used >= totalLimit;
-
-    return {
-      used,
-      limit: totalLimit,
-      remaining,
-      exceeded,
-      resetDate: usage.aiTokensResetDate,
-    };
+    // A zero limit is no budget, not an unlimited one — `assessAllowance`
+    // keeps that rule for the day too.
+    return toStatus(assessAllowance(usage, new Date()));
   }
 
   /**
@@ -104,14 +108,20 @@ export class TokenTrackingService {
     const billable = options?.billable !== false;
 
     try {
+      let charged: typeof workspaceUsage.$inferSelect | undefined;
       if (billable) {
-        // Atomic increment to avoid race conditions
-        await this.db
+        // Atomic increment to avoid race conditions. The day's counter moves
+        // in the SAME statement as the month's, so they can never drift.
+        const today = utcDay(new Date());
+        [charged] = await this.db
           .update(workspaceUsage)
           .set({
             aiTokensUsedThisMonth: sql`${workspaceUsage.aiTokensUsedThisMonth} + ${tokensUsed}`,
+            aiTokensUsedToday: sql`CASE WHEN ${workspaceUsage.aiTokensDay} = ${today}::date THEN ${workspaceUsage.aiTokensUsedToday} + ${tokensUsed} ELSE ${tokensUsed} END`,
+            aiTokensDay: today,
           })
-          .where(eq(workspaceUsage.workspaceId, workspaceId));
+          .where(eq(workspaceUsage.workspaceId, workspaceId))
+          .returning();
       }
 
       // Insert detailed log entry
@@ -127,6 +137,15 @@ export class TokenTrackingService {
         outputLength: details?.outputLength,
         success: true,
       });
+
+      // BYOK (`billable: false`) never reaches here with a row: its spend is
+      // not the plan's, so it neither counts toward the cap nor alerts.
+      if (charged) {
+        this.events.emit(AI_CREDITS_CHARGED, {
+          workspaceId,
+          counters: charged,
+        } satisfies AiCreditsCharged);
+      }
     } catch (error) {
       this.logger.error(`Failed to record token usage: ${error}`);
     }
@@ -145,28 +164,42 @@ export class TokenTrackingService {
     });
 
     if (!usage) {
-      return {
-        used: 0,
-        limit: 0,
-        extraPurchased: 0,
-        remaining: 0,
-        exceeded: true,
-        resetDate: null,
-      };
+      return { ...noBudget(), extraPurchased: 0 };
     }
 
-    const totalLimit = usage.aiTokensLimit + usage.extraAiTokensPurchased;
-    const used = usage.aiTokensUsedThisMonth;
-    const remaining = Math.max(0, totalLimit - used);
-    const exceeded = used >= totalLimit;
-
+    // Built by the same function as `checkBudget`, so the two cannot disagree.
     return {
-      used,
-      limit: totalLimit,
+      ...toStatus(assessAllowance(usage, new Date())),
       extraPurchased: usage.extraAiTokensPurchased,
-      remaining,
-      exceeded,
-      resetDate: usage.aiTokensResetDate,
     };
   }
+}
+
+/** A workspace with no usage row: nothing provisioned, nothing to spend. */
+function noBudget(): TokenBudgetStatus {
+  const a = assessAllowance(
+    {
+      aiTokensLimit: 0,
+      extraAiTokensPurchased: 0,
+      aiTokensUsedThisMonth: 0,
+      aiTokensUsedToday: 0,
+      aiTokensDay: null,
+      aiTokensResetDate: null,
+    },
+    new Date(),
+  );
+  return toStatus(a);
+}
+
+function toStatus(a: Allowance): TokenBudgetStatus {
+  return {
+    used: a.monthly.used,
+    limit: a.monthly.limit,
+    remaining: a.monthly.remaining,
+    exceeded: a.exceeded,
+    resetDate: a.monthly.resetsAt,
+    daily: a.daily,
+    reason: a.reason,
+    message: a.exceeded ? refusalMessage(a) : null,
+  };
 }

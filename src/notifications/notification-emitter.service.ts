@@ -195,6 +195,30 @@ export class NotificationEmitterService {
     );
   }
 
+  /**
+   * AI credits reached 80% or 100% of the day's or the month's allowance
+   * (audit #9). Once per threshold per period — `AiUsageAlertsService` claims
+   * the key before calling this.
+   */
+  async aiUsageAlert(
+    userId: string,
+    title: string,
+    message: string,
+    options: {
+      priority: NotificationPriority;
+      actionUrl: string;
+      metadata: Record<string, unknown>;
+    },
+  ) {
+    return this.emitNotification(
+      userId,
+      'ai_usage_alert',
+      title,
+      message,
+      options,
+    );
+  }
+
   async subscriptionExpiring(
     userId: string,
     daysRemaining: number,

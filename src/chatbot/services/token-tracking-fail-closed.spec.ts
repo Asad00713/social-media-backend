@@ -28,7 +28,7 @@ function serviceWith(row: UsageRow | undefined) {
       workspaceUsage: { findFirst: jest.fn().mockResolvedValue(row) },
     },
   };
-  return new TokenTrackingService(db as never);
+  return new TokenTrackingService(db as never, { emit: jest.fn() } as never);
 }
 
 const WS = 'workspace-1';

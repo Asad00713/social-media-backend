@@ -80,7 +80,9 @@ export class ChatbotService {
       yield {
         event: 'error',
         data: {
-          message: `You've used all ${budget.limit.toLocaleString()} AI tokens for this month. Upgrade your plan or purchase additional tokens to continue.`,
+          // Names the limit that bound — the day or the month — and when it
+          // lifts. The old copy always said "this month", false on a daily cap.
+          message: budget.message ?? 'You have no AI credits left.',
         },
       };
       yield { event: 'done', data: {} };
@@ -511,7 +513,9 @@ export class ChatbotService {
       yield {
         event: 'error',
         data: {
-          message: `You've used all ${budget.limit.toLocaleString()} AI tokens for this month. Upgrade your plan or purchase additional tokens to continue.`,
+          // Names the limit that bound — the day or the month — and when it
+          // lifts. The old copy always said "this month", false on a daily cap.
+          message: budget.message ?? 'You have no AI credits left.',
         },
       };
       yield { event: 'done', data: {} };
