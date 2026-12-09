@@ -23,6 +23,11 @@ import {
 } from './post-preview';
 import { REFERENCE_USAGE_HINT, withReferences } from './references';
 import { postReference, type PostRow } from './post.tools';
+import {
+  claimForWrite,
+  settleClaims,
+  type PreviewStore,
+} from './post-preview-ledger';
 
 /**
  * Composing a NEW post from chat: `create_post` (a draft) and `schedule_post`.
@@ -47,6 +52,8 @@ import { postReference, type PostRow } from './post.tools';
 export interface PostComposeDeps {
   channels: Pick<ChannelService, 'getWorkspaceChannels'>;
   workspaces: Pick<WorkspaceService, 'findDetail'>;
+  /** The chat's messages: where the previews a write must claim live. */
+  previews: PreviewStore;
 }
 
 /** v1 is image-only (approved), and a carousel tops out around ten. */
@@ -322,7 +329,7 @@ function previewOf(intent: PostPreviewIntent, v: Validated): PostPreview {
 }
 
 const PREVIEW_INSTRUCTION =
-  'A preview card is now showing the user this post with Save, Schedule and Publish buttons. NOTHING has been saved, scheduled or published yet — never say it has. STOP and end your turn with one short line inviting them to review it; do not repeat the caption. The card commits it when they click. If they answer in words instead: "save it" → call create_post again with the SAME arguments plus confirmed:true; "schedule it for <time>" → call schedule_post with the same arguments and that scheduledAt; "publish it now" → save it with create_post (confirmed:true), then call publish_post with the new post id. On a plain-text channel with no card, show the caption in your reply and ask which of the three they want.';
+  'A preview card is now showing the user this post with Save, Schedule and Publish buttons. NOTHING has been saved, scheduled or published yet — never say it has. STOP and end your turn with one short line inviting them to review it; do not repeat the caption. The card commits it when they click. If they answer in words instead: "save it" → call create_post again with the SAME arguments plus confirmed:true; "schedule it for <time>" → call schedule_post with the same arguments and that scheduledAt (it confirms or schedules on its own — do not add confirmed:true); "publish it now" → save it with create_post (confirmed:true), then call publish_post with the new post id. On a plain-text channel with no card, show the caption in your reply and ask which of the three they want.';
 
 function previewResult(preview: PostPreview): PostPreviewResult {
   return {
@@ -333,28 +340,46 @@ function previewResult(preview: PostPreview): PostPreviewResult {
   };
 }
 
-/** A service refusal is a result the model can relay; anything else is a fault. */
-function refusalMessage(err: unknown): string | null {
-  return err instanceof HttpException ? err.message : null;
-}
+const MAYBE_WRITTEN =
+  'Something went wrong while saving, and the post may have been saved anyway. Check the Planner before trying again.';
 
+/**
+ * Write the post — after claiming the preview it commits.
+ *
+ * The claim comes first so one preview makes at most one post, whichever of a
+ * click, an approved card or a typed "yes" gets there first. What happens to
+ * the claim after depends on what is KNOWN: a service refusal (HttpException)
+ * is raised before the insert, so the preview is reopened; any other throw
+ * may come after the post committed (the publish queue runs after the
+ * insert), so the claim is kept and the user is told to check the Planner —
+ * reopening it would let a retry make a duplicate.
+ */
 async function write(
   posts: PostService,
+  deps: PostComposeDeps,
   ctx: ToolContext,
   v: Validated,
   scheduledAt: Date | null,
+  claim: Parameters<typeof claimForWrite>[3],
 ): Promise<PostRow | Failure> {
+  const claimed = await claimForWrite(deps.previews, ctx, v, claim);
+  if (!claimed.ok) return fail(claimed.message);
   try {
-    return await posts.createPost(ctx.workspaceId, ctx.userId, {
+    const row = await posts.createPost(ctx.workspaceId, ctx.userId, {
       content: v.content,
       targetChannelIds: v.channelIds,
       mediaItems: v.mediaUrls.map((url) => ({ url, type: 'image' as const })),
       ...(scheduledAt ? { scheduledAt } : {}),
     });
+    await settleClaims(deps.previews, claimed.claims, { postId: row.id });
+    return row;
   } catch (err) {
-    const message = refusalMessage(err);
-    if (message === null) throw err;
-    return fail(message);
+    if (err instanceof HttpException) {
+      await settleClaims(deps.previews, claimed.claims, 'release');
+      return fail(err.message);
+    }
+    await settleClaims(deps.previews, claimed.claims, 'unknown');
+    return fail(MAYBE_WRITTEN);
   }
 }
 
@@ -386,7 +411,7 @@ const CONFIRMED_INPUT = z
   .boolean()
   .optional()
   .describe(
-    'Leave UNSET on your first call — that call only shows the preview. Set true only when the user has explicitly told you, after seeing the preview, to go ahead.',
+    'Leave UNSET on your first call — that call only shows the preview. Set true only when the user has explicitly told you in words, after seeing the preview, to go ahead, with the SAME arguments. Without an open preview of this exact post it is refused.',
   );
 
 export function createPostComposeTools(
@@ -411,7 +436,10 @@ export function createPostComposeTools(
 
         // A draft only, whatever else arrived: scheduling is schedule_post's
         // job and goes through its gate.
-        const row = await write(posts, ctx, v, null);
+        const row = await write(posts, deps, ctx, v, null, {
+          action: 'save',
+          mode: 'confirm',
+        });
         if (isFailure(row)) return row;
         return withReferences(
           {
@@ -428,7 +456,7 @@ export function createPostComposeTools(
     {
       name: 'schedule_post',
       description:
-        'Schedule a NEW post for a future time. OUTWARD-FACING — it will publish publicly at that time. If the user said when, pass scheduledAt in THEIR words, 24-hour: "tuesday 17:00", "tomorrow 09:30", "today 18:00" for a named day (the server works out the date — never compute one yourself), or "YYYY-MM-DDTHH:mm" when they gave a calendar date. No zone: the workspace timezone is applied. The user then confirms the resolved day and time. If they did not say when, leave scheduledAt out and they pick it on the preview card. Never invent a time. The first call writes nothing.' +
+        'Schedule a NEW post for a future time. OUTWARD-FACING — it will publish publicly at that time. If the user said when, pass scheduledAt in THEIR words, 24-hour: "tuesday 17:00", "tomorrow 09:30", "today 18:00" for a named day (the server works out the date — never compute one yourself), or "YYYY-MM-DDTHH:mm" when they gave a calendar date. No zone: the workspace timezone is applied. Depending on the user\'s confirmation setting, a stated time either comes back as a confirm card naming the resolved day and time, or is scheduled straight away — report what the result says, and never claim it is scheduled unless the result does. If they did not say when, leave scheduledAt out and they pick it on the preview card. Never invent a time.' +
         REFERENCE_USAGE_HINT,
       inputSchema: {
         ...SHARED_INPUT,
@@ -454,19 +482,34 @@ export function createPostComposeTools(
           return previewResult(preview);
         }
 
-        if (args.confirmed !== true) {
-          // Propose first, always. The setting only decides whether a Yes/No
-          // card stands in front of the commit; with it off, the card's own
-          // Schedule button is the user's go-ahead.
-          if (!confirmBeforeSend) return previewResult(preview);
-          const names = v.channels.map((c) => c.name).join(', ');
+        // Owner decision (2026-12-09): with confirmation OFF, a time the user
+        // stated IS the go-ahead — scheduled now, no preview, no click. Any
+        // open preview of the same post is closed so it cannot also fire. A
+        // run committing a named preview (a click) is never "direct".
+        const direct = !confirmBeforeSend && !ctx.commitPreview;
+
+        if (!direct && args.confirmed !== true) {
+          const card = confirmCard(
+            `Schedule this post to ${v.channels.map((c) => c.name).join(', ')} for ${preview.scheduledAtLabel} (${v.timeZone})?${
+              v.content ? `\n\n"${excerpt(v.content)}"` : ''
+            }`,
+            'Yes, schedule',
+          );
           return {
-            ...confirmCard(
-              `Schedule this post to ${names} for ${preview.scheduledAtLabel} (${v.timeZone})?${
-                v.content ? `\n\n"${excerpt(v.content)}"` : ''
-              }`,
-              'Yes, schedule',
-            ),
+            ...card,
+            // Explicit, so it carries the RESOLVED instant. Stamped from the
+            // raw arguments it would keep "tomorrow 09:00", and approving the
+            // next day would re-read that as the day after.
+            pendingAction: {
+              tool: 'schedule_post',
+              args: {
+                content: v.content,
+                channelIds: v.channelIds,
+                mediaUrls: v.mediaUrls,
+                scheduledAt: v.when.toISOString(),
+              },
+              yesLabel: card.questions[0].options[0],
+            },
             // The card the user can still change the time on. Rides on the
             // confirm card so the stated time is BOTH confirmable as-is and
             // pre-filled on the picker.
@@ -474,7 +517,12 @@ export function createPostComposeTools(
           };
         }
 
-        const row = await write(posts, ctx, v, v.when);
+        const row = await write(posts, deps, ctx, v, v.when, {
+          action: 'schedule',
+          mode: direct ? 'direct' : 'confirm',
+          // A typed "yes" commits the preview showing THIS time, no other.
+          at: v.when,
+        });
         if (isFailure(row)) return row;
         return withReferences(
           {

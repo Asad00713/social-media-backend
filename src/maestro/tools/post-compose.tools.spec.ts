@@ -14,7 +14,11 @@ import {
   type PostPreviewResult,
 } from './post-preview';
 
-const CTX: ToolContext = { userId: 'u1', workspaceId: 'ws-1' };
+const CTX: ToolContext = {
+  userId: 'u1',
+  workspaceId: 'ws-1',
+  conversationId: 'conv-1',
+};
 const KARACHI = 'Asia/Karachi';
 
 /** Far in the future so the suite cannot rot into "that time has passed". */
@@ -49,6 +53,31 @@ function harness(
     createError?: Error;
   } = {},
 ) {
+  // The conversation: what the tools proposed, as streamMessage persists it.
+  const messages: Msg[] = [];
+  const previews = {
+    getRecentMessages: jest.fn(() =>
+      Promise.resolve(messages.map((m) => structuredClone(m))),
+    ),
+    claimMessageMetadataKey: jest.fn(
+      (id: string, key: string, value: Record<string, unknown>) => {
+        const m = messages.find((x) => x.id === id);
+        if (!m || m.metadata[key] != null) return Promise.resolve(false);
+        m.metadata[key] = value;
+        return Promise.resolve(true);
+      },
+    ),
+    setMessageMetadataKey: jest.fn(
+      (id: string, key: string, value: Record<string, unknown> | null) => {
+        const m = messages.find((x) => x.id === id);
+        if (m) {
+          if (value === null) delete m.metadata[key];
+          else m.metadata[key] = value;
+        }
+        return Promise.resolve();
+      },
+    ),
+  };
   const created: Created[] = [];
   const channelCalls: string[] = [];
   const posts = {
@@ -58,7 +87,7 @@ function harness(
         created.push({ workspaceId, userId, dto });
         const scheduledAt = dto.scheduledAt as Date | undefined;
         return Promise.resolve({
-          id: 'new-post',
+          id: `new-post${created.length > 1 ? `-${created.length}` : ''}`,
           workspaceId,
           status: scheduledAt ? 'scheduled' : 'draft',
           content: dto.content,
@@ -89,11 +118,53 @@ function harness(
         }),
       ),
     } as never,
+    previews,
   };
   const tools = createPostComposeTools(posts, compose, {
     confirmBeforeSend: opts.confirmBeforeSend ?? true,
   });
-  return { tools, created, channelCalls, posts };
+  return { tools, created, channelCalls, posts, messages };
+}
+
+interface Msg {
+  id: string;
+  role: string;
+  metadata: Record<string, unknown>;
+}
+type H = ReturnType<typeof harness>;
+
+/**
+ * Show the user a preview, and persist it the way streamMessage does: a
+ * preview result as `maestroPostPreview`; a confirm card as `maestroQuestion`
+ * plus the preview riding on it. Returns the message id and the raw result.
+ */
+async function propose(
+  h: H,
+  name: string,
+  args: Record<string, unknown>,
+  id = `msg-${h.messages.length + 1}`,
+) {
+  const outcome = await runTool(tool(h.tools, name), args, CTX);
+  const result = JSON.parse(outcome.text) as Record<string, unknown>;
+  const metadata: Record<string, unknown> = {};
+  if (result.kind === POST_PREVIEW_KIND) {
+    // Stored the way streamMessage stores it: the preview minus the envelope.
+    const preview = { ...result };
+    for (const key of ['kind', 'ok', 'instruction']) delete preview[key];
+    metadata.maestroPostPreview = preview;
+  } else if (result.kind === 'question') {
+    metadata.maestroQuestion = {
+      questions: result.questions,
+      pendingAction: result.pendingAction,
+    };
+    metadata.maestroPostPreview = result.postPreview;
+  }
+  h.messages.push({ id, role: 'assistant', metadata });
+  return { id, result };
+}
+
+function commitOf(h: H, id: string) {
+  return h.messages.find((m) => m.id === id)?.metadata.maestroPostCommit;
 }
 
 function tool(tools: AgentToolDefinition[], name: string): AgentToolDefinition {
@@ -145,6 +216,10 @@ describe('create_post', () => {
 
   it('confirmed:true saves a DRAFT — never a scheduled post', async () => {
     const h = harness();
+    const { id } = await propose(h, 'create_post', {
+      ...BASE,
+      mediaUrls: ['https://cdn.test/1.jpg'],
+    });
     const result = (await tool(h.tools, 'create_post').handler(
       {
         ...BASE,
@@ -169,6 +244,62 @@ describe('create_post', () => {
     expect(result.refs[0]).toEqual(
       expect.objectContaining({ kind: 'draft', id: 'new-post' }),
     );
+    // The preview it came from is now used, and says what it became.
+    expect(commitOf(h, id)).toEqual(
+      expect.objectContaining({ action: 'save', postId: 'new-post' }),
+    );
+  });
+
+  // The model may not decide on its own that the user said yes: a commit
+  // needs an open preview of this post in the chat.
+  it('confirmed:true with no preview shown is refused, nothing written', async () => {
+    const h = harness();
+    const result = (await tool(h.tools, 'create_post').handler(
+      { ...BASE, confirmed: true },
+      CTX,
+    )) as { ok: boolean; message: string };
+    expect(result.ok).toBe(false);
+    expect(result.message).toMatch(/no open preview/i);
+    expect(h.created).toHaveLength(0);
+  });
+
+  it('confirmed:true for a DIFFERENT post than the preview is refused', async () => {
+    const h = harness();
+    await propose(h, 'create_post', BASE);
+    const result = (await tool(h.tools, 'create_post').handler(
+      { ...BASE, content: 'Something else entirely', confirmed: true },
+      CTX,
+    )) as { ok: boolean };
+    expect(result.ok).toBe(false);
+    expect(h.created).toHaveLength(0);
+  });
+
+  it('a typed "yes" twice makes one post', async () => {
+    const h = harness();
+    await propose(h, 'create_post', BASE);
+    const save = () =>
+      tool(h.tools, 'create_post').handler({ ...BASE, confirmed: true }, CTX);
+    await save();
+    const second = (await save()) as { ok: boolean };
+    expect(second.ok).toBe(false);
+    expect(h.created).toHaveLength(1);
+  });
+
+  // A card naming one preview must not commit a different post (a turn can
+  // store a schedule card and then a second, different preview).
+  it('refuses a server-named preview that proposes a different post', async () => {
+    const h = harness();
+    const { id } = await propose(h, 'create_post', {
+      ...BASE,
+      content: 'The other post',
+    });
+    const result = (await tool(h.tools, 'create_post').handler(
+      { ...BASE, confirmed: true },
+      { ...CTX, commitPreview: { messageId: id, action: 'save' } },
+    )) as { ok: boolean };
+    expect(result.ok).toBe(false);
+    expect(h.created).toHaveLength(0);
+    expect(commitOf(h, id)).toBeUndefined();
   });
 
   it('reads channels of the caller workspace, never one passed as an argument', async () => {
@@ -224,16 +355,35 @@ describe('create_post', () => {
     expect(h.created).toHaveLength(0);
   });
 
-  it('turns a service refusal into ok:false instead of throwing', async () => {
+  it('turns a service refusal into ok:false and reopens the preview', async () => {
     const h = harness({
       createError: new BadRequestException('Queue limit reached'),
     });
+    const { id } = await propose(h, 'create_post', BASE);
     const result = (await tool(h.tools, 'create_post').handler(
       { ...BASE, confirmed: true },
       CTX,
     )) as { ok: boolean; message: string };
     expect(result).toEqual(
       expect.objectContaining({ ok: false, message: 'Queue limit reached' }),
+    );
+    // Refused before anything was written: the user can try again.
+    expect(commitOf(h, id)).toBeUndefined();
+  });
+
+  // The post may have committed before the failure (the publish queue runs
+  // after the insert), so a retry must not be able to make a second one.
+  it('keeps the claim when the write fails in an unknown way', async () => {
+    const h = harness({ createError: new Error('Redis connection lost') });
+    const { id } = await propose(h, 'create_post', BASE);
+    const result = (await tool(h.tools, 'create_post').handler(
+      { ...BASE, confirmed: true },
+      CTX,
+    )) as { ok: boolean; message: string };
+    expect(result.ok).toBe(false);
+    expect(result.message).toMatch(/Planner/);
+    expect(commitOf(h, id)).toEqual(
+      expect.objectContaining({ action: 'save', unknown: true }),
     );
   });
 });
@@ -290,19 +440,103 @@ describe('schedule_post', () => {
     expect(h.created).toHaveLength(0);
   });
 
-  it('with confirm-before-send OFF, a stated time still only PROPOSES', async () => {
+  // The card rides on the preview message. Once a typed "yes" has used the
+  // preview, the card must read as closed — not as a live "Yes, schedule"
+  // button that can only fail.
+  it('a typed "yes" closes the confirm card riding on the preview', async () => {
+    const h = harness();
+    const { id } = await propose(h, 'schedule_post', {
+      ...BASE,
+      scheduledAt: '2031-03-04T17:00',
+    });
+    const result = (await tool(h.tools, 'schedule_post').handler(
+      { ...BASE, scheduledAt: '2031-03-04T17:00', confirmed: true },
+      CTX,
+    )) as ReferencePayload;
+    expect(result.data).toEqual(expect.objectContaining({ ok: true }));
+    expect(h.created).toHaveLength(1);
+    expect(
+      h.messages.find((m) => m.id === id)?.metadata.maestroResolved,
+    ).toEqual(expect.objectContaining({ approved: false, superseded: true }));
+  });
+
+  // Owner decision 2026-12-09: with confirmation OFF, a stated time is the
+  // go-ahead — scheduled on the first call, no preview, no click.
+  it('with confirm-before-send OFF, a stated time schedules on the first call', async () => {
     const h = harness({ confirmBeforeSend: false });
     const result = (await tool(h.tools, 'schedule_post').handler(
       { ...BASE, scheduledAt: '2031-03-04T17:00' },
       CTX,
+    )) as ReferencePayload;
+    expect(h.created).toHaveLength(1);
+    expect((h.created[0].dto.scheduledAt as Date).toISOString()).toBe(
+      FUTURE_ISO,
+    );
+    expect(result.data).toEqual(
+      expect.objectContaining({ ok: true, action: 'scheduled' }),
+    );
+    expect(result.refs[0]).toEqual(expect.objectContaining({ id: 'new-post' }));
+  });
+
+  it('with confirm OFF and no time, it is still only a preview', async () => {
+    const h = harness({ confirmBeforeSend: false });
+    const result = (await tool(h.tools, 'schedule_post').handler(
+      BASE,
+      CTX,
     )) as PostPreviewResult;
     expect(result.kind).toBe(POST_PREVIEW_KIND);
-    expect(result.proposal.scheduledAt).toBe(FUTURE_ISO);
+    expect(h.created).toHaveLength(0);
+  });
+
+  it('a direct schedule closes the open previews of that post', async () => {
+    const h = harness({ confirmBeforeSend: false });
+    const { id } = await propose(h, 'create_post', BASE);
+    await tool(h.tools, 'schedule_post').handler(
+      { ...BASE, scheduledAt: '2031-03-04T17:00' },
+      CTX,
+    );
+    expect(commitOf(h, id)).toEqual(
+      expect.objectContaining({ action: 'schedule', postId: 'new-post' }),
+    );
+    // Its Save button can no longer make a second post.
+    const again = (await tool(h.tools, 'create_post').handler(
+      { ...BASE, confirmed: true },
+      { ...CTX, commitPreview: { messageId: id, action: 'save' } },
+    )) as { ok: boolean };
+    expect(again.ok).toBe(false);
+    expect(h.created).toHaveLength(1);
+  });
+
+  it('with confirm ON, confirmed:true on the FIRST call is refused', async () => {
+    const h = harness();
+    const result = (await tool(h.tools, 'schedule_post').handler(
+      { ...BASE, scheduledAt: '2031-03-04T17:00', confirmed: true },
+      CTX,
+    )) as { ok: boolean };
+    expect(result.ok).toBe(false);
+    expect(h.created).toHaveLength(0);
+  });
+
+  it('confirmed:true for a time the user was never shown is refused', async () => {
+    const h = harness();
+    await propose(h, 'schedule_post', {
+      ...BASE,
+      scheduledAt: '2031-03-04T17:00',
+    });
+    const result = (await tool(h.tools, 'schedule_post').handler(
+      { ...BASE, scheduledAt: '2031-03-04T18:00', confirmed: true },
+      CTX,
+    )) as { ok: boolean };
+    expect(result.ok).toBe(false);
     expect(h.created).toHaveLength(0);
   });
 
   it('confirmed:true schedules at exactly the stated instant', async () => {
     const h = harness();
+    await propose(h, 'schedule_post', {
+      ...BASE,
+      scheduledAt: '2031-03-04T17:00',
+    });
     const result = (await tool(h.tools, 'schedule_post').handler(
       { ...BASE, scheduledAt: '2031-03-04T17:00', confirmed: true },
       CTX,
@@ -324,6 +558,10 @@ describe('schedule_post', () => {
 
   it('keeps an explicit UTC instant as given (the card picker sends these)', async () => {
     const h = harness();
+    await propose(h, 'schedule_post', {
+      ...BASE,
+      scheduledAt: '2031-03-04T09:30:00Z',
+    });
     await tool(h.tools, 'schedule_post').handler(
       { ...BASE, scheduledAt: '2031-03-04T09:30:00Z', confirmed: true },
       CTX,
@@ -390,6 +628,33 @@ describe('schedule_post', () => {
       expect(result.postPreview.proposal.scheduledAt).toBe(iso);
     });
 
+    // A card made Monday for "tomorrow 09:00" means Tue Mar 4. Approved on
+    // Tuesday morning, re-reading "tomorrow" would say Wednesday.
+    it('approving the next day schedules the time the card showed', async () => {
+      const h = harness();
+      const { id, result } = await propose(h, 'schedule_post', {
+        ...BASE,
+        scheduledAt: 'tomorrow 09:00',
+      });
+      const pending = (
+        result as { pendingAction: { args: Record<string, unknown> } }
+      ).pendingAction;
+      // Tue 08:00 in Karachi.
+      jest.setSystemTime(new Date('2031-03-04T03:00:00Z'));
+      const def = tool(h.tools, 'schedule_post');
+      const parsed = z
+        .object(def.inputSchema as Record<string, z.ZodTypeAny>)
+        .parse({ ...pending.args, confirmed: true });
+      await def.handler(parsed, {
+        ...CTX,
+        commitPreview: { messageId: id, action: 'schedule' },
+      });
+      expect(h.created).toHaveLength(1);
+      expect((h.created[0].dto.scheduledAt as Date).toISOString()).toBe(
+        '2031-03-04T04:00:00.000Z',
+      );
+    });
+
     it('refuses "today" at a time already gone', async () => {
       const h = harness();
       const result = (await tool(h.tools, 'schedule_post').handler(
@@ -428,14 +693,22 @@ describe('schedule_post', () => {
       pendingAction: { tool: string; args: Record<string, unknown> };
     };
     expect(card.pendingAction.tool).toBe('schedule_post');
-    expect(card.pendingAction.args.scheduledAt).toBe('2031-03-04T17:00');
+    // The RESOLVED instant, not the words: approval must not re-read them.
+    expect(card.pendingAction.args.scheduledAt).toBe(FUTURE_ISO);
     expect(h.created).toHaveLength(0);
 
     // What resolveApproval does with it.
+    const { id } = await propose(h, 'schedule_post', {
+      ...BASE,
+      scheduledAt: '2031-03-04T17:00',
+    });
     const parsed = z
       .object(def.inputSchema as Record<string, z.ZodTypeAny>)
       .parse({ ...card.pendingAction.args, confirmed: true });
-    await def.handler(parsed, CTX);
+    await def.handler(parsed, {
+      ...CTX,
+      commitPreview: { messageId: id, action: 'schedule' },
+    });
     expect((h.created[0].dto.scheduledAt as Date).toISOString()).toBe(
       FUTURE_ISO,
     );

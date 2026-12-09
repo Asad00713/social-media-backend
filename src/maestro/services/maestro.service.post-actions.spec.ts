@@ -87,6 +87,8 @@ function makeHarness(
   opts: {
     messages?: Msg[];
     role?: 'viewer' | 'member';
+    /** Capabilities refused even though the role would hold them. */
+    deny?: Capability[];
     events?: AgentEvent[];
   } = {},
 ) {
@@ -111,7 +113,11 @@ function makeHarness(
         return Promise.resolve({ id: msg.id });
       },
     ),
-    getRecentMessages: jest.fn(() => Promise.resolve([...messages])),
+    // A snapshot, as a real SELECT is: two concurrent requests can both read
+    // "not yet used". Only the claim below is atomic, as the UPDATE is.
+    getRecentMessages: jest.fn(() =>
+      Promise.resolve(messages.map((m) => structuredClone(m))),
+    ),
     setMessageMetadata: jest.fn((id: string, metadata: Meta) => {
       const m = messages.find((x) => x.id === id);
       if (m) m.metadata = metadata;
@@ -237,7 +243,7 @@ function makeHarness(
   const heldRole: WorkspaceRole = opts.role === 'viewer' ? 'GUEST' : 'MEMBER';
   const access = {
     assertCan: jest.fn((_ws: string, _u: string, cap: Capability) =>
-      roleCan(heldRole, cap)
+      roleCan(heldRole, cap) && !(opts.deny ?? []).includes(cap)
         ? Promise.resolve(heldRole)
         : Promise.reject(new NotFoundException('Not found')),
     ),
@@ -683,7 +689,7 @@ describe('MaestroService — post preview card actions', () => {
                 args: {
                   content: 'Autumn drop is live',
                   channelIds: ['1'],
-                  mediaUrls: [],
+                  mediaUrls: ['https://cdn.test/1.jpg'],
                   scheduledAt: PICKED,
                 },
                 yesLabel: 'Yes, schedule',
@@ -753,6 +759,195 @@ describe('MaestroService — post preview card actions', () => {
         approval: { messageId: card.id, option: 'No, cancel' },
       });
       expect(h.published).toEqual([]);
+    });
+  });
+
+  describe('review fixes', () => {
+    const TOOL_CTX = {
+      userId: USER_ID,
+      workspaceId: WORKSPACE_ID,
+      conversationId: CONVERSATION_ID,
+    };
+
+    /** The model acting on "yes, go ahead" typed in chat. */
+    async function typedYes(
+      h: H,
+      name: string,
+      args: Record<string, unknown>,
+      confirmBeforeSend = true,
+    ) {
+      const tools = (
+        h.service as unknown as {
+          buildTools: (o: object) => {
+            name: string;
+            handler: (a: object, c: object) => Promise<unknown>;
+          }[];
+        }
+      ).buildTools({ confirmBeforeSend, webSearchEnabled: false });
+      return tools
+        .find((t) => t.name === name)!
+        .handler({ ...args, confirmed: true }, TOOL_CTX);
+    }
+
+    const ARGS = {
+      content: 'Autumn drop is live',
+      channelIds: ['1'],
+      mediaUrls: ['https://cdn.test/1.jpg'],
+    };
+
+    it('typed "yes, save it" then the Save click: exactly one post', async () => {
+      const h = makeHarness();
+      await typedYes(h, 'create_post', ARGS);
+      await send(h, { postAction: { messageId: PREVIEW_ID, action: 'save' } });
+      expect(h.rows).toHaveLength(1);
+      expect(meta(h, PREVIEW_ID).maestroPostCommit).toEqual(
+        expect.objectContaining({ action: 'save', postId: 'post-1' }),
+      );
+    });
+
+    it('typed "yes, schedule it" then the Schedule click: exactly one post', async () => {
+      const h = makeHarness({
+        messages: [
+          previewMessage({
+            maestroPostPreview: previewMeta({
+              intent: 'schedule',
+              proposal: { ...ARGS, scheduledAt: PICKED },
+            }),
+          }),
+        ],
+      });
+      await typedYes(h, 'schedule_post', { ...ARGS, scheduledAt: PICKED });
+      await send(h, {
+        postAction: { messageId: PREVIEW_ID, action: 'schedule' },
+        confirmBeforeSend: false,
+      });
+      expect(h.rows).toHaveLength(1);
+      expect(h.rows[0].scheduledAt?.toISOString()).toBe(PICKED);
+    });
+
+    it('a double-clicked "Yes, publish" publishes once', async () => {
+      const h = makeHarness();
+      await send(h, {
+        postAction: { messageId: PREVIEW_ID, action: 'publish' },
+      });
+      const card = lastAssistant(h);
+      // A real race: both clicks read the post before either publish lands,
+      // so publish_post's own "already published" check cannot save it —
+      // only closing the card atomically can.
+      const live = h.posts.getPost.getMockImplementation()!;
+      h.posts.getPost.mockImplementation(async (id: string, ws: string) =>
+        structuredClone(await live(id, ws)),
+      );
+      const publish = h.posts.publishPost.getMockImplementation()!;
+      h.posts.publishPost.mockImplementation(async (id: string) => {
+        await new Promise((r) => setImmediate(r));
+        return publish(id);
+      });
+      await Promise.all([
+        send(h, { approval: { messageId: card.id, option: 'Yes, publish' } }),
+        send(h, { approval: { messageId: card.id, option: 'Yes, publish' } }),
+      ]);
+      expect(h.published).toEqual(['post-1']);
+    });
+
+    it('declining a card does not erase a concurrent claim on its message', async () => {
+      const h = makeHarness({
+        messages: [
+          previewMessage({
+            maestroQuestion: {
+              questions: [],
+              pendingAction: {
+                tool: 'schedule_post',
+                args: { ...ARGS, scheduledAt: PICKED },
+                yesLabel: 'Yes, schedule',
+              },
+            },
+          }),
+        ],
+      });
+      await Promise.all([
+        send(h, { approval: { messageId: PREVIEW_ID, option: 'No, cancel' } }),
+        send(h, { postAction: { messageId: PREVIEW_ID, action: 'save' } }),
+      ]);
+      expect(h.rows).toHaveLength(1);
+      expect(meta(h, PREVIEW_ID).maestroPostCommit).toEqual(
+        expect.objectContaining({ postId: 'post-1' }),
+      );
+      expect(h.conversations.setMessageMetadata).not.toHaveBeenCalled();
+    });
+
+    it('a newer preview closes the older one ("make it 6pm instead")', async () => {
+      const preview = {
+        kind: 'post_preview',
+        ok: true,
+        ...previewMeta(),
+        instruction: 'stop',
+      };
+      const h = makeHarness({
+        messages: [],
+        events: [
+          {
+            type: 'tool_result',
+            id: 't1',
+            name: 'create_post',
+            output: [{ type: 'text', text: JSON.stringify(preview) }],
+            isError: false,
+          } as AgentEvent,
+          {
+            type: 'done',
+            usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 },
+          } as AgentEvent,
+        ],
+      });
+      await send(h, {});
+      const older = lastAssistant(h).id;
+      await send(h, {});
+      const newer = lastAssistant(h).id;
+
+      expect(meta(h, older).maestroPostCommit).toEqual(
+        expect.objectContaining({ action: 'superseded', supersededBy: newer }),
+      );
+      await send(h, { postAction: { messageId: older, action: 'save' } });
+      expect(h.rows).toHaveLength(0);
+      await send(h, { postAction: { messageId: newer, action: 'save' } });
+      expect(h.rows).toHaveLength(1);
+    });
+
+    it('a member who may draft but not publish gets no stray draft from Publish', async () => {
+      const h = makeHarness({ deny: ['posts:publish'] });
+      const events = await send(h, {
+        postAction: { messageId: PREVIEW_ID, action: 'publish' },
+      });
+      expect(h.rows).toHaveLength(0);
+      expect(meta(h, PREVIEW_ID).maestroPostCommit).toBeUndefined();
+      expect(text(events)).toMatch(/role/i);
+    });
+
+    it("approving a card does not commit a DIFFERENT post's preview", async () => {
+      const h = makeHarness({
+        messages: [
+          previewMessage({
+            maestroQuestion: {
+              questions: [],
+              pendingAction: {
+                tool: 'schedule_post',
+                args: {
+                  content: 'A different post',
+                  channelIds: ['1'],
+                  mediaUrls: [],
+                  scheduledAt: PICKED,
+                },
+                yesLabel: 'Yes, schedule',
+              },
+            },
+          }),
+        ],
+      });
+      await send(h, {
+        approval: { messageId: PREVIEW_ID, option: 'Yes, schedule' },
+      });
+      expect(h.rows).toHaveLength(0);
+      expect(meta(h, PREVIEW_ID).maestroPostCommit).toBeUndefined();
     });
   });
 

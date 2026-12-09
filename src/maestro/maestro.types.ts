@@ -11,6 +11,20 @@
 export interface ToolContext {
   userId: string;
   workspaceId: string;
+  /**
+   * The conversation this turn belongs to. Lets a tool find what it proposed
+   * earlier in the same chat — a post preview it must claim before writing.
+   */
+  conversationId?: string;
+  /**
+   * SERVER-SET ONLY: this run commits that post preview — a click on its card,
+   * or an approved confirm card raised from it. Never derived from tool
+   * arguments, so the model cannot name a preview to commit.
+   */
+  commitPreview?: {
+    messageId: string;
+    action: 'save' | 'schedule' | 'publish';
+  };
 }
 
 /**
@@ -22,7 +36,10 @@ export interface AgentToolDefinition {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
-  handler: (args: Record<string, unknown>, ctx: ToolContext) => Promise<unknown>;
+  handler: (
+    args: Record<string, unknown>,
+    ctx: ToolContext,
+  ) => Promise<unknown>;
 }
 
 /** One prior conversation turn, replayed from our DB (stateless persistence). */

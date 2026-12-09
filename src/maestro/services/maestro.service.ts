@@ -53,8 +53,11 @@ import {
   storedPreview,
   type PostCardAction,
   type PostPreview,
-  type PostPreviewCommit,
 } from '../tools/post-preview';
+import {
+  closeQuestion,
+  supersedeOlderPreviews,
+} from '../tools/post-preview-ledger';
 import {
   POST_COMPOSE_TOOLS,
   failureOf,
@@ -596,6 +599,7 @@ export class MaestroService {
           campaigns: this.campaigns,
           scheduledMessages: this.scheduledMessages,
           drips: this.drips,
+          chatMessages: this.conversations,
           library: {
             items: this.libraryItems,
             templates: this.libraryTemplates,
@@ -651,20 +655,27 @@ export class MaestroService {
       maestroResolved?: unknown;
       [key: string]: unknown;
     } | null;
-    // An approval must not be replayable.
+    // A cheap early exit; the atomic claim below is the real guard.
     if (meta?.maestroResolved) return null;
 
     const pending = meta?.maestroQuestion?.pendingAction;
     if (!isPendingAction(pending)) return null;
 
+    // Closing the card is a single conditional UPDATE of ONE key: the first
+    // answer wins, a double-clicked "Yes" cannot run the action twice, and no
+    // other key on the message (a concurrent preview claim) is overwritten
+    // from the stale copy read above.
+    const close = (approved: boolean) =>
+      this.conversations.claimMessageMetadataKey(
+        approval.messageId,
+        'maestroResolved',
+        { approved, at: new Date().toISOString() },
+      );
+
     if (approval.option !== pending.yesLabel) {
       // Declined: nothing runs, and the card is closed so it cannot be
       // answered a second time.
-      await this.conversations.setMessageMetadata(approval.messageId, {
-        ...(meta ?? {}),
-        maestroResolved: { approved: false, at: new Date().toISOString() },
-      });
-      return { approved: false };
+      return (await close(false)) ? { approved: false } : null;
     }
 
     const tool = this.buildTools({
@@ -685,10 +696,6 @@ export class MaestroService {
       return null;
     }
 
-    // A card that would CREATE a post from a preview card claims that
-    // preview first, atomically: whichever of its cards (or buttons) gets
-    // there first makes the post, and every other one is refused. Without it
-    // a preview with two confirm cards open could schedule twice.
     const previewId = this.previewForApproval(
       pending.tool,
       approval.messageId,
@@ -696,10 +703,7 @@ export class MaestroService {
       recent,
     );
     if (previewId === false) {
-      await this.conversations.setMessageMetadata(approval.messageId, {
-        ...(meta ?? {}),
-        maestroResolved: { approved: false, at: new Date().toISOString() },
-      });
+      if (!(await close(false))) return null;
       return {
         approved: true,
         tool: pending.tool,
@@ -711,77 +715,34 @@ export class MaestroService {
         },
       };
     }
-    let claim: PostPreviewCommit | null = null;
-    if (previewId) {
-      claim = {
-        action: pending.tool === 'schedule_post' ? 'schedule' : 'save',
-        at: new Date().toISOString(),
-      };
-      const won = await this.conversations.claimMessageMetadataKey(
-        previewId,
-        COMMIT_META_KEY,
-        claim as unknown as Record<string, unknown>,
-      );
-      if (!won) {
-        // Closed with the claim already on it: re-read is unnecessary, the
-        // spread below only touches this card's own message.
-        await this.conversations.setMessageMetadataKey(
-          approval.messageId,
-          'maestroResolved',
-          { approved: false, at: new Date().toISOString() },
-        );
-        return {
-          approved: true,
-          tool: pending.tool,
-          result: {
-            kind: 'post',
-            ok: false,
-            message:
-              'That preview was already used, so nothing new was created.',
+
+    if (!(await close(true))) return null;
+
+    // A card that creates a post commits the preview it belongs to. The tool
+    // claims it — the same claim a click or a typed "yes" makes — and checks
+    // the preview proposes THIS post.
+    const runCtx: ToolContext = previewId
+      ? {
+          ...ctx,
+          commitPreview: {
+            messageId: previewId,
+            action: pending.tool === 'schedule_post' ? 'schedule' : 'save',
           },
-        };
-      }
-    }
+        }
+      : ctx;
 
     // A handler may THROW, notably the role check in gateTools when the
     // caller's role no longer allows this action. That must come back as a
     // failed result the reply can explain, not end the stream.
     let result: unknown;
     try {
-      result = await tool.handler(parsed.data, ctx);
+      result = await tool.handler(parsed.data, runCtx);
     } catch (err) {
       result = {
         ok: false,
         message: err instanceof Error ? err.message : 'the action failed.',
       };
     }
-
-    // The claim becomes the record of what the preview turned into — or is
-    // released when nothing was written, so the user can try again.
-    let commit: PostPreviewCommit | null = null;
-    if (previewId && claim) {
-      const postId = postIdOf(result);
-      commit = postId ? { ...claim, postId } : null;
-      if (previewId !== approval.messageId) {
-        await this.conversations.setMessageMetadataKey(
-          previewId,
-          COMMIT_META_KEY,
-          commit as unknown as Record<string, unknown> | null,
-        );
-      }
-    }
-    // `meta` was read before the claim; when the preview rides on this very
-    // message the claim's outcome is written back here, not left to be
-    // overwritten by the stale copy.
-    const ownMeta = { ...(meta ?? {}) };
-    if (previewId && previewId === approval.messageId) {
-      if (commit) ownMeta[COMMIT_META_KEY] = commit;
-      else delete ownMeta[COMMIT_META_KEY];
-    }
-    await this.conversations.setMessageMetadata(approval.messageId, {
-      ...ownMeta,
-      maestroResolved: { approved: true, at: new Date().toISOString() },
-    });
     return { approved: true, result, tool: pending.tool };
   }
 
@@ -1002,9 +963,9 @@ export class MaestroService {
    *   confirm card (or, with the setting off, whose own publish) is the ONE
    *   path to a public post. The card has no second, weaker route.
    *
-   * Every write first claims the preview atomically, so one preview makes at
-   * most one post however many times, or from however many tabs, it is
-   * clicked. A failed write releases the claim.
+   * The tool claims the preview atomically before it writes (see
+   * post-preview-ledger), the same claim an approved card or a typed "yes"
+   * makes — so one preview makes at most one post however it is committed.
    */
   private async performPostAction(params: {
     postAction: {
@@ -1073,7 +1034,9 @@ export class MaestroService {
         // second set of buttons for the same post.
         delete (step.data as { postPreview?: unknown }).postPreview;
         steps.push(step);
-        await this.supersedeQuestion(source.id, meta);
+        // The model's own "Schedule for 5pm?" card on this preview must not
+        // still be answerable once the user picked another time here.
+        await closeQuestion(this.conversations, source);
         return {
           steps,
           text: replyFor('schedule_post', step.data),
@@ -1087,17 +1050,25 @@ export class MaestroService {
       return { steps, text: replyFor('schedule_post', step.data) };
     }
 
-    const claim: PostPreviewCommit = { action, at: new Date().toISOString() };
-    const won = await this.conversations.claimMessageMetadataKey(
-      source.id,
-      COMMIT_META_KEY,
-      claim as unknown as Record<string, unknown>,
-    );
-    if (!won) {
-      return {
-        steps: [],
-        text: 'That preview was already used, so nothing new was created.',
-      };
+    // Publish needs the publish right. Checked BEFORE anything is written:
+    // a member who may only draft would otherwise use up the preview on a
+    // stray draft and then be refused at publish_post.
+    if (action === 'publish') {
+      try {
+        await this.access.assertCan(
+          ctx.workspaceId,
+          ctx.userId,
+          'posts:publish',
+        );
+      } catch (err) {
+        if (err instanceof NotFoundException) {
+          return {
+            steps: [],
+            text: 'Your role in this workspace does not allow publishing. Save it as a draft instead, or ask a workspace admin.',
+          };
+        }
+        throw err;
+      }
     }
 
     const createTool = action === 'schedule' ? 'schedule_post' : 'create_post';
@@ -1105,23 +1076,13 @@ export class MaestroService {
       tools,
       createTool,
       { ...proposalArgs(preview.proposal, scheduledAt), confirmed: true },
-      ctx,
+      { ...ctx, commitPreview: { messageId: source.id, action } },
     );
     steps.push(created);
     const postId = postIdOf(created.data);
     if (!postId) {
-      await this.conversations.setMessageMetadataKey(
-        source.id,
-        COMMIT_META_KEY,
-        null,
-      );
       return { steps, text: replyFor(createTool, created.data) };
     }
-    await this.conversations.setMessageMetadataKey(source.id, COMMIT_META_KEY, {
-      ...claim,
-      postId,
-    } as unknown as Record<string, unknown>);
-    await this.supersedeQuestion(source.id, meta);
 
     if (action === 'publish') {
       // Unconfirmed on purpose: publish_post decides, through the same gate
@@ -1216,28 +1177,6 @@ export class MaestroService {
     };
   }
 
-  /**
-   * Close a preview message's own confirm card once the preview has been
-   * acted on another way — the model's "Schedule for 5pm?" card must not
-   * still be answerable after the user picked 6pm on the preview.
-   */
-  private async supersedeQuestion(
-    messageId: string,
-    meta: Record<string, unknown> | null,
-  ): Promise<void> {
-    const question = meta?.maestroQuestion as
-      | { pendingAction?: unknown }
-      | undefined;
-    if (!isPendingAction(question?.pendingAction) || meta?.maestroResolved) {
-      return;
-    }
-    await this.conversations.setMessageMetadataKey(
-      messageId,
-      'maestroResolved',
-      { approved: false, superseded: true, at: new Date().toISOString() },
-    );
-  }
-
   async *streamMessage(
     params: {
       conversationId: string;
@@ -1299,6 +1238,7 @@ export class MaestroService {
     const ctx: ToolContext = {
       userId,
       workspaceId: conversation.workspaceId,
+      conversationId,
     };
 
     // Owning the conversation is not enough: the workspace may have removed
@@ -1927,6 +1867,15 @@ export class MaestroService {
         // of the generator would overwrite the finished answer with the
         // partial text it had buffered.
         savedAssistant = true;
+        // A newer preview replaces every older open one in this chat — "make
+        // it 6pm instead" must not leave the 5pm card clickable beside it.
+        if (maestroPostPreview) {
+          await supersedeOlderPreviews(
+            this.conversations,
+            conversationId,
+            rowId,
+          );
+        }
         yield {
           event: 'message_complete',
           data: { content: displayText, messageId: rowId },

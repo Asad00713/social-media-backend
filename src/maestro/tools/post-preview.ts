@@ -80,10 +80,22 @@ export interface PostPreviewResult extends PostPreview {
  * replayed request cannot turn one proposal into two posts.
  */
 export interface PostPreviewCommit {
-  action: PostCardAction;
+  /**
+   * What the preview became. `superseded`: a newer preview in the same chat
+   * replaced it, so its buttons are closed and it can never be committed.
+   */
+  action: PostCardAction | 'superseded';
   at: string;
   /** Set once the write succeeded; absent while it is in flight. */
   postId?: string;
+  /** `superseded` only: the message holding the newer preview. */
+  supersededBy?: string;
+  /**
+   * The write failed in a way that does not prove nothing was saved (e.g.
+   * the queue failed AFTER the post committed). The claim is KEPT, so a retry
+   * cannot make a duplicate; the user is told to check the Planner.
+   */
+  unknown?: true;
 }
 
 /** Metadata key holding the preview on its assistant message. */
@@ -163,7 +175,7 @@ export function isPostPreviewCommit(
   const c = value as Record<string, unknown>;
   return (
     typeof c.action === 'string' &&
-    (POST_CARD_ACTIONS as readonly string[]).includes(c.action) &&
+    ([...POST_CARD_ACTIONS, 'superseded'] as string[]).includes(c.action) &&
     typeof c.at === 'string' &&
     (c.postId === undefined || typeof c.postId === 'string')
   );
