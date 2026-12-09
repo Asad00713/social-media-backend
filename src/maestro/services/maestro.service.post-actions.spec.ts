@@ -390,6 +390,18 @@ describe('MaestroService — post preview card actions', () => {
       expect(h.rows).toHaveLength(1);
     });
 
+    // Two clicks racing: both read "not used yet", only one wins the claim.
+    it('the loser of a race for the preview writes nothing', async () => {
+      const h = makeHarness();
+      h.conversations.claimMessageMetadataKey.mockResolvedValueOnce(false);
+      const events = await send(h, {
+        postAction: { messageId: PREVIEW_ID, action: 'publish' },
+      });
+      expect(h.rows).toHaveLength(0);
+      expect(h.published).toEqual([]);
+      expect(text(events)).toMatch(/already used/i);
+    });
+
     it('a viewer is refused before anything is written', async () => {
       const h = makeHarness({ role: 'viewer' });
       const events = await send(h, {
@@ -556,6 +568,32 @@ describe('MaestroService — post preview card actions', () => {
 
       await send(h, { postAction: { messageId: PREVIEW_ID, action: 'save' } });
       expect(h.rows).toHaveLength(1);
+    });
+
+    it('a time picked on the card wins over the one the model stated', async () => {
+      const h = makeHarness({
+        messages: [
+          previewMessage({
+            maestroPostPreview: previewMeta({
+              intent: 'schedule',
+              proposal: {
+                content: 'Autumn drop is live',
+                channelIds: ['1'],
+                mediaUrls: [],
+                scheduledAt: '2031-04-01T10:00:00.000Z',
+              },
+            }),
+          }),
+        ],
+      });
+      await send(h, {
+        postAction: {
+          messageId: PREVIEW_ID,
+          action: 'schedule',
+          scheduledAt: PICKED,
+        },
+      });
+      expect(pendingOf(lastAssistant(h))!.args.scheduledAt).toBe(PICKED);
     });
 
     it('a time the model stated is used when the click names none', async () => {
