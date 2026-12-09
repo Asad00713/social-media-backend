@@ -25,6 +25,7 @@ import {
   pickDefaultProvider,
 } from '../services/provider-subscription.util';
 import { asStripeChargeRefusal } from './stripe-payment-error.util';
+import type { CheckoutReturn } from '../dto/billing.dto';
 import { rehomeDefault } from '../services/rehome-default.util';
 import {
   BillingProfile,
@@ -90,6 +91,7 @@ export class StripeAdapter implements PaymentProviderAdapter {
     userId: string,
     planCode: string,
     workspaceId: string,
+    options: { returnTo?: CheckoutReturn } = {},
   ): Promise<{ url: string }> {
     const { stripeCustomerId } =
       await this.customers.getOrCreateStripeCustomer(userId);
@@ -99,25 +101,50 @@ export class StripeAdapter implements PaymentProviderAdapter {
       'BASE_PLAN',
     );
 
-    const frontendUrl = process.env.FRONTEND_URL ?? 'http://localhost:3001';
-    const base = `${frontendUrl}/w/${workspaceId}/settings/plans`;
-
+    const urls = this.returnUrls(workspaceId, options.returnTo);
     const session = await this.stripe.createCheckoutSession({
       customerId: stripeCustomerId,
       priceId,
-      successUrl: `${base}?checkout=success&session_id={CHECKOUT_SESSION_ID}`,
-      cancelUrl: `${base}?checkout=cancelled`,
+      successUrl: urls.success,
+      cancelUrl: urls.cancel,
       metadata: {
         workspaceId,
         userId,
         planCode,
       },
+      // Only the exact string turns tax on: a typo leaves it off rather
+      // than charging tax the business never registered to collect.
+      automaticTax: process.env.STRIPE_AUTOMATIC_TAX === 'true',
     });
 
     if (!session.url) {
       throw new BadRequestException('Failed to create checkout session');
     }
     return { url: session.url };
+  }
+
+  /**
+   * Where Stripe sends the customer after checkout. Same query strings as
+   * `PolarAdapter.successUrl`, so the app handles both providers alike.
+   *
+   * `onboarding` is the signup flow's plan step. It is not under
+   * `/w/:workspaceId`: the user has not finished onboarding, and the app keeps
+   * them out of workspace routes until they do, dropping `?checkout=success`
+   * on the way. `{CHECKOUT_SESSION_ID}` is a literal token Stripe fills in.
+   */
+  private returnUrls(
+    workspaceId: string,
+    returnTo?: CheckoutReturn,
+  ): { success: string; cancel: string } {
+    const frontendUrl = process.env.FRONTEND_URL ?? 'http://localhost:3001';
+    const base =
+      returnTo === 'onboarding'
+        ? `${frontendUrl}/onboarding/plan`
+        : `${frontendUrl}/w/${workspaceId}/settings/plans`;
+    return {
+      success: `${base}?checkout=success&session_id={CHECKOUT_SESSION_ID}`,
+      cancel: `${base}?checkout=cancelled`,
+    };
   }
 
   // ------------------------------------------------------------------- plan

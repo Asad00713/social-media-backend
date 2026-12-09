@@ -17,6 +17,13 @@ function makeService() {
       finalizeInvoice: jest.fn(),
     },
     subscriptions: { retrieve: jest.fn() },
+    checkout: {
+      sessions: {
+        create: jest
+          .fn<Promise<{ url: string }>, [Record<string, unknown>]>()
+          .mockResolvedValue({ url: 'https://stripe.test/c' }),
+      },
+    },
   };
   const service = new StripeService({} as never);
   // The real client is built in onModuleInit from STRIPE_SECRET_KEY; these
@@ -88,5 +95,42 @@ describe('StripeService add-on lines', () => {
     expect(stripe.subscriptionItems.del).toHaveBeenCalledWith('si_1', {
       proration_behavior: 'none',
     });
+  });
+});
+
+describe('StripeService checkout session tax', () => {
+  const BASE = {
+    customerId: 'cus_1',
+    priceId: 'price_pro',
+    successUrl: 'https://app.test/ok',
+    cancelUrl: 'https://app.test/no',
+    metadata: { workspaceId: 'ws-1', userId: 'u-1', planCode: 'PRO' },
+  };
+
+  // Stripe Tax needs an address to compute tax from; for an existing
+  // customer Checkout only saves the one entered if told to
+  // (`customer_update.address = 'auto'`). Name rides along so a business
+  // buyer's invoice carries the name they typed with their tax id.
+  it('collects address and tax id, and computes tax, when on', async () => {
+    const { service, stripe } = makeService();
+    await service.createCheckoutSession({ ...BASE, automaticTax: true });
+    expect(stripe.checkout.sessions.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        automatic_tax: { enabled: true },
+        billing_address_collection: 'required',
+        tax_id_collection: { enabled: true },
+        customer_update: { address: 'auto', name: 'auto' },
+      }),
+    );
+  });
+
+  it('sends none of the tax settings when off', async () => {
+    const { service, stripe } = makeService();
+    await service.createCheckoutSession({ ...BASE, automaticTax: false });
+    const params = stripe.checkout.sessions.create.mock.calls[0][0];
+    expect(params).not.toHaveProperty('automatic_tax');
+    expect(params).not.toHaveProperty('billing_address_collection');
+    expect(params).not.toHaveProperty('tax_id_collection');
+    expect(params).not.toHaveProperty('customer_update');
   });
 });

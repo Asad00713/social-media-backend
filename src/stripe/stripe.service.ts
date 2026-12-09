@@ -84,7 +84,27 @@ export class StripeService implements OnModuleInit {
     successUrl: string;
     cancelUrl: string;
     metadata: Record<string, string>;
+    /**
+     * Stripe Tax. Stripe is not a Merchant of Record, so collecting tax is a
+     * legal decision for the business; the caller reads it from config.
+     * The subscription this checkout creates keeps automatic tax, so renewals
+     * and upgrade prorations are taxed the same way.
+     */
+    automaticTax: boolean;
   }): Promise<Stripe.Checkout.Session> {
+    // Tax is computed from the address typed at checkout. For an existing
+    // customer Checkout saves that address only when told to
+    // (`customer_update.address = 'auto'`); name rides along so a business
+    // buyer's invoice carries the name they entered with their tax id.
+    const tax: Partial<Stripe.Checkout.SessionCreateParams> =
+      params.automaticTax
+        ? {
+            automatic_tax: { enabled: true },
+            billing_address_collection: 'required',
+            tax_id_collection: { enabled: true },
+            customer_update: { address: 'auto', name: 'auto' },
+          }
+        : {};
     return await this.stripe.checkout.sessions.create({
       mode: 'subscription',
       customer: params.customerId,
@@ -94,6 +114,7 @@ export class StripeService implements OnModuleInit {
       metadata: params.metadata,
       subscription_data: { metadata: params.metadata },
       allow_promotion_codes: false,
+      ...tax,
     });
   }
 

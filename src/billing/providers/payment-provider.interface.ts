@@ -146,7 +146,7 @@ export interface PaymentProviderAdapter {
    *
    * `options.returnTo` picks the page the customer lands on after paying:
    * the workspace's plans page (default) or the signup flow's plan step.
-   * Polar honours it. Stripe, Lemon Squeezy and Paddle ignore it and return
+   * Polar and Stripe honour it. Lemon Squeezy and Paddle ignore it and return
    * to the plans page, from which the app's onboarding guard routes an
    * un-onboarded user back into onboarding.
    */

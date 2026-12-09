@@ -95,7 +95,10 @@ function makeAdapter(rows: Record<string, unknown>[] = []) {
     resumeSubscription: jest.fn().mockResolvedValue(undefined),
     cancelSubscription: jest.fn().mockResolvedValue(undefined),
     createCheckoutSession: jest
-      .fn()
+      .fn<
+        Promise<{ url: string }>,
+        [{ successUrl: string; cancelUrl: string; automaticTax: boolean }]
+      >()
       .mockResolvedValue({ url: 'https://stripe.test/c/1' }),
   };
   const customers = {
@@ -300,6 +303,69 @@ describe('StripeAdapter', () => {
     await expect(
       adapter.createCheckout('user-1', 'PRO', 'ws-1'),
     ).resolves.toEqual({ url: 'https://stripe.test/c/1' });
+  });
+
+  describe('checkout return pages and tax', () => {
+    const ENV = { ...process.env };
+    beforeEach(() => {
+      process.env.FRONTEND_URL = 'https://app.test';
+      delete process.env.STRIPE_AUTOMATIC_TAX;
+    });
+    afterEach(() => {
+      process.env = { ...ENV };
+    });
+
+    function sessionParams(stripe: ReturnType<typeof makeAdapter>['stripe']) {
+      return stripe.createCheckoutSession.mock.calls[0][0];
+    }
+
+    // Paying inside signup must come back to the plan step, which waits for
+    // the webhook and says "You're on Pro". The plans page is a workspace
+    // route the onboarding guard bounces an un-onboarded user away from,
+    // dropping `?checkout=success` on the way.
+    it('returns to the onboarding plan step when asked', async () => {
+      const { adapter, stripe } = makeAdapter();
+      await adapter.createCheckout('user-1', 'PRO', 'ws-1', {
+        returnTo: 'onboarding',
+      });
+      expect(sessionParams(stripe).successUrl).toBe(
+        'https://app.test/onboarding/plan?checkout=success&session_id={CHECKOUT_SESSION_ID}',
+      );
+      expect(sessionParams(stripe).cancelUrl).toBe(
+        'https://app.test/onboarding/plan?checkout=cancelled',
+      );
+    });
+
+    it('returns to the workspace plans page by default', async () => {
+      const { adapter, stripe } = makeAdapter();
+      await adapter.createCheckout('user-1', 'PRO', 'ws-1');
+      expect(sessionParams(stripe).successUrl).toBe(
+        'https://app.test/w/ws-1/settings/plans?checkout=success&session_id={CHECKOUT_SESSION_ID}',
+      );
+      expect(sessionParams(stripe).cancelUrl).toBe(
+        'https://app.test/w/ws-1/settings/plans?checkout=cancelled',
+      );
+    });
+
+    // Tax is the owner's legal decision, made in Railway, not in code. Only
+    // the exact string turns it on, so a typo leaves it off rather than
+    // charging tax nobody registered to collect.
+    it.each([undefined, 'TRUE', '1', 'yes'])(
+      'leaves tax off when STRIPE_AUTOMATIC_TAX is %p',
+      async (value) => {
+        if (value !== undefined) process.env.STRIPE_AUTOMATIC_TAX = value;
+        const { adapter, stripe } = makeAdapter();
+        await adapter.createCheckout('user-1', 'PRO', 'ws-1');
+        expect(sessionParams(stripe).automaticTax).toBe(false);
+      },
+    );
+
+    it('turns tax on with STRIPE_AUTOMATIC_TAX=true', async () => {
+      process.env.STRIPE_AUTOMATIC_TAX = 'true';
+      const { adapter, stripe } = makeAdapter();
+      await adapter.createCheckout('user-1', 'PRO', 'ws-1');
+      expect(sessionParams(stripe).automaticTax).toBe(true);
+    });
   });
 
   // Regression pin for the line-115 hazard: `updateSubscriptionItem` has no
