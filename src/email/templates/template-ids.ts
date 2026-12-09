@@ -24,6 +24,7 @@ export const TEMPLATE_IDS = [
   'payment-failed',
   'trial-ending',
   'plan-changed',
+  'ai-credits-alert',
   'contact-received',
   'welcome',
   'inactive-reminder',

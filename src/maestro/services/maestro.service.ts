@@ -187,6 +187,14 @@ export interface MaestroBudget {
   exceeded: boolean;
   /** ISO string; null when no monthly reset is configured. */
   resetDate: string | null;
+  /**
+   * Which allowance `exceeded` is about (audit #9). `daily` means the month
+   * still has credits and Maestro is back at `dailyResetDate` — the panel
+   * must not say "your tokens reset on <next month>". The month wins a tie.
+   */
+  limitedBy: 'monthly' | 'daily' | null;
+  /** ISO string: the next 00:00 UTC, when the daily allowance starts over. */
+  dailyResetDate: string;
 }
 
 /** One question (confirm card or ask_user) surfaced from a headless turn. */
@@ -389,6 +397,8 @@ export class MaestroService {
       remaining: Math.max(0, s.limit - s.used),
       exceeded: s.exceeded,
       resetDate: s.resetDate ? s.resetDate.toISOString() : null,
+      limitedBy: s.reason,
+      dailyResetDate: s.daily.resetsAt.toISOString(),
     };
   }
 
@@ -870,8 +880,9 @@ export class MaestroService {
       yield {
         event: 'error',
         data: {
-          message:
-            "You've used all your AI tokens for this period. Upgrade your plan or wait for the monthly reset to continue.",
+          // Names the limit that bound and when it lifts: "wait for the
+          // monthly reset" was false on a day the DAILY cap bound (audit #9).
+          message: preBudget.message ?? 'You have no AI credits left.',
         },
       };
       return;
@@ -1374,7 +1385,7 @@ export class MaestroService {
 
       // Non-null from here: the row is opened at the top of this try, and a
       // failure to open it throws rather than falling through.
-      const rowId = turnId as string;
+      const rowId = turnId;
 
       if (
         displayText ||
