@@ -87,7 +87,9 @@ function makeAdapter(rows: Record<string, unknown>[] = []) {
   const stripe = {
     addSubscriptionItem: jest.fn().mockResolvedValue({ id: 'si_new' }),
     updateSubscriptionItem: jest.fn().mockResolvedValue({ id: 'si_new' }),
-    updateSubscription: jest.fn().mockResolvedValue({ id: 'sub_1' }),
+    updateSubscription: jest
+      .fn<Promise<unknown>, [string, Record<string, unknown>]>()
+      .mockResolvedValue({ id: 'sub_1' }),
     deleteSubscriptionItem: jest.fn().mockResolvedValue(undefined),
     pauseSubscription: jest.fn().mockResolvedValue(undefined),
     resumeSubscription: jest.fn().mockResolvedValue(undefined),
@@ -367,10 +369,7 @@ describe('StripeAdapter', () => {
 
     await adapter.changePlan(1, 'BASIC', 'down');
 
-    const params = stripe.updateSubscription.mock.calls[0][1] as Record<
-      string,
-      unknown
-    >;
+    const params = stripe.updateSubscription.mock.calls[0][1];
     expect(params.proration_behavior).toBe('none');
     expect(params).not.toHaveProperty('payment_behavior');
   });
@@ -534,6 +533,90 @@ describe('StripeAdapter', () => {
     expect(inserts).toHaveLength(1);
     expect(inserts[0].itemType).toBe('EXTRA_CHANNEL');
     expect(inserts[0].isDefault).toBe(false);
+  });
+});
+
+/**
+ * Which way an add-on quantity moves decides the money: up is charged now,
+ * down bills nothing until renewal. The adapter knows the quantity Stripe is
+ * billing (`providerQuantity`), so it decides — the service only asks for a
+ * number.
+ */
+describe('StripeAdapter add-on quantity direction', () => {
+  function addonRows(providerQuantity: number | null) {
+    return [
+      {
+        id: 1,
+        itemType: 'BASE_PLAN',
+        providerSubscriptionId: 'sub_1',
+        providerItemId: 'si_base',
+        provider: 'stripe',
+        isDefault: true,
+      },
+      {
+        id: 2,
+        itemType: 'EXTRA_CHANNEL',
+        providerSubscriptionId: 'sub_1',
+        providerItemId: 'si_ch',
+        provider: 'stripe',
+        providerStatus: 'active',
+        providerQuantity,
+      },
+    ];
+  }
+
+  it('raises an add-on as an up change', async () => {
+    const { adapter, stripe } = makeAdapter(addonRows(2));
+    await adapter.changeAddonQuantity(1, 'EXTRA_CHANNEL', 3);
+    expect(stripe.updateSubscriptionItem).toHaveBeenCalledWith(
+      'si_ch',
+      3,
+      'up',
+    );
+  });
+
+  it('lowers an add-on as a down change', async () => {
+    const { adapter, stripe } = makeAdapter(addonRows(2));
+    await adapter.changeAddonQuantity(1, 'EXTRA_CHANNEL', 1);
+    expect(stripe.updateSubscriptionItem).toHaveBeenCalledWith(
+      'si_ch',
+      1,
+      'down',
+    );
+  });
+
+  // An unknown previous quantity is treated as a purchase: Stripe prorates
+  // from the quantity it really bills, so "up" never overcharges, while
+  // "down" could hand out capacity without collecting for it.
+  it('treats an unknown previous quantity as up', async () => {
+    const { adapter, stripe } = makeAdapter(addonRows(null));
+    await adapter.changeAddonQuantity(1, 'EXTRA_CHANNEL', 1);
+    expect(stripe.updateSubscriptionItem).toHaveBeenCalledWith(
+      'si_ch',
+      1,
+      'up',
+    );
+  });
+
+  it('records nothing when a higher quantity is refused', async () => {
+    const { adapter, stripe, updates } = makeAdapter(addonRows(2));
+    stripe.updateSubscriptionItem.mockRejectedValue({ statusCode: 402 });
+    await expect(
+      adapter.changeAddonQuantity(1, 'EXTRA_CHANNEL', 3),
+    ).rejects.toThrow(STRIPE_CHARGE_REFUSED_MESSAGE);
+    expect(updates).toHaveLength(0);
+  });
+
+  it('writes no row when a new add-on charge is refused', async () => {
+    const { adapter, stripe, inserts } = makeAdapter([addonRows(null)[0]]);
+    stripe.addSubscriptionItem.mockRejectedValue({
+      statusCode: 402,
+      type: 'StripeCardError',
+    });
+    await expect(adapter.purchaseAddon(1, 'EXTRA_MEMBER', 1)).rejects.toThrow(
+      STRIPE_CHARGE_REFUSED_MESSAGE,
+    );
+    expect(inserts).toHaveLength(0);
   });
 });
 

@@ -1,20 +1,10 @@
-import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { Injectable, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import Stripe from 'stripe';
-import { db } from '../drizzle/db';
-import {
-  invoices,
-  invoiceLineItems,
-  subscriptions,
-  paymentMethods,
-  stripeCustomers,
-} from '../drizzle/schema';
-import { eq } from 'drizzle-orm';
 
 @Injectable()
 export class StripeService implements OnModuleInit {
   private stripe: Stripe;
-  private readonly logger = new Logger(StripeService.name);
 
   constructor(private configService: ConfigService) {}
 
@@ -129,7 +119,9 @@ export class StripeService implements OnModuleInit {
    * the alternative, `keep_as_draft`, would hand the customer a stack of
    * invoices the moment they came back.
    */
-  async pauseSubscription(subscriptionId: string): Promise<Stripe.Subscription> {
+  async pauseSubscription(
+    subscriptionId: string,
+  ): Promise<Stripe.Subscription> {
     return await this.stripe.subscriptions.update(subscriptionId, {
       pause_collection: { behavior: 'void' },
     });
@@ -159,242 +151,57 @@ export class StripeService implements OnModuleInit {
 
   // Subscription Item Methods (for add-ons)
   //
-  // An add-on bought mid-cycle is charged for the REMAINING days only, and the
-  // billing date never moves. Stripe computes that split itself from the
-  // subscription's current period — we do not calculate it.
+  // More capacity is charged NOW for the days left in the period; less
+  // capacity bills nothing now and only makes the next invoice smaller. The
+  // billing date never moves, and Stripe computes the split itself.
   //
-  // This previously passed `proration_behavior: 'none'` and then hand-built an
-  // invoice for the add-on's FULL monthly price. That overcharged every
-  // mid-cycle purchase: buy on day 16 of a 30-day cycle and the customer paid
-  // a whole month for 14 days, then paid again on the renewal date.
+  // `always_invoice` prorates, invoices and collects in the same call, and
+  // `error_if_incomplete` makes it all-or-nothing: a declined card, or a bank
+  // that wants 3-D Secure, gets a 402 and the line is NOT added or changed.
+  // These used to `create_prorations` and then invoice by hand afterwards, so
+  // a declined card threw after the billable line already existed, and a 3DS
+  // challenge was swallowed and the add-on granted unpaid. The invoice itself
+  // reaches our database through the `invoice.*` webhooks, like every other.
   //
-  // `updateSubscriptionItem` and `deleteSubscriptionItem` below already do this
-  // correctly; this method was the outlier.
+  // Decreases send `none`: `create_prorations` credited the unused days, a
+  // refund the billing page promises never happens.
   async addSubscriptionItem(params: {
     subscriptionId: string;
     priceId: string;
     quantity: number;
   }): Promise<Stripe.SubscriptionItem> {
-    this.logger.log(
-      `addSubscriptionItem called with: subscriptionId=${params.subscriptionId}, priceId=${params.priceId}, quantity=${params.quantity}`,
-    );
-
-    // Add the item and let Stripe pro-rate it against the days left in the
-    // current period. The subscription's billing anchor is untouched, so the
-    // add-on simply joins the next invoice at full price.
-    const item = await this.stripe.subscriptionItems.create({
+    return await this.stripe.subscriptionItems.create({
       subscription: params.subscriptionId,
       price: params.priceId,
       quantity: params.quantity,
-      proration_behavior: 'create_prorations',
+      proration_behavior: 'always_invoice',
+      payment_behavior: 'error_if_incomplete',
     });
-
-    // Prorations sit as pending invoice items until the next cycle, so bill
-    // them now — the customer expects to pay when they click Buy. The helper
-    // also persists the invoice and tolerates a $0/nothing-to-invoice result
-    // (e.g. an add-on bought on the renewal date itself).
-    await this.invoiceSubscriptionImmediately(params.subscriptionId);
-
-    return item;
   }
 
   async updateSubscriptionItem(
     itemId: string,
     quantity: number,
-    subscriptionId?: string,
+    direction: 'up' | 'down',
   ): Promise<Stripe.SubscriptionItem> {
-    const item = await this.stripe.subscriptionItems.update(itemId, {
-      quantity,
-      proration_behavior: 'create_prorations',
-    });
-
-    // If subscription ID provided, invoice immediately for the change
-    if (subscriptionId) {
-      await this.invoiceSubscriptionImmediately(subscriptionId);
-    }
-
-    return item;
+    return await this.stripe.subscriptionItems.update(
+      itemId,
+      direction === 'up'
+        ? {
+            quantity,
+            proration_behavior: 'always_invoice',
+            payment_behavior: 'error_if_incomplete',
+          }
+        : { quantity, proration_behavior: 'none' },
+    );
   }
 
-  async deleteSubscriptionItem(itemId: string): Promise<any> {
-    // For deletions, prorations create credits which are automatically
-    // applied to the next invoice - no need to invoice immediately
+  async deleteSubscriptionItem(
+    itemId: string,
+  ): Promise<Stripe.DeletedSubscriptionItem> {
     return await this.stripe.subscriptionItems.del(itemId, {
-      proration_behavior: 'create_prorations',
+      proration_behavior: 'none',
     });
-  }
-
-  /**
-   * Creates and pays an invoice immediately for any pending proration charges
-   * Industry standard approach for immediate billing of add-ons/upgrades
-   */
-  private async invoiceSubscriptionImmediately(
-    subscriptionId: string,
-  ): Promise<Stripe.Invoice | null> {
-    try {
-      // First, get the subscription to find the customer ID and payment method
-      const subscription = await this.stripe.subscriptions.retrieve(
-        subscriptionId,
-        {
-          expand: ['default_payment_method'],
-        },
-      );
-      const customerId =
-        typeof subscription.customer === 'string'
-          ? subscription.customer
-          : subscription.customer.id;
-
-      // Get the payment method from subscription (where it's saved via 'on_subscription')
-      const paymentMethodId =
-        typeof subscription.default_payment_method === 'string'
-          ? subscription.default_payment_method
-          : subscription.default_payment_method?.id;
-
-      // Save payment method to database if present
-      if (
-        subscription.default_payment_method &&
-        typeof subscription.default_payment_method !== 'string'
-      ) {
-        await this.savePaymentMethodToDatabase(
-          customerId,
-          subscription.default_payment_method,
-        );
-      }
-
-      // Create an invoice for any pending invoice items (prorations)
-      const invoice = await this.stripe.invoices.create({
-        customer: customerId,
-        subscription: subscriptionId,
-        auto_advance: true, // Automatically finalize and attempt payment
-      });
-
-      // If there are line items to charge, pay the invoice immediately
-      if (invoice.amount_due > 0) {
-        // Use the subscription's payment method if available
-        const payParams: Stripe.InvoicePayParams = {};
-        if (paymentMethodId) {
-          payParams.payment_method = paymentMethodId;
-        }
-        const paidInvoice = await this.stripe.invoices.pay(
-          invoice.id,
-          payParams,
-        );
-
-        // Save invoice to database
-        await this.saveProrationInvoiceToDatabase(paidInvoice, subscriptionId);
-
-        return paidInvoice;
-      }
-
-      // If invoice is $0 or credit, just finalize it
-      if (invoice.status === 'draft') {
-        return await this.stripe.invoices.finalizeInvoice(invoice.id);
-      }
-
-      return invoice;
-    } catch (error: any) {
-      // Handle expected errors gracefully
-      if (
-        error.code === 'invoice_no_subscription_line_items' ||
-        error.code === 'nothing_to_invoice'
-      ) {
-        // No pending items to invoice - that's okay
-        return null;
-      }
-      if (error.code === 'invoice_payment_intent_requires_action') {
-        // Payment requires additional authentication - will be handled by webhook
-        return null;
-      }
-      throw error;
-    }
-  }
-
-  /**
-   * Save a proration invoice to the database (for subscription updates)
-   */
-  private async saveProrationInvoiceToDatabase(
-    stripeInvoice: Stripe.Invoice,
-    stripeSubscriptionId: string,
-  ): Promise<void> {
-    try {
-      // Find subscription ID in our database
-      const subscription = await db
-        .select({ id: subscriptions.id })
-        .from(subscriptions)
-        .where(eq(subscriptions.stripeSubscriptionId, stripeSubscriptionId))
-        .limit(1);
-
-      const subscriptionId =
-        subscription.length > 0 ? subscription[0].id : null;
-
-      // Insert invoice
-      const [savedInvoice] = await db
-        .insert(invoices)
-        .values({
-          subscriptionId,
-          stripeInvoiceId: stripeInvoice.id,
-          subtotalCents: stripeInvoice.subtotal || 0,
-          taxCents: (stripeInvoice as any).tax || 0,
-          totalCents: stripeInvoice.total || 0,
-          amountPaidCents: stripeInvoice.amount_paid || 0,
-          amountDueCents: stripeInvoice.amount_due || 0,
-          currency: stripeInvoice.currency || 'usd',
-          status: stripeInvoice.status || 'paid',
-          periodStart: stripeInvoice.period_start
-            ? new Date(stripeInvoice.period_start * 1000)
-            : null,
-          periodEnd: stripeInvoice.period_end
-            ? new Date(stripeInvoice.period_end * 1000)
-            : null,
-          paidAt: stripeInvoice.status === 'paid' ? new Date() : null,
-          invoicePdfUrl: stripeInvoice.invoice_pdf || null,
-          hostedInvoiceUrl: stripeInvoice.hosted_invoice_url || null,
-        })
-        .returning();
-
-      this.logger.log(
-        `Saved proration invoice ${stripeInvoice.id} to database with ID ${savedInvoice.id}`,
-      );
-
-      // Save line items from the invoice
-      const invoiceWithLines = await this.stripe.invoices.retrieve(
-        stripeInvoice.id,
-        {
-          expand: ['lines.data'],
-        },
-      );
-
-      if (invoiceWithLines.lines?.data) {
-        for (const line of invoiceWithLines.lines.data) {
-          const lineAny = line as any;
-          const isProration = lineAny.proration || false;
-          await db.insert(invoiceLineItems).values({
-            invoiceId: savedInvoice.id,
-            stripeLineItemId: line.id,
-            description: line.description || 'Subscription charge',
-            itemType: isProration ? 'PRORATION' : 'SUBSCRIPTION',
-            quantity: line.quantity || 1,
-            unitPriceCents: line.amount || 0,
-            totalCents: line.amount || 0,
-            periodStart: line.period?.start
-              ? new Date(line.period.start * 1000)
-              : null,
-            periodEnd: line.period?.end
-              ? new Date(line.period.end * 1000)
-              : null,
-            isProration,
-          });
-        }
-        this.logger.log(
-          `Saved ${invoiceWithLines.lines.data.length} line items for invoice ${savedInvoice.id}`,
-        );
-      }
-    } catch (error) {
-      this.logger.error(
-        `Failed to save proration invoice to database: ${error.message}`,
-        error.stack,
-      );
-    }
   }
 
   // Price Methods
@@ -530,73 +337,5 @@ export class StripeService implements OnModuleInit {
         limit: 1,
       })
       .then((invoices) => invoices.data[0]);
-  }
-
-  /**
-   * Save a payment method to the database if it doesn't already exist
-   */
-  private async savePaymentMethodToDatabase(
-    stripeCustomerId: string,
-    paymentMethod: Stripe.PaymentMethod,
-  ): Promise<void> {
-    try {
-      // Check if this payment method already exists in our database
-      const existing = await db
-        .select()
-        .from(paymentMethods)
-        .where(eq(paymentMethods.stripePaymentMethodId, paymentMethod.id))
-        .limit(1);
-
-      if (existing.length > 0) {
-        this.logger.log(
-          `Payment method ${paymentMethod.id} already exists in database`,
-        );
-        return;
-      }
-
-      // Check if customer exists in our database
-      const customer = await db
-        .select()
-        .from(stripeCustomers)
-        .where(eq(stripeCustomers.stripeCustomerId, stripeCustomerId))
-        .limit(1);
-
-      if (customer.length === 0) {
-        this.logger.warn(
-          `Stripe customer ${stripeCustomerId} not found in database, skipping payment method save`,
-        );
-        return;
-      }
-
-      // Check if this is the first payment method for this customer
-      const existingMethods = await db
-        .select()
-        .from(paymentMethods)
-        .where(eq(paymentMethods.stripeCustomerId, stripeCustomerId));
-
-      const isFirstMethod = existingMethods.length === 0;
-
-      // Save the payment method
-      const pm = paymentMethod as any;
-      await db.insert(paymentMethods).values({
-        stripeCustomerId,
-        stripePaymentMethodId: paymentMethod.id,
-        type: paymentMethod.type || 'card',
-        cardBrand: pm.card?.brand || null,
-        cardLast4: pm.card?.last4 || null,
-        cardExpMonth: pm.card?.exp_month || null,
-        cardExpYear: pm.card?.exp_year || null,
-        isDefault: isFirstMethod, // First payment method is default
-      });
-
-      this.logger.log(
-        `Saved payment method ${paymentMethod.id} to database (isDefault: ${isFirstMethod})`,
-      );
-    } catch (error) {
-      this.logger.error(
-        `Failed to save payment method to database: ${error.message}`,
-        error.stack,
-      );
-    }
   }
 }

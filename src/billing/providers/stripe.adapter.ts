@@ -48,6 +48,8 @@ interface ProviderRow {
   providerItemId: string | null;
   provider: string;
   isDefault: boolean;
+  /** The quantity Stripe is billing for this line, as we last wrote it. */
+  providerQuantity?: number | null;
 }
 
 /**
@@ -246,11 +248,18 @@ export class StripeAdapter implements PaymentProviderAdapter {
       itemType,
     );
 
-    const item = await this.stripe.addSubscriptionItem({
-      subscriptionId: base.providerSubscriptionId,
-      priceId,
-      quantity,
-    });
+    // Charged now and all-or-nothing (see `StripeService`): a refused card
+    // throws here, before any row below is written, and Stripe added no line.
+    let item: Stripe.SubscriptionItem;
+    try {
+      item = await this.stripe.addSubscriptionItem({
+        subscriptionId: base.providerSubscriptionId,
+        priceId,
+        quantity,
+      });
+    } catch (err) {
+      throw asStripeChargeRefusal(err) ?? err;
+    }
 
     // `isDefault` is FALSE here, and that is not a detail.
     //
@@ -316,11 +325,21 @@ export class StripeAdapter implements PaymentProviderAdapter {
       );
     }
 
-    await this.stripe.updateSubscriptionItem(
-      row.providerItemId,
-      quantity,
-      row.providerSubscriptionId ?? undefined,
-    );
+    // More is charged now; less bills nothing until renewal. An unknown
+    // previous quantity counts as more: Stripe prorates from what it really
+    // bills, so `up` cannot overcharge, while `down` could hand out capacity
+    // without collecting for it.
+    const direction =
+      quantity > (row.providerQuantity ?? 0) ? 'up' : ('down' as const);
+    try {
+      await this.stripe.updateSubscriptionItem(
+        row.providerItemId,
+        quantity,
+        direction,
+      );
+    } catch (err) {
+      throw asStripeChargeRefusal(err) ?? err;
+    }
 
     await this.db
       .update(providerSubscriptions)
