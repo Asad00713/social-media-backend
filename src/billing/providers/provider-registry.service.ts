@@ -79,12 +79,13 @@ export class ProviderRegistryService {
   /**
    * The provider new accounts are signed up with.
    *
-   * NOT defaulted to Stripe. Hardcoding Stripe would reintroduce the silent-
-   * Stripe problem this design exists to prevent: any account whose provider
-   * row failed to write would quietly bill through Stripe.
+   * Defaults to Stripe: it is the only provider new accounts sign up with
+   * (owner decision, 2026-12-09). An existing account is unaffected — its own
+   * `provider_subscriptions` default row always wins. To send new signups
+   * anywhere else, set BILLING_PROVIDER explicitly (e.g. `polar` to roll back).
    */
   configuredProvider(): PaymentProvider {
-    const raw = process.env.BILLING_PROVIDER ?? 'lemonsqueezy';
+    const raw = process.env.BILLING_PROVIDER ?? 'stripe';
     if (!(PAYMENT_PROVIDERS as readonly string[]).includes(raw)) {
       throw new InternalServerErrorException(
         `BILLING_PROVIDER is "${raw}", which is not a known provider ` +
