@@ -80,7 +80,7 @@ export class ProviderRegistryService {
    * The provider new accounts are signed up with.
    *
    * Defaults to Stripe: it is the only provider new accounts sign up with
-   * (owner decision, 2026-12-09). An existing account is unaffected — its own
+   * (owner decision, 2026-12-09). An existing account is unaffected â€” its own
    * `provider_subscriptions` default row always wins. To send new signups
    * anywhere else, set BILLING_PROVIDER explicitly (e.g. `polar` to roll back).
    */
