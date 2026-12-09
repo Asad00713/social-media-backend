@@ -57,6 +57,7 @@ import {
 import {
   closeQuestion,
   supersedeOlderPreviews,
+  usedPreviewText,
 } from '../tools/post-preview-ledger';
 import {
   POST_COMPOSE_TOOLS,
@@ -113,6 +114,35 @@ export const MAESTRO_ROLE_REFUSAL =
 const DEFAULT_MODEL = process.env.MAESTRO_MODEL || 'claude-haiku-4-5';
 const ALLOWED_MODELS = new Set(['claude-haiku-4-5', 'claude-sonnet-4-6']);
 const HISTORY_LIMIT = 20;
+
+/**
+ * What an answer to a confirm card came to. `notice`: the card was already
+ * answered or closed, so nothing ran — the reply is this fixed line.
+ */
+type ApprovalOutcome = {
+  approved: boolean;
+  result?: unknown;
+  tool?: string;
+  notice?: string;
+};
+
+const ALREADY_ANSWERED =
+  'That card was already answered, so nothing more was done.';
+const CARD_REPLACED =
+  'This card was replaced by a newer version — use the latest card.';
+const CARD_PREVIEW_USED =
+  'That post was already created from this draft, so nothing more was done.';
+
+/** The fixed reply to a card that is no longer open, by why it closed. */
+function answeredOutcome(resolved: unknown): ApprovalOutcome {
+  const r = (resolved ?? {}) as { superseded?: unknown; previewUsed?: unknown };
+  const notice = r.superseded
+    ? CARD_REPLACED
+    : r.previewUsed
+      ? CARD_PREVIEW_USED
+      : ALREADY_ANSWERED;
+  return { approved: false, notice };
+}
 /**
  * The agent meters REAL Anthropic tokens (a turn easily costs 1,000+). We bill
  * the workspace at 1 user token per 100 real agent tokens, so a 1,000-token turn
@@ -638,7 +668,7 @@ export class MaestroService {
     ctx: ToolContext;
     confirmBeforeSend: boolean;
     webSearchEnabled: boolean;
-  }): Promise<{ approved: boolean; result?: unknown; tool?: string } | null> {
+  }): Promise<ApprovalOutcome | null> {
     const { approval, conversationId, ctx } = params;
 
     const recent = await this.conversations.getRecentMessages(
@@ -655,8 +685,11 @@ export class MaestroService {
       maestroResolved?: unknown;
       [key: string]: unknown;
     } | null;
-    // A cheap early exit; the atomic claim below is the real guard.
-    if (meta?.maestroResolved) return null;
+    // A card already answered (a double click, a second tab, a replay) gets
+    // a fixed reply — never a model turn on the clicked text, which could
+    // perform the action again. A cheap early exit; the atomic claim below
+    // is the real guard.
+    if (meta?.maestroResolved) return answeredOutcome(meta.maestroResolved);
 
     const pending = meta?.maestroQuestion?.pendingAction;
     if (!isPendingAction(pending)) return null;
@@ -675,7 +708,9 @@ export class MaestroService {
     if (approval.option !== pending.yesLabel) {
       // Declined: nothing runs, and the card is closed so it cannot be
       // answered a second time.
-      return (await close(false)) ? { approved: false } : null;
+      return (await close(false))
+        ? { approved: false }
+        : answeredOutcome(undefined);
     }
 
     const tool = this.buildTools({
@@ -703,7 +738,7 @@ export class MaestroService {
       recent,
     );
     if (previewId === false) {
-      if (!(await close(false))) return null;
+      if (!(await close(false))) return answeredOutcome(undefined);
       return {
         approved: true,
         tool: pending.tool,
@@ -716,7 +751,8 @@ export class MaestroService {
       };
     }
 
-    if (!(await close(true))) return null;
+    // Lost the race to another answer: that one runs, this one only says so.
+    if (!(await close(true))) return answeredOutcome(undefined);
 
     // A card that creates a post commits the preview it belongs to. The tool
     // claims it — the same claim a click or a typed "yes" makes — and checks
@@ -788,7 +824,7 @@ export class MaestroService {
    */
   private async *completeApprovalTurn(params: {
     conversationId: string;
-    outcome: { approved: boolean; result?: unknown; tool?: string };
+    outcome: ApprovalOutcome;
     model: string;
     userId: string;
     ctx: ToolContext;
@@ -797,7 +833,7 @@ export class MaestroService {
     const { conversationId, outcome, model, userId, ctx } = params;
 
     if (!outcome.approved) {
-      const text = 'No problem — I have not sent it.';
+      const text = outcome.notice ?? 'No problem — I have not sent it.';
       const saved = await this.conversations.addMessage(
         conversationId,
         'assistant',
@@ -999,10 +1035,7 @@ export class MaestroService {
       };
     }
     if (isPostPreviewCommit(meta?.[COMMIT_META_KEY])) {
-      return {
-        steps: [],
-        text: 'That preview was already used, so nothing new was created.',
-      };
+      return { steps: [], text: usedPreviewText(meta?.[COMMIT_META_KEY]) };
     }
 
     const action = postAction.action;
@@ -1036,7 +1069,7 @@ export class MaestroService {
         steps.push(step);
         // The model's own "Schedule for 5pm?" card on this preview must not
         // still be answerable once the user picked another time here.
-        await closeQuestion(this.conversations, source);
+        await closeQuestion(this.conversations, source, 'superseded');
         return {
           steps,
           text: replyFor('schedule_post', step.data),

@@ -79,14 +79,39 @@ function harness(
     ),
   };
   const created: Created[] = [];
+  const rows: Record<string, unknown>[] = [];
+  /** Every createPost call, failed ones included. */
+  const attempts: string[] = [];
   const channelCalls: string[] = [];
   const posts = {
+    // Scheduled rows at an instant, as the real query returns them.
+    getScheduledPosts: jest.fn((workspaceId: string, from: Date, to: Date) =>
+      Promise.resolve(
+        rows.filter((r) => {
+          const at = r.scheduledAt as Date | null;
+          return (
+            r.workspaceId === workspaceId &&
+            r.status === 'scheduled' &&
+            at !== null &&
+            at.getTime() >= from.getTime() &&
+            at.getTime() <= to.getTime()
+          );
+        }),
+      ),
+    ),
+    getPost: jest.fn((id: string) => {
+      const row = rows.find((r) => r.id === id);
+      return row
+        ? Promise.resolve(row)
+        : Promise.reject(new Error('Post not found'));
+    }),
     createPost: jest.fn(
       (workspaceId: string, userId: string, dto: Record<string, unknown>) => {
+        attempts.push(workspaceId);
         if (opts.createError) return Promise.reject(opts.createError);
         created.push({ workspaceId, userId, dto });
         const scheduledAt = dto.scheduledAt as Date | undefined;
-        return Promise.resolve({
+        const row = {
           id: `new-post${created.length > 1 ? `-${created.length}` : ''}`,
           workspaceId,
           status: scheduledAt ? 'scheduled' : 'draft',
@@ -100,7 +125,9 @@ function harness(
           platformContent: {},
           scheduledAt: scheduledAt ?? null,
           publishedAt: null,
-        });
+        };
+        rows.push(row);
+        return Promise.resolve(row);
       },
     ),
   } as unknown as PostService;
@@ -123,7 +150,7 @@ function harness(
   const tools = createPostComposeTools(posts, compose, {
     confirmBeforeSend: opts.confirmBeforeSend ?? true,
   });
-  return { tools, created, channelCalls, posts, messages };
+  return { tools, created, rows, attempts, channelCalls, posts, messages };
 }
 
 interface Msg {
@@ -285,6 +312,25 @@ describe('create_post', () => {
     expect(h.created).toHaveLength(1);
   });
 
+  it('a click on a superseded preview says it was replaced', async () => {
+    const h = harness();
+    const { id } = await propose(h, 'create_post', BASE);
+    h.messages.find((m) => m.id === id)!.metadata.maestroPostCommit = {
+      action: 'superseded',
+      at: '2031-01-01T00:00:00.000Z',
+      supersededBy: 'msg-9',
+    };
+    const result = (await tool(h.tools, 'create_post').handler(
+      { ...BASE, confirmed: true },
+      { ...CTX, commitPreview: { messageId: id, action: 'save' } },
+    )) as { ok: boolean; message: string };
+    expect(result.ok).toBe(false);
+    expect(result.message).toBe(
+      'This draft was replaced by a newer version — use the latest card.',
+    );
+    expect(h.created).toHaveLength(0);
+  });
+
   // A card naming one preview must not commit a different post (a turn can
   // store a schedule card and then a second, different preview).
   it('refuses a server-named preview that proposes a different post', async () => {
@@ -382,9 +428,36 @@ describe('create_post', () => {
     )) as { ok: boolean; message: string };
     expect(result.ok).toBe(false);
     expect(result.message).toMatch(/Planner/);
+    // The model's likely next move is a retry; the text has to forbid it.
+    expect(result.message).toMatch(/do not retry/i);
     expect(commitOf(h, id)).toEqual(
       expect.objectContaining({ action: 'save', unknown: true }),
     );
+  });
+
+  // Two unrelated drafts can be open at once ("Instagram launch post" and
+  // "LinkedIn hiring post"); "yes, save it" must commit the one it names.
+  it('a typed "yes" with two unrelated previews open commits the matching one only', async () => {
+    const h = harness({
+      channels: [
+        channel(),
+        channel({ id: 2, platform: 'linkedin', displayName: 'Acme LI' }),
+      ],
+    });
+    const hiring = { content: 'We are hiring', channelIds: ['2'] };
+    const launch = await propose(h, 'create_post', BASE);
+    const other = await propose(h, 'create_post', hiring);
+    // The OLDER one: "the newest open preview" would be the wrong answer.
+    await tool(h.tools, 'create_post').handler(
+      { ...BASE, confirmed: true },
+      CTX,
+    );
+    expect(h.created).toHaveLength(1);
+    expect(h.created[0].dto.content).toBe(BASE.content);
+    expect(commitOf(h, launch.id)).toEqual(
+      expect.objectContaining({ action: 'save', postId: 'new-post' }),
+    );
+    expect(commitOf(h, other.id)).toBeUndefined();
   });
 });
 
@@ -457,7 +530,7 @@ describe('schedule_post', () => {
     expect(h.created).toHaveLength(1);
     expect(
       h.messages.find((m) => m.id === id)?.metadata.maestroResolved,
-    ).toEqual(expect.objectContaining({ approved: false, superseded: true }));
+    ).toEqual(expect.objectContaining({ approved: false, previewUsed: true }));
   });
 
   // Owner decision 2026-12-09: with confirmation OFF, a stated time is the
@@ -505,6 +578,91 @@ describe('schedule_post', () => {
     )) as { ok: boolean };
     expect(again.ok).toBe(false);
     expect(h.created).toHaveLength(1);
+  });
+
+  // A model that retries a direct schedule must not make a second post.
+  it('two identical direct schedules make one post, citing the first', async () => {
+    const h = harness({ confirmBeforeSend: false });
+    const call = () =>
+      tool(h.tools, 'schedule_post').handler(
+        { ...BASE, scheduledAt: '2031-03-04T17:00' },
+        CTX,
+      );
+    await call();
+    const second = (await call()) as ReferencePayload;
+    expect(h.created).toHaveLength(1);
+    expect(second.data).toEqual(
+      expect.objectContaining({ ok: false, alreadyScheduled: true }),
+    );
+    expect(second.refs[0]).toEqual(expect.objectContaining({ id: 'new-post' }));
+  });
+
+  it('a direct schedule of a different time is not a duplicate', async () => {
+    const h = harness({ confirmBeforeSend: false });
+    // A preview first, so the chat's ledger holds the 17:00 commit too.
+    await propose(h, 'create_post', BASE);
+    await tool(h.tools, 'schedule_post').handler(
+      { ...BASE, scheduledAt: '2031-03-04T17:00' },
+      CTX,
+    );
+    await tool(h.tools, 'schedule_post').handler(
+      { ...BASE, scheduledAt: '2031-03-04T18:00' },
+      CTX,
+    );
+    expect(h.created).toHaveLength(2);
+  });
+
+  it('a different post already at that instant is not a duplicate', async () => {
+    const h = harness({ confirmBeforeSend: false });
+    const at = { scheduledAt: '2031-03-04T17:00' };
+    await tool(h.tools, 'schedule_post').handler(
+      { ...BASE, content: 'Another post', ...at },
+      CTX,
+    );
+    await tool(h.tools, 'schedule_post').handler({ ...BASE, ...at }, CTX);
+    expect(h.created.map((c) => c.dto.content)).toEqual([
+      'Another post',
+      BASE.content,
+    ]);
+  });
+
+  // The chat remembers the first schedule even when the Planner query no
+  // longer finds it (moved back to draft, say): still no second post.
+  it('a direct schedule already committed in this chat is refused', async () => {
+    const h = harness({ confirmBeforeSend: false });
+    await propose(h, 'create_post', BASE);
+    const call = () =>
+      tool(h.tools, 'schedule_post').handler(
+        { ...BASE, scheduledAt: '2031-03-04T17:00' },
+        CTX,
+      );
+    await call();
+    h.rows[0].status = 'draft';
+    const second = (await call()) as ReferencePayload;
+    expect(h.created).toHaveLength(1);
+    expect(second.data).toEqual(
+      expect.objectContaining({ ok: false, alreadyScheduled: true }),
+    );
+    expect(second.refs[0]).toEqual(expect.objectContaining({ id: 'new-post' }));
+  });
+
+  it('a direct schedule after an unknown failure on the same post is refused', async () => {
+    const h = harness({
+      confirmBeforeSend: false,
+      createError: new Error('Redis connection lost'),
+    });
+    await propose(h, 'create_post', BASE);
+    const call = () =>
+      tool(h.tools, 'schedule_post').handler(
+        { ...BASE, scheduledAt: '2031-03-04T17:00' },
+        CTX,
+      ) as Promise<{ ok: boolean; message: string }>;
+    await call();
+    const second = await call();
+    // Only the first call reached the service.
+    expect(h.attempts).toHaveLength(1);
+    expect(second.ok).toBe(false);
+    expect(second.message).toMatch(/Planner/);
   });
 
   it('with confirm ON, confirmed:true on the FIRST call is refused', async () => {

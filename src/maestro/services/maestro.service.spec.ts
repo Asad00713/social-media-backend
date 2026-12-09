@@ -1148,8 +1148,11 @@ describe('MaestroService.streamMessage', () => {
         option: YES,
       });
 
-      // Falls through to a normal turn rather than re-running the action.
-      expect(streamedText(events)).toContain('normal turn');
+      // A fixed answer: neither the action nor a model turn runs. A model
+      // turn on the text "Yes, send" could perform the action again.
+      expect(streamedText(events)).not.toContain('normal turn');
+      expect(streamedText(events)).toMatch(/already answered/);
+      expect(h.inbox.sendDm).not.toHaveBeenCalled();
     });
 
     it('ignores an approval naming a message from another conversation', async () => {

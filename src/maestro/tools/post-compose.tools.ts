@@ -25,6 +25,8 @@ import { REFERENCE_USAGE_HINT, withReferences } from './references';
 import { postReference, type PostRow } from './post.tools';
 import {
   claimForWrite,
+  committedSchedule,
+  sameProposal,
   settleClaims,
   type PreviewStore,
 } from './post-preview-ledger';
@@ -38,10 +40,10 @@ import {
  * `confirmed:true`, which comes from the user's click on the card, from their
  * "Yes" on a confirm card, or from the user telling the agent in words.
  *
- * That holds whatever the "confirm before sending" setting says. The setting
- * decides whether a Yes/No card stands between the user's click and a
- * scheduled post (the same gate `publish_post` uses); it never lets the
- * model's FIRST call put a post on the calendar the user has not seen.
+ * One exception, the owner's decision (2026-12-09): with "confirm before
+ * sending" OFF, `schedule_post` with a time the user STATED schedules on the
+ * first call — the stated day and time are the go-ahead. With the setting ON
+ * a Yes/No card (the same gate `publish_post` uses) stands in between.
  *
  * Every write goes through PostService.createPost — the same path as the REST
  * route — so channel validation, the queue ceiling, the approval policy and
@@ -341,7 +343,67 @@ function previewResult(preview: PostPreview): PostPreviewResult {
 }
 
 const MAYBE_WRITTEN =
-  'Something went wrong while saving, and the post may have been saved anyway. Check the Planner before trying again.';
+  'Something went wrong while saving, and the post may have been saved anyway. Do NOT retry — check the Planner first, and only try again if it is not there.';
+
+const ALREADY_SCHEDULED =
+  'This post is already scheduled for that time, so nothing new was created.';
+const MAYBE_ALREADY_SCHEDULED =
+  'An earlier attempt to schedule this same post for that time may have been saved. Nothing new was created — check the Planner, and only try again if it is not there.';
+
+/**
+ * The post this direct schedule would duplicate, if any.
+ *
+ * A direct schedule has no preview to claim, so nothing else stops a second
+ * identical call (a model retrying after "may have been saved") from making
+ * a second post. Two sources, either is enough:
+ * - this chat's own ledger: a committed schedule of the same post at the
+ *   same instant — written, or possibly written;
+ * - the Planner: a scheduled post at that instant with the same content,
+ *   channels and media.
+ */
+async function directDuplicate(
+  posts: PostService,
+  deps: PostComposeDeps,
+  ctx: ToolContext,
+  v: Validated,
+  when: Date,
+): Promise<unknown> {
+  const already = (row: PostRow) =>
+    withReferences(
+      {
+        kind: 'post' as const,
+        ok: false,
+        alreadyScheduled: true,
+        message: ALREADY_SCHEDULED,
+        post: { id: row.id, status: row.status },
+      },
+      [postReference(row)],
+    );
+
+  const prior = await committedSchedule(deps.previews, ctx, v, when);
+  if (prior?.unknown) return fail(MAYBE_ALREADY_SCHEDULED);
+  if (prior?.postId) {
+    const row = await posts
+      .getPost(prior.postId, ctx.workspaceId)
+      .catch(() => null);
+    return row
+      ? already(row)
+      : { ...fail(ALREADY_SCHEDULED), alreadyScheduled: true };
+  }
+
+  const scheduled = await posts.getScheduledPosts(ctx.workspaceId, when, when);
+  const same = scheduled.find((row) =>
+    sameProposal(
+      {
+        content: row.content ?? '',
+        channelIds: (row.targets ?? []).map((t) => String(t.channelId)),
+        mediaUrls: (row.mediaItems ?? []).map((m) => m.url),
+      },
+      v,
+    ),
+  );
+  return same ? already(same) : null;
+}
 
 /**
  * Write the post — after claiming the preview it commits.
@@ -515,6 +577,11 @@ export function createPostComposeTools(
             // pre-filled on the picker.
             postPreview: storedPreview(preview),
           };
+        }
+
+        if (direct) {
+          const duplicate = await directDuplicate(posts, deps, ctx, v, v.when);
+          if (duplicate) return duplicate;
         }
 
         const row = await write(posts, deps, ctx, v, v.when, {

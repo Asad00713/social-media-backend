@@ -194,6 +194,18 @@ function makeHarness(
         return Promise.resolve(row);
       },
     ),
+    getScheduledPosts: jest.fn((workspaceId: string, from: Date, to: Date) =>
+      Promise.resolve(
+        rows.filter(
+          (r) =>
+            r.workspaceId === workspaceId &&
+            r.status === 'scheduled' &&
+            r.scheduledAt !== null &&
+            r.scheduledAt.getTime() >= from.getTime() &&
+            r.scheduledAt.getTime() <= to.getTime(),
+        ),
+      ),
+    ),
     getPost: jest.fn((id: string, workspaceId: string) => {
       const row = rows.find(
         (r) => r.id === id && r.workspaceId === workspaceId,
@@ -217,6 +229,17 @@ function makeHarness(
         platform: 'instagram',
         displayName: 'Acme',
         accountName: 'acme',
+        username: null,
+        profilePictureUrl: null,
+        connectionStatus: 'connected',
+        isActive: true,
+        category: 'social',
+      },
+      {
+        id: 2,
+        platform: 'linkedin',
+        displayName: 'Acme Careers',
+        accountName: 'acme-careers',
         username: null,
         profilePictureUrl: null,
         connectionStatus: 'connected',
@@ -843,11 +866,31 @@ describe('MaestroService — post preview card actions', () => {
         await new Promise((r) => setImmediate(r));
         return publish(id);
       });
-      await Promise.all([
+      const runs = await Promise.all([
         send(h, { approval: { messageId: card.id, option: 'Yes, publish' } }),
         send(h, { approval: { messageId: card.id, option: 'Yes, publish' } }),
       ]);
       expect(h.published).toEqual(['post-1']);
+      // The losing click gets a fixed answer. It must NOT become a model
+      // turn on the text "Yes, publish", which could publish again.
+      const replies = runs.map(text);
+      expect(replies.join('\n')).not.toContain(MODEL_TEXT);
+      expect(replies).toContainEqual(expect.stringMatching(/already answered/));
+    });
+
+    it('a double-clicked "No, cancel" never becomes a model turn', async () => {
+      const h = makeHarness();
+      await send(h, {
+        postAction: { messageId: PREVIEW_ID, action: 'publish' },
+      });
+      const card = lastAssistant(h);
+      const runs = await Promise.all([
+        send(h, { approval: { messageId: card.id, option: 'No, cancel' } }),
+        send(h, { approval: { messageId: card.id, option: 'No, cancel' } }),
+      ]);
+      const replies = runs.map(text);
+      expect(replies.join('\n')).not.toContain(MODEL_TEXT);
+      expect(h.published).toEqual([]);
     });
 
     it('declining a card does not erase a concurrent claim on its message', async () => {
@@ -907,10 +950,97 @@ describe('MaestroService — post preview card actions', () => {
       expect(meta(h, older).maestroPostCommit).toEqual(
         expect.objectContaining({ action: 'superseded', supersededBy: newer }),
       );
-      await send(h, { postAction: { messageId: older, action: 'save' } });
+      const click = await send(h, {
+        postAction: { messageId: older, action: 'save' },
+      });
       expect(h.rows).toHaveLength(0);
+      expect(text(click)).toBe(
+        'This draft was replaced by a newer version — use the latest card.',
+      );
       await send(h, { postAction: { messageId: newer, action: 'save' } });
       expect(h.rows).toHaveLength(1);
+    });
+
+    /** A model turn that only returns this preview, and the events list
+     * the harness reads — swapped between turns to show a different post. */
+    function previewTurn(over: Record<string, unknown>): AgentEvent[] {
+      const proposal = {
+        ...previewMeta().proposal,
+        ...(over.proposal as Record<string, unknown>),
+      };
+      return [
+        {
+          type: 'tool_result',
+          id: 't1',
+          name: 'create_post',
+          output: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                kind: 'post_preview',
+                ok: true,
+                ...previewMeta({ ...over, proposal }),
+                instruction: 'stop',
+              }),
+            },
+          ],
+          isError: false,
+        } as AgentEvent,
+        {
+          type: 'done',
+          usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 },
+        } as AgentEvent,
+      ];
+    }
+
+    it('an unrelated newer preview leaves the older one clickable', async () => {
+      const events: AgentEvent[] = previewTurn({});
+      const h = makeHarness({ messages: [], events });
+      await send(h, {});
+      const launch = lastAssistant(h).id;
+      events.splice(
+        0,
+        events.length,
+        ...previewTurn({
+          proposal: {
+            content: 'We are hiring',
+            channelIds: ['2'],
+            mediaUrls: [],
+          },
+        }),
+      );
+      await send(h, {});
+      const hiring = lastAssistant(h).id;
+
+      expect(meta(h, launch).maestroPostCommit).toBeUndefined();
+      await send(h, { postAction: { messageId: launch, action: 'save' } });
+      await send(h, { postAction: { messageId: hiring, action: 'save' } });
+      expect(h.rows.map((r) => r.content)).toEqual([
+        'Autumn drop is live',
+        'We are hiring',
+      ]);
+    });
+
+    it('a revision on an overlapping channel supersedes, even with new text', async () => {
+      const events: AgentEvent[] = previewTurn({});
+      const h = makeHarness({ messages: [], events });
+      await send(h, {});
+      const older = lastAssistant(h).id;
+      events.splice(
+        0,
+        events.length,
+        ...previewTurn({
+          proposal: {
+            content: 'Autumn drop — now live',
+            channelIds: ['1', '2'],
+          },
+        }),
+      );
+      await send(h, {});
+      const newer = lastAssistant(h).id;
+      expect(meta(h, older).maestroPostCommit).toEqual(
+        expect.objectContaining({ action: 'superseded', supersededBy: newer }),
+      );
     });
 
     it('a member who may draft but not publish gets no stray draft from Publish', async () => {

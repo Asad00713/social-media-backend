@@ -91,6 +91,11 @@ export interface PostPreviewCommit {
   /** `superseded` only: the message holding the newer preview. */
   supersededBy?: string;
   /**
+   * `schedule` only: the instant the post was scheduled for (ISO). Lets a
+   * retried direct schedule of the same post at the same time be refused.
+   */
+  scheduledAt?: string;
+  /**
    * The write failed in a way that does not prove nothing was saved (e.g.
    * the queue failed AFTER the post committed). The claim is KEPT, so a retry
    * cannot make a duplicate; the user is told to check the Planner.

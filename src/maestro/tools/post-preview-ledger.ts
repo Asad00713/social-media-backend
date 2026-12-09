@@ -68,6 +68,15 @@ export type ClaimResult =
 
 export const PREVIEW_ALREADY_USED =
   'That preview was already used, so nothing new was created.';
+export const PREVIEW_SUPERSEDED =
+  'This draft was replaced by a newer version — use the latest card.';
+
+/** What to tell someone acting on a preview that is no longer open. */
+export function usedPreviewText(commit: unknown): string {
+  return isPostPreviewCommit(commit) && commit.action === 'superseded'
+    ? PREVIEW_SUPERSEDED
+    : PREVIEW_ALREADY_USED;
+}
 const NO_PREVIEW =
   'There is no open preview of this post to confirm. Call the tool WITHOUT confirmed so the user sees the preview and decides.';
 const NOT_THIS_PREVIEW =
@@ -89,10 +98,21 @@ function openPreview(m: Msg): PostPreview | null {
 }
 
 /**
+ * Why a confirm card was closed without an answer:
+ * - `used`: its preview was committed another way (a click, a typed "yes").
+ * - `superseded`: a newer version of the post replaced its preview.
+ */
+export type QuestionClosedBy = 'used' | 'superseded';
+
+/**
  * Close a message's open confirm card, atomically, so a card that rode on a
  * preview cannot ALSO fire once the preview has been used another way.
  */
-export async function closeQuestion(store: PreviewStore, m: Msg) {
+export async function closeQuestion(
+  store: PreviewStore,
+  m: Msg,
+  why: QuestionClosedBy,
+) {
   const meta = metaOf(m);
   const question = meta.maestroQuestion as
     | { pendingAction?: unknown }
@@ -100,7 +120,7 @@ export async function closeQuestion(store: PreviewStore, m: Msg) {
   if (!question?.pendingAction || meta.maestroResolved) return;
   await store.claimMessageMetadataKey(m.id, 'maestroResolved', {
     approved: false,
-    superseded: true,
+    ...(why === 'superseded' ? { superseded: true } : { previewUsed: true }),
     at: new Date().toISOString(),
   });
 }
@@ -109,15 +129,22 @@ async function claimOne(
   store: PreviewStore,
   m: Msg,
   action: PostCardAction,
+  scheduledFor?: Date | null,
 ): Promise<PreviewClaim | null> {
-  const commit: PostPreviewCommit = { action, at: new Date().toISOString() };
+  const commit: PostPreviewCommit = {
+    action,
+    at: new Date().toISOString(),
+    ...(action === 'schedule' && scheduledFor
+      ? { scheduledAt: scheduledFor.toISOString() }
+      : {}),
+  };
   const won = await store.claimMessageMetadataKey(
     m.id,
     COMMIT_META_KEY,
     commit as unknown as Record<string, unknown>,
   );
   if (!won) return null;
-  await closeQuestion(store, m);
+  await closeQuestion(store, m, 'used');
   return { previewId: m.id, commit };
 }
 
@@ -157,7 +184,11 @@ export async function claimForWrite(
     if (!sameProposal(preview.proposal, proposal)) {
       return { ok: false, message: NOT_THIS_PREVIEW };
     }
-    const claim = await claimOne(store, m, ctx.commitPreview.action);
+    const prior = metaOf(m)[COMMIT_META_KEY];
+    if (isPostPreviewCommit(prior)) {
+      return { ok: false, message: usedPreviewText(prior) };
+    }
+    const claim = await claimOne(store, m, ctx.commitPreview.action, opts.at);
     return claim
       ? { ok: true, claims: [claim] }
       : { ok: false, message: PREVIEW_ALREADY_USED };
@@ -171,7 +202,7 @@ export async function claimForWrite(
   if (opts.mode === 'direct') {
     const claims: PreviewClaim[] = [];
     for (const m of matching) {
-      const claim = await claimOne(store, m, opts.action);
+      const claim = await claimOne(store, m, opts.action, opts.at);
       if (claim) claims.push(claim);
     }
     return { ok: true, claims };
@@ -184,10 +215,42 @@ export async function claimForWrite(
         continue;
       }
     }
-    const claim = await claimOne(store, m, opts.action);
+    const claim = await claimOne(store, m, opts.action, opts.at);
     if (claim) return { ok: true, claims: [claim] };
   }
   return { ok: false, message: NO_PREVIEW };
+}
+
+/**
+ * A schedule of this same post at this same instant that this chat already
+ * committed — written (`postId`), or possibly written (`unknown`). A direct
+ * schedule has no preview of its own to claim, so without this a retried
+ * call (the model trying again after "may have been saved") would make a
+ * second post.
+ */
+export async function committedSchedule(
+  store: PreviewStore,
+  ctx: ToolContext,
+  proposal: ProposalShape,
+  at: Date,
+): Promise<{ postId?: string; unknown?: true } | null> {
+  if (!ctx.conversationId) return null;
+  const recent = await store.getRecentMessages(
+    ctx.conversationId,
+    PREVIEW_WINDOW,
+  );
+  for (const m of [...recent].reverse()) {
+    const meta = metaOf(m);
+    const preview = meta[PREVIEW_META_KEY];
+    const commit = meta[COMMIT_META_KEY];
+    if (!isPostPreview(preview) || !isPostPreviewCommit(commit)) continue;
+    if (commit.action !== 'schedule' || !commit.scheduledAt) continue;
+    if (new Date(commit.scheduledAt).getTime() !== at.getTime()) continue;
+    if (!sameProposal(preview.proposal, proposal)) continue;
+    if (commit.postId) return { postId: commit.postId };
+    if (commit.unknown) return { unknown: true };
+  }
+  return null;
 }
 
 /**
@@ -220,8 +283,12 @@ export async function settleClaims(
 }
 
 /**
- * Close every older open preview in the chat once a newer one is shown —
- * "make it 6pm instead" must not leave the 5pm card clickable beside it.
+ * Close the older open previews a newer one REVISES — "make it 6pm instead"
+ * must not leave the 5pm card clickable beside it.
+ *
+ * A revision is a preview for at least one of the same channels. A preview
+ * for other channels is a different post ("Instagram launch post", then
+ * "LinkedIn hiring post") and stays open.
  */
 export async function supersedeOlderPreviews(
   store: PreviewStore,
@@ -229,13 +296,20 @@ export async function supersedeOlderPreviews(
   newestId: string,
 ): Promise<void> {
   const recent = await store.getRecentMessages(conversationId, PREVIEW_WINDOW);
+  const newest = recent.find((m) => m.id === newestId);
+  const latest = newest ? metaOf(newest)[PREVIEW_META_KEY] : null;
+  if (!isPostPreview(latest)) return;
+  const channels = new Set(latest.proposal.channelIds);
   for (const m of recent) {
-    if (m.id === newestId || !openPreview(m)) continue;
+    if (m.id === newestId) continue;
+    const older = openPreview(m);
+    if (!older) continue;
+    if (!older.proposal.channelIds.some((id) => channels.has(id))) continue;
     const won = await store.claimMessageMetadataKey(m.id, COMMIT_META_KEY, {
       action: 'superseded',
       at: new Date().toISOString(),
       supersededBy: newestId,
     });
-    if (won) await closeQuestion(store, m);
+    if (won) await closeQuestion(store, m, 'superseded');
   }
 }
