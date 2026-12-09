@@ -1,8 +1,9 @@
 # Maestro post composing — preview card + create / schedule / publish
 
-Status: **PLAN — awaiting approval.** No code written yet.
-Date: 2026-11-23. Supersedes the first (text-only) draft after the user's
-"preview card + channel tabs, user decides Save/Schedule/Publish" direction.
+Status: **APPROVED — all four open questions answered 2026-12-02.** No code
+written yet. Date: 2026-11-23, decisions appended 2026-12-02. Supersedes the
+first (text-only) draft after the user's "preview card + channel tabs, user
+decides Save/Schedule/Publish" direction.
 
 ## The vision (user's words, 2026-11-23)
 
@@ -99,8 +100,13 @@ tool call. (B) is simpler but commits a draft the user may not want.
 - **New component** `src/features/maestro/components/post-preview-card.tsx` —
   wraps/adapts `PostPreview` (channel tabs + per-channel preview) and adds a
   Save / Schedule / Publish action row (shadcn `Button`, Hugeicons, theme
-  tokens). Schedule opens a time picker (reuse the composer's scheduler if one is
-  exported; else a shadcn date-time popover). Save = commit draft (no confirm);
+  tokens). Schedule opens the EXISTING composer scheduler — verified exported
+  2026-12-02: `SchedulePopover` in
+  `src/features/composer/components/schedule-popover.tsx`, whose
+  `onSchedule: (at: Date) => void` is exactly the callback this card needs (it
+  also carries the presets and the 1-minute-granularity custom picker, and
+  `ScheduleDialog` next to it if a modal reads better in the panel). Not a new
+  date-time popover. Save = commit draft (no confirm);
   Schedule / Publish = go through Maestro's existing confirm card.
 - **Wire it in `agent-message.tsx`** the way `MediaGrid` / `QuestionCard` are
   wired: when an assistant message carries a `post_preview` block, render the
@@ -146,18 +152,77 @@ tool call. (B) is simpler but commits a draft the user may not want.
 3. Frontend `post-preview-card.tsx` (adapt `PostPreview` + action row) + wiring
    in `agent-message.tsx` + normaliser; vitest.
 4. Local live smoke test end-to-end; delete test posts.
+5. **Show the user the rendered preview card** and settle Q4 (generic vs
+   per-platform previews) on what they can actually see.
 
-## Open questions (need the user before building)
+## Decisions (answered by the user 2026-12-02)
 
-1. **Propose-then-commit (A) vs commit-then-show (B)** — recommend (A). Confirm.
-2. **Schedule time picker** — reuse a composer/planner scheduler component if one
-   is exported, or a plain shadcn date-time popover? (I'll check what's
-   reusable; flagging in case there's a preferred one.)
-3. **Publish from the card** — "Publish now" on the card posts publicly. Confirm
-   the card's Publish uses the SAME confirm card as the tool (yes recommended).
-4. **Platform-accurate previews** — v1 can use the generic `PostPreview` card
-   (one layout, per-channel content). Richer per-platform previews
-   (`composer/previews/*`) are a later polish. Confirm generic is fine for v1.
+1. **Propose-then-commit (A).** ✅ The card appears first and nothing is written
+   until the user clicks. The card's **Save** commits the draft.
+
+   ⚠ **And (A) must not cost the user the spoken path.** The user's words:
+   *"agar wo Maestro ko kahy k itny bajy is din schedule kr do to wo kr dy"* —
+   if the user TELLS Maestro a day and a time, Maestro schedules it; they are
+   not forced to go back to the card and re-pick what they already said. So:
+   - `schedule_post` called **with** a `scheduledAt` the user stated → the
+     confirm card names that time, and on confirm it schedules. The preview card
+     is shown, but its picker is pre-filled with the stated time, not a default.
+   - `create_post` / `schedule_post` called with **no** time → preview card, and
+     the user picks on it.
+   This is the one place (A) could have quietly made the product worse, so it is
+   written down rather than left to the build.
+
+   **Owner decision 2026-12-09 (supersedes the confirm-card-always reading
+   above):** the spoken path depends on the workspace's confirm-before-send
+   setting.
+   - Setting **OFF** + a stated day/time → `schedule_post` schedules **directly
+     on the first call** — no preview, no click — and returns the scheduled
+     result with the post reference (same shape as a confirmed schedule). Any
+     still-open preview/confirm card for the same post is closed (superseded),
+     so a later click cannot make a second post.
+   - Setting **ON** + a stated time → the existing "Yes, schedule" confirm card,
+     time pre-filled; nothing is written until Yes.
+   - **No stated time** → preview card, as before.
+   - `create_post` is unchanged: always propose-first.
+
+   **One preview → at most one post.** Every commit path (card click, approved
+   confirm card, typed "yes" → `confirmed:true`) claims the preview atomically
+   (`maestroPostCommit`) before writing. A model `confirmed:true` with no open
+   matching preview is refused. A newer preview supersedes older open ones
+   only when it targets at least one of the same channels (a revision of the
+   same post); a preview for other channels is a different post and stays
+   clickable. Clicking a superseded card says "This draft was replaced by a
+   newer version — use the latest card."
+
+   **No duplicate direct schedules.** A direct schedule has no preview to
+   claim, so it is refused when this chat already committed the same post at
+   the same instant (written, or possibly written), or the Planner already
+   has a scheduled post at that instant with the same content, channels and
+   media. The reply cites the existing post when it is known.
+
+   **An answered card never becomes a model turn.** A second answer to a
+   confirm card (double click, second tab, lost race) gets a fixed reply —
+   already answered / replaced by a newer version / post already created
+   from this draft — and nothing runs.
+
+2. **Reuse the existing scheduler.** ✅ `SchedulePopover`
+   (`src/features/composer/components/schedule-popover.tsx`) — verified exported
+   2026-12-02, `onSchedule: (at: Date) => void`. No new picker.
+
+3. **The card's Publish uses the SAME confirm card as the tool.** ✅ One gate,
+   one code path; the button is not a second, weaker door to a public post.
+
+4. **Generic preview for v1 — DEFERRED, not decided.** The user: *"generic
+   preview dekhy bager nhi bta skta me"* — they cannot judge it unseen. So the
+   build order changes: render the generic `PostPreview` card first, SHOW it to
+   the user, and only then decide whether per-platform previews
+   (`composer/previews/*`) are needed for v1. Do not assume generic is accepted.
+
+## Still open
+
+- Nothing blocking the backend tools (1–3 are settled).
+- **Q4 needs a look at the rendered card** before the preview layer is called
+  done. Build step 3 ends with showing it, not with signing it off.
 
 ## Out of scope (separate efforts)
 

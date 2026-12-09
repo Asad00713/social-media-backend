@@ -36,7 +36,36 @@ import {
   NO_LONGER_MEMBER_MESSAGE,
   WorkspaceAccessService,
 } from '../../workspace-members/workspace-access.service';
-import { isPendingAction, type PendingAction } from '../tools/confirm';
+import {
+  isConfirmCard,
+  isPendingAction,
+  type PendingAction,
+} from '../tools/confirm';
+import { runTool } from '../tools/run-tool';
+import {
+  COMMIT_META_KEY,
+  POST_PREVIEW_KIND,
+  PREVIEW_META_KEY,
+  PREVIEW_SOURCE_META_KEY,
+  isPostPreview,
+  isPostPreviewCommit,
+  proposalArgs,
+  storedPreview,
+  type PostCardAction,
+  type PostPreview,
+} from '../tools/post-preview';
+import {
+  closeQuestion,
+  supersedeOlderPreviews,
+  usedPreviewText,
+} from '../tools/post-preview-ledger';
+import {
+  POST_COMPOSE_TOOLS,
+  failureOf,
+  postIdOf,
+  refsOf,
+  replyFor,
+} from './post-card-replies';
 import {
   mergeReferences,
   isReferencePayload,
@@ -85,6 +114,35 @@ export const MAESTRO_ROLE_REFUSAL =
 const DEFAULT_MODEL = process.env.MAESTRO_MODEL || 'claude-haiku-4-5';
 const ALLOWED_MODELS = new Set(['claude-haiku-4-5', 'claude-sonnet-4-6']);
 const HISTORY_LIMIT = 20;
+
+/**
+ * What an answer to a confirm card came to. `notice`: the card was already
+ * answered or closed, so nothing ran — the reply is this fixed line.
+ */
+type ApprovalOutcome = {
+  approved: boolean;
+  result?: unknown;
+  tool?: string;
+  notice?: string;
+};
+
+const ALREADY_ANSWERED =
+  'That card was already answered, so nothing more was done.';
+const CARD_REPLACED =
+  'This card was replaced by a newer version — use the latest card.';
+const CARD_PREVIEW_USED =
+  'That post was already created from this draft, so nothing more was done.';
+
+/** The fixed reply to a card that is no longer open, by why it closed. */
+function answeredOutcome(resolved: unknown): ApprovalOutcome {
+  const r = (resolved ?? {}) as { superseded?: unknown; previewUsed?: unknown };
+  const notice = r.superseded
+    ? CARD_REPLACED
+    : r.previewUsed
+      ? CARD_PREVIEW_USED
+      : ALREADY_ANSWERED;
+  return { approved: false, notice };
+}
 /**
  * The agent meters REAL Anthropic tokens (a turn easily costs 1,000+). We bill
  * the workspace at 1 user token per 100 real agent tokens, so a 1,000-token turn
@@ -571,6 +629,7 @@ export class MaestroService {
           campaigns: this.campaigns,
           scheduledMessages: this.scheduledMessages,
           drips: this.drips,
+          chatMessages: this.conversations,
           library: {
             items: this.libraryItems,
             templates: this.libraryTemplates,
@@ -609,7 +668,7 @@ export class MaestroService {
     ctx: ToolContext;
     confirmBeforeSend: boolean;
     webSearchEnabled: boolean;
-  }): Promise<{ approved: boolean; result?: unknown; tool?: string } | null> {
+  }): Promise<ApprovalOutcome | null> {
     const { approval, conversationId, ctx } = params;
 
     const recent = await this.conversations.getRecentMessages(
@@ -624,21 +683,34 @@ export class MaestroService {
     const meta = message.metadata as {
       maestroQuestion?: { pendingAction?: unknown };
       maestroResolved?: unknown;
+      [key: string]: unknown;
     } | null;
-    // An approval must not be replayable.
-    if (meta?.maestroResolved) return null;
+    // A card already answered (a double click, a second tab, a replay) gets
+    // a fixed reply — never a model turn on the clicked text, which could
+    // perform the action again. A cheap early exit; the atomic claim below
+    // is the real guard.
+    if (meta?.maestroResolved) return answeredOutcome(meta.maestroResolved);
 
     const pending = meta?.maestroQuestion?.pendingAction;
     if (!isPendingAction(pending)) return null;
 
+    // Closing the card is a single conditional UPDATE of ONE key: the first
+    // answer wins, a double-clicked "Yes" cannot run the action twice, and no
+    // other key on the message (a concurrent preview claim) is overwritten
+    // from the stale copy read above.
+    const close = (approved: boolean) =>
+      this.conversations.claimMessageMetadataKey(
+        approval.messageId,
+        'maestroResolved',
+        { approved, at: new Date().toISOString() },
+      );
+
     if (approval.option !== pending.yesLabel) {
       // Declined: nothing runs, and the card is closed so it cannot be
       // answered a second time.
-      await this.conversations.setMessageMetadata(approval.messageId, {
-        ...(meta ?? {}),
-        maestroResolved: { approved: false, at: new Date().toISOString() },
-      });
-      return { approved: false };
+      return (await close(false))
+        ? { approved: false }
+        : answeredOutcome(undefined);
     }
 
     const tool = this.buildTools({
@@ -659,23 +731,86 @@ export class MaestroService {
       return null;
     }
 
+    const previewId = this.previewForApproval(
+      pending.tool,
+      approval.messageId,
+      meta,
+      recent,
+    );
+    if (previewId === false) {
+      if (!(await close(false))) return answeredOutcome(undefined);
+      return {
+        approved: true,
+        tool: pending.tool,
+        result: {
+          kind: 'post',
+          ok: false,
+          message:
+            'That preview is too far back in this chat to act on. Ask me to draft the post again.',
+        },
+      };
+    }
+
+    // Lost the race to another answer: that one runs, this one only says so.
+    if (!(await close(true))) return answeredOutcome(undefined);
+
+    // A card that creates a post commits the preview it belongs to. The tool
+    // claims it — the same claim a click or a typed "yes" makes — and checks
+    // the preview proposes THIS post.
+    const runCtx: ToolContext = previewId
+      ? {
+          ...ctx,
+          commitPreview: {
+            messageId: previewId,
+            action: pending.tool === 'schedule_post' ? 'schedule' : 'save',
+          },
+        }
+      : ctx;
+
     // A handler may THROW, notably the role check in gateTools when the
     // caller's role no longer allows this action. That must come back as a
     // failed result the reply can explain, not end the stream.
     let result: unknown;
     try {
-      result = await tool.handler(parsed.data, ctx);
+      result = await tool.handler(parsed.data, runCtx);
     } catch (err) {
       result = {
         ok: false,
         message: err instanceof Error ? err.message : 'the action failed.',
       };
     }
-    await this.conversations.setMessageMetadata(approval.messageId, {
-      ...(meta ?? {}),
-      maestroResolved: { approved: true, at: new Date().toISOString() },
-    });
     return { approved: true, result, tool: pending.tool };
+  }
+
+  /**
+   * The preview message an approval would create a post from, if any.
+   *
+   * Only `create_post` / `schedule_post` create a post; `publish_post` acts on
+   * one that exists already. The preview is either on the card's own message
+   * (the model's schedule_post card rides on it) or named by
+   * `maestroPostPreviewSource` (a card raised by the preview's Schedule
+   * button). `false` when a named preview is no longer in reach — refused
+   * rather than run unguarded.
+   */
+  private previewForApproval(
+    tool: string,
+    messageId: string,
+    meta: Record<string, unknown> | null,
+    recent: { id: string; metadata: unknown }[],
+  ): string | null | false {
+    if (tool !== 'create_post' && tool !== 'schedule_post') return null;
+    const source = meta?.[PREVIEW_SOURCE_META_KEY];
+    if (typeof source === 'string' && source) {
+      const found = recent.find((m) => m.id === source);
+      const sourceMeta = (found?.metadata ?? null) as Record<
+        string,
+        unknown
+      > | null;
+      return found && isPostPreview(sourceMeta?.[PREVIEW_META_KEY])
+        ? source
+        : false;
+    }
+    return isPostPreview(meta?.[PREVIEW_META_KEY]) ? messageId : null;
   }
 
   /**
@@ -689,7 +824,7 @@ export class MaestroService {
    */
   private async *completeApprovalTurn(params: {
     conversationId: string;
-    outcome: { approved: boolean; result?: unknown; tool?: string };
+    outcome: ApprovalOutcome;
     model: string;
     userId: string;
     ctx: ToolContext;
@@ -698,7 +833,7 @@ export class MaestroService {
     const { conversationId, outcome, model, userId, ctx } = params;
 
     if (!outcome.approved) {
-      const text = 'No problem — I have not sent it.';
+      const text = outcome.notice ?? 'No problem — I have not sent it.';
       const saved = await this.conversations.addMessage(
         conversationId,
         'assistant',
@@ -733,14 +868,20 @@ export class MaestroService {
       data: { tool, output, isError: failed },
     };
 
+    // The post tools say what happened to WHICH post, citing it, and keep
+    // the chip on the record; every other tool keeps the old line.
+    const isPostTool = POST_COMPOSE_TOOLS.has(tool);
     const text = failed
       ? `That did not go through: ${failureMessage(outcome.result)}`
-      : 'Done — sent.';
+      : isPostTool
+        ? replyFor(tool, outcome.result)
+        : 'Done — sent.';
+    const refs = isPostTool ? refsOf(outcome.result) : [];
     const saved = await this.conversations.addMessage(
       conversationId,
       'assistant',
       text,
-      undefined,
+      refs.length > 0 ? { maestroRefs: refs } : undefined,
       model,
       0,
     );
@@ -771,6 +912,304 @@ export class MaestroService {
     };
   }
 
+  /**
+   * Perform a click on a post preview card and emit it as a turn.
+   *
+   * The events mirror an approval turn (tool_executing → tool_result → text →
+   * complete → done), so the frontend reads the outcome the way it reads any
+   * tool result, and no model runs.
+   */
+  private async *runPostAction(params: {
+    postAction: {
+      messageId: string;
+      action: PostCardAction;
+      scheduledAt?: string;
+    };
+    conversationId: string;
+    ctx: ToolContext;
+    confirmBeforeSend: boolean;
+    webSearchEnabled: boolean;
+    model: string;
+    userId: string;
+    isByok: boolean;
+  }): AsyncGenerator<MaestroSseEvent> {
+    const { conversationId, ctx, model, userId } = params;
+    const outcome = await this.performPostAction(params);
+
+    for (const step of outcome.steps) {
+      yield { event: 'tool_executing', data: { tool: step.tool, input: {} } };
+      yield {
+        event: 'tool_result',
+        data: {
+          tool: step.tool,
+          output: [{ type: 'text', text: JSON.stringify(step.data) }],
+          isError: step.isError,
+        },
+      };
+    }
+
+    const saved = await this.conversations.addMessage(
+      conversationId,
+      'assistant',
+      outcome.text,
+      outcome.metadata,
+      model,
+      0,
+    );
+    yield { event: 'message_stream', data: { token: outcome.text } };
+    yield {
+      event: 'message_complete',
+      data: { content: outcome.text, messageId: saved.id },
+    };
+
+    // A tool ran on our infrastructure without a model call: logged at the
+    // floor, as an approval is, so the turn appears in usage history.
+    if (outcome.steps.length > 0) {
+      await this.tokens.recordUsage(
+        ctx.workspaceId,
+        userId,
+        1,
+        'maestro_chat',
+        {
+          apiInputTokens: 0,
+          apiOutputTokens: 0,
+          outputLength: outcome.text.length,
+        },
+        { billable: !params.isByok },
+      );
+    }
+
+    yield {
+      event: 'done',
+      data: {
+        usage: EMPTY_USAGE,
+        budget: await this.getUsage(ctx.workspaceId),
+      },
+    };
+  }
+
+  /**
+   * What a preview card click does.
+   *
+   * - Save: create the draft.
+   * - Schedule: with "confirm before sending" on, raise schedule_post's own
+   *   confirm card for the picked time and write NOTHING; with it off, the
+   *   click is the go-ahead and the post is scheduled.
+   * - Publish: create the draft, then hand it to publish_post — whose own
+   *   confirm card (or, with the setting off, whose own publish) is the ONE
+   *   path to a public post. The card has no second, weaker route.
+   *
+   * The tool claims the preview atomically before it writes (see
+   * post-preview-ledger), the same claim an approved card or a typed "yes"
+   * makes — so one preview makes at most one post however it is committed.
+   */
+  private async performPostAction(params: {
+    postAction: {
+      messageId: string;
+      action: PostCardAction;
+      scheduledAt?: string;
+    };
+    conversationId: string;
+    ctx: ToolContext;
+    confirmBeforeSend: boolean;
+    webSearchEnabled: boolean;
+  }): Promise<{
+    steps: { tool: string; data: unknown; isError: boolean }[];
+    text: string;
+    metadata?: Record<string, unknown>;
+  }> {
+    const { postAction, ctx, confirmBeforeSend } = params;
+
+    const recent = await this.conversations.getRecentMessages(
+      params.conversationId,
+      HISTORY_LIMIT,
+    );
+    // Scoped to THIS conversation, so a message id from elsewhere is unknown.
+    const source = recent.find((m) => m.id === postAction.messageId);
+    const meta = (source?.metadata ?? null) as Record<string, unknown> | null;
+    const preview = meta?.[PREVIEW_META_KEY];
+    if (!source || source.role !== 'assistant' || !isPostPreview(preview)) {
+      return {
+        steps: [],
+        text: 'That preview is no longer available. Ask me to draft the post again.',
+      };
+    }
+    if (isPostPreviewCommit(meta?.[COMMIT_META_KEY])) {
+      return { steps: [], text: usedPreviewText(meta?.[COMMIT_META_KEY]) };
+    }
+
+    const action = postAction.action;
+    const scheduledAt =
+      action === 'schedule'
+        ? postAction.scheduledAt || preview.proposal.scheduledAt
+        : null;
+    if (action === 'schedule' && !scheduledAt) {
+      return { steps: [], text: 'Pick a time on the card first.' };
+    }
+
+    const tools = this.buildTools({
+      confirmBeforeSend,
+      webSearchEnabled: params.webSearchEnabled,
+    });
+    const steps: { tool: string; data: unknown; isError: boolean }[] = [];
+
+    // Schedule behind its confirm card: this click writes nothing. The card
+    // names the preview, so approving it claims the preview then.
+    if (action === 'schedule' && confirmBeforeSend) {
+      const step = await this.runActionStep(
+        tools,
+        'schedule_post',
+        proposalArgs(preview.proposal, scheduledAt),
+        ctx,
+      );
+      if (isConfirmCard(step.data)) {
+        // The preview being clicked IS the preview; a second one would be a
+        // second set of buttons for the same post.
+        delete (step.data as { postPreview?: unknown }).postPreview;
+        steps.push(step);
+        // The model's own "Schedule for 5pm?" card on this preview must not
+        // still be answerable once the user picked another time here.
+        await closeQuestion(this.conversations, source, 'superseded');
+        return {
+          steps,
+          text: replyFor('schedule_post', step.data),
+          metadata: {
+            ...this.cardMetadata(step.data),
+            [PREVIEW_SOURCE_META_KEY]: source.id,
+          },
+        };
+      }
+      steps.push(step);
+      return { steps, text: replyFor('schedule_post', step.data) };
+    }
+
+    // Publish needs the publish right. Checked BEFORE anything is written:
+    // a member who may only draft would otherwise use up the preview on a
+    // stray draft and then be refused at publish_post.
+    if (action === 'publish') {
+      try {
+        await this.access.assertCan(
+          ctx.workspaceId,
+          ctx.userId,
+          'posts:publish',
+        );
+      } catch (err) {
+        if (err instanceof NotFoundException) {
+          return {
+            steps: [],
+            text: 'Your role in this workspace does not allow publishing. Save it as a draft instead, or ask a workspace admin.',
+          };
+        }
+        throw err;
+      }
+    }
+
+    const createTool = action === 'schedule' ? 'schedule_post' : 'create_post';
+    const created = await this.runActionStep(
+      tools,
+      createTool,
+      { ...proposalArgs(preview.proposal, scheduledAt), confirmed: true },
+      { ...ctx, commitPreview: { messageId: source.id, action } },
+    );
+    steps.push(created);
+    const postId = postIdOf(created.data);
+    if (!postId) {
+      return { steps, text: replyFor(createTool, created.data) };
+    }
+
+    if (action === 'publish') {
+      // Unconfirmed on purpose: publish_post decides, through the same gate
+      // its own tool calls meet, whether a confirm card stands in the way.
+      steps.push(
+        await this.runActionStep(tools, 'publish_post', { postId }, ctx),
+      );
+    }
+
+    const last = steps[steps.length - 1];
+    return {
+      steps,
+      text: steps.map((s) => replyFor(s.tool, s.data)).join(' '),
+      metadata: {
+        ...this.cardMetadata(last.data),
+        ...(steps.some((s) => refsOf(s.data).length > 0)
+          ? {
+              maestroRefs: mergeReferences(
+                [],
+                steps.flatMap((s) => refsOf(s.data)),
+              ),
+            }
+          : {}),
+      },
+    };
+  }
+
+  /**
+   * Run one tool for a card action, exactly as a model call would run it:
+   * arguments through the tool's own schema (they came out of the database),
+   * then `runTool`, which stamps a confirm card with the tool and arguments
+   * that raised it.
+   */
+  private async runActionStep(
+    tools: AgentToolDefinition[],
+    name: string,
+    args: Record<string, unknown>,
+    ctx: ToolContext,
+  ): Promise<{ tool: string; data: unknown; isError: boolean }> {
+    const def = tools.find((t) => t.name === name);
+    if (!def) {
+      return {
+        tool: name,
+        data: { ok: false, message: 'That action is not available.' },
+        isError: true,
+      };
+    }
+    const parsed = z
+      .object(def.inputSchema as Record<string, z.ZodTypeAny>)
+      .safeParse(args);
+    if (!parsed.success) {
+      this.logger.warn(
+        `Post action rejected: stored args failed ${name} schema`,
+      );
+      return {
+        tool: name,
+        data: {
+          ok: false,
+          message:
+            'That preview could not be read back. Ask me to draft the post again.',
+        },
+        isError: true,
+      };
+    }
+    const outcome = await runTool(def, parsed.data, ctx);
+    let data: unknown;
+    try {
+      data = JSON.parse(outcome.text);
+    } catch {
+      data = { ok: false, message: 'the action failed.' };
+    }
+    return {
+      tool: name,
+      data,
+      isError: outcome.isError || failureOf(data) !== null,
+    };
+  }
+
+  /** A confirm card as message metadata, so its approval can find it. */
+  private cardMetadata(data: unknown): Record<string, unknown> {
+    if (!isConfirmCard(data) || !isPendingAction(data.pendingAction)) return {};
+    return {
+      maestroQuestion: {
+        questions: data.questions.map((q) => ({
+          header: String(q.header || ''),
+          question: String(q.question || ''),
+          options: Array.isArray(q.options) ? q.options.map(String) : [],
+          multiSelect: Boolean(q.multiSelect),
+        })),
+        pendingAction: data.pendingAction,
+      },
+    };
+  }
+
   async *streamMessage(
     params: {
       conversationId: string;
@@ -790,6 +1229,15 @@ export class MaestroService {
       onUserMessagePersisted?: () => void;
       /** Set when this turn answers a confirm card rather than being typed. */
       approval?: { messageId: string; option: string };
+      /**
+       * Set when this turn is a click on a post preview card's Save /
+       * Schedule / Publish button. Takes precedence over `approval`.
+       */
+      postAction?: {
+        messageId: string;
+        action: PostCardAction;
+        scheduledAt?: string;
+      };
       /** Which runtime answers this turn. Defaults to the Agent SDK. */
       runtime?: AgentRuntimeKind;
       /**
@@ -823,6 +1271,7 @@ export class MaestroService {
     const ctx: ToolContext = {
       userId,
       workspaceId: conversation.workspaceId,
+      conversationId,
     };
 
     // Owning the conversation is not enough: the workspace may have removed
@@ -908,6 +1357,24 @@ export class MaestroService {
         // a notification hook must never break the turn
       }
     }
+    // A click on a post preview card is performed HERE, not by the model:
+    // the proposal is read back from the preview's own record and the tool
+    // runs directly. It never falls through to a model turn — "Publish now"
+    // handed to the model as text could be acted on some other post.
+    if (params.postAction) {
+      yield* this.runPostAction({
+        postAction: params.postAction,
+        conversationId,
+        ctx,
+        confirmBeforeSend,
+        webSearchEnabled,
+        model,
+        userId,
+        isByok: auth.keySource === 'byok',
+      });
+      return;
+    }
+
     // An answer to a confirm card is performed HERE, not by the model. The
     // card recorded which tool asked and with what, so the approval re-invokes
     // that handler directly — the model used to have to infer the link from
@@ -1102,6 +1569,9 @@ export class MaestroService {
     } | null = null;
     let maestroWeb: { title: string; url: string; content: string }[] | null =
       null;
+    // A post the model proposed — the card the user commits from. Like media
+    // and questions, a later one in the same turn replaces an earlier one.
+    let maestroPostPreview: PostPreview | null = null;
     // References accumulate across tool calls (unlike media/questions, where a
     // later result replaces an earlier one): asking about two things in one
     // turn must leave every named entity clickable.
@@ -1284,6 +1754,16 @@ export class MaestroService {
                   ? { pendingAction: data.pendingAction }
                   : {}),
               };
+              // schedule_post with a stated time returns its confirm card
+              // AND the preview whose picker that time pre-fills.
+              if (isPostPreview(data.postPreview)) {
+                maestroPostPreview = storedPreview(data.postPreview);
+              }
+            } else if (
+              data?.kind === POST_PREVIEW_KIND &&
+              isPostPreview(data)
+            ) {
+              maestroPostPreview = storedPreview(data);
             } else if (isReferencePayload(data)) {
               maestroRefs = mergeReferences(maestroRefs, data.refs);
             } else if (
@@ -1368,7 +1848,8 @@ export class MaestroService {
         maestroQuestion ||
         maestroWeb ||
         hasRefs ||
-        maestroNavigated
+        maestroNavigated ||
+        maestroPostPreview
           ? {
               ...(maestroMedia ? { maestroMedia } : {}),
               ...(maestroQuestion ? { maestroQuestion } : {}),
@@ -1380,6 +1861,11 @@ export class MaestroService {
               // gone the moment it happens, so a turn that moved the user
               // would come back from history looking like it did nothing.
               ...(maestroNavigated ? { maestroNavigated } : {}),
+              // The proposal a card click commits from. Without it on the
+              // record, the card's buttons would have nothing to act on.
+              ...(maestroPostPreview
+                ? { [PREVIEW_META_KEY]: maestroPostPreview }
+                : {}),
             }
           : undefined;
 
@@ -1392,7 +1878,8 @@ export class MaestroService {
         maestroMedia ||
         maestroQuestion ||
         maestroWeb ||
-        maestroNavigated
+        maestroNavigated ||
+        maestroPostPreview
       ) {
         // Finish the row this turn opened, rather than inserting a second one.
         await this.conversations.updateMessage(rowId, {
@@ -1413,6 +1900,15 @@ export class MaestroService {
         // of the generator would overwrite the finished answer with the
         // partial text it had buffered.
         savedAssistant = true;
+        // A newer preview replaces every older open one in this chat — "make
+        // it 6pm instead" must not leave the 5pm card clickable beside it.
+        if (maestroPostPreview) {
+          await supersedeOlderPreviews(
+            this.conversations,
+            conversationId,
+            rowId,
+          );
+        }
         yield {
           event: 'message_complete',
           data: { content: displayText, messageId: rowId },

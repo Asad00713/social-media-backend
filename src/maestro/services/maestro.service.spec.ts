@@ -62,6 +62,8 @@ const DONE_EVENT = {
 interface Harness {
   service: MaestroService;
   setMessageMetadata: jest.Mock<Promise<void>, unknown[]>;
+  /** Atomic single-key claim, modelled on the stored rows: first caller wins. */
+  claimMessageMetadataKey: jest.Mock<Promise<boolean>, unknown[]>;
   /** Typed so `.mock.calls` indexes without falling back to `any`. */
   addMessage: jest.Mock<Promise<{ id: string }>, unknown[]>;
   /** The turn row is opened up front and FINISHED through these two. */
@@ -136,6 +138,27 @@ function makeHarness(
     .fn<Promise<void>, unknown[]>()
     .mockResolvedValue(undefined);
   const listConversations = jest.fn().mockResolvedValue([]);
+  type StoredRow = {
+    id?: string;
+    metadata?: Record<string, unknown> | null;
+    [field: string]: unknown;
+  };
+  const storedMessages: StoredRow[] = (opts.messages as
+    | StoredRow[]
+    | undefined) ?? [
+    { role: 'user', content: 'earlier', metadata: null },
+    { role: 'user', content: 'current', metadata: null },
+  ];
+  const claimMessageMetadataKey = jest
+    .fn<Promise<boolean>, unknown[]>()
+    .mockImplementation((id: unknown, key: unknown, value: unknown) => {
+      const row = storedMessages.find((m) => m.id === id);
+      if (!row || row.metadata?.[key as string] != null) {
+        return Promise.resolve(false);
+      }
+      row.metadata = { ...(row.metadata ?? {}), [key as string]: value };
+      return Promise.resolve(true);
+    });
   const conversations = {
     list: listConversations,
     findById: jest.fn().mockResolvedValue({
@@ -147,13 +170,14 @@ function makeHarness(
     addMessage,
     updateTitle: jest.fn().mockResolvedValue(undefined),
     // One prior turn, so `isFirstTurn` is false and no title is generated.
-    getRecentMessages: jest.fn().mockResolvedValue(
-      opts.messages ?? [
-        { role: 'user', content: 'earlier', metadata: null },
-        { role: 'user', content: 'current', metadata: null },
-      ],
-    ),
+    getRecentMessages: jest
+      .fn()
+      .mockImplementation(() =>
+        Promise.resolve(structuredClone(storedMessages)),
+      ),
     setMessageMetadata,
+    claimMessageMetadataKey,
+    setMessageMetadataKey: jest.fn().mockResolvedValue(undefined),
     updateMessage,
     deleteMessage,
   };
@@ -267,6 +291,7 @@ function makeHarness(
     recordUsage,
     getDecryptedKey,
     setMessageMetadata,
+    claimMessageMetadataKey,
     runInputs,
     users,
     inbox: inbox as unknown as { sendDm: jest.Mock },
@@ -1078,11 +1103,18 @@ describe('MaestroService.streamMessage', () => {
 
       await run(h, undefined, { messageId: CARD_ID, option: YES });
 
-      const [, meta] = h.setMessageMetadata.mock.calls[0] as [
+      // Closed with an atomic single-key claim, never a whole-blob write.
+      const [id, key, value] = h.claimMessageMetadataKey.mock.calls[0] as [
         string,
-        { maestroResolved?: { approved?: boolean } },
+        string,
+        { approved?: boolean },
       ];
-      expect(meta.maestroResolved?.approved).toBe(true);
+      expect([id, key, value.approved]).toEqual([
+        CARD_ID,
+        'maestroResolved',
+        true,
+      ]);
+      expect(h.setMessageMetadata).not.toHaveBeenCalled();
     });
 
     it('runs nothing when the user cancels', async () => {
@@ -1116,8 +1148,11 @@ describe('MaestroService.streamMessage', () => {
         option: YES,
       });
 
-      // Falls through to a normal turn rather than re-running the action.
-      expect(streamedText(events)).toContain('normal turn');
+      // A fixed answer: neither the action nor a model turn runs. A model
+      // turn on the text "Yes, send" could perform the action again.
+      expect(streamedText(events)).not.toContain('normal turn');
+      expect(streamedText(events)).toMatch(/already answered/);
+      expect(h.inbox.sendDm).not.toHaveBeenCalled();
     });
 
     it('ignores an approval naming a message from another conversation', async () => {
@@ -1165,6 +1200,7 @@ describe('MaestroService.streamMessage', () => {
 
       expect(streamedText(events)).toContain('normal turn');
       expect(h.setMessageMetadata).not.toHaveBeenCalled();
+      expect(h.claimMessageMetadataKey).not.toHaveBeenCalled();
     });
 
     it('ignores an approval for a card that names an unknown tool', async () => {
