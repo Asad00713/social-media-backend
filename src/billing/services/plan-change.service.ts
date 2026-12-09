@@ -27,7 +27,6 @@ import { ProviderRegistryService } from '../providers/provider-registry.service'
 import { createStripeSubscriptionDirect } from '../providers/stripe-direct-subscribe.util';
 import { writeStripeBasePlanRow } from '../providers/stripe-provider-row.util';
 import { clearStaleStripeSubscription } from '../providers/stripe-stale-subscription.util';
-import { invoiceStripeProrationsImmediately } from '../providers/stripe-immediate-invoice.util';
 import {
   BillingEmailService,
   billingEmailKey,
@@ -381,27 +380,47 @@ export class PlanChangeService {
 
     if (isAlreadyPaying && isTargetPaid) {
       // An existing paid subscription: one abstracted operation. The adapter
-      // owns the provider-specific shape of it - Stripe swaps the price on the
-      // BASE_PLAN line item, Lemon Squeezy PATCHes the subscription's variant.
-      await adapter.changePlan(
-        sub.id,
-        newPlanCode,
-        preview.isUpgrade ? 'up' : 'down',
-      );
-
-      // Upgrades charge immediately (industry standard). This is Stripe-only
-      // proration plumbing with no Lemon Squeezy equivalent - LS invoices the
-      // change itself via `invoice_immediately` inside its own adapter - so it
-      // is gated rather than abstracted.
-      if (
+      // owns the provider-specific shape of it, including the money: an
+      // upgrade is prorated and collected inside that same call (Stripe's
+      // `always_invoice`), and a refused charge throws before anything here
+      // is written.
+      //
+      // A scheduled downgrade already moved the Stripe item to the lower
+      // price (see `scheduleDowngrade`), and Stripe prorates an upgrade from
+      // the price the item holds NOW. Put the paid plan back first, with no
+      // money moving, so the upgrade charges only (new - paid). If the charge
+      // is then refused, put the scheduled price back: nothing local has
+      // changed, so the schedule still stands.
+      const pendingDowngrade =
         preview.isUpgrade &&
         adapter.name === 'stripe' &&
-        sub.stripeSubscriptionId
-      ) {
-        await invoiceStripeProrationsImmediately(
-          this.stripeService,
-          sub.stripeSubscriptionId,
+        sub.scheduledPlanCode &&
+        sub.scheduledPlanCode !== 'FREE'
+          ? sub.scheduledPlanCode
+          : null;
+      if (pendingDowngrade) {
+        await adapter.changePlan(sub.id, oldPlanCode, 'down');
+      }
+      try {
+        await adapter.changePlan(
+          sub.id,
+          newPlanCode,
+          preview.isUpgrade ? 'up' : 'down',
         );
+      } catch (err) {
+        if (pendingDowngrade) {
+          await adapter
+            .changePlan(sub.id, pendingDowngrade, 'down')
+            .catch((restoreErr: unknown) =>
+              this.logger.error(
+                `Subscription ${sub.id}: upgrade refused AND re-applying the ` +
+                  `scheduled ${pendingDowngrade} price failed - Stripe is on ` +
+                  `${oldPlanCode} while our row still schedules ` +
+                  `${pendingDowngrade}. Fix by hand. ${String(restoreErr)}`,
+              ),
+            );
+        }
+        throw err;
       }
     } else if (!isAlreadyPaying && isTargetPaid) {
       // FREE -> paid with a card already on file. Like

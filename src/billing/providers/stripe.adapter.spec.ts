@@ -15,6 +15,7 @@ import {
 // status STRING alone would pass for a spelling the deny-list ignores, which
 // is exactly how `removed` shipped.
 import { isLive } from '../services/provider-subscription.util';
+import { STRIPE_CHARGE_REFUSED_MESSAGE } from './stripe-payment-error.util';
 
 /**
  * The `id` a drizzle `eq(column, value)` binds, so the update fake can land
@@ -86,13 +87,18 @@ function makeAdapter(rows: Record<string, unknown>[] = []) {
   const stripe = {
     addSubscriptionItem: jest.fn().mockResolvedValue({ id: 'si_new' }),
     updateSubscriptionItem: jest.fn().mockResolvedValue({ id: 'si_new' }),
-    updateSubscription: jest.fn().mockResolvedValue({ id: 'sub_1' }),
+    updateSubscription: jest
+      .fn<Promise<unknown>, [string, Record<string, unknown>]>()
+      .mockResolvedValue({ id: 'sub_1' }),
     deleteSubscriptionItem: jest.fn().mockResolvedValue(undefined),
     pauseSubscription: jest.fn().mockResolvedValue(undefined),
     resumeSubscription: jest.fn().mockResolvedValue(undefined),
     cancelSubscription: jest.fn().mockResolvedValue(undefined),
     createCheckoutSession: jest
-      .fn()
+      .fn<
+        Promise<{ url: string }>,
+        [{ successUrl: string; cancelUrl: string; automaticTax: boolean }]
+      >()
       .mockResolvedValue({ url: 'https://stripe.test/c/1' }),
   };
   const customers = {
@@ -299,6 +305,69 @@ describe('StripeAdapter', () => {
     ).resolves.toEqual({ url: 'https://stripe.test/c/1' });
   });
 
+  describe('checkout return pages and tax', () => {
+    const ENV = { ...process.env };
+    beforeEach(() => {
+      process.env.FRONTEND_URL = 'https://app.test';
+      delete process.env.STRIPE_AUTOMATIC_TAX;
+    });
+    afterEach(() => {
+      process.env = { ...ENV };
+    });
+
+    function sessionParams(stripe: ReturnType<typeof makeAdapter>['stripe']) {
+      return stripe.createCheckoutSession.mock.calls[0][0];
+    }
+
+    // Paying inside signup must come back to the plan step, which waits for
+    // the webhook and says "You're on Pro". The plans page is a workspace
+    // route the onboarding guard bounces an un-onboarded user away from,
+    // dropping `?checkout=success` on the way.
+    it('returns to the onboarding plan step when asked', async () => {
+      const { adapter, stripe } = makeAdapter();
+      await adapter.createCheckout('user-1', 'PRO', 'ws-1', {
+        returnTo: 'onboarding',
+      });
+      expect(sessionParams(stripe).successUrl).toBe(
+        'https://app.test/onboarding/plan?checkout=success&session_id={CHECKOUT_SESSION_ID}',
+      );
+      expect(sessionParams(stripe).cancelUrl).toBe(
+        'https://app.test/onboarding/plan?checkout=cancelled',
+      );
+    });
+
+    it('returns to the workspace plans page by default', async () => {
+      const { adapter, stripe } = makeAdapter();
+      await adapter.createCheckout('user-1', 'PRO', 'ws-1');
+      expect(sessionParams(stripe).successUrl).toBe(
+        'https://app.test/w/ws-1/settings/plans?checkout=success&session_id={CHECKOUT_SESSION_ID}',
+      );
+      expect(sessionParams(stripe).cancelUrl).toBe(
+        'https://app.test/w/ws-1/settings/plans?checkout=cancelled',
+      );
+    });
+
+    // Tax is the owner's legal decision, made in Railway, not in code. Only
+    // the exact string turns it on, so a typo leaves it off rather than
+    // charging tax nobody registered to collect.
+    it.each([undefined, 'TRUE', '1', 'yes'])(
+      'leaves tax off when STRIPE_AUTOMATIC_TAX is %p',
+      async (value) => {
+        if (value !== undefined) process.env.STRIPE_AUTOMATIC_TAX = value;
+        const { adapter, stripe } = makeAdapter();
+        await adapter.createCheckout('user-1', 'PRO', 'ws-1');
+        expect(sessionParams(stripe).automaticTax).toBe(false);
+      },
+    );
+
+    it('turns tax on with STRIPE_AUTOMATIC_TAX=true', async () => {
+      process.env.STRIPE_AUTOMATIC_TAX = 'true';
+      const { adapter, stripe } = makeAdapter();
+      await adapter.createCheckout('user-1', 'PRO', 'ws-1');
+      expect(sessionParams(stripe).automaticTax).toBe(true);
+    });
+  });
+
   // Regression pin for the line-115 hazard: `updateSubscriptionItem` has no
   // `price` field on Stripe's API — it can only change `quantity`. Changing
   // plan means changing which price the item points at, which is a
@@ -316,12 +385,164 @@ describe('StripeAdapter', () => {
     ]);
     catalogue.resolveRef.mockResolvedValue('price_pro');
 
-    await adapter.changePlan(1, 'PRO');
+    await adapter.changePlan(1, 'PRO', 'down');
 
     expect(stripe.updateSubscription).toHaveBeenCalledWith('sub_1', {
       items: [{ id: 'si_base', price: 'price_pro' }],
       proration_behavior: 'none',
     });
+  });
+
+  // Basic on the 1st, Max on the 15th: the customer pays the difference for
+  // the half month left, now — not a full month, and not nothing until the
+  // renewal. `always_invoice` makes Stripe compute that split and collect it
+  // in the same call; `error_if_incomplete` makes the swap all-or-nothing, so
+  // a declined card leaves the customer on Basic instead of on unpaid Max.
+  it('charges an upgrade now and refuses it whole if payment fails', async () => {
+    const { adapter, stripe } = makeAdapter([
+      {
+        id: 1,
+        itemType: 'BASE_PLAN',
+        providerSubscriptionId: 'sub_1',
+        providerItemId: 'si_base',
+        provider: 'stripe',
+      },
+    ]);
+
+    await adapter.changePlan(1, 'MAX', 'up');
+
+    expect(stripe.updateSubscription).toHaveBeenCalledWith(
+      'sub_1',
+      expect.objectContaining({
+        proration_behavior: 'always_invoice',
+        payment_behavior: 'error_if_incomplete',
+      }),
+    );
+  });
+
+  // The period was invoiced at the old price and the customer keeps the old
+  // plan until it ends, so a downgrade must neither charge nor credit now.
+  it('bills nothing now on a downgrade', async () => {
+    const { adapter, stripe } = makeAdapter([
+      {
+        id: 1,
+        itemType: 'BASE_PLAN',
+        providerSubscriptionId: 'sub_1',
+        providerItemId: 'si_base',
+        provider: 'stripe',
+      },
+    ]);
+
+    await adapter.changePlan(1, 'BASIC', 'down');
+
+    const params = stripe.updateSubscription.mock.calls[0][1];
+    expect(params.proration_behavior).toBe('none');
+    expect(params).not.toHaveProperty('payment_behavior');
+  });
+
+  // Add-ons are priced per plan (a Max channel is cheaper than a Basic one),
+  // so a plan change that moved only the base line left every add-on billing
+  // at the old plan's price forever.
+  it('swaps live add-on prices to the new plan in the same call', async () => {
+    const { adapter, stripe, catalogue, rows } = makeAdapter([
+      {
+        id: 1,
+        itemType: 'BASE_PLAN',
+        providerSubscriptionId: 'sub_1',
+        providerItemId: 'si_base',
+        provider: 'stripe',
+        isDefault: true,
+      },
+      {
+        id: 2,
+        itemType: 'EXTRA_CHANNEL',
+        providerSubscriptionId: 'sub_1',
+        providerItemId: 'si_ch',
+        provider: 'stripe',
+        providerStatus: 'active',
+      },
+      {
+        id: 3,
+        itemType: 'EXTRA_MEMBER',
+        providerSubscriptionId: 'sub_1',
+        providerItemId: 'si_mem',
+        provider: 'stripe',
+        providerStatus: 'canceled',
+      },
+    ]);
+    catalogue.resolveRef.mockImplementation(
+      (_p: string, plan: string, item: string) =>
+        Promise.resolve(`price_${plan}_${item}`),
+    );
+
+    await adapter.changePlan(1, 'MAX', 'up');
+
+    expect(stripe.updateSubscription).toHaveBeenCalledTimes(1);
+    expect(stripe.updateSubscription.mock.calls[0][1].items).toEqual([
+      { id: 'si_base', price: 'price_MAX_BASE_PLAN' },
+      { id: 'si_ch', price: 'price_MAX_EXTRA_CHANNEL' },
+    ]);
+    expect(rows.find((r) => r.id === 1)?.providerPriceId).toBe(
+      'price_MAX_BASE_PLAN',
+    );
+    expect(rows.find((r) => r.id === 2)?.providerPriceId).toBe(
+      'price_MAX_EXTRA_CHANNEL',
+    );
+    expect(rows.find((r) => r.id === 3)?.providerPriceId).toBeUndefined();
+  });
+
+  // Swapping the base alone and then failing on an add-on price would leave
+  // the account half-moved. Every price is looked up before Stripe is called.
+  it('resolves every price before touching Stripe', async () => {
+    const { adapter, stripe, catalogue } = makeAdapter([
+      {
+        id: 1,
+        itemType: 'BASE_PLAN',
+        providerSubscriptionId: 'sub_1',
+        providerItemId: 'si_base',
+        provider: 'stripe',
+      },
+      {
+        id: 2,
+        itemType: 'EXTRA_CHANNEL',
+        providerSubscriptionId: 'sub_1',
+        providerItemId: 'si_ch',
+        provider: 'stripe',
+        providerStatus: 'active',
+      },
+    ]);
+    catalogue.resolveRef.mockImplementation(
+      (_p: string, _plan: string, item: string) =>
+        item === 'EXTRA_CHANNEL'
+          ? Promise.reject(new Error('no price for MAX/EXTRA_CHANNEL'))
+          : Promise.resolve('price_base'),
+    );
+
+    await expect(adapter.changePlan(1, 'MAX', 'up')).rejects.toThrow(
+      'no price for MAX/EXTRA_CHANNEL',
+    );
+    expect(stripe.updateSubscription).not.toHaveBeenCalled();
+  });
+
+  it('turns a refused charge into the fixed message and writes nothing', async () => {
+    const { adapter, stripe, updates } = makeAdapter([
+      {
+        id: 1,
+        itemType: 'BASE_PLAN',
+        providerSubscriptionId: 'sub_1',
+        providerItemId: 'si_base',
+        provider: 'stripe',
+      },
+    ]);
+    stripe.updateSubscription.mockRejectedValue({
+      statusCode: 402,
+      type: 'StripeCardError',
+    });
+
+    await expect(adapter.changePlan(1, 'MAX', 'up')).rejects.toThrow(
+      STRIPE_CHARGE_REFUSED_MESSAGE,
+    );
+    expect(updates).toHaveLength(0);
   });
 
   // The migration-window hazard: during the LS -> Stripe cutover an account
@@ -378,6 +599,90 @@ describe('StripeAdapter', () => {
     expect(inserts).toHaveLength(1);
     expect(inserts[0].itemType).toBe('EXTRA_CHANNEL');
     expect(inserts[0].isDefault).toBe(false);
+  });
+});
+
+/**
+ * Which way an add-on quantity moves decides the money: up is charged now,
+ * down bills nothing until renewal. The adapter knows the quantity Stripe is
+ * billing (`providerQuantity`), so it decides — the service only asks for a
+ * number.
+ */
+describe('StripeAdapter add-on quantity direction', () => {
+  function addonRows(providerQuantity: number | null) {
+    return [
+      {
+        id: 1,
+        itemType: 'BASE_PLAN',
+        providerSubscriptionId: 'sub_1',
+        providerItemId: 'si_base',
+        provider: 'stripe',
+        isDefault: true,
+      },
+      {
+        id: 2,
+        itemType: 'EXTRA_CHANNEL',
+        providerSubscriptionId: 'sub_1',
+        providerItemId: 'si_ch',
+        provider: 'stripe',
+        providerStatus: 'active',
+        providerQuantity,
+      },
+    ];
+  }
+
+  it('raises an add-on as an up change', async () => {
+    const { adapter, stripe } = makeAdapter(addonRows(2));
+    await adapter.changeAddonQuantity(1, 'EXTRA_CHANNEL', 3);
+    expect(stripe.updateSubscriptionItem).toHaveBeenCalledWith(
+      'si_ch',
+      3,
+      'up',
+    );
+  });
+
+  it('lowers an add-on as a down change', async () => {
+    const { adapter, stripe } = makeAdapter(addonRows(2));
+    await adapter.changeAddonQuantity(1, 'EXTRA_CHANNEL', 1);
+    expect(stripe.updateSubscriptionItem).toHaveBeenCalledWith(
+      'si_ch',
+      1,
+      'down',
+    );
+  });
+
+  // An unknown previous quantity is treated as a purchase: Stripe prorates
+  // from the quantity it really bills, so "up" never overcharges, while
+  // "down" could hand out capacity without collecting for it.
+  it('treats an unknown previous quantity as up', async () => {
+    const { adapter, stripe } = makeAdapter(addonRows(null));
+    await adapter.changeAddonQuantity(1, 'EXTRA_CHANNEL', 1);
+    expect(stripe.updateSubscriptionItem).toHaveBeenCalledWith(
+      'si_ch',
+      1,
+      'up',
+    );
+  });
+
+  it('records nothing when a higher quantity is refused', async () => {
+    const { adapter, stripe, updates } = makeAdapter(addonRows(2));
+    stripe.updateSubscriptionItem.mockRejectedValue({ statusCode: 402 });
+    await expect(
+      adapter.changeAddonQuantity(1, 'EXTRA_CHANNEL', 3),
+    ).rejects.toThrow(STRIPE_CHARGE_REFUSED_MESSAGE);
+    expect(updates).toHaveLength(0);
+  });
+
+  it('writes no row when a new add-on charge is refused', async () => {
+    const { adapter, stripe, inserts } = makeAdapter([addonRows(null)[0]]);
+    stripe.addSubscriptionItem.mockRejectedValue({
+      statusCode: 402,
+      type: 'StripeCardError',
+    });
+    await expect(adapter.purchaseAddon(1, 'EXTRA_MEMBER', 1)).rejects.toThrow(
+      STRIPE_CHARGE_REFUSED_MESSAGE,
+    );
+    expect(inserts).toHaveLength(0);
   });
 });
 

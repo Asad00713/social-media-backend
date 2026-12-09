@@ -28,6 +28,7 @@ import { PaymentAlertsService } from './payment-alerts.service';
 import {
   endStripeProviderRows,
   refreshStripeProviderRowStatus,
+  effectiveStripeStatus,
 } from '../providers/stripe-provider-row.util';
 import { BillingEmailService, billingEmailKey } from './billing-email.service';
 import { liveWorkspaces } from '../../posts/soft-delete/soft-delete';
@@ -301,7 +302,7 @@ export class WebhookService {
     const sub: any = subscription;
     const period = getSubscriptionPeriod(subscription);
     const updateData: any = {
-      status: subscription.status,
+      status: effectiveStripeStatus(subscription),
       cancelAtPeriodEnd: sub.cancel_at_period_end,
       updatedAt: new Date(),
     };

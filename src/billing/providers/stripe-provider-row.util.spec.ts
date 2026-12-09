@@ -233,6 +233,7 @@ import { Logger } from '@nestjs/common';
 import {
   writeStripeBasePlanRow,
   expireStripeProviderRows,
+  effectiveStripeStatus,
 } from './stripe-provider-row.util';
 // The REAL liveness predicate every billing branch reads.
 import { isLive } from '../services/provider-subscription.util';
@@ -600,5 +601,41 @@ describe('expireStripeProviderRows', () => {
     expect(stripeRow().providerStatus).toBe('expired');
     expect(lsRow().providerStatus).toBe('active');
     expect(expectExactlyOneLiveDefault().provider).toBe('lemonsqueezy');
+  });
+});
+
+describe('effectiveStripeStatus', () => {
+  // Stripe leaves `status: 'active'` on a paused subscription and puts the
+  // pause in `pause_collection`; reading `status` alone un-pauses it.
+  it('reads a paused collection as paused', () => {
+    expect(
+      effectiveStripeStatus({
+        status: 'active',
+        pause_collection: { behavior: 'void', resumes_at: null },
+      }),
+    ).toBe('paused');
+  });
+
+  // A pause only describes a subscription that is otherwise healthy. Masking
+  // `unpaid` or `canceled` as `paused` would read as live and keep access.
+  it.each(['unpaid', 'past_due', 'canceled'] as const)(
+    'keeps %s even while a pause is set',
+    (status) => {
+      expect(
+        effectiveStripeStatus({
+          status,
+          pause_collection: { behavior: 'void', resumes_at: null },
+        }),
+      ).toBe(status);
+    },
+  );
+
+  it('passes an unpaused status through', () => {
+    expect(
+      effectiveStripeStatus({ status: 'active', pause_collection: null }),
+    ).toBe('active');
+    expect(
+      effectiveStripeStatus({ status: 'past_due', pause_collection: null }),
+    ).toBe('past_due');
   });
 });

@@ -19,7 +19,13 @@ import { CatalogueService } from './catalogue.service';
 import { CustomerService } from '../services/customer.service';
 import { StripeService } from '../../stripe/stripe.service';
 import { assertProviderIsStripe } from '../../stripe/stripe-guard.util';
-import { pickDefaultProvider } from '../services/provider-subscription.util';
+import type Stripe from 'stripe';
+import {
+  isLive,
+  pickDefaultProvider,
+} from '../services/provider-subscription.util';
+import { asStripeChargeRefusal } from './stripe-payment-error.util';
+import type { CheckoutReturn } from '../dto/billing.dto';
 import { rehomeDefault } from '../services/rehome-default.util';
 import {
   BillingProfile,
@@ -43,6 +49,8 @@ interface ProviderRow {
   providerItemId: string | null;
   provider: string;
   isDefault: boolean;
+  /** The quantity Stripe is billing for this line, as we last wrote it. */
+  providerQuantity?: number | null;
 }
 
 /**
@@ -83,6 +91,7 @@ export class StripeAdapter implements PaymentProviderAdapter {
     userId: string,
     planCode: string,
     workspaceId: string,
+    options: { returnTo?: CheckoutReturn } = {},
   ): Promise<{ url: string }> {
     const { stripeCustomerId } =
       await this.customers.getOrCreateStripeCustomer(userId);
@@ -92,19 +101,20 @@ export class StripeAdapter implements PaymentProviderAdapter {
       'BASE_PLAN',
     );
 
-    const frontendUrl = process.env.FRONTEND_URL ?? 'http://localhost:3001';
-    const base = `${frontendUrl}/w/${workspaceId}/settings/plans`;
-
+    const urls = this.returnUrls(workspaceId, options.returnTo);
     const session = await this.stripe.createCheckoutSession({
       customerId: stripeCustomerId,
       priceId,
-      successUrl: `${base}?checkout=success&session_id={CHECKOUT_SESSION_ID}`,
-      cancelUrl: `${base}?checkout=cancelled`,
+      successUrl: urls.success,
+      cancelUrl: urls.cancel,
       metadata: {
         workspaceId,
         userId,
         planCode,
       },
+      // Only the exact string turns tax on: a typo leaves it off rather
+      // than charging tax the business never registered to collect.
+      automaticTax: process.env.STRIPE_AUTOMATIC_TAX === 'true',
     });
 
     if (!session.url) {
@@ -113,30 +123,56 @@ export class StripeAdapter implements PaymentProviderAdapter {
     return { url: session.url };
   }
 
+  /**
+   * Where Stripe sends the customer after checkout. Same query strings as
+   * `PolarAdapter.successUrl`, so the app handles both providers alike.
+   *
+   * `onboarding` is the signup flow's plan step. It is not under
+   * `/w/:workspaceId`: the user has not finished onboarding, and the app keeps
+   * them out of workspace routes until they do, dropping `?checkout=success`
+   * on the way. `{CHECKOUT_SESSION_ID}` is a literal token Stripe fills in.
+   */
+  private returnUrls(
+    workspaceId: string,
+    returnTo?: CheckoutReturn,
+  ): { success: string; cancel: string } {
+    const frontendUrl = process.env.FRONTEND_URL ?? 'http://localhost:3001';
+    const base =
+      returnTo === 'onboarding'
+        ? `${frontendUrl}/onboarding/plan`
+        : `${frontendUrl}/w/${workspaceId}/settings/plans`;
+    return {
+      success: `${base}?checkout=success&session_id={CHECKOUT_SESSION_ID}`,
+      cancel: `${base}?checkout=cancelled`,
+    };
+  }
+
   // ------------------------------------------------------------------- plan
 
   /**
-   * `direction` is accepted and deliberately unused here.
+   * Move every line on the subscription to the new plan's prices, in ONE call.
    *
-   * Stripe's proration is not decided in this call: the swap is always
-   * `proration_behavior: 'none'`, and an UPGRADE is invoiced by
-   * `invoiceStripeProrationsImmediately` in `plan-change.service.ts` right
-   * afterwards. Taking the argument keeps all four adapters to one signature
-   * — and a future change that moves the invoicing in here has the direction
-   * already to hand instead of having to re-derive it.
+   * - `up`: `always_invoice` makes Stripe prorate the change to the second and
+   *   invoice + collect the difference right now. Basic on the 1st and Max on
+   *   the 15th charges half of (Max - Basic), not a month, and not nothing.
+   *   `error_if_incomplete` makes it all-or-nothing: a declined card, or a bank
+   *   that wants 3-D Secure, gets a 402 and Stripe does NOT apply the swap, so
+   *   the customer is never left on a plan they have not paid for.
+   * - `down`: `none`. The period was already invoiced at the old price and
+   *   `plan-change.service.ts` keeps the customer on the old plan until it
+   *   ends, so charging or crediting now would be wrong both ways.
+   *
+   * Add-ons move too: they are priced per plan, and leaving them behind bills
+   * them at the old plan's price forever. All prices are resolved BEFORE the
+   * Stripe call, so a missing add-on price cannot leave the base swapped alone.
    */
   async changePlan(
     subscriptionId: number,
     newPlanCode: string,
-    _direction: PlanChangeDirection,
+    direction: PlanChangeDirection,
   ): Promise<void> {
     const rows = await this.rowsFor(subscriptionId);
     const base = this.require(rows, 'BASE_PLAN', subscriptionId);
-    const priceId = await this.catalogue.resolveRef(
-      PROVIDER,
-      newPlanCode,
-      'BASE_PLAN',
-    );
 
     if (!base.providerItemId || !base.providerSubscriptionId) {
       throw new BadRequestException(
@@ -144,22 +180,58 @@ export class StripeAdapter implements PaymentProviderAdapter {
       );
     }
 
+    const addons = rows.filter(
+      (r) =>
+        r.provider === PROVIDER &&
+        r.itemType !== 'BASE_PLAN' &&
+        !!r.providerItemId &&
+        isLive(r as never),
+    );
+    const lines = [base, ...addons];
+    const prices = await Promise.all(
+      lines.map((r) =>
+        this.catalogue.resolveRef(
+          PROVIDER,
+          newPlanCode,
+          r.itemType as ProviderItemType,
+        ),
+      ),
+    );
+
     // `updateSubscriptionItem` cannot change price — Stripe's subscription
     // item update endpoint takes no `price` field, only `quantity`. Changing
-    // the plan means changing the PRICE the item points at, which is a
-    // subscription-level call (`items: [{ id, price }]`), the same shape the
-    // legacy `plan-change.service.ts` already uses. `proration_behavior:
-    // 'none'` mirrors that legacy call: a plan change is a scheduled swap of
-    // what the customer is on, not a mid-cycle charge/credit event here.
-    await this.stripe.updateSubscription(base.providerSubscriptionId, {
-      items: [{ id: base.providerItemId, price: priceId }],
-      proration_behavior: 'none',
-    });
+    // the plan means changing the PRICE each item points at, which is a
+    // subscription-level call (`items: [{ id, price }]`).
+    const items = lines.map((r, i) => ({
+      id: r.providerItemId as string,
+      price: prices[i],
+    }));
+    const billing: Pick<
+      Stripe.SubscriptionUpdateParams,
+      'proration_behavior' | 'payment_behavior'
+    > =
+      direction === 'up'
+        ? {
+            proration_behavior: 'always_invoice',
+            payment_behavior: 'error_if_incomplete',
+          }
+        : { proration_behavior: 'none' };
 
-    await this.db
-      .update(providerSubscriptions)
-      .set({ providerPriceId: priceId, updatedAt: new Date() })
-      .where(eq(providerSubscriptions.id, base.id));
+    try {
+      await this.stripe.updateSubscription(base.providerSubscriptionId, {
+        items,
+        ...billing,
+      });
+    } catch (err) {
+      throw asStripeChargeRefusal(err) ?? err;
+    }
+
+    for (const [i, row] of lines.entries()) {
+      await this.db
+        .update(providerSubscriptions)
+        .set({ providerPriceId: prices[i], updatedAt: new Date() })
+        .where(eq(providerSubscriptions.id, row.id));
+    }
   }
 
   // ----------------------------------------------------------------- add-ons
@@ -203,11 +275,18 @@ export class StripeAdapter implements PaymentProviderAdapter {
       itemType,
     );
 
-    const item = await this.stripe.addSubscriptionItem({
-      subscriptionId: base.providerSubscriptionId,
-      priceId,
-      quantity,
-    });
+    // Charged now and all-or-nothing (see `StripeService`): a refused card
+    // throws here, before any row below is written, and Stripe added no line.
+    let item: Stripe.SubscriptionItem;
+    try {
+      item = await this.stripe.addSubscriptionItem({
+        subscriptionId: base.providerSubscriptionId,
+        priceId,
+        quantity,
+      });
+    } catch (err) {
+      throw asStripeChargeRefusal(err) ?? err;
+    }
 
     // `isDefault` is FALSE here, and that is not a detail.
     //
@@ -273,11 +352,21 @@ export class StripeAdapter implements PaymentProviderAdapter {
       );
     }
 
-    await this.stripe.updateSubscriptionItem(
-      row.providerItemId,
-      quantity,
-      row.providerSubscriptionId ?? undefined,
-    );
+    // More is charged now; less bills nothing until renewal. An unknown
+    // previous quantity counts as more: Stripe prorates from what it really
+    // bills, so `up` cannot overcharge, while `down` could hand out capacity
+    // without collecting for it.
+    const direction =
+      quantity > (row.providerQuantity ?? 0) ? 'up' : ('down' as const);
+    try {
+      await this.stripe.updateSubscriptionItem(
+        row.providerItemId,
+        quantity,
+        direction,
+      );
+    } catch (err) {
+      throw asStripeChargeRefusal(err) ?? err;
+    }
 
     await this.db
       .update(providerSubscriptions)

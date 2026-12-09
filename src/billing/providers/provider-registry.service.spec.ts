@@ -25,10 +25,11 @@ describe('ProviderRegistryService.configuredProvider', () => {
     expect(svc.configuredProvider()).toBe('stripe');
   });
 
-  it('defaults to lemonsqueezy when unset', () => {
+  // Stripe is the only provider new accounts sign up with (owner, 2026-12-09).
+  it('defaults to stripe when unset', () => {
     delete process.env.BILLING_PROVIDER;
     const svc = new ProviderRegistryService(makeDb([]) as never);
-    expect(svc.configuredProvider()).toBe('lemonsqueezy');
+    expect(svc.configuredProvider()).toBe('stripe');
   });
 
   // A typo must not silently route real money somewhere unintended.

@@ -1,3 +1,4 @@
+import { BadRequestException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { BillingController } from './billing.controller';
 import { SubscriptionService } from './services/subscription.service';
@@ -92,6 +93,48 @@ describe('BillingController', () => {
       expect(overview.portalLink).toHaveBeenCalledWith(
         'ws-1',
         'update_payment_method',
+      );
+    });
+  });
+
+  describe('Stripe webhook', () => {
+    function stripeStubs(construct: () => unknown) {
+      const handleWebhook = jest.fn().mockResolvedValue(undefined);
+      Object.assign(
+        (controller as unknown as { stripeService: object }).stripeService,
+        { constructWebhookEvent: jest.fn(construct) },
+      );
+      Object.assign(
+        (controller as unknown as { webhookService: object }).webhookService,
+        { handleWebhook },
+      );
+      return handleWebhook;
+    }
+    const req = { rawBody: Buffer.from('{}') } as never;
+
+    it('answers a bad Stripe signature with 400', async () => {
+      const handleWebhook = stripeStubs(() => {
+        throw Object.assign(new Error('No signatures found'), {
+          type: 'StripeSignatureVerificationError',
+        });
+      });
+
+      await expect(
+        controller.handleStripeWebhook(req, 'bad'),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(handleWebhook).not.toHaveBeenCalled();
+    });
+
+    // A missing secret is our config fault, not the sender's: it must stay
+    // a loud 500 rather than look like a forged request.
+    it('still 500s when the webhook secret is missing', async () => {
+      const missing = new Error('STRIPE_WEBHOOK_SECRET is not defined');
+      stripeStubs(() => {
+        throw missing;
+      });
+
+      await expect(controller.handleStripeWebhook(req, 'sig')).rejects.toBe(
+        missing,
       );
     });
   });

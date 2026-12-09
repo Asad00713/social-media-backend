@@ -69,14 +69,23 @@ If you don't want to use Stripe CLI for local development:
 3. Enter your endpoint URL:
    - For production: `https://yourdomain.com/billing/webhooks/stripe`
    - For local testing with ngrok: `https://xxxx.ngrok.io/billing/webhooks/stripe`
-4. Select events to listen to:
+4. Select events to listen to — exactly the 14 types the handler switches on
+   (`src/billing/services/webhook.service.ts`, `handleWebhook`); anything else
+   is logged as "Unhandled event type" and ignored:
+   - `checkout.session.completed`
    - `customer.subscription.created`
    - `customer.subscription.updated`
    - `customer.subscription.deleted`
+   - `customer.subscription.trial_will_end`
    - `invoice.created`
    - `invoice.finalized`
    - `invoice.paid`
    - `invoice.payment_failed`
+   - `invoice.payment_succeeded`
+   - `payment_method.attached`
+   - `payment_method.detached`
+   - `charge.refunded`
+   - `charge.dispute.created`
 5. Click "Add endpoint"
 6. Click on the endpoint you just created
 7. Click "Reveal" under "Signing secret"

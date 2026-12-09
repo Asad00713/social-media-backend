@@ -1,3 +1,4 @@
+import type Stripe from 'stripe';
 import type { RawBodyRequest } from '@nestjs/common';
 import type { Request } from 'express';
 import {
@@ -529,8 +530,20 @@ export class BillingController {
       throw new Error('Raw body is required for webhook verification');
     }
 
-    // Construct event from webhook
-    const event = this.stripeService.constructWebhookEvent(rawBody, signature);
+    // A forged or mangled request is the sender's fault: 400, not a 500
+    // that pages us. A missing secret is ours and stays a 500.
+    let event: Stripe.Event;
+    try {
+      event = this.stripeService.constructWebhookEvent(rawBody, signature);
+    } catch (err: unknown) {
+      if (
+        (err as { type?: unknown } | null)?.type ===
+        'StripeSignatureVerificationError'
+      ) {
+        throw new BadRequestException('Invalid Stripe signature');
+      }
+      throw err;
+    }
 
     // Process webhook
     await this.webhookService.handleWebhook(event);

@@ -64,15 +64,6 @@ jest.mock('../providers/stripe-provider-row.util', () => ({
     actualProviderRowUtil.expireStripeProviderRows(subscriptionId),
 }));
 
-/**
- * Stripe-only proration plumbing that runs AFTER the routing decision under
- * test. Stubbed because it reaches for a real Stripe client; reaching it at
- * all already proves the upgrade took the correct paid→paid branch.
- */
-jest.mock('../providers/stripe-immediate-invoice.util', () => ({
-  invoiceStripeProrationsImmediately: jest.fn().mockResolvedValue(undefined),
-}));
-
 import { PlanChangeService } from './plan-change.service';
 
 /* The fakes below stand in for drizzle's fluent builders, whose chain types are
@@ -424,5 +415,112 @@ describe('a real Stripe subscriber with no provider rows (production shape)', ()
     expect(adapter.changePlan).not.toHaveBeenCalled();
     // ...and the account was routed to a fresh subscription instead.
     expect(mockCreateStripeSubscriptionDirect).toHaveBeenCalled();
+  });
+});
+
+/**
+ * Upgrading while a downgrade is scheduled.
+ *
+ * `scheduleDowngrade` swaps the Stripe item to the LOWER price at once (no
+ * proration) and keeps our plan until period end. Stripe prorates an upgrade
+ * from the price the item holds NOW, so without a restore a Pro customer who
+ * scheduled Basic and then upgrades to Max is charged (Max - Basic) for the
+ * rest of the period instead of (Max - Pro): money for a plan they never left.
+ */
+describe('upgrading while a downgrade is scheduled', () => {
+  const MAX_PLAN = {
+    ...PRO_PLAN,
+    id: 3,
+    code: 'MAX',
+    name: 'Max',
+    basePriceCents: 79000,
+    stripePriceId: 'price_max',
+  };
+
+  const PRO_WITH_BASIC_SCHEDULED = {
+    ...STRIPE_SUBSCRIPTION,
+    planCode: 'PRO',
+    scheduledPlanCode: 'BASIC',
+    scheduledChangeAt: STRIPE_SUBSCRIPTION.currentPeriodEnd,
+  };
+
+  function previewProToMax(service: PlanChangeService) {
+    jest.spyOn(service, 'previewPlanChange').mockResolvedValue({
+      currentPlan: { code: 'PRO', name: 'Pro', priceCents: 20000 },
+      newPlan: { code: 'MAX', name: 'Max', priceCents: 79000 },
+      isUpgrade: true,
+      proratedAmountCents: 0,
+      effectiveDate: '2026-10-01',
+      newLimits: {
+        channelsPerWorkspace: 10,
+        membersPerWorkspace: 5,
+        maxWorkspaces: 3,
+      },
+      validationIssues: [],
+      canChange: true,
+    });
+  }
+
+  it('puts Stripe back on the paid plan before charging the upgrade', async () => {
+    const { service, adapter } = makeService();
+    previewProToMax(service);
+    selectResults = [
+      [{ ...PRO_WITH_BASIC_SCHEDULED }],
+      [MAX_PLAN],
+      NO_PROVIDER_ROWS,
+      [],
+    ];
+
+    await service.changePlan('ws-1', 'user-1', 'MAX');
+
+    // Restore first, with no money moving; only then the charged upgrade, so
+    // Stripe prorates from Pro (what was paid), not from Basic.
+    expect(adapter.changePlan.mock.calls).toEqual([
+      [42, 'PRO', 'down'],
+      [42, 'MAX', 'up'],
+    ]);
+  });
+
+  it('a refused upgrade puts the scheduled downgrade back and changes no plan', async () => {
+    const { service, adapter } = makeService();
+    previewProToMax(service);
+    const refusal = new Error('Your card was declined');
+    adapter.changePlan.mockImplementation((_id: number, code: string) =>
+      code === 'MAX' ? Promise.reject(refusal) : Promise.resolve(undefined),
+    );
+    const written: Record<string, unknown>[] = [];
+    mockDb.update.mockImplementation(() => {
+      const chain: any = {
+        set: (values: Record<string, unknown>) => {
+          written.push(values);
+          return chain;
+        },
+        where: () => chain,
+        returning: () => Promise.resolve([{ id: 1 }]),
+        then: (resolve: (v: unknown) => unknown) =>
+          Promise.resolve([{ id: 1 }]).then(resolve),
+      };
+      return chain;
+    });
+    selectResults = [
+      [{ ...PRO_WITH_BASIC_SCHEDULED }],
+      [MAX_PLAN],
+      NO_PROVIDER_ROWS,
+      [],
+    ];
+
+    await expect(service.changePlan('ws-1', 'user-1', 'MAX')).rejects.toBe(
+      refusal,
+    );
+
+    // Stripe ends where it started: on Basic for the next invoice.
+    expect(adapter.changePlan.mock.calls).toEqual([
+      [42, 'PRO', 'down'],
+      [42, 'MAX', 'up'],
+      [42, 'BASIC', 'down'],
+    ]);
+    // Nothing local claims the upgrade happened or dropped the schedule.
+    expect(written.some((v) => 'planCode' in v)).toBe(false);
+    expect(written.some((v) => 'scheduledPlanCode' in v)).toBe(false);
   });
 });
