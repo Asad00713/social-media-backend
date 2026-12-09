@@ -360,6 +360,60 @@ describe('schedule_post', () => {
     expect(h.created).toHaveLength(0);
   });
 
+  // "Tuesday at 5pm" — the model is told never to work out a date itself,
+  // so a named day is resolved here, in the workspace's calendar.
+  describe('a named day', () => {
+    // Pinned: a rolling "next Tuesday" against the wall clock would rot.
+    // Mon 2031-03-03 10:00 in Karachi (05:00 UTC).
+    beforeEach(() => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+      jest.setSystemTime(new Date('2031-03-03T05:00:00Z'));
+    });
+    afterEach(() => jest.useRealTimers());
+
+    it.each([
+      ['tuesday 17:00', '2031-03-04T12:00:00.000Z'],
+      ['Tuesday 5:30', '2031-03-04T00:30:00.000Z'],
+      ['tomorrow 09:00', '2031-03-04T04:00:00.000Z'],
+      ['today 18:00', '2031-03-03T13:00:00.000Z'],
+      // Today's weekday, later today: today, not a week out.
+      ['monday 18:00', '2031-03-03T13:00:00.000Z'],
+      // Today's weekday, already past: next week.
+      ['monday 09:00', '2031-03-10T04:00:00.000Z'],
+      ['sunday 08:00', '2031-03-09T03:00:00.000Z'],
+    ])('reads "%s" in the workspace zone', async (said, iso) => {
+      const h = harness();
+      const result = (await tool(h.tools, 'schedule_post').handler(
+        { ...BASE, scheduledAt: said },
+        CTX,
+      )) as { postPreview: PostPreviewResult };
+      expect(result.postPreview.proposal.scheduledAt).toBe(iso);
+    });
+
+    it('refuses "today" at a time already gone', async () => {
+      const h = harness();
+      const result = (await tool(h.tools, 'schedule_post').handler(
+        { ...BASE, scheduledAt: 'today 08:00', confirmed: true },
+        CTX,
+      )) as { ok: boolean; message: string };
+      expect(result.ok).toBe(false);
+      expect(result.message).toMatch(/already passed/i);
+      expect(h.created).toHaveLength(0);
+    });
+
+    it.each(['someday 10:00', 'tuesday 25:00', 'tuesday'])(
+      'refuses "%s"',
+      async (said) => {
+        const h = harness();
+        const result = (await tool(h.tools, 'schedule_post').handler(
+          { ...BASE, scheduledAt: said },
+          CTX,
+        )) as { ok: boolean };
+        expect(result.ok).toBe(false);
+      },
+    );
+  });
+
   // The approval path re-runs the stored arguments: the time on the card the
   // user approved must be the time that is scheduled.
   it('the confirm card carries scheduledAt through to the approved run', async () => {

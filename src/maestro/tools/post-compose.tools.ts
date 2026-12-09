@@ -6,7 +6,13 @@ import type { PostService } from '../../posts/services/post.service';
 import { CAPTION_MAX } from '../../posts/dto/post.dto';
 import type { AgentToolDefinition, ToolContext } from '../maestro.types';
 import { confirmCard } from './confirm';
-import { humanTime, zonedDateTime } from './planner.tools';
+import {
+  addDays,
+  dateKey,
+  humanTime,
+  weekdayOf,
+  zonedDateTime,
+} from './planner.tools';
 import {
   POST_PREVIEW_KIND,
   storedPreview,
@@ -50,6 +56,20 @@ const MAX_CHANNELS = 25;
 
 /** A wall-clock time with no zone: "2026-12-15T17:00" (seconds optional). */
 const WALL_CLOCK = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})(?::\d{2})?$/;
+
+/** A named day and a 24-hour time: "tuesday 17:00", "tomorrow 9:30". */
+const NAMED_DAY =
+  /^(today|tomorrow|sunday|monday|tuesday|wednesday|thursday|friday|saturday)\s+(\d{1,2}):(\d{2})$/i;
+
+const WEEKDAYS = [
+  'sunday',
+  'monday',
+  'tuesday',
+  'wednesday',
+  'thursday',
+  'friday',
+  'saturday',
+];
 
 type Failure = { kind: 'post'; ok: false; message: string };
 
@@ -118,6 +138,8 @@ function parseWhen(value: string, timeZone: string): Date | null {
   if (wall) {
     return zonedDateTime(wall[1], Number(wall[2]), Number(wall[3]), timeZone);
   }
+  const named = NAMED_DAY.exec(value.trim());
+  if (named) return namedDayTime(named, timeZone);
   // Only a full ISO date-time with an explicit zone — never Date's lenient
   // parsing of free text like "March 4".
   if (
@@ -129,6 +151,34 @@ function parseWhen(value: string, timeZone: string): Date | null {
   }
   const at = new Date(value.trim());
   return Number.isNaN(at.getTime()) ? null : at;
+}
+
+/**
+ * "Tuesday at 5pm", resolved in the workspace's calendar.
+ *
+ * The model is told never to work out a date itself — it does not know what
+ * day it is where the user lives — so a weekday is resolved HERE, the way the
+ * Planner tools resolve "this week". A weekday means its soonest occurrence
+ * still ahead: today if that time has not passed yet, otherwise next week.
+ * "today" never rolls over: a time already gone is refused as past, rather
+ * than quietly moved to tomorrow.
+ */
+function namedDayTime(m: RegExpExecArray, timeZone: string): Date | null {
+  const day = m[1].toLowerCase();
+  const hour = Number(m[2]);
+  const minute = Number(m[3]);
+  const today = dateKey(new Date(Date.now()).toISOString(), timeZone);
+
+  if (day === 'today') return zonedDateTime(today, hour, minute, timeZone);
+  if (day === 'tomorrow') {
+    return zonedDateTime(addDays(today, 1), hour, minute, timeZone);
+  }
+  const ahead = (WEEKDAYS.indexOf(day) - weekdayOf(today) + 7) % 7;
+  const first = zonedDateTime(addDays(today, ahead), hour, minute, timeZone);
+  if (!first) return null;
+  return first.getTime() > Date.now()
+    ? first
+    : zonedDateTime(addDays(today, ahead + 7), hour, minute, timeZone);
 }
 
 interface Validated {
@@ -228,7 +278,7 @@ async function validate(
     when = parseWhen(rawWhen, timeZone);
     if (!when) {
       return fail(
-        `I couldn't read "${rawWhen}" as a time. Pass it as YYYY-MM-DDTHH:mm in the user's own clock.`,
+        `I couldn't read "${rawWhen}" as a time. Pass "<day> HH:mm" (day = today, tomorrow or a weekday) or "YYYY-MM-DDTHH:mm", 24-hour, in the user's own clock.`,
       );
     }
     if (when.getTime() <= Date.now()) {
@@ -378,7 +428,7 @@ export function createPostComposeTools(
     {
       name: 'schedule_post',
       description:
-        'Schedule a NEW post for a future time. OUTWARD-FACING — it will publish publicly at that time. If the user said when, pass scheduledAt as their own wall clock, "YYYY-MM-DDTHH:mm" (no zone — the workspace timezone is applied for you); the user then confirms that exact time. If they did not say when, leave scheduledAt out and they pick it on the preview card. Never invent a time. The first call writes nothing.' +
+        'Schedule a NEW post for a future time. OUTWARD-FACING — it will publish publicly at that time. If the user said when, pass scheduledAt in THEIR words, 24-hour: "tuesday 17:00", "tomorrow 09:30", "today 18:00" for a named day (the server works out the date — never compute one yourself), or "YYYY-MM-DDTHH:mm" when they gave a calendar date. No zone: the workspace timezone is applied. The user then confirms the resolved day and time. If they did not say when, leave scheduledAt out and they pick it on the preview card. Never invent a time. The first call writes nothing.' +
         REFERENCE_USAGE_HINT,
       inputSchema: {
         ...SHARED_INPUT,
@@ -386,7 +436,7 @@ export function createPostComposeTools(
           .string()
           .optional()
           .describe(
-            'When to publish, as the user\'s wall clock "YYYY-MM-DDTHH:mm". Omit when the user did not say a time.',
+            'When to publish, in the user\'s own clock, 24-hour: "<day> HH:mm" (day = today, tomorrow, or a weekday name) or "YYYY-MM-DDTHH:mm". Omit when the user did not say a time.',
           ),
         confirmed: CONFIRMED_INPUT,
       },

@@ -104,7 +104,7 @@ function partsIn(iso: string, timeZone: string): Record<string, string> {
 }
 
 /** The calendar date an entry sits on, in the same YYYY-MM-DD the page keys by. */
-function dateKey(iso: string, timeZone: string): string {
+export function dateKey(iso: string, timeZone: string): string {
   if (!iso) return '';
   const p = partsIn(iso, timeZone);
   return `${p.year}-${p.month}-${p.day}`;
@@ -439,14 +439,14 @@ const PERIODS = [
 type Period = (typeof PERIODS)[number];
 
 /** Shift a YYYY-MM-DD key by whole days, staying on the calendar. */
-function addDays(key: string, days: number): string {
+export function addDays(key: string, days: number): string {
   const at = new Date(`${key}T12:00:00Z`);
   at.setUTCDate(at.getUTCDate() + days);
   return at.toISOString().slice(0, 10);
 }
 
 /** The weekday index (0 = Sunday) of a date key. */
-function weekdayOf(key: string): number {
+export function weekdayOf(key: string): number {
   return new Date(`${key}T12:00:00Z`).getUTCDay();
 }
 
