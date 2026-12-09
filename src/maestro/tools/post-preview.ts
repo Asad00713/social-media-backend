@@ -172,18 +172,18 @@ export function isPostPreviewCommit(
 /**
  * The tool arguments a stored proposal stands for.
  *
- * `scheduledAt` is omitted rather than passed as null: the tools' schemas take
- * an optional string, and a null would fail re-validation.
+ * `scheduledAt` is passed explicitly — the caller decides whether this run
+ * carries a time — and omitted rather than passed as null: the tools' schemas
+ * take an optional string, and a null would fail re-validation.
  */
 export function proposalArgs(
   proposal: PostPreviewProposal,
-  scheduledAt?: string | null,
+  scheduledAt: string | null,
 ): Record<string, unknown> {
-  const at = scheduledAt ?? proposal.scheduledAt;
   return {
     content: proposal.content,
     channelIds: [...proposal.channelIds],
     mediaUrls: [...proposal.mediaUrls],
-    ...(at ? { scheduledAt: at } : {}),
+    ...(scheduledAt ? { scheduledAt } : {}),
   };
 }

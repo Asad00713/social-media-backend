@@ -301,6 +301,7 @@ export class MaestroController {
           webSearch: dto.webSearch,
           attachments: dto.attachments,
           approval: dto.approval,
+          postAction: dto.postAction,
           runtime: dto.runtime,
           pageContext: dto.pageContext,
         },
