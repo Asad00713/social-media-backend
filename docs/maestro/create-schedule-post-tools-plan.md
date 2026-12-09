@@ -172,6 +172,25 @@ tool call. (B) is simpler but commits a draft the user may not want.
    This is the one place (A) could have quietly made the product worse, so it is
    written down rather than left to the build.
 
+   **Owner decision 2026-12-09 (supersedes the confirm-card-always reading
+   above):** the spoken path depends on the workspace's confirm-before-send
+   setting.
+   - Setting **OFF** + a stated day/time → `schedule_post` schedules **directly
+     on the first call** — no preview, no click — and returns the scheduled
+     result with the post reference (same shape as a confirmed schedule). Any
+     still-open preview/confirm card for the same post is closed (superseded),
+     so a later click cannot make a second post.
+   - Setting **ON** + a stated time → the existing "Yes, schedule" confirm card,
+     time pre-filled; nothing is written until Yes.
+   - **No stated time** → preview card, as before.
+   - `create_post` is unchanged: always propose-first.
+
+   **One preview → at most one post.** Every commit path (card click, approved
+   confirm card, typed "yes" → `confirmed:true`) claims the preview atomically
+   (`maestroPostCommit`) before writing. A model `confirmed:true` with no open
+   matching preview is refused. A newer preview supersedes older open ones in
+   the conversation.
+
 2. **Reuse the existing scheduler.** ✅ `SchedulePopover`
    (`src/features/composer/components/schedule-popover.tsx`) — verified exported
    2026-12-02, `onSchedule: (at: Date) => void`. No new picker.
