@@ -1,4 +1,5 @@
 import { ConfigModule } from '@nestjs/config';
+import { EventEmitterModule } from '@nestjs/event-emitter';
 import { Test } from '@nestjs/testing';
 import { AiController } from './ai.controller';
 import { AiModule } from './ai.module';
@@ -12,7 +13,13 @@ describe('AiModule wiring', () => {
   it('resolves the controller and InboxAiService with the DRIZZLE token', async () => {
     const db = {};
     const moduleRef = await Test.createTestingModule({
-      imports: [ConfigModule.forRoot({ isGlobal: true }), AiModule],
+      // Both are global app infrastructure, registered once by AppModule.
+      // AiTokenService emits `ai.credits.charged` through EventEmitter2.
+      imports: [
+        ConfigModule.forRoot({ isGlobal: true }),
+        EventEmitterModule.forRoot(),
+        AiModule,
+      ],
     })
       .overrideProvider(DRIZZLE)
       .useValue(db)

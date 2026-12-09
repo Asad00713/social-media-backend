@@ -1,4 +1,6 @@
 import { Module } from '@nestjs/common';
+import { EventEmitterModule } from '@nestjs/event-emitter';
+import { AiUsageModule } from './ai-usage/ai-usage.module';
 import { APP_GUARD } from '@nestjs/core';
 import { SentryModule } from '@sentry/nestjs/setup';
 import { ThrottlerModule } from '@nestjs/throttler';
@@ -72,6 +74,10 @@ import { QUEUES } from './queue/queue.module';
     ConfigModule.forRoot({
       isGlobal: true,
     }),
+    // In-process events. The AI meters emit `ai.credits.charged`;
+    // AiUsageModule's alerts listen (audit #9, src/ai-usage/charge-events.ts).
+    EventEmitterModule.forRoot(),
+    AiUsageModule,
     // Registered with no global guard on purpose. Only routes carrying an
     // explicit @Throttle decorator are limited — turning this on for every
     // endpoint would silently start rejecting normal traffic on a platform

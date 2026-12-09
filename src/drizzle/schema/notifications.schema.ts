@@ -27,6 +27,8 @@ export const NOTIFICATION_TYPES = [
   'payment_failed',
   'subscription_expiring',
   'plan_changed',
+  // AI credits reached 80% / 100% of the day's or month's allowance (0103).
+  'ai_usage_alert',
   // Social Media Channels
   'channel_connected',
   'channel_disconnected',

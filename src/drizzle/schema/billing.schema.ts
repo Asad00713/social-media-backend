@@ -9,6 +9,7 @@ import {
   jsonb,
   bigserial,
   bigint,
+  date,
   unique,
   uniqueIndex,
   index,
@@ -335,6 +336,15 @@ export const workspaceUsage = pgTable('workspace_usage', {
     .default(0)
     .notNull(), // From add-on packs
   aiTokensResetDate: timestamp('ai_tokens_reset_date'),
+  /**
+   * Credits charged on `aiTokensDay` (a UTC date), migration 0103. Bumped in
+   * the SAME atomic UPDATE as `aiTokensUsedThisMonth`, by the only two writers
+   * of that counter, so the two can never drift apart. A row whose
+   * `aiTokensDay` is not today has spent 0 today — no reset job; see
+   * `src/ai-usage/daily-cap.ts`.
+   */
+  aiTokensUsedToday: integer('ai_tokens_used_today').default(0).notNull(),
+  aiTokensDay: date('ai_tokens_day', { mode: 'string' }),
   // Library storage: the plan's bytes plus bought add-on bytes.
   storageBytesLimit: bigint('storage_bytes_limit', { mode: 'number' })
     .default(524288000)
