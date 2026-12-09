@@ -92,6 +92,10 @@ describe('every Maestro tool is classified READ or WRITE', () => {
   // of any entry fails here rather than hiding in the table.
   it.each([
     ['publish_post', 'posts:publish'],
+    // A draft is the composer's right; a scheduled post goes out publicly,
+    // so it is held to the publish right like publish_post.
+    ['create_post', 'posts:draft'],
+    ['schedule_post', 'posts:publish'],
     ['create_template', 'posts:draft'],
     ['create_snippet', 'posts:draft'],
     ['save_link', 'posts:draft'],

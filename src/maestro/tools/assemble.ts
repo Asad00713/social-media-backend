@@ -23,6 +23,7 @@ import { createSlackTools } from './slack.tools';
 import { createTelegramTools } from './telegram.tools';
 import { createWhatsAppTools } from './whatsapp.tools';
 import { createPostTools } from './post.tools';
+import { createPostComposeTools } from './post-compose.tools';
 import { createChannelTools } from './channel.tools';
 import { createCampaignTools } from './campaign.tools';
 import { createLibraryTools, type LibraryDeps } from './library.tools';
@@ -80,6 +81,11 @@ export function assembleMaestroTools(
     ...createTelegramTools(d.inbox, { confirmBeforeSend }),
     ...createWhatsAppTools(d.inbox, { confirmBeforeSend }),
     ...createPostTools(d.posts, { confirmBeforeSend }),
+    ...createPostComposeTools(
+      d.posts,
+      { channels: d.channels, workspaces: d.workspaces },
+      { confirmBeforeSend },
+    ),
     ...createChannelTools(d.channels),
     ...createCampaignTools(d.campaigns),
     ...createLibraryTools(d.library, { confirmBeforeSend }),
