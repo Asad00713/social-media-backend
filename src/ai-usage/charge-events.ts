@@ -20,4 +20,11 @@ export const AI_CREDITS_CHARGED = 'ai.credits.charged';
 export interface AiCreditsCharged {
   workspaceId: string;
   counters: UsageCounters;
+  /**
+   * When the charge was counted — the instant whose UTC day the meter wrote
+   * into `aiTokensDay`. The listener runs on a later tick; judging "today"
+   * by its own clock would read a charge at 23:59:59.990 as yesterday's and
+   * drop that day's alert.
+   */
+  chargedAt: Date;
 }

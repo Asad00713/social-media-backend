@@ -109,10 +109,11 @@ export class TokenTrackingService {
 
     try {
       let charged: typeof workspaceUsage.$inferSelect | undefined;
+      const chargedAt = new Date();
       if (billable) {
         // Atomic increment to avoid race conditions. The day's counter moves
         // in the SAME statement as the month's, so they can never drift.
-        const today = utcDay(new Date());
+        const today = utcDay(chargedAt);
         [charged] = await this.db
           .update(workspaceUsage)
           .set({
@@ -144,6 +145,7 @@ export class TokenTrackingService {
         this.events.emit(AI_CREDITS_CHARGED, {
           workspaceId,
           counters: charged,
+          chargedAt,
         } satisfies AiCreditsCharged);
       }
     } catch (error) {

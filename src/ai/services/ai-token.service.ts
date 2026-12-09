@@ -323,7 +323,8 @@ export class AiTokenService {
 
     // Update workspace usage. The day's counter moves in the SAME statement
     // as the month's, so the two can never drift (audit #9).
-    const today = utcDay(new Date());
+    const chargedAt = new Date();
+    const today = utcDay(chargedAt);
     const [updated] = await this.db
       .update(workspaceUsage)
       .set({
@@ -352,6 +353,7 @@ export class AiTokenService {
     this.events.emit(AI_CREDITS_CHARGED, {
       workspaceId,
       counters: updated,
+      chargedAt,
     } satisfies AiCreditsCharged);
 
     const tokensRemaining =

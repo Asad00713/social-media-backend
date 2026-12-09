@@ -37,7 +37,11 @@ describe('the AI-credit alert wiring', () => {
     const afterCharge = jest
       .spyOn(alerts, 'afterCharge')
       .mockResolvedValue(undefined);
-    const payload = { workspaceId: 'ws-1', counters: {} };
+    const payload = {
+      workspaceId: 'ws-1',
+      counters: {},
+      chargedAt: new Date(),
+    };
 
     moduleRef.get(EventEmitter2).emit(AI_CREDITS_CHARGED, payload);
 
@@ -47,7 +51,7 @@ describe('the AI-credit alert wiring', () => {
     // ...and it has once the queue drains.
     await new Promise((r) => setImmediate(r));
     await new Promise((r) => setImmediate(r));
-    expect(afterCharge).toHaveBeenCalledWith('ws-1', {});
+    expect(afterCharge).toHaveBeenCalledWith('ws-1', {}, payload.chargedAt);
     await moduleRef.close();
   });
 

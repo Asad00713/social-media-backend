@@ -123,6 +123,7 @@ describe('TokenTrackingService (chatbot, Maestro)', () => {
     expect(e.emit).toHaveBeenCalledWith(AI_CREDITS_CHARGED, {
       workspaceId: WS,
       counters: row,
+      chargedAt: expect.any(Date) as Date,
     });
   });
 
@@ -216,6 +217,7 @@ describe('AiTokenService (drip, alt-text, first-week, executeWithTokens)', () =>
     expect(e.emit).toHaveBeenCalledWith(AI_CREDITS_CHARGED, {
       workspaceId: WS,
       counters: row,
+      chargedAt: expect.any(Date) as Date,
     });
   });
 });

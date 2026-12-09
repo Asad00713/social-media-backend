@@ -1,5 +1,5 @@
 import { AiUsageAlertsService, bellCopy } from './ai-usage-alerts.service';
-import { assessAllowance, utcDay, type UsageCounters } from './daily-cap';
+import { assessAllowance, type UsageCounters } from './daily-cap';
 
 const WS = 'ws-1';
 const NOW = new Date('2026-12-09T15:00:00.000Z');
@@ -163,7 +163,7 @@ describe('AiUsageAlertsService', () => {
       counters({ aiTokensUsedThisMonth: 8_000, aiTokensUsedToday: 10 }),
       NOW,
     );
-    expect(h.claimed).toContain(`${WS}:month:2027-01-01:80`);
+    expect(h.claimed).toContain(`${WS}:month:2027-01-01:10000:80`);
   });
 
   it('when the month is out, does not also say "today is out"', async () => {
@@ -199,16 +199,77 @@ describe('AiUsageAlertsService', () => {
 
   it('handles the charge event the meters emit', async () => {
     const h = harness();
-    // `onCharged` reads the real clock, so the counter's day is TODAY's —
-    // a fixed date here would pass today and fail tomorrow.
     await h.svc.onCharged({
       workspaceId: WS,
-      counters: counters({
-        aiTokensUsedToday: 900,
-        aiTokensDay: utcDay(new Date()),
-      }),
+      counters: counters({ aiTokensUsedToday: 900 }),
+      chargedAt: NOW,
     });
     expect(h.notify.notify).toHaveBeenCalledTimes(1);
+  });
+
+  it("judges the day by the charge's time, not the listener's (midnight UTC)", async () => {
+    jest.useFakeTimers({ now: new Date('2026-12-10T00:00:00.010Z') });
+    try {
+      const h = harness();
+      // Charged at 23:59:59.990 on the 9th; the async listener runs on the 10th.
+      await h.svc.onCharged({
+        workspaceId: WS,
+        counters: counters({ aiTokensUsedToday: 1_000 }),
+        chargedAt: new Date('2026-12-09T23:59:59.990Z'),
+      });
+      expect(h.notify.notify).toHaveBeenCalledTimes(1);
+      expect(h.claimed).toContain(`${WS}:day:2026-12-09:100`);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('tells BOTH periods when one charge crosses the month 80% and the day 100%', async () => {
+    // The month's 80% is the only one that emails. Claimed and not sent, it
+    // would be lost for the rest of the month.
+    const h = harness();
+    await h.svc.afterCharge(
+      WS,
+      counters({ aiTokensUsedThisMonth: 8_010, aiTokensUsedToday: 1_010 }),
+      NOW,
+    );
+    const sent = (h.notify.notify.mock.calls as unknown[][]).map(
+      (c) => c[0] as { email?: { props: { threshold: number } } },
+    );
+    expect(sent).toHaveLength(2);
+    expect(sent.filter((n) => n.email?.props.threshold === 80)).toHaveLength(1);
+    expect(sent.filter((n) => n.email === undefined)).toHaveLength(1);
+  });
+
+  it('within one period, tells only the highest threshold reached', async () => {
+    const h = harness();
+    await h.svc.afterCharge(WS, counters({ aiTokensUsedToday: 1_000 }), NOW);
+    expect(h.notify.notify).toHaveBeenCalledTimes(1);
+    expect(h.claimed).toContain(`${WS}:day:2026-12-09:80`);
+    await h.svc.afterCharge(WS, counters({ aiTokensUsedToday: 1_000 }), NOW);
+    expect(h.notify.notify).toHaveBeenCalledTimes(1);
+  });
+
+  it('re-arms the monthly alerts when credits are bought mid-period', async () => {
+    const h = harness();
+    await h.svc.afterCharge(
+      WS,
+      counters({ aiTokensUsedThisMonth: 10_000, aiTokensUsedToday: 10 }),
+      NOW,
+    );
+    expect(lastNotify(h.notify).email?.props.threshold).toBe(100);
+    // Owner buys 5,000 and uses them all: the second time out is told too.
+    await h.svc.afterCharge(
+      WS,
+      counters({
+        extraAiTokensPurchased: 5_000,
+        aiTokensUsedThisMonth: 15_000,
+        aiTokensUsedToday: 20,
+      }),
+      NOW,
+    );
+    expect(h.notify.notify).toHaveBeenCalledTimes(2);
+    expect(lastNotify(h.notify).email?.props.threshold).toBe(100);
   });
 
   it('rings the bell through the emitter with the billing link', async () => {

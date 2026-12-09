@@ -50,10 +50,14 @@ const fmt = (n: number) => n.toLocaleString('en-US');
  * CLAIMED in `ai_usage_alerts` (`INSERT … ON CONFLICT DO NOTHING RETURNING`)
  * and only the winner notifies — the `billing_payment_alerts` shape.
  *
- * Every threshold reached is claimed, but only the most severe won claim is
- * told: a single charge that jumps from 70% to 100% sends "out of credits",
- * not "80%" and then "out" in the same second. Claiming the 80 as well is
- * what stops it from firing later in the period.
+ * Every threshold reached is claimed, but each period tells only its highest
+ * won claim: a single charge that jumps from 70% to 100% sends "out of
+ * credits", not "80%" and then "out" in the same second. Claiming the 80 as
+ * well is what stops it from firing later in the period. The two periods are
+ * told separately (see `toSend`).
+ *
+ * The month's key carries its limit, so buying credits re-arms both alerts
+ * for the larger allowance.
  *
  * ## Never into the charge
  *
@@ -75,7 +79,7 @@ export class AiUsageAlertsService {
   /** Both meters emit this after every billable charge. */
   @OnEvent(AI_CREDITS_CHARGED, { async: true })
   async onCharged(e: AiCreditsCharged): Promise<void> {
-    await this.afterCharge(e.workspaceId, e.counters);
+    await this.afterCharge(e.workspaceId, e.counters, e.chargedAt);
   }
 
   async afterCharge(
@@ -92,9 +96,9 @@ export class AiUsageAlertsService {
       for (const d of due) if (await this.claim(workspaceId, d)) won.push(d);
       if (won.length === 0) return;
 
-      const tell = this.mostSevere(won);
-      if (!tell) return;
-      await this.send(workspaceId, tell, allowance);
+      for (const tell of this.toSend(won)) {
+        await this.send(workspaceId, tell, allowance);
+      }
     } catch (err) {
       this.logger.error(
         `AI usage alert for workspace ${workspaceId} failed: ${(err as Error)?.message ?? String(err)}`,
@@ -109,9 +113,12 @@ export class AiUsageAlertsService {
     a: Allowance,
     now: Date,
   ): Due[] {
-    const month = counters.aiTokensResetDate
-      ? utcDay(counters.aiTokensResetDate)
-      : 'none';
+    // The limit is in the month's key: buying credits mid-period raises it,
+    // and the larger allowance deserves its own 80% and 100% — without it,
+    // the second time a workspace ran dry that month would be silent.
+    const month = `${
+      counters.aiTokensResetDate ? utcDay(counters.aiTokensResetDate) : 'none'
+    }:${a.monthly.limit}`;
     const day = utcDay(now);
     return [
       ...thresholdsReached(a.monthly.used, a.monthly.limit).map((t) => ({
@@ -128,20 +135,23 @@ export class AiUsageAlertsService {
   }
 
   /**
-   * The one alert worth sending. The month outranks the day at the same
-   * threshold, and once the month is out the day is moot — "today is used
-   * up" next to "this month is used up" says nothing new.
+   * What to tell, from the claims this charge won: the highest threshold of
+   * EACH period. The periods are not ranked against each other — a claim
+   * won and not sent is an alert lost for good, and the month's alert is the
+   * one that carries the email. Within a period, 100 supersedes 80.
+   *
+   * One exception: once the month is out, "today is used up" says nothing
+   * new, so the day's alert is dropped.
    */
-  private mostSevere(won: Due[]): Due | null {
-    const rank = (d: Due) =>
-      d.threshold === 100
-        ? d.scope === 'month'
-          ? 4
-          : 3
-        : d.scope === 'month'
-          ? 2
-          : 1;
-    return [...won].sort((x, y) => rank(y) - rank(x))[0] ?? null;
+  private toSend(won: Due[]): Due[] {
+    const top = (scope: AiUsageAlertScope) =>
+      won
+        .filter((d) => d.scope === scope)
+        .sort((x, y) => y.threshold - x.threshold)[0];
+    const month = top('month');
+    const day = top('day');
+    if (month?.threshold === 100) return [month];
+    return [month, day].filter((d): d is Due => d !== undefined);
   }
 
   private async claim(workspaceId: string, d: Due): Promise<boolean> {
