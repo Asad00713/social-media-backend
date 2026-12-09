@@ -188,8 +188,22 @@ tool call. (B) is simpler but commits a draft the user may not want.
    **One preview → at most one post.** Every commit path (card click, approved
    confirm card, typed "yes" → `confirmed:true`) claims the preview atomically
    (`maestroPostCommit`) before writing. A model `confirmed:true` with no open
-   matching preview is refused. A newer preview supersedes older open ones in
-   the conversation.
+   matching preview is refused. A newer preview supersedes older open ones
+   only when it targets at least one of the same channels (a revision of the
+   same post); a preview for other channels is a different post and stays
+   clickable. Clicking a superseded card says "This draft was replaced by a
+   newer version — use the latest card."
+
+   **No duplicate direct schedules.** A direct schedule has no preview to
+   claim, so it is refused when this chat already committed the same post at
+   the same instant (written, or possibly written), or the Planner already
+   has a scheduled post at that instant with the same content, channels and
+   media. The reply cites the existing post when it is known.
+
+   **An answered card never becomes a model turn.** A second answer to a
+   confirm card (double click, second tab, lost race) gets a fixed reply —
+   already answered / replaced by a newer version / post already created
+   from this draft — and nothing runs.
 
 2. **Reuse the existing scheduler.** ✅ `SchedulePopover`
    (`src/features/composer/components/schedule-popover.tsx`) — verified exported
