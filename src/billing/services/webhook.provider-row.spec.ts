@@ -682,6 +682,21 @@ describe('customer.subscription.updated', () => {
     expect(providerRow().providerStatus).toBe('past_due');
   });
 
+  it('keeps a paused subscription paused on subscription.updated', async () => {
+    // Our pause sets `pause_collection`; Stripe still reports `active`. Writing
+    // `status` alone flipped the account back to active on the next event.
+    await call(makeService(), 'handleSubscriptionUpdated', {
+      id: 'sub_live',
+      status: 'active',
+      pause_collection: { behavior: 'void', resumes_at: null },
+      cancel_at_period_end: false,
+      items: { data: [{ id: 'si_1', current_period_end: 1790000000 }] },
+    });
+
+    expect(rowsOf('subscriptions')[0].status).toBe('paused');
+    expect(providerRow().providerStatus).toBe('paused');
+  });
+
   it('does not invent a row for a subscription it has never seen', async () => {
     // `customer.subscription.updated` can arrive before
     // `checkout.session.completed` — Stripe does not guarantee event ordering.

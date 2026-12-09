@@ -10,6 +10,19 @@ const logger = new Logger('StripeProviderRow');
 const PROVIDER = 'stripe' as const;
 
 /**
+ * The status we record for a Stripe subscription.
+ *
+ * A pause (`pause_collection`) leaves Stripe's `status` at `active`, so
+ * reading `status` alone turned every paused account back to active on its
+ * next `customer.subscription.updated`.
+ */
+export function effectiveStripeStatus(
+  sub: Pick<Stripe.Subscription, 'status' | 'pause_collection'>,
+): string {
+  return sub.pause_collection ? 'paused' : sub.status;
+}
+
+/**
  * Write the `provider_subscriptions` BASE_PLAN row for a Stripe subscription.
  *
  * WHY THIS EXISTS
@@ -311,7 +324,9 @@ export async function refreshStripeProviderRowStatus(input: {
     await db
       .update(providerSubscriptions)
       .set({
-        providerStatus: sub.status ?? null,
+        providerStatus: sub.status
+          ? effectiveStripeStatus(input.stripeSubscription)
+          : null,
         endsAt: cancelling ? periodEnd : null,
         renewsAt: cancelling ? null : periodEnd,
         updatedAt: new Date(),
