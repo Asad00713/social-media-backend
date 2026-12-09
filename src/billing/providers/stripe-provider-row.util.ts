@@ -14,12 +14,16 @@ const PROVIDER = 'stripe' as const;
  *
  * A pause (`pause_collection`) leaves Stripe's `status` at `active`, so
  * reading `status` alone turned every paused account back to active on its
- * next `customer.subscription.updated`.
+ * next `customer.subscription.updated`. Only an otherwise `active`
+ * subscription reads as paused: `unpaid`, `past_due` or `canceled` must stay
+ * visible, or a pause would hide them as a live account.
  */
 export function effectiveStripeStatus(
   sub: Pick<Stripe.Subscription, 'status' | 'pause_collection'>,
 ): string {
-  return sub.pause_collection ? 'paused' : sub.status;
+  return sub.pause_collection && sub.status === 'active'
+    ? 'paused'
+    : sub.status;
 }
 
 /**

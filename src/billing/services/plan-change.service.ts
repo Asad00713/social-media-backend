@@ -384,11 +384,44 @@ export class PlanChangeService {
       // upgrade is prorated and collected inside that same call (Stripe's
       // `always_invoice`), and a refused charge throws before anything here
       // is written.
-      await adapter.changePlan(
-        sub.id,
-        newPlanCode,
-        preview.isUpgrade ? 'up' : 'down',
-      );
+      //
+      // A scheduled downgrade already moved the Stripe item to the lower
+      // price (see `scheduleDowngrade`), and Stripe prorates an upgrade from
+      // the price the item holds NOW. Put the paid plan back first, with no
+      // money moving, so the upgrade charges only (new - paid). If the charge
+      // is then refused, put the scheduled price back: nothing local has
+      // changed, so the schedule still stands.
+      const pendingDowngrade =
+        preview.isUpgrade &&
+        adapter.name === 'stripe' &&
+        sub.scheduledPlanCode &&
+        sub.scheduledPlanCode !== 'FREE'
+          ? sub.scheduledPlanCode
+          : null;
+      if (pendingDowngrade) {
+        await adapter.changePlan(sub.id, oldPlanCode, 'down');
+      }
+      try {
+        await adapter.changePlan(
+          sub.id,
+          newPlanCode,
+          preview.isUpgrade ? 'up' : 'down',
+        );
+      } catch (err) {
+        if (pendingDowngrade) {
+          await adapter
+            .changePlan(sub.id, pendingDowngrade, 'down')
+            .catch((restoreErr: unknown) =>
+              this.logger.error(
+                `Subscription ${sub.id}: upgrade refused AND re-applying the ` +
+                  `scheduled ${pendingDowngrade} price failed - Stripe is on ` +
+                  `${oldPlanCode} while our row still schedules ` +
+                  `${pendingDowngrade}. Fix by hand. ${String(restoreErr)}`,
+              ),
+            );
+        }
+        throw err;
+      }
     } else if (!isAlreadyPaying && isTargetPaid) {
       // FREE -> paid with a card already on file. Like
       // `SubscriptionService.createSubscription`, this is a Stripe-only path:

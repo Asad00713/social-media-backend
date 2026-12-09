@@ -616,6 +616,20 @@ describe('effectiveStripeStatus', () => {
     ).toBe('paused');
   });
 
+  // A pause only describes a subscription that is otherwise healthy. Masking
+  // `unpaid` or `canceled` as `paused` would read as live and keep access.
+  it.each(['unpaid', 'past_due', 'canceled'] as const)(
+    'keeps %s even while a pause is set',
+    (status) => {
+      expect(
+        effectiveStripeStatus({
+          status,
+          pause_collection: { behavior: 'void', resumes_at: null },
+        }),
+      ).toBe(status);
+    },
+  );
+
   it('passes an unpaused status through', () => {
     expect(
       effectiveStripeStatus({ status: 'active', pause_collection: null }),
