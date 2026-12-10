@@ -48,6 +48,8 @@ const EXPECTED: Array<[string, new (...a: any[]) => object, Record<string, Cap |
       getApproval: 'posts:view',
       setApproval: 'posts:draft',
       approveDraft: 'posts:approve',
+      rejectDraft: 'posts:approve',
+      listApprovals: 'posts:approve',
       cancelSchedule: 'posts:publish',
       publish: 'posts:publish',
       linkPreview: 'posts:draft',
