@@ -168,7 +168,11 @@ export class NotificationEmitterService {
       workspaceName: string;
       role: 'ADMIN' | 'MEMBER' | 'GUEST';
       previousRole: 'ADMIN' | 'MEMBER' | 'GUEST';
-      changedByName: string;
+      /**
+       * Left out unless the person who made the change belongs to the
+       * workspace and has a name: never an email, never platform staff.
+       */
+      changedByName?: string;
     },
   ) {
     return this.emitNotification(
@@ -182,7 +186,7 @@ export class NotificationEmitterService {
           workspaceId: args.workspaceId,
           role: args.role,
           previousRole: args.previousRole,
-          changedByName: args.changedByName,
+          ...(args.changedByName ? { changedByName: args.changedByName } : {}),
         },
         actionUrl: `/w/${args.workspaceId}`,
       },

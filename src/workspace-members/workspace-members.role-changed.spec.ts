@@ -11,6 +11,24 @@ import { WorkspaceMembersService } from './workspace-members.service';
 const WS = '11111111-1111-4111-8111-111111111111';
 const OWNER = 'owner-user';
 const MEMBER_USER = 'member-user';
+/** An ADMIN member of the workspace who never set a name. */
+const NAMELESS_ADMIN = 'admin-user';
+/** Platform staff: may change roles, is not a member of the workspace. */
+const STAFF = 'staff-user';
+
+/** The string parameters of a drizzle `where` (Param values), no columns. */
+function stringsIn(node: any, out: string[] = []): string[] {
+  if (typeof node === 'string') {
+    out.push(node);
+    return out;
+  }
+  if (!node || typeof node !== 'object') return out;
+  if (Array.isArray(node.queryChunks)) {
+    for (const c of node.queryChunks) stringsIn(c, out);
+  }
+  if (typeof node.value === 'string') out.push(node.value);
+  return out;
+}
 
 function make(currentRole: string, opts: { updateMatches?: boolean } = {}) {
   const row = {
@@ -29,7 +47,22 @@ function make(currentRole: string, opts: { updateMatches?: boolean } = {}) {
           .mockResolvedValue({ id: WS, ownerId: OWNER, name: 'Acme' }),
       },
       workspaceInvitation: {
-        findFirst: jest.fn().mockResolvedValue(row),
+        // Answers by what the query asks for: the member being changed (by
+        // its row id), the nameless ADMIN's membership, else nothing.
+        findFirst: jest.fn(async ({ where }: any) => {
+          const s = stringsIn(where);
+          if (s.includes('m1')) return row;
+          if (s.includes(NAMELESS_ADMIN)) {
+            return {
+              id: 'a1',
+              workspaceId: WS,
+              userId: NAMELESS_ADMIN,
+              status: 'ACCEPTED',
+              role: 'ADMIN',
+            };
+          }
+          return undefined;
+        }),
         findMany: jest.fn().mockResolvedValue([]),
       },
     },
@@ -66,13 +99,20 @@ function make(currentRole: string, opts: { updateMatches?: boolean } = {}) {
     usage as any,
     {} as any,
     {} as any,
-    { isPlatformSuperAdmin: jest.fn().mockResolvedValue(false) } as any,
+    {
+      isPlatformSuperAdmin: jest.fn(async (id: string) => id === STAFF),
+    } as any,
     notify as any,
     emitter as any,
     {
-      user: jest.fn(async (id: string) =>
-        id === OWNER ? { name: 'M Rehman', email: 'o@x.pk' } : null,
-      ),
+      user: jest.fn(async (id: string) => {
+        if (id === OWNER) return { name: 'M Rehman', email: 'o@x.pk' };
+        if (id === NAMELESS_ADMIN) return { name: null, email: 'admin@x.pk' };
+        if (id === STAFF) {
+          return { name: 'Schedura Support', email: 'staff@schedura.ai' };
+        }
+        return null;
+      }),
       displayName: (u: { name?: string | null; email: string }) =>
         u.name ?? u.email,
     } as any,
@@ -102,6 +142,36 @@ describe('WorkspaceMembersService.updateMemberRole tells the member', () => {
       previousRole: 'MEMBER',
       changedByName: 'M Rehman',
     });
+  });
+
+  it("platform staff who are not in the workspace are never named (no name, no email)", async () => {
+    const h = make('MEMBER');
+    await h.svc.updateMemberRole(WS, 'm1', { role: 'ADMIN' } as any, STAFF);
+    await settle();
+    expect(h.emitter.roleChanged).toHaveBeenCalledTimes(1);
+    const args = h.emitter.roleChanged.mock.calls[0][1];
+    expect(args).toEqual({
+      workspaceId: WS,
+      workspaceName: 'Acme',
+      role: 'ADMIN',
+      previousRole: 'MEMBER',
+    });
+    expect(args).not.toHaveProperty('changedByName');
+  });
+
+  it('a member who set no name is not named by their email', async () => {
+    const h = make('MEMBER');
+    await h.svc.updateMemberRole(
+      WS,
+      'm1',
+      { role: 'GUEST' } as any,
+      NAMELESS_ADMIN,
+    );
+    await settle();
+    expect(h.emitter.roleChanged).toHaveBeenCalledTimes(1);
+    const args = h.emitter.roleChanged.mock.calls[0][1];
+    expect(args).not.toHaveProperty('changedByName');
+    expect(JSON.stringify(args)).not.toContain('admin@x.pk');
   });
 
   it('setting the role a member already has tells nobody', async () => {

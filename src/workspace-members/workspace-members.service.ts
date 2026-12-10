@@ -1250,17 +1250,14 @@ export class WorkspaceMembersService {
    * Never throws.
    */
   private async notifyRoleChanged(
-    workspaceData: { id: string; name: string | null },
+    workspaceData: { id: string; name: string | null; ownerId: string },
     memberUserId: string,
     role: MemberRoleName,
     previousRole: MemberRoleName,
     changedById: string,
   ): Promise<void> {
     try {
-      const changer = await this.recipients.user(changedById);
-      const changedByName = changer
-        ? this.recipients.displayName(changer)
-        : 'A workspace admin';
+      const changedByName = await this.memberNameOf(workspaceData, changedById);
       await this.notifyService.notify({
         userId: memberUserId,
         workspaceId: workspaceData.id,
@@ -1271,7 +1268,7 @@ export class WorkspaceMembersService {
             workspaceName: workspaceData.name ?? 'the workspace',
             role,
             previousRole,
-            changedByName,
+            ...(changedByName ? { changedByName } : {}),
           }),
       });
     } catch (err) {
@@ -1279,6 +1276,31 @@ export class WorkspaceMembersService {
         `Role-changed notice for workspace ${workspaceData.id} failed: ${(err as Error)?.message ?? String(err)}`,
       );
     }
+  }
+
+  /**
+   * The name to show a workspace's member for the person who changed
+   * something there: only when that person is the owner or a member of the
+   * workspace, and only their name - never their email. A platform super
+   * admin acting on a customer's workspace is neither and stays unnamed, as
+   * does a member who never set a name. Null when there is nothing to show.
+   */
+  private async memberNameOf(
+    workspaceData: { id: string; ownerId: string },
+    userId: string,
+  ): Promise<string | null> {
+    if (workspaceData.ownerId !== userId) {
+      const membership = await this.db.query.workspaceInvitation.findFirst({
+        where: and(
+          eq(workspaceInvitation.workspaceId, workspaceData.id),
+          eq(workspaceInvitation.userId, userId),
+          eq(workspaceInvitation.status, 'ACCEPTED'),
+        ),
+      });
+      if (!membership) return null;
+    }
+    const person = await this.recipients.user(userId);
+    return person?.name?.trim() || null;
   }
 
   // Remove member (only ACCEPTED members)

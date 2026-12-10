@@ -62,4 +62,21 @@ describe('NotificationEmitterService.roleChanged', () => {
       expect(gateway.sendUnreadCountUpdate).toHaveBeenCalledWith('u1', 3);
     },
   );
+
+  it('without a name, the metadata names nobody', async () => {
+    const { emitter, notifications } = build();
+    await emitter.roleChanged('u1', {
+      workspaceId: 'w1',
+      workspaceName: 'Acme',
+      role: 'ADMIN',
+      previousRole: 'MEMBER',
+    });
+    const created = notifications.create.mock.calls[0][0];
+    expect(created.metadata).toEqual({
+      workspaceId: 'w1',
+      role: 'ADMIN',
+      previousRole: 'MEMBER',
+    });
+    expect(created.metadata).not.toHaveProperty('changedByName');
+  });
 });
