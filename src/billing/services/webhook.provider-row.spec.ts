@@ -697,6 +697,50 @@ describe('customer.subscription.updated', () => {
     expect(providerRow().providerStatus).toBe('paused');
   });
 
+  // Reactivating from the Stripe portal arrives only as this event. Our cancel
+  // had also scheduled FREE, and that stayed behind: the page went on saying
+  // the plan ends, and the next-invoice amount was computed for FREE.
+  it('a cancellation undone at Stripe drops the FREE schedule it left', async () => {
+    Object.assign(rowsOf('subscriptions')[0], {
+      cancelAtPeriodEnd: true,
+      scheduledPlanCode: 'FREE',
+      scheduledChangeAt: new Date(1790000000 * 1000),
+    });
+
+    await call(makeService(), 'handleSubscriptionUpdated', {
+      id: 'sub_live',
+      status: 'active',
+      cancel_at_period_end: false,
+      items: { data: [{ id: 'si_1', current_period_end: 1790000000 }] },
+    });
+
+    expect(rowsOf('subscriptions')[0]).toMatchObject({
+      cancelAtPeriodEnd: false,
+      scheduledPlanCode: null,
+      scheduledChangeAt: null,
+    });
+  });
+
+  it('keeps a paid downgrade scheduled when nothing is cancelling', async () => {
+    const at = new Date(1790000000 * 1000);
+    Object.assign(rowsOf('subscriptions')[0], {
+      scheduledPlanCode: 'BASIC',
+      scheduledChangeAt: at,
+    });
+
+    await call(makeService(), 'handleSubscriptionUpdated', {
+      id: 'sub_live',
+      status: 'active',
+      cancel_at_period_end: false,
+      items: { data: [{ id: 'si_1', current_period_end: 1790000000 }] },
+    });
+
+    expect(rowsOf('subscriptions')[0]).toMatchObject({
+      scheduledPlanCode: 'BASIC',
+      scheduledChangeAt: at,
+    });
+  });
+
   it('does not invent a row for a subscription it has never seen', async () => {
     // `customer.subscription.updated` can arrive before
     // `checkout.session.completed` — Stripe does not guarantee event ordering.

@@ -34,6 +34,7 @@ import {
   ProviderInvoice,
   PurchaseResult,
   PlanChangeDirection,
+  PlanChangeOptions,
 } from './payment-provider.interface';
 
 /** Per-request bound on the Stripe calls a settings page waits for (LS: LS_REQUEST_TIMEOUT_MS). */
@@ -170,6 +171,7 @@ export class StripeAdapter implements PaymentProviderAdapter {
     subscriptionId: number,
     newPlanCode: string,
     direction: PlanChangeDirection,
+    opts: PlanChangeOptions = {},
   ): Promise<void> {
     const rows = await this.rowsFor(subscriptionId);
     const base = this.require(rows, 'BASE_PLAN', subscriptionId);
@@ -221,6 +223,9 @@ export class StripeAdapter implements PaymentProviderAdapter {
       await this.stripe.updateSubscription(base.providerSubscriptionId, {
         items,
         ...billing,
+        // Same call as the charge: `error_if_incomplete` refuses the whole
+        // update, so a declined upgrade leaves the cancellation standing.
+        ...(opts.endCancellation ? { cancel_at_period_end: false } : {}),
       });
     } catch (err) {
       throw asStripeChargeRefusal(err) ?? err;

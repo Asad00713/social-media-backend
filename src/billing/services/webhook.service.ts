@@ -312,6 +312,16 @@ export class WebhookService {
     if (sub.canceled_at) {
       updateData.canceledAt = new Date(sub.canceled_at * 1000);
     }
+    // Stripe no longer ends this subscription (reactivated from the portal,
+    // or a plan change ended the cancel), so the FREE our cancel scheduled is
+    // void. A paid downgrade's schedule is left alone.
+    if (
+      sub.cancel_at_period_end === false &&
+      existingSub[0].scheduledPlanCode === 'FREE'
+    ) {
+      updateData.scheduledPlanCode = null;
+      updateData.scheduledChangeAt = null;
+    }
     await db
       .update(subscriptions)
       .set(updateData)

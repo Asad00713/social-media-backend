@@ -27,6 +27,7 @@ import { ProviderRegistryService } from '../providers/provider-registry.service'
 import { createStripeSubscriptionDirect } from '../providers/stripe-direct-subscribe.util';
 import { writeStripeBasePlanRow } from '../providers/stripe-provider-row.util';
 import { clearStaleStripeSubscription } from '../providers/stripe-stale-subscription.util';
+import type { PlanChangeOptions } from '../providers/payment-provider.interface';
 import {
   BillingEmailService,
   billingEmailKey,
@@ -406,6 +407,7 @@ export class PlanChangeService {
           sub.id,
           newPlanCode,
           preview.isUpgrade ? 'up' : 'down',
+          ...endCancellationIfAny(sub),
         );
       } catch (err) {
         if (pendingDowngrade) {
@@ -499,6 +501,9 @@ export class PlanChangeService {
       // Upgrading immediately clears any previously-scheduled downgrade.
       scheduledPlanCode: null,
       scheduledChangeAt: null,
+      // ...and a cancellation: choosing a plan is choosing to stay. The
+      // provider call above already ended it at Stripe.
+      cancelAtPeriodEnd: false,
       updatedAt: new Date(),
     };
 
@@ -895,6 +900,18 @@ export class PlanChangeService {
     // the provider's webhook (Stripe's `customer.subscription.deleted`, Lemon
     // Squeezy's expiry) resets us to FREE.
     const cancelAdapter = await this.providers.adapterForSubscription(sub.id);
+    // A scheduled paid downgrade already moved Stripe to the LOWER price, and
+    // the schedule is about to be overwritten with FREE, so nothing would
+    // remember it. Put the price being paid for back first (no money moves):
+    // otherwise a later upgrade prorates from the lower price, and a
+    // reactivation from the portal renews at it.
+    if (
+      cancelAdapter.name === 'stripe' &&
+      sub.scheduledPlanCode &&
+      sub.scheduledPlanCode !== 'FREE'
+    ) {
+      await cancelAdapter.changePlan(sub.id, sub.planCode, 'down');
+    }
     await cancelAdapter.cancel(sub.id, true);
 
     await db
@@ -957,7 +974,14 @@ export class PlanChangeService {
     // adapter must NOT bill or credit now: the comment above says the current
     // period was already invoiced at the old price, and the customer keeps
     // that plan until `currentPeriodEnd`.
-    await adapter.changePlan(sub.id, target.code, 'down');
+    // A cancelling account that picks a lower plan is choosing to stay on
+    // it: the cancellation ends in the same call.
+    await adapter.changePlan(
+      sub.id,
+      target.code,
+      'down',
+      ...endCancellationIfAny(sub),
+    );
 
     // Record the pending downgrade — plan/limits stay as-is until period end.
     await db
@@ -965,6 +989,7 @@ export class PlanChangeService {
       .set({
         scheduledPlanCode: target.code,
         scheduledChangeAt: sub.currentPeriodEnd,
+        cancelAtPeriodEnd: false,
         updatedAt: new Date(),
       })
       .where(eq(subscriptions.id, sub.id));
@@ -1018,4 +1043,15 @@ export class PlanChangeService {
       },
     };
   }
+}
+
+/**
+ * The extra `changePlan` argument for an account that cancelled at period end
+ * and is now picking a plan: none at all otherwise, so the provider call is
+ * the same as it always was.
+ */
+function endCancellationIfAny(
+  sub: Pick<typeof subscriptions.$inferSelect, 'cancelAtPeriodEnd'>,
+): [] | [PlanChangeOptions] {
+  return sub.cancelAtPeriodEnd ? [{ endCancellation: true }] : [];
 }

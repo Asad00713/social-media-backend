@@ -440,6 +440,46 @@ describe('StripeAdapter', () => {
     expect(params).not.toHaveProperty('payment_behavior');
   });
 
+  // Cancel at period end, then pick another plan: the customer is choosing to
+  // stay. Leaving Stripe's cancel flag on charged the upgrade and then ended
+  // the subscription at the period end anyway.
+  it('ends a scheduled cancellation in the same call when asked', async () => {
+    const { adapter, stripe } = makeAdapter([
+      {
+        id: 1,
+        itemType: 'BASE_PLAN',
+        providerSubscriptionId: 'sub_1',
+        providerItemId: 'si_base',
+        provider: 'stripe',
+      },
+    ]);
+
+    await adapter.changePlan(1, 'MAX', 'up', { endCancellation: true });
+
+    expect(stripe.updateSubscription.mock.calls[0][1]).toMatchObject({
+      cancel_at_period_end: false,
+      proration_behavior: 'always_invoice',
+    });
+  });
+
+  it('leaves the cancel flag alone unless asked', async () => {
+    const { adapter, stripe } = makeAdapter([
+      {
+        id: 1,
+        itemType: 'BASE_PLAN',
+        providerSubscriptionId: 'sub_1',
+        providerItemId: 'si_base',
+        provider: 'stripe',
+      },
+    ]);
+
+    await adapter.changePlan(1, 'BASIC', 'down');
+
+    expect(stripe.updateSubscription.mock.calls[0][1]).not.toHaveProperty(
+      'cancel_at_period_end',
+    );
+  });
+
   // Add-ons are priced per plan (a Max channel is cheaper than a Basic one),
   // so a plan change that moved only the base line left every add-on billing
   // at the old plan's price forever.
