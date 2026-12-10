@@ -84,7 +84,14 @@ function makeAdapter(rows: Record<string, unknown>[] = []) {
       }),
     }),
   };
+  const createPreview = jest
+    .fn<Promise<unknown>, [Record<string, any>, Record<string, unknown>?]>()
+    .mockResolvedValue({
+      currency: 'usd',
+      lines: { data: [], has_more: false },
+    });
   const stripe = {
+    getClient: jest.fn(() => ({ invoices: { createPreview } })),
     addSubscriptionItem: jest.fn().mockResolvedValue({ id: 'si_new' }),
     updateSubscriptionItem: jest.fn().mockResolvedValue({ id: 'si_new' }),
     updateSubscription: jest
@@ -116,7 +123,16 @@ function makeAdapter(rows: Record<string, unknown>[] = []) {
   );
   // `rows` is the live store: the update fake mutates it, so reading it back
   // after a call shows the RESULTING STATE rather than only the patch.
-  return { adapter, stripe, customers, catalogue, inserts, updates, rows };
+  return {
+    adapter,
+    stripe,
+    createPreview,
+    customers,
+    catalogue,
+    inserts,
+    updates,
+    rows,
+  };
 }
 
 describe('StripeAdapter', () => {
@@ -639,6 +655,129 @@ describe('StripeAdapter', () => {
     expect(inserts).toHaveLength(1);
     expect(inserts[0].itemType).toBe('EXTRA_CHANNEL');
     expect(inserts[0].isDefault).toBe(false);
+  });
+});
+
+/**
+ * What an upgrade charges today, priced by Stripe: a preview of the exact
+ * update `changePlan` sends (same items, same `always_invoice`), keeping only
+ * the proration lines, which are what that update invoices at once. The rest
+ * of a preview is the next renewal, which is not charged today.
+ */
+describe('StripeAdapter.quotePlanChange', () => {
+  const PLAN_ROWS = [
+    {
+      id: 1,
+      itemType: 'BASE_PLAN',
+      providerSubscriptionId: 'sub_1',
+      providerItemId: 'si_base',
+      provider: 'stripe',
+      isDefault: true,
+    },
+    {
+      id: 2,
+      itemType: 'EXTRA_CHANNEL',
+      providerSubscriptionId: 'sub_1',
+      providerItemId: 'si_ch',
+      provider: 'stripe',
+      providerStatus: 'active',
+    },
+    {
+      id: 3,
+      itemType: 'EXTRA_MEMBER',
+      providerSubscriptionId: 'sub_1',
+      providerItemId: 'si_mem',
+      provider: 'stripe',
+      providerStatus: 'canceled',
+    },
+  ];
+
+  const line = (item: string, amount: number, proration: boolean) => ({
+    amount,
+    parent: {
+      type: 'subscription_item_details',
+      subscription_item_details: { subscription_item: item, proration },
+    },
+  });
+
+  function quoting(lines: unknown[], hasMore = false) {
+    const made = makeAdapter(PLAN_ROWS.map((r) => ({ ...r })));
+    made.catalogue.resolveRef.mockImplementation(
+      (_p: string, plan: string, item: string) =>
+        Promise.resolve(`price_${plan}_${item}`),
+    );
+    made.createPreview.mockResolvedValue({
+      currency: 'usd',
+      lines: { data: lines, has_more: hasMore },
+    });
+    return made;
+  }
+
+  it('previews the same update changePlan sends', async () => {
+    const { adapter, createPreview } = quoting([]);
+
+    await adapter.quotePlanChange(1, 'MAX');
+
+    expect(createPreview).toHaveBeenCalledTimes(1);
+    const params = createPreview.mock.calls[0][0];
+    expect(params.subscription).toBe('sub_1');
+    expect(params.subscription_details).toEqual({
+      items: [
+        { id: 'si_base', price: 'price_MAX_BASE_PLAN' },
+        { id: 'si_ch', price: 'price_MAX_EXTRA_CHANNEL' },
+      ],
+      proration_behavior: 'always_invoice',
+    });
+  });
+
+  it('keeps only the proration lines, each named by its item type', async () => {
+    const { adapter } = quoting([
+      line('si_base', -1450, true),
+      line('si_base', 3950, true),
+      line('si_ch', -250, true),
+      line('si_ch', 150, true),
+      // The next renewal: on the preview, not charged today.
+      line('si_base', 7900, false),
+      line('si_ch', 300, false),
+    ]);
+
+    const quote = await adapter.quotePlanChange(1, 'MAX');
+
+    expect(quote).toEqual({
+      currency: 'usd',
+      lines: [
+        { itemType: 'BASE_PLAN', amountCents: -1450 },
+        { itemType: 'BASE_PLAN', amountCents: 3950 },
+        { itemType: 'EXTRA_CHANNEL', amountCents: -250 },
+        { itemType: 'EXTRA_CHANNEL', amountCents: 150 },
+      ],
+    });
+  });
+
+  it('names no item type for a line on an item we do not hold', async () => {
+    const { adapter } = quoting([line('si_unknown', 500, true)]);
+
+    const quote = await adapter.quotePlanChange(1, 'MAX');
+
+    expect(quote.lines).toEqual([{ itemType: null, amountCents: 500 }]);
+  });
+
+  // A preview lists its lines a page at a time; summing the first page of a
+  // longer list would quote too little.
+  it('refuses to quote from an incomplete list of lines', async () => {
+    const { adapter } = quoting([line('si_base', 3950, true)], true);
+
+    await expect(adapter.quotePlanChange(1, 'MAX')).rejects.toThrow(
+      /more lines/i,
+    );
+  });
+
+  it('changes nothing at Stripe', async () => {
+    const { adapter, stripe } = quoting([line('si_base', 3950, true)]);
+
+    await adapter.quotePlanChange(1, 'MAX');
+
+    expect(stripe.updateSubscription).not.toHaveBeenCalled();
   });
 });
 

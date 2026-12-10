@@ -11,6 +11,7 @@ import {
   subscriptions,
   subscriptionItems,
   plans,
+  addonPricing,
   workspaceUsage,
   subscriptionChanges,
   workspace,
@@ -27,7 +28,10 @@ import { ProviderRegistryService } from '../providers/provider-registry.service'
 import { createStripeSubscriptionDirect } from '../providers/stripe-direct-subscribe.util';
 import { writeStripeBasePlanRow } from '../providers/stripe-provider-row.util';
 import { clearStaleStripeSubscription } from '../providers/stripe-stale-subscription.util';
-import type { PlanChangeOptions } from '../providers/payment-provider.interface';
+import type {
+  PlanChangeOptions,
+  ProrationQuote,
+} from '../providers/payment-provider.interface';
 import {
   BillingEmailService,
   billingEmailKey,
@@ -48,6 +52,13 @@ export interface PlanChangePreview {
   };
   isUpgrade: boolean;
   proratedAmountCents: number;
+  /**
+   * What confirming charges today, in cents: the provider's own proration for
+   * an upgrade, 0 for a downgrade (it starts at renewal). Null when it is not
+   * known: the caller did not ask for a quote, the provider cannot give one,
+   * or the quote failed. A null is shown as no figure, never as $0.
+   */
+  amountDueNowCents: number | null;
   effectiveDate: string;
   newLimits: {
     channelsPerWorkspace: number;
@@ -112,11 +123,16 @@ export class PlanChangeService {
     return rows as ProviderSubscription[];
   }
 
-  // Preview plan change (shows proration, validation issues)
+  /**
+   * Preview a plan change: validation issues, and with `quote` what it charges
+   * today. `quote` asks the provider (one Stripe call), so only the preview the
+   * owner reads sets it; `changePlan` validates through here without it.
+   */
   async previewPlanChange(
     workspaceId: string,
     userId: string,
     newPlanCode: string,
+    opts: { quote?: boolean } = {},
   ): Promise<PlanChangePreview> {
     // 1. Verify ownership
     const ws = await db
@@ -218,6 +234,17 @@ export class PlanChangeService {
       }
     }
 
+    // The provider's own figure replaces the estimate above whenever there is
+    // one: the estimate ignores add-ons and reads a legacy Stripe column that
+    // is empty on accounts the Stripe adapter created, where it said $0.
+    let amountDueNowCents: number | null = null;
+    if (!isUpgrade) amountDueNowCents = 0;
+    else if (opts.quote)
+      amountDueNowCents = await this.quoteUpgrade(sub, newPlanCode);
+    if (isUpgrade && amountDueNowCents !== null) {
+      proratedAmountCents = amountDueNowCents;
+    }
+
     return {
       currentPlan: {
         code: current.code,
@@ -231,6 +258,7 @@ export class PlanChangeService {
       },
       isUpgrade,
       proratedAmountCents,
+      amountDueNowCents,
       effectiveDate: isUpgrade ? 'immediate' : 'end_of_period',
       newLimits: {
         channelsPerWorkspace: target.channelsPerWorkspace,
@@ -1042,6 +1070,100 @@ export class PlanChangeService {
         maxWorkspaces: target.maxWorkspaces,
       },
     };
+  }
+
+  /**
+   * What an upgrade to `newPlanCode` charges today, from the provider's own
+   * proration preview. Null when the provider cannot quote or the quote fails:
+   * the preview still answers, just without a figure.
+   */
+  private async quoteUpgrade(
+    sub: typeof subscriptions.$inferSelect,
+    newPlanCode: string,
+  ): Promise<number | null> {
+    try {
+      const adapter = await this.providers.adapterForSubscription(sub.id);
+      if (!adapter.quotePlanChange) return null;
+      const quote = await adapter.quotePlanChange(sub.id, newPlanCode);
+      return Math.max(0, await this.chargedNow(sub, quote));
+    } catch (err) {
+      this.logger.warn(
+        `Subscription ${sub.id}: no upgrade quote for ${newPlanCode}: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      return null;
+    }
+  }
+
+  /**
+   * The sum `changePlan` will collect. With a paid downgrade scheduled, Stripe
+   * already holds the lower prices and its preview credits the unused time at
+   * them; `changePlan` restores the paid prices first, so each credit is
+   * really that same share of the paid price. Throws when a credited line has
+   * no price to scale by, which `quoteUpgrade` turns into "no figure".
+   */
+  private async chargedNow(
+    sub: typeof subscriptions.$inferSelect,
+    quote: ProrationQuote,
+  ): Promise<number> {
+    const scheduled = sub.scheduledPlanCode;
+    const restoresPaidPrice = !!scheduled && scheduled !== 'FREE';
+    const factor = restoresPaidPrice
+      ? await this.paidOverScheduled(sub.planCode, scheduled)
+      : null;
+
+    let total = 0;
+    for (const line of quote.lines) {
+      if (!factor || line.amountCents >= 0) {
+        total += line.amountCents;
+        continue;
+      }
+      const f = line.itemType ? factor.get(line.itemType) : undefined;
+      if (f === undefined) {
+        throw new Error(
+          `no ${line.itemType ?? 'unnamed'} price to scale a credit by`,
+        );
+      }
+      total += Math.round(line.amountCents * f);
+    }
+    return total;
+  }
+
+  /** Per item type, the paid plan's price over the scheduled plan's. */
+  private async paidOverScheduled(
+    paidCode: string,
+    scheduledCode: string,
+  ): Promise<Map<string, number>> {
+    const codes = [paidCode, scheduledCode];
+    const basePrices = await db
+      .select({ code: plans.code, basePriceCents: plans.basePriceCents })
+      .from(plans)
+      .where(inArray(plans.code, codes));
+    const addonPrices = await db
+      .select({
+        planCode: addonPricing.planCode,
+        addonType: addonPricing.addonType,
+        pricePerUnitCents: addonPricing.pricePerUnitCents,
+      })
+      .from(addonPricing)
+      .where(inArray(addonPricing.planCode, codes));
+
+    const priceOf = new Map<string, number>();
+    for (const p of basePrices)
+      priceOf.set(`${p.code}:BASE_PLAN`, p.basePriceCents);
+    for (const a of addonPrices) {
+      priceOf.set(`${a.planCode}:${a.addonType}`, a.pricePerUnitCents);
+    }
+
+    const factor = new Map<string, number>();
+    const types = new Set([...priceOf.keys()].map((k) => k.split(':')[1]));
+    for (const type of types) {
+      const paid = priceOf.get(`${paidCode}:${type}`);
+      const lower = priceOf.get(`${scheduledCode}:${type}`);
+      if (paid && lower) factor.set(type, paid / lower);
+    }
+    return factor;
   }
 }
 

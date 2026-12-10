@@ -35,6 +35,7 @@ import {
   PurchaseResult,
   PlanChangeDirection,
   PlanChangeOptions,
+  type ProrationQuote,
   BillingDetailsRejectedError,
   type BillingDetailsUpdate,
 } from './payment-provider.interface';
@@ -180,41 +181,8 @@ export class StripeAdapter implements PaymentProviderAdapter {
     direction: PlanChangeDirection,
     opts: PlanChangeOptions = {},
   ): Promise<void> {
-    const rows = await this.rowsFor(subscriptionId);
-    const base = this.require(rows, 'BASE_PLAN', subscriptionId);
-
-    if (!base.providerItemId || !base.providerSubscriptionId) {
-      throw new BadRequestException(
-        `Subscription ${subscriptionId} has no Stripe line item for its base plan.`,
-      );
-    }
-
-    const addons = rows.filter(
-      (r) =>
-        r.provider === PROVIDER &&
-        r.itemType !== 'BASE_PLAN' &&
-        !!r.providerItemId &&
-        isLive(r as never),
-    );
-    const lines = [base, ...addons];
-    const prices = await Promise.all(
-      lines.map((r) =>
-        this.catalogue.resolveRef(
-          PROVIDER,
-          newPlanCode,
-          r.itemType as ProviderItemType,
-        ),
-      ),
-    );
-
-    // `updateSubscriptionItem` cannot change price — Stripe's subscription
-    // item update endpoint takes no `price` field, only `quantity`. Changing
-    // the plan means changing the PRICE each item points at, which is a
-    // subscription-level call (`items: [{ id, price }]`).
-    const items = lines.map((r, i) => ({
-      id: r.providerItemId as string,
-      price: prices[i],
-    }));
+    const { stripeSubscriptionId, lines, items, prices } =
+      await this.planChangeItems(subscriptionId, newPlanCode);
     const billing: Pick<
       Stripe.SubscriptionUpdateParams,
       'proration_behavior' | 'payment_behavior'
@@ -227,7 +195,7 @@ export class StripeAdapter implements PaymentProviderAdapter {
         : { proration_behavior: 'none' };
 
     try {
-      await this.stripe.updateSubscription(base.providerSubscriptionId, {
+      await this.stripe.updateSubscription(stripeSubscriptionId, {
         items,
         ...billing,
         // Same call as the charge: `error_if_incomplete` refuses the whole
@@ -801,6 +769,97 @@ export class StripeAdapter implements PaymentProviderAdapter {
       .orderBy(asc(workspace.createdAt), asc(workspace.id))
       .limit(1);
     return owned ? this.links.billing(owned.id) : this.links.frontend('/');
+  }
+
+  /**
+   * What an upgrade to `newPlanCode` invoices right now, priced by Stripe.
+   *
+   * A preview of the exact update `changePlan` sends: the same items and
+   * prices, the same `always_invoice`. A preview is the whole next invoice,
+   * so only the proration lines are kept: those are what `always_invoice`
+   * bills at once; the rest is the renewal. Nothing changes at Stripe.
+   */
+  async quotePlanChange(
+    subscriptionId: number,
+    newPlanCode: string,
+  ): Promise<ProrationQuote> {
+    const { stripeSubscriptionId, lines, items } = await this.planChangeItems(
+      subscriptionId,
+      newPlanCode,
+    );
+    const preview = await this.stripe.getClient().invoices.createPreview(
+      {
+        subscription: stripeSubscriptionId,
+        subscription_details: { items, proration_behavior: 'always_invoice' },
+      },
+      { timeout: STRIPE_REQUEST_TIMEOUT_MS },
+    );
+    if (preview.lines.has_more) {
+      throw new Error(
+        `Stripe's preview for subscription ${subscriptionId} has more lines than one page; not quoting from part of it.`,
+      );
+    }
+
+    const typeOf = new Map(
+      lines.map((r) => [r.providerItemId, r.itemType as ProviderItemType]),
+    );
+    return {
+      currency: preview.currency,
+      lines: preview.lines.data
+        .filter((l) => l.parent?.subscription_item_details?.proration)
+        .map((l) => ({
+          itemType:
+            typeOf.get(
+              l.parent?.subscription_item_details?.subscription_item ?? null,
+            ) ?? null,
+          amountCents: l.amount,
+        })),
+    };
+  }
+
+  /**
+   * The items a plan change moves, and the new plan's price for each: the
+   * base and every live add-on (add-ons are priced per plan, and leaving them
+   * behind bills them at the old plan's price forever). Every price is
+   * resolved BEFORE any Stripe call, so a missing add-on price cannot leave
+   * the base swapped alone.
+   *
+   * `items` is subscription-level (`[{ id, price }]`) because Stripe's item
+   * update endpoint takes no `price`, only `quantity`.
+   */
+  private async planChangeItems(subscriptionId: number, newPlanCode: string) {
+    const rows = await this.rowsFor(subscriptionId);
+    const base = this.require(rows, 'BASE_PLAN', subscriptionId);
+
+    if (!base.providerItemId || !base.providerSubscriptionId) {
+      throw new BadRequestException(
+        `Subscription ${subscriptionId} has no Stripe line item for its base plan.`,
+      );
+    }
+
+    const addons = rows.filter(
+      (r) =>
+        r.provider === PROVIDER &&
+        r.itemType !== 'BASE_PLAN' &&
+        !!r.providerItemId &&
+        isLive(r as never),
+    );
+    const lines = [base, ...addons];
+    const prices = await Promise.all(
+      lines.map((r) =>
+        this.catalogue.resolveRef(
+          PROVIDER,
+          newPlanCode,
+          r.itemType as ProviderItemType,
+        ),
+      ),
+    );
+    const items = lines.map((r, i) => ({
+      id: r.providerItemId as string,
+      price: prices[i],
+    }));
+    const stripeSubscriptionId: string = base.providerSubscriptionId;
+    return { base, stripeSubscriptionId, lines, items, prices };
   }
 
   // ------------------------------------------------------------------ shared

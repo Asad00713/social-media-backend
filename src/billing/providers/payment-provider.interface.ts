@@ -33,6 +33,22 @@ export interface PlanChangeOptions {
 }
 
 /**
+ * One prorated line of an upgrade, as the provider would invoice it now: a
+ * negative amount is the credit for the unused time on the old price, a
+ * positive one the charge for the rest of the period on the new price.
+ * `itemType` is null for a line the provider names no item of ours for.
+ */
+export interface ProrationQuoteLine {
+  itemType: ProviderItemType | null;
+  amountCents: number;
+}
+
+export interface ProrationQuote {
+  currency: string;
+  lines: ProrationQuoteLine[];
+}
+
+/**
  * What the hosted billing portal should open on. `update_payment_method` goes
  * straight to the card form where the provider supports it; `portal` is the
  * provider's general customer page.
@@ -192,6 +208,17 @@ export interface PaymentProviderAdapter {
     direction: PlanChangeDirection,
     opts?: PlanChangeOptions,
   ): Promise<void>;
+
+  /**
+   * The prorated lines an UPGRADE to `newPlanCode` would invoice right now,
+   * priced by the provider itself, so the owner sees the amount the upgrade
+   * then collects. Nothing changes at the provider. Optional: only Stripe
+   * can preview a proration, and a caller without it shows no figure.
+   */
+  quotePlanChange?(
+    subscriptionId: number,
+    newPlanCode: string,
+  ): Promise<ProrationQuote>;
 
   purchaseAddon(
     subscriptionId: number,

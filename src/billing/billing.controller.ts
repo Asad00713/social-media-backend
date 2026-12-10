@@ -274,10 +274,13 @@ export class BillingController {
     @CurrentUser() user: { userId: string; email: string },
     @Query('newPlanCode') newPlanCode: string,
   ) {
+    // `quote`: the owner is about to confirm, so ask the provider what the
+    // change charges today.
     return await this.planChangeService.previewPlanChange(
       workspaceId,
       user.userId,
       newPlanCode,
+      { quote: true },
     );
   }
 
@@ -657,7 +660,10 @@ export class BillingController {
 
     // `event_type` is top level on Paddle's envelope, not nested under `meta`
     // as Lemon Squeezy's `event_name` is.
-    await this.paddleWebhookService.handleEvent(payload?.event_type ?? '', payload);
+    await this.paddleWebhookService.handleEvent(
+      payload?.event_type ?? '',
+      payload,
+    );
 
     return { received: true };
   }
