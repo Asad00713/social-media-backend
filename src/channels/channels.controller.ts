@@ -2868,16 +2868,15 @@ export class ChannelsController {
         return res.redirect(target.error('Channel not found'));
       }
 
-      const updatedMetadata = {
-        ...(channel.metadata || {}),
-        oauthToken: credentials.oauthToken,
-        oauthTokenSecret: credentials.oauthTokenSecret,
-      };
-
-      await this.channelService.updateChannel(
+      // A server write: the client-facing updateChannel drops server-owned
+      // metadata keys such as these.
+      await this.channelService.mergeServerMetadata(
         parseInt(channelId, 10),
         oauthState.workspaceId,
-        { metadata: updatedMetadata },
+        {
+          oauthToken: credentials.oauthToken,
+          oauthTokenSecret: credentials.oauthTokenSecret,
+        },
       );
 
       // Mark the oauth state as used

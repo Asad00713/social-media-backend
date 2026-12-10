@@ -101,6 +101,30 @@ export interface CreateChannelOptions {
   connectLink?: ConnectLinkMark;
 }
 
+/**
+ * Channel metadata keys a client may write through `PUT
+ * channels/workspaces/:ws/:channelId`. None: every key on a channel's
+ * metadata is written by a connect flow or the server, and publishers trust
+ * them - Mastodon sends the bearer token to `instanceUrl`, Bluesky resolves
+ * its PDS from `did`, X signs with `oauthToken`. A client that could set
+ * one could send the account's token to its own host. No frontend sends
+ * channel metadata on this route: the settings a person edits (nickname,
+ * sidebar pin) are columns, written by PATCH .../settings. Add a key here
+ * only for a pure preference that no server path reads as trusted.
+ */
+export const CLIENT_CHANNEL_METADATA_KEYS: ReadonlySet<string> =
+  new Set<string>();
+
+/** The part of a client's channel metadata it may write (see above). */
+export function clientChannelMetadata(
+  metadata: Record<string, unknown>,
+  allowed: ReadonlySet<string> = CLIENT_CHANNEL_METADATA_KEYS,
+): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(metadata).filter(([key]) => allowed.has(key)),
+  );
+}
+
 @Injectable()
 export class ChannelService {
   private readonly logger = new Logger(ChannelService.name);
@@ -815,7 +839,20 @@ export class ChannelService {
     if (dto.timezone !== undefined) updateData.timezone = dto.timezone;
     if (dto.color !== undefined) updateData.color = dto.color;
     if (dto.metadata !== undefined) {
-      updateData.metadata = { ...existing.metadata, ...dto.metadata };
+      // Server-owned keys are dropped, whatever the caller's role (see
+      // CLIENT_CHANNEL_METADATA_KEYS). Server writes go through
+      // mergeServerMetadata.
+      const allowed = clientChannelMetadata(dto.metadata);
+      const ignored =
+        Object.keys(dto.metadata).length - Object.keys(allowed).length;
+      if (ignored > 0) {
+        this.logger.warn(
+          `Channel ${channelId}: ignored ${ignored} client metadata key(s)`,
+        );
+      }
+      if (Object.keys(allowed).length > 0) {
+        updateData.metadata = { ...existing.metadata, ...allowed };
+      }
     }
 
     const updated = await db
@@ -827,6 +864,31 @@ export class ChannelService {
     this.logger.log(`Updated channel ${channelId}`);
 
     return this.presentOne(updated[0]);
+  }
+
+  /**
+   * Merge keys the SERVER owns into a channel's metadata - a connect flow's
+   * later leg, such as X's OAuth 1.0a tokens. Not reachable from a request
+   * body: the client route goes through updateChannel, which drops them.
+   */
+  async mergeServerMetadata(
+    channelId: number,
+    workspaceId: string,
+    patch: Record<string, unknown>,
+  ): Promise<void> {
+    const existing = await this.getChannelById(channelId, workspaceId);
+    await db
+      .update(socialMediaChannels)
+      .set({
+        metadata: { ...existing.metadata, ...patch },
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(socialMediaChannels.id, channelId),
+          eq(socialMediaChannels.workspaceId, workspaceId),
+        ),
+      );
   }
 
   /**

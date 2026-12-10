@@ -133,6 +133,7 @@ function build(opts: BuildOpts = {}) {
   const getOAuthStateByToken = jest.fn();
   const getChannelById = jest.fn().mockResolvedValue({ id: 21, metadata: {} });
   const updateChannel = jest.fn().mockResolvedValue(undefined);
+  const mergeServerMetadata = jest.fn().mockResolvedValue(undefined);
   const markOAuthStateUsed = jest.fn().mockResolvedValue(undefined);
   c.channelService = {
     createChannel,
@@ -140,6 +141,7 @@ function build(opts: BuildOpts = {}) {
     getOAuthStateByToken,
     getChannelById,
     updateChannel,
+    mergeServerMetadata,
     markOAuthStateUsed,
   };
 
@@ -274,6 +276,8 @@ function build(opts: BuildOpts = {}) {
     channelConnect,
     channelConnected,
     store,
+    updateChannel,
+    mergeServerMetadata,
   };
 }
 
@@ -848,6 +852,13 @@ describe('ChannelsController.oauthCallback - connect link states', () => {
       expect(t.redirected()).toBe(
         `${FE}/channels/connect/success?platform=twitter&oauth1=true&channelId=21`,
       );
+      // The OAuth 1.0a tokens are a server write: through the trusted merge,
+      // never the client-facing update, which drops server-owned keys.
+      expect(t.mergeServerMetadata).toHaveBeenCalledWith(21, WS, {
+        oauthToken: 'o-tok',
+        oauthTokenSecret: 'o-sec',
+      });
+      expect(t.updateChannel).not.toHaveBeenCalled();
     });
 
     it('team twitter OAuth1 state carries only the channel id', async () => {
