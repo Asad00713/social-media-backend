@@ -271,13 +271,10 @@ describe('ConnectLinkAccessService', () => {
       expect(getRole).toHaveBeenCalledWith(WS, USER);
     });
 
-    it.each(['ADMIN'] as const)(
-      'a %s sender is allowed',
-      async (r) => {
-        const { service } = setup({ role: r });
-        await expect(service.resolve('t')).resolves.toBeDefined();
-      },
-    );
+    it.each(['ADMIN'] as const)('a %s sender is allowed', async (r) => {
+      const { service } = setup({ role: r });
+      await expect(service.resolve('t')).resolves.toBeDefined();
+    });
 
     it('returns the link, workspace and sender', async () => {
       const { service } = setup();

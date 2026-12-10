@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-return, @typescript-eslint/require-await -- test doubles are loosely typed */
+/* eslint-disable @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/require-await -- test doubles are loosely typed */
 import { Logger } from '@nestjs/common';
 import type { ConfigService } from '@nestjs/config';
 import { AppLinks } from '../email/links/app-links';
@@ -108,9 +108,7 @@ function make(opts: { membersLimit: number; membersCount: number }) {
     new AppLinks({ get: () => undefined } as unknown as ConfigService),
   );
   // The email is best-effort and not what this spec is about.
-  jest
-    .spyOn(svc as any, 'sendInvitationEmail')
-    .mockResolvedValue(undefined);
+  jest.spyOn(svc as any, 'sendInvitationEmail').mockResolvedValue(undefined);
   return { svc, inserted };
 }
 

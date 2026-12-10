@@ -1140,7 +1140,10 @@ export class WorkspaceMembersService {
     // changes the seats in use, so it is checked and counted like an accept.
     // The row is read again inside the lock, so the move is judged against
     // the role it really has by then.
-    let previousRole: MemberRoleName | null = null;
+    // Set inside the transaction. Cast, not annotated: an annotated `= null`
+    // would stay narrowed to null here, since TS does not see the callback
+    // assign it.
+    let previousRole = null as MemberRoleName | null;
     const updated = await this.db.transaction(async (tx) => {
       await lockWorkspaceSeats(tx, workspaceId);
 
@@ -1228,11 +1231,7 @@ export class WorkspaceMembersService {
 
     // After the commit, and not awaited: the change has happened, and a slow
     // or failed notification must not hold it up or undo it (QA #30).
-    if (
-      previousRole &&
-      previousRole !== newRole &&
-      updated.userId
-    ) {
+    if (previousRole && previousRole !== newRole && updated.userId) {
       void this.notifyRoleChanged(
         workspaceData,
         updated.userId,

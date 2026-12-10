@@ -115,9 +115,12 @@ describe('ChannelHubController', () => {
       return guard.canActivate(ctx);
     };
 
-    it.each<WorkspaceRole>(['GUEST', 'MEMBER'])('refuses a %s', async (role) => {
-      await expect(run(role)).rejects.toBeInstanceOf(ForbiddenException);
-    });
+    it.each<WorkspaceRole>(['GUEST', 'MEMBER'])(
+      'refuses a %s',
+      async (role) => {
+        await expect(run(role)).rejects.toBeInstanceOf(ForbiddenException);
+      },
+    );
 
     it.each<WorkspaceRole>(['ADMIN', 'OWNER'])(
       'lets a %s through',

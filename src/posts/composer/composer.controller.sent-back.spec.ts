@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/no-unsafe-argument, @typescript-eslint/require-await -- test doubles are loosely typed */
+/* eslint-disable @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/require-await -- test doubles are loosely typed */
 import { ComposerController } from './composer.controller';
 
 /**
@@ -39,7 +39,12 @@ describe('ComposerController schedule and unschedule', () => {
     await expect(
       h.controller.schedule('w1', { userId: 'u1' }, dto, 'MEMBER'),
     ).resolves.toEqual(sentBack);
-    expect(h.scheduling.schedule).toHaveBeenCalledWith('w1', 'u1', dto, 'MEMBER');
+    expect(h.scheduling.schedule).toHaveBeenCalledWith(
+      'w1',
+      'u1',
+      dto,
+      'MEMBER',
+    );
     expect(h.approvals.notifySentBack).toHaveBeenCalledWith('w1', 'd1');
   });
 
@@ -52,6 +57,11 @@ describe('ComposerController schedule and unschedule', () => {
   it('unschedule passes the caller and role', async () => {
     const h = make({});
     await h.controller.cancelSchedule('w1', 'd1', { userId: 'u1' }, 'MEMBER');
-    expect(h.scheduling.cancel).toHaveBeenCalledWith('w1', 'd1', 'u1', 'MEMBER');
+    expect(h.scheduling.cancel).toHaveBeenCalledWith(
+      'w1',
+      'd1',
+      'u1',
+      'MEMBER',
+    );
   });
 });

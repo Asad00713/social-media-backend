@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-return, @typescript-eslint/require-await -- test doubles are loosely typed */
+/* eslint-disable @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-return, @typescript-eslint/require-await -- test doubles are loosely typed */
 import { ComposerSchedulingService } from './composer-scheduling.service';
 
 /**
@@ -36,9 +36,9 @@ const theirs = { id: 'd1', status: 'scheduled', createdById: 'other' };
 describe("ComposerSchedulingService.cancel: someone else's post", () => {
   it('refuses a MEMBER, before touching the job or the row', async () => {
     const h = make([theirs]);
-    await expect(h.svc.cancel('w1', 'd1', 'u1', 'MEMBER')).rejects.toMatchObject(
-      { response: { code: 'NOT_YOUR_POST' } },
-    );
+    await expect(
+      h.svc.cancel('w1', 'd1', 'u1', 'MEMBER'),
+    ).rejects.toMatchObject({ response: { code: 'NOT_YOUR_POST' } });
     expect(h.queue.getJob).not.toHaveBeenCalled();
     expect(h.updates).toEqual([]);
   });
