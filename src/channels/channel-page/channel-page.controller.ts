@@ -6,11 +6,13 @@ import {
   ParseUUIDPipe,
   Query,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
 import { CurrentUser } from '../../auth/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../../auth/guards/jwt-auth.guard';
 import { RequireCapability } from '../../workspace-members/require-capability.decorator';
 import { WorkspaceRoleGuard } from '../../workspace-members/workspace-role.guard';
+import { PublicChannelsInterceptor } from '../lib/public-channels.interceptor';
 import {
   ChannelPostsQueryDto,
   type ChannelPageResponse,
@@ -33,6 +35,8 @@ import { ChannelPostsService } from './services/channel-posts.service';
  */
 @Controller('channels/workspaces/:workspaceId')
 @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
+// The page's channel goes through the public serializer (no secrets).
+@UseInterceptors(PublicChannelsInterceptor)
 export class ChannelPageController {
   constructor(
     private readonly page: ChannelPageService,

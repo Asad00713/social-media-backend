@@ -9,6 +9,7 @@ import {
   Param,
   Query,
   UseGuards,
+  UseInterceptors,
   HttpCode,
   HttpStatus,
   Res,
@@ -32,6 +33,7 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
 import { RequireCapability } from '../workspace-members/require-capability.decorator';
+import { PublicChannelsInterceptor } from './lib/public-channels.interceptor';
 import { WorkspaceAccessService } from '../workspace-members/workspace-access.service';
 import type { Capability } from '../workspace-members/role-capabilities';
 import { ChannelService } from './services/channel.service';
@@ -143,7 +145,10 @@ import {
   type CallbackTarget,
 } from './connect-links/lib/callback-target';
 
+// Every response through the public channel serializer: no token or secret
+// from a channel's metadata reaches a client (see lib/public-channel.ts).
 @Controller('channels')
+@UseInterceptors(PublicChannelsInterceptor)
 export class ChannelsController {
   private readonly logger = new Logger(ChannelsController.name);
 

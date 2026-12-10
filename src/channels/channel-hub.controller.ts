@@ -10,6 +10,7 @@ import {
   Patch,
   Post,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -24,6 +25,7 @@ import {
   type ResumeChannelResponse,
 } from './dto/channel-hub.dto';
 import type { ChannelResponseDto } from './dto/channel.dto';
+import { PublicChannelsInterceptor } from './lib/public-channels.interceptor';
 import { ChannelPauseService } from './services/channel-pause.service';
 import { ChannelSettingsService } from './services/channel-settings.service';
 import { ChannelSummaryService } from './services/channel-summary.service';
@@ -40,6 +42,8 @@ import { NetworkRequestsService } from './services/network-requests.service';
  */
 @Controller('channels/workspaces/:workspaceId')
 @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
+// Channels in a response go through the public serializer (no secrets).
+@UseInterceptors(PublicChannelsInterceptor)
 export class ChannelHubController {
   constructor(
     private readonly summaries: ChannelSummaryService,
