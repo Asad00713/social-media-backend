@@ -7,7 +7,7 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, inArray, sql, type SQL } from 'drizzle-orm';
 import type { DbType } from '../../../drizzle/db';
 import { DRIZZLE } from '../../../drizzle/drizzle.module';
 import { campaigns } from '../../../drizzle/schema/campaigns.schema';
@@ -29,6 +29,8 @@ import {
 import { NotificationEmitterService } from '../../../notifications/notification-emitter.service';
 import { NotifyService } from '../../../notifications/notify.service';
 import { RecipientsService } from '../../../notifications/recipients.service';
+import { AnalyticsEventEmitter } from '../../../realtime/analytics-event-emitter.service';
+import type { ApprovalChangedPayload } from '../../../realtime/types/analytics-events.types';
 import { assertRoleCan } from '../../../workspace-members/workspace-role.guard';
 import { roleCan } from '../../../workspace-members/role-capabilities';
 import type { CallerRole } from '../../../workspace-members/caller-role';
@@ -140,15 +142,52 @@ interface PostCardFacts {
 }
 
 /**
- * Who may switch approval on for a draft: its author or an approver. One rule
- * for the write (setRequired) and for the view's `canRequest`, so the two
- * cannot drift.
+ * Who may switch approval on for a draft: its author or an approver, but
+ * never the owner. The owner is the last word on the workspace, so a request
+ * from them would wait on nobody. One rule for the write (setRequired) and
+ * for the view's `canRequest`, so the two cannot drift.
  */
 const mayRequestApproval = (
   row: Pick<ApprovalRow, 'createdById'>,
   userId: string,
   role: CallerRole,
-): boolean => row.createdById === userId || may(role, APPROVE_CAPABILITY);
+): boolean =>
+  role !== 'OWNER' &&
+  (row.createdById === userId || may(role, APPROVE_CAPABILITY));
+
+/** A request the workspace policy wrote on the first save, not sent yet. */
+const policyNotSentYet = (current: DraftApproval): boolean =>
+  !!current.byPolicy && !current.notifiedAt && !current.approvedAt;
+
+/**
+ * Sent back and not approved since. Approving clears the rejection, but a
+ * row written before it did can carry both: the grant wins.
+ */
+const sentBack = (current: DraftApproval): boolean =>
+  !!current.rejectedAt && !current.approvedAt;
+
+/**
+ * Approved, then edited: the grant covers content the draft no longer has,
+ * so the draft reads as pending again but nobody has been told.
+ */
+const grantIsStale = (current: DraftApproval, fingerprint: string): boolean =>
+  !!current.approvedAt && current.approvedFingerprint !== fingerprint;
+
+/**
+ * Whether asking for approval now would tell the approvers anything: there
+ * is no request yet, the policy's request was never sent, the draft was
+ * sent back and this is the resubmission, or it was edited after approval.
+ * Asking on a pending or approved draft changes nothing, so the view does
+ * not offer it.
+ */
+const askingWouldWrite = (
+  current: DraftApproval | null,
+  fingerprint: string,
+): boolean =>
+  !current ||
+  policyNotSentYet(current) ||
+  sentBack(current) ||
+  grantIsStale(current, fingerprint);
 
 const may = (role: CallerRole, cap: typeof APPROVE_CAPABILITY): boolean =>
   role === 'SUPER_ADMIN' || (role !== undefined && roleCan(role, cap));
@@ -175,6 +214,9 @@ export class DraftApprovalService {
     // Likewise: the module provides it, and approving a dated draft needs it.
     // A test that only checks the grant can leave it out.
     private readonly scheduling?: ComposerSchedulingService,
+    // The workspace's live channel, so an open board, composer or planner
+    // refreshes without a reload. Optional in the type for the same reason.
+    private readonly realtime?: AnalyticsEventEmitter,
   ) {}
 
   /** A draft not saved to the server yet reads as "not required". */
@@ -220,21 +262,32 @@ export class DraftApprovalService {
       // member who can see the draft. Only a call that would write is gated:
       // when approval is already on and nothing would change, anyone who
       // reaches this route (posts:draft) gets the current view back.
-      const policyNotSentYet =
-        !!current?.byPolicy && !current.notifiedAt && !current.approvedAt;
+      const fingerprint = contentFingerprint(row);
+      const policyUnsent = !!current && policyNotSentYet(current);
       // A rejected draft is asked about again by its author. Without this the
       // "already on" no-op below would leave the stale reason on it for good.
-      const resubmitting = !!current?.rejectedAt;
-      const wouldWrite = !current || policyNotSentYet || resubmitting;
+      const resubmitting = !!current && sentBack(current);
+      // An approved draft edited since goes back to the approvers: the old
+      // grant covers content it no longer has.
+      const reasking = !!current && grantIsStale(current, fingerprint);
+      const wouldWrite = askingWouldWrite(current, fingerprint);
+      if (wouldWrite && role === 'OWNER') {
+        throw new ForbiddenException(
+          "The owner's posts don't need approval, so the owner can't ask for it.",
+        );
+      }
       if (wouldWrite && !mayRequestApproval(row, userId, role)) {
         throw new ForbiddenException(
           'Only the author or an approver can ask for approval on this draft.',
         );
       }
-      if (current && resubmitting) {
+      if (current && (resubmitting || reasking)) {
         const now = new Date().toISOString();
-        const resubmitted: DraftApproval = {
+        const askedAgain: DraftApproval = {
           ...clearRejection(current),
+          approvedById: null,
+          approvedAt: null,
+          approvedFingerprint: null,
           // A new request: a new time, so the approvers' email key differs
           // from the first request's and they hear about it again.
           requestedById: userId,
@@ -242,15 +295,21 @@ export class DraftApprovalService {
           // The approvers are told now, so a policy request is not "unsent".
           ...(current.byPolicy ? { notifiedAt: now } : {}),
         };
-        const changed = await this.writeResubmission(
+        const changed = await this.writeRequestAgain(
           workspaceId,
           postId,
-          resubmitted,
+          askedAgain,
           userId,
+          // Only over the state we read: two clicks ask (and notify) once,
+          // and a fresh grant that lands in between is not thrown away.
+          resubmitting
+            ? sql`${posts.metadata} -> 'approval' ->> 'rejectedAt' IS NOT NULL`
+            : sql`${posts.metadata} -> 'approval' ->> 'approvedFingerprint' = ${current.approvedFingerprint}`,
         );
         if (changed) {
           // Not awaited, like the first request.
           void this.notifyApprovers(workspaceId, row, userId, now);
+          this.announce(workspaceId, postId, 'pending', userId);
         }
         return this.view(
           workspaceId,
@@ -262,7 +321,7 @@ export class DraftApprovalService {
       // A request the policy wrote silently on the first save: sending it
       // for approval tells the approvers, once. Not once it is approved
       // (an approver can approve before the author sends it).
-      if (current && policyNotSentYet) {
+      if (current && policyUnsent) {
         const stamped = await this.stampNotified(workspaceId, postId, userId);
         if (stamped) {
           // Not awaited, like below. The author is the requester.
@@ -272,6 +331,7 @@ export class DraftApprovalService {
             current.requestedById,
             current.requestedAt,
           );
+          this.announce(workspaceId, postId, 'pending', userId);
         }
         return this.view(
           workspaceId,
@@ -298,6 +358,7 @@ export class DraftApprovalService {
           userId,
           request.requestedAt,
         );
+        this.announce(workspaceId, postId, 'pending', userId);
       }
     } else {
       if (!current) return this.view(workspaceId, row, userId, role);
@@ -307,13 +368,14 @@ export class DraftApprovalService {
           "The workspace approval policy covers this post's author, so its approval can't be switched off.",
         );
       }
-      await this.writeApproval(
+      const cleared = await this.writeApproval(
         workspaceId,
         postId,
         null,
         'approval_cleared',
         userId,
       );
+      if (cleared) this.announce(workspaceId, postId, 'none', userId);
     }
     return this.view(
       workspaceId,
@@ -355,7 +417,8 @@ export class DraftApprovalService {
     }
 
     const granted: DraftApproval = {
-      ...current,
+      // Approving answers a sent-back draft too: the reason is settled.
+      ...clearRejection(current),
       approvedById: userId,
       approvedAt: new Date().toISOString(),
       approvedFingerprint: fingerprint,
@@ -416,9 +479,15 @@ export class DraftApprovalService {
     // any of its own refusals, so the draft is left approved and unscheduled
     // rather than half-scheduled.
     let scheduled = false;
-    if (row.scheduledAt && this.scheduling) {
-      await this.scheduling.scheduleApproved(workspaceId, userId, postId);
-      scheduled = true;
+    try {
+      if (row.scheduledAt && this.scheduling) {
+        await this.scheduling.scheduleApproved(workspaceId, userId, postId);
+        scheduled = true;
+      }
+    } finally {
+      // The grant stands even when scheduling is refused, so the board
+      // hears about it either way, and whether it reached the queue.
+      this.announce(workspaceId, postId, 'approved', userId, scheduled);
     }
 
     return this.view(
@@ -502,6 +571,7 @@ export class DraftApprovalService {
       current.requestedById,
       reason,
     );
+    this.announce(workspaceId, postId, 'rejected', userId);
     return this.view(
       workspaceId,
       await this.findRow(workspaceId, postId),
@@ -511,6 +581,34 @@ export class DraftApprovalService {
   }
 
   // ---------------------------------------------------------------------------
+
+  /**
+   * Tell the workspace's open boards, composers and planners that one
+   * draft's approval moved. Never throws: the write already happened, and a
+   * dead socket must not turn it into an error for the person who made it.
+   */
+  private announce(
+    workspaceId: string,
+    postId: string,
+    state: ApprovalChangedPayload['state'],
+    actorId: string,
+    scheduled = false,
+  ): void {
+    try {
+      this.realtime?.emit(workspaceId, 'approval.changed', {
+        workspaceId,
+        postId,
+        state,
+        scheduled,
+        actorId,
+        at: new Date().toISOString(),
+      });
+    } catch (err) {
+      this.logger.warn(
+        `Could not announce the approval change on ${postId}: ${(err as Error).message}`,
+      );
+    }
+  }
 
   private async findRow(
     workspaceId: string,
@@ -585,22 +683,24 @@ export class DraftApprovalService {
   }
 
   /**
-   * Replaces a rejected request with the author's fresh one, and records it.
-   * Conditional on the rejection still being there, so two clicks resubmit
-   * (and notify) once. Like writeApproval, never touches `updated_at`.
+   * Replaces a request that was sent back, or whose grant an edit voided,
+   * with a fresh one, and records it. `guard` pins the state the caller read
+   * (the rejection, or the stale grant's fingerprint), so two clicks ask (and
+   * notify) once. Like writeApproval, never touches `updated_at`.
    *
-   * Guarded by the key being present, not by a `versionMicros` compare-and-
-   * set like approve/reject. That is deliberate, not an oversight: the write
-   * only resets the request and clears the rejection, never touches content,
-   * so it cannot approve or reject anything unseen. If an approve lands
-   * between our read and this write, the approval is dropped and the draft
-   * reads as pending again, which is the safe direction.
+   * Guarded by that state, not by a `versionMicros` compare-and-set like
+   * approve/reject. That is deliberate, not an oversight: the write only
+   * resets the request, never touches content, so it cannot approve or reject
+   * anything unseen. An approve that lands between our read and this write
+   * clears the rejection or replaces the fingerprint, so the guard misses and
+   * the new grant stands.
    */
-  private async writeResubmission(
+  private async writeRequestAgain(
     workspaceId: string,
     postId: string,
     approval: DraftApproval,
     userId: string,
+    guard: SQL,
   ): Promise<boolean> {
     return this.db.transaction(async (tx) => {
       const rows = await tx
@@ -613,7 +713,7 @@ export class DraftApprovalService {
             eq(posts.id, postId),
             eq(posts.workspaceId, workspaceId),
             eq(posts.status, 'draft'),
-            sql`${posts.metadata} -> 'approval' ->> 'rejectedAt' IS NOT NULL`,
+            guard,
           ),
         )
         .returning({ id: posts.id });
@@ -716,12 +816,16 @@ export class DraftApprovalService {
         canApprove: false,
         canReject: false,
         canTurnOff,
-        // Nothing saved yet: whoever saves it is its author.
-        canRequest: !row || mayRequestApproval(row, userId, role),
+        // Nothing saved yet: whoever saves it is its author (and the owner
+        // never asks).
+        canRequest: row
+          ? mayRequestApproval(row, userId, role)
+          : role !== 'OWNER',
         scheduled,
       };
     }
-    const state = approvalState(approval, contentFingerprint(row));
+    const fingerprint = contentFingerprint(row);
+    const state = approvalState(approval, fingerprint);
     // A grant and a rejection never show together: approving clears the
     // other, and a rejection withdraws the grant.
     const showRejection = !!approval.rejectedAt && state !== 'approved';
@@ -764,7 +868,9 @@ export class DraftApprovalService {
         may(role, APPROVE_CAPABILITY) &&
         (ALLOW_SELF_APPROVAL || approval.requestedById !== userId),
       canTurnOff,
-      canRequest: mayRequestApproval(row, userId, role),
+      canRequest:
+        mayRequestApproval(row, userId, role) &&
+        askingWouldWrite(approval, fingerprint),
       scheduled,
     };
   }

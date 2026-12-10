@@ -30,6 +30,9 @@ export interface ApprovalListItem {
   state: ApprovalState;
   rejectedAt: string | null;
   rejectionReason: string | null;
+  /** Who granted it; null unless the grant still covers the content. */
+  approvedBy: ApprovalPerson | null;
+  approvedAt: string | null;
   /** The caller may grant it: an approver, and not their own request. */
   canApprove: boolean;
   /**
@@ -102,7 +105,14 @@ export class ApprovalsListService {
     const list: ApprovalsList = { awaiting: [], rejected: [], approved: [] };
     if (rows.length === 0) return list;
 
-    const people = await this.people(rows.map((r) => r.createdById));
+    // Authors and approvers in one read. A voided grant's approver is
+    // looked up too; the board just does not show them.
+    const people = await this.people(
+      rows.flatMap((r) => {
+        const approverId = readApproval(r.metadata)?.approvedById;
+        return approverId ? [r.createdById, approverId] : [r.createdById];
+      }),
+    );
 
     for (const row of rows) {
       const approval = readApproval(row.metadata);
@@ -131,6 +141,14 @@ export class ApprovalsListService {
         state,
         rejectedAt: showRejection ? approval.rejectedAt : null,
         rejectionReason: showRejection ? approval.rejectionReason : null,
+        approvedBy:
+          state === 'approved' && approval.approvedById
+            ? (people.get(approval.approvedById) ?? {
+                id: approval.approvedById,
+                name: null,
+              })
+            : null,
+        approvedAt: state === 'approved' ? approval.approvedAt : null,
         canApprove:
           state === 'pending' &&
           !showRejection &&
@@ -146,7 +164,7 @@ export class ApprovalsListService {
     return list;
   }
 
-  /** Author names, with a deleted account resolving to a null name. */
+  /** Author and approver names, with a deleted account resolving to a null name. */
   private async people(ids: string[]): Promise<Map<string, ApprovalPerson>> {
     const unique = [...new Set(ids)];
     if (unique.length === 0) return new Map();

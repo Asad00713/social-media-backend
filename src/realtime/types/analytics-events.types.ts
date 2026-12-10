@@ -22,6 +22,7 @@ export type AnalyticsEventName =
   | 'composer.publish.state.changed'
   | 'composer.draft.status.changed'
   | 'post.status.changed'
+  | 'approval.changed'
   | 'inbox.item.created'
   | 'inbox.item.updated'
   | 'inbox.counts.changed'
@@ -101,6 +102,22 @@ export interface PostStatusChangedTarget {
  * scheduled time, a resumed channel, a drip occurrence).
  */
 export type PublishTrigger = 'scheduled' | 'publish_now';
+
+/**
+ * A draft's approval moved: requested, approved, sent back, or switched
+ * off. Carries no content, only enough for a board, a composer or a planner
+ * to refetch the one draft.
+ */
+export interface ApprovalChangedPayload {
+  workspaceId: string;
+  postId: string;
+  /** `none` means approval was switched off. */
+  state: 'pending' | 'approved' | 'rejected' | 'none';
+  /** True when approving also put the draft in the queue. */
+  scheduled: boolean;
+  actorId: string;
+  at: string;
+}
 
 export interface PostStatusChangedPayload {
   workspaceId: string;
@@ -306,6 +323,7 @@ export type AnalyticsEventPayloadMap = {
   'composer.publish.state.changed': ComposerPublishStateChangedPayload;
   'composer.draft.status.changed': ComposerDraftStatusChangedPayload;
   'post.status.changed': PostStatusChangedPayload;
+  'approval.changed': ApprovalChangedPayload;
   'inbox.item.created': InboxItemCreatedPayload;
   'inbox.item.updated': InboxItemUpdatedPayload;
   'inbox.counts.changed': InboxCountsChangedPayload;
