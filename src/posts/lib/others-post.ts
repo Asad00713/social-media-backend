@@ -36,3 +36,10 @@ export function assertMayRemoveFromPlan(
         : 'Only an admin or the owner can move a post someone else made back to drafts.',
   });
 }
+
+/** Whether `err` is assertMayRemoveFromPlan's refusal. */
+export function isNotYourPost(err: unknown): boolean {
+  if (!(err instanceof ForbiddenException)) return false;
+  const body = err.getResponse() as { code?: unknown } | string;
+  return typeof body === 'object' && body?.code === NOT_YOUR_POST;
+}

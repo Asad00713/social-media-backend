@@ -745,7 +745,7 @@ describe('FirstWeekService.schedule', () => {
 });
 
 describe('FirstWeekService.unschedule', () => {
-  it('cancels only first-week posts that are still scheduled', async () => {
+  it('cancels only first-week posts that are still scheduled, as the caller', async () => {
     const { svc, scheduling } = make({
       rows: [
         post('s', { status: 'scheduled' }),
@@ -753,9 +753,52 @@ describe('FirstWeekService.unschedule', () => {
         post('p', { status: 'published' }),
       ],
     });
-    const res = await svc.unschedule(WS, ['s', 'd', 'p', 'unknown', 's']);
-    expect(res).toEqual({ unscheduled: ['s'] });
+    const res = await svc.unschedule(
+      WS,
+      'u1',
+      ['s', 'd', 'p', 'unknown', 's'],
+      'MEMBER',
+    );
+    expect(res).toEqual({ unscheduled: ['s'], skipped: [] });
     expect(scheduling.cancel).toHaveBeenCalledTimes(1);
-    expect(scheduling.cancel).toHaveBeenCalledWith(WS, 's');
+    // The caller and their role reach cancel, which gates someone else's post.
+    expect(scheduling.cancel).toHaveBeenCalledWith(WS, 's', 'u1', 'MEMBER');
+  });
+
+  it("reports someone else's post as skipped (not_your_post) and carries on", async () => {
+    const { svc, scheduling } = make({
+      rows: [
+        post('mine', { status: 'scheduled' }),
+        post('theirs', { status: 'scheduled' }),
+      ],
+    });
+    scheduling.cancel.mockImplementation(
+      async (_w: string, id: string): Promise<{ success: true }> => {
+        if (id === 'theirs') {
+          throw new ForbiddenException({
+            statusCode: 403,
+            error: 'Forbidden',
+            code: 'NOT_YOUR_POST',
+            message: 'Only an admin or the owner can move a post someone else made back to drafts.',
+          });
+        }
+        return { success: true };
+      },
+    );
+    const res = await svc.unschedule(WS, 'u1', ['theirs', 'mine'], 'MEMBER');
+    expect(res).toEqual({
+      unscheduled: ['mine'],
+      skipped: [{ id: 'theirs', reason: 'not_your_post' }],
+    });
+  });
+
+  it('any other failure still fails the request', async () => {
+    const { svc, scheduling } = make({
+      rows: [post('s', { status: 'scheduled' })],
+    });
+    scheduling.cancel.mockRejectedValue(new Error('redis down'));
+    await expect(svc.unschedule(WS, 'u1', ['s'], 'MEMBER')).rejects.toThrow(
+      'redis down',
+    );
   });
 });
