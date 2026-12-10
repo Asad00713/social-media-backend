@@ -35,7 +35,14 @@ import {
   PurchaseResult,
   PlanChangeDirection,
   PlanChangeOptions,
+  BillingDetailsRejectedError,
+  type BillingDetailsUpdate,
 } from './payment-provider.interface';
+import {
+  detailsOfStripeCustomer,
+  rejectionOfStripeError,
+  stripeTaxIdType,
+} from './stripe-billing-details.util';
 
 /** Per-request bound on the Stripe calls a settings page waits for (LS: LS_REQUEST_TIMEOUT_MS). */
 export const STRIPE_REQUEST_TIMEOUT_MS = 10_000;
@@ -626,9 +633,9 @@ export class StripeAdapter implements PaymentProviderAdapter {
   }
 
   /**
-   * The default card from the `payment_methods` mirror (else the newest one).
-   * Stripe's customer name/email/country are not mirrored, so `billingDetails`
-   * is null rather than a call to Stripe from a read-only settings screen.
+   * The default card from the `payment_methods` mirror (else the newest one),
+   * and the invoice name, address and tax ID from the Stripe customer, which
+   * is not mirrored: one Stripe call, which the overview caches and bounds.
    */
   async getBillingProfile(subscriptionId: number): Promise<BillingProfile> {
     await this.rowsFor(subscriptionId);
@@ -636,19 +643,114 @@ export class StripeAdapter implements PaymentProviderAdapter {
     const customer = await this.customerOf(userId);
     if (!customer) return { card: null, billingDetails: null };
 
-    const methods = await this.db
-      .select()
-      .from(paymentMethods)
-      .where(eq(paymentMethods.stripeCustomerId, customer))
-      .orderBy(desc(paymentMethods.isDefault), desc(paymentMethods.createdAt));
+    const [methods, stripeCustomer] = await Promise.all([
+      this.db
+        .select()
+        .from(paymentMethods)
+        .where(eq(paymentMethods.stripeCustomerId, customer))
+        .orderBy(
+          desc(paymentMethods.isDefault),
+          desc(paymentMethods.createdAt),
+        ),
+      this.stripe
+        .getClient()
+        .customers.retrieve(
+          customer,
+          { expand: ['tax_ids'] },
+          { timeout: STRIPE_REQUEST_TIMEOUT_MS },
+        ),
+    ]);
 
     const method = methods[0];
     return {
       card: method
         ? { brand: method.cardBrand ?? null, last4: method.cardLast4 ?? null }
         : null,
-      billingDetails: null,
+      billingDetails: stripeCustomer.deleted
+        ? null
+        : detailsOfStripeCustomer(stripeCustomer),
     };
+  }
+
+  /**
+   * Invoice name, address and tax ID, saved on the Stripe customer so they
+   * are edited in our settings page rather than Stripe's portal.
+   *
+   * The tax ID needs a Stripe `type`, taken from the billing country; a
+   * country with none in our table is refused before anything is saved. A
+   * changed tax ID is ADDED before the old one is deleted, so a value Stripe
+   * refuses never costs the customer the one they had.
+   */
+  async updateBillingDetails(
+    subscriptionId: number,
+    details: BillingDetailsUpdate,
+  ): Promise<void> {
+    await this.rowsFor(subscriptionId);
+    const { userId } = await this.accountOf(subscriptionId);
+    const customer = await this.customerOf(userId);
+    if (!customer) {
+      throw new BadRequestException(
+        `Subscription ${subscriptionId} has no Stripe customer to save billing details on.`,
+      );
+    }
+
+    const taxIdType = details.taxId
+      ? stripeTaxIdType(details.address.country)
+      : null;
+    if (details.taxId && !taxIdType) {
+      throw new BillingDetailsRejectedError(
+        'taxId',
+        'A tax ID from this country can’t be added here. Leave it empty, or contact support to add it.',
+      );
+    }
+
+    const customers = this.stripe.getClient().customers;
+    const opts = { timeout: STRIPE_REQUEST_TIMEOUT_MS };
+    const a = details.address;
+    try {
+      await customers.update(
+        customer,
+        {
+          name: details.name,
+          // Stripe clears an address field with '' (null is not accepted).
+          address: {
+            line1: a.line1 ?? '',
+            line2: a.line2 ?? '',
+            city: a.city ?? '',
+            state: a.state ?? '',
+            postal_code: a.postalCode ?? '',
+            country: a.country,
+          },
+        },
+        opts,
+      );
+
+      const existing = await customers.listTaxIds(
+        customer,
+        { limit: 100 },
+        opts,
+      );
+      const keep =
+        details.taxId && taxIdType
+          ? existing.data.find(
+              (t) => t.type === taxIdType && t.value === details.taxId,
+            )
+          : undefined;
+      if (details.taxId && taxIdType && !keep) {
+        await customers.createTaxId(
+          customer,
+          { type: taxIdType, value: details.taxId },
+          opts,
+        );
+      }
+      for (const old of existing.data) {
+        if (old.id !== keep?.id) {
+          await customers.deleteTaxId(customer, old.id, undefined, opts);
+        }
+      }
+    } catch (err) {
+      throw rejectionOfStripeError(err) ?? err;
+    }
   }
 
   /** `uncollectible` is Stripe giving up on a charge: that is a failed one. */

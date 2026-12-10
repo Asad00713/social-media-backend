@@ -57,7 +57,7 @@ export interface ProviderInvoice {
 
 /**
  * The card and billing contact on file. `billingDetails` is null where the
- * provider does not hand them over (Stripe: we mirror cards, not customers).
+ * provider does not hand them over.
  */
 export interface BillingProfile {
   card: { brand: string | null; last4: string | null } | null;

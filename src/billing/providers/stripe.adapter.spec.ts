@@ -772,6 +772,37 @@ describe('StripeAdapter.removeAddon', () => {
   });
 });
 
+const STRIPE_CUSTOMER = {
+  id: 'cus_9',
+  object: 'customer',
+  name: 'Acme Ltd',
+  email: 'billing@acme.test',
+  address: {
+    line1: '1 Main St',
+    line2: null,
+    city: 'London',
+    state: null,
+    postal_code: 'N1 1AA',
+    country: 'GB',
+  },
+  tax_ids: { object: 'list', data: [{ type: 'gb_vat', value: 'GB123' }] },
+};
+
+const STRIPE_DETAILS = {
+  name: 'Acme Ltd',
+  email: 'billing@acme.test',
+  country: 'GB',
+  address: {
+    line1: '1 Main St',
+    line2: null,
+    city: 'London',
+    state: null,
+    postalCode: 'N1 1AA',
+    country: 'GB',
+  },
+  taxId: 'GB123',
+};
+
 describe('StripeAdapter portal, invoices and billing profile', () => {
   const PROVIDER_ROWS = [
     {
@@ -796,6 +827,8 @@ describe('StripeAdapter portal, invoices and billing profile', () => {
     invoices?: Record<string, unknown>[];
     lines?: Record<string, unknown>[];
     methods?: Record<string, unknown>[];
+    customer?: Record<string, unknown>;
+    taxIds?: Array<{ id: string; type: string; value: string }>;
   }) {
     const workspaceQueue = [...(answers.workspaces ?? [])];
     const rowsFor = (table: unknown): Record<string, unknown>[] => {
@@ -827,9 +860,21 @@ describe('StripeAdapter portal, invoices and billing profile', () => {
     const sessionsCreate = jest
       .fn()
       .mockResolvedValue({ url: 'https://stripe.test/portal/s1' });
+    const customers = {
+      retrieve: jest
+        .fn()
+        .mockResolvedValue(answers.customer ?? STRIPE_CUSTOMER),
+      update: jest.fn().mockResolvedValue({}),
+      listTaxIds: jest
+        .fn()
+        .mockResolvedValue({ data: answers.taxIds ?? [], has_more: false }),
+      createTaxId: jest.fn().mockResolvedValue({ id: 'txi_new' }),
+      deleteTaxId: jest.fn().mockResolvedValue({ deleted: true }),
+    };
     const stripe = {
       getClient: jest.fn(() => ({
         billingPortal: { sessions: { create: sessionsCreate } },
+        customers,
       })),
     };
     const catalogue = { planName: jest.fn().mockResolvedValue('Pro') };
@@ -844,7 +889,7 @@ describe('StripeAdapter portal, invoices and billing profile', () => {
       catalogue as never,
       links,
     );
-    return { adapter, sessionsCreate };
+    return { adapter, sessionsCreate, customers };
   }
 
   describe('createPortalLink', () => {
@@ -1068,32 +1113,193 @@ describe('StripeAdapter portal, invoices and billing profile', () => {
   });
 
   describe('getBillingProfile', () => {
-    it('maps the default card and reports no billing details', async () => {
-      const { adapter } = build({
+    it('maps the default card and the Stripe customer details', async () => {
+      const { adapter, customers } = build({
         stripeCustomers: [{ id: 'cus_9' }],
         methods: [{ cardBrand: 'visa', cardLast4: '4242' }],
       });
 
       await expect(adapter.getBillingProfile(1)).resolves.toEqual({
         card: { brand: 'visa', last4: '4242' },
-        billingDetails: null,
+        billingDetails: STRIPE_DETAILS,
       });
+      expect(customers.retrieve).toHaveBeenCalledWith(
+        'cus_9',
+        { expand: ['tax_ids'] },
+        { timeout: 10_000 },
+      );
     });
 
     it('has no card when none is mirrored', async () => {
       const { adapter } = build({ stripeCustomers: [{ id: 'cus_9' }] });
+      await expect(adapter.getBillingProfile(1)).resolves.toMatchObject({
+        card: null,
+      });
+    });
+
+    it('has no details for a customer deleted at Stripe', async () => {
+      const { adapter } = build({
+        stripeCustomers: [{ id: 'cus_9' }],
+        customer: { id: 'cus_9', object: 'customer', deleted: true },
+      });
       await expect(adapter.getBillingProfile(1)).resolves.toEqual({
         card: null,
         billingDetails: null,
       });
     });
 
-    it('has no card when the account has no Stripe customer', async () => {
-      const { adapter } = build({});
+    it('has no card or details, and calls nothing, without a Stripe customer', async () => {
+      const { adapter, customers } = build({});
       await expect(adapter.getBillingProfile(1)).resolves.toEqual({
         card: null,
         billingDetails: null,
       });
+      expect(customers.retrieve).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('updateBillingDetails', () => {
+    const DETAILS = {
+      name: 'Acme GmbH',
+      address: {
+        line1: 'Hauptstr. 1',
+        line2: null,
+        city: 'Berlin',
+        state: null,
+        postalCode: '10115',
+        country: 'DE',
+      },
+      taxId: 'DE123456789',
+    };
+
+    it('saves the name and address on the Stripe customer', async () => {
+      const { adapter, customers } = build({
+        stripeCustomers: [{ id: 'cus_9' }],
+      });
+
+      await adapter.updateBillingDetails(1, DETAILS);
+
+      expect(customers.update).toHaveBeenCalledWith(
+        'cus_9',
+        {
+          name: 'Acme GmbH',
+          address: {
+            line1: 'Hauptstr. 1',
+            line2: '',
+            city: 'Berlin',
+            state: '',
+            postal_code: '10115',
+            country: 'DE',
+          },
+        },
+        { timeout: 10_000 },
+      );
+    });
+
+    it("adds the tax ID with the country's type, then drops the old one", async () => {
+      const { adapter, customers } = build({
+        stripeCustomers: [{ id: 'cus_9' }],
+        taxIds: [{ id: 'txi_old', type: 'gb_vat', value: 'GB123' }],
+      });
+      const order: string[] = [];
+      customers.createTaxId.mockImplementation(() => {
+        order.push('create');
+        return Promise.resolve({ id: 'txi_new' });
+      });
+      customers.deleteTaxId.mockImplementation(() => {
+        order.push('delete');
+        return Promise.resolve({ deleted: true });
+      });
+
+      await adapter.updateBillingDetails(1, DETAILS);
+
+      expect(customers.createTaxId).toHaveBeenCalledWith(
+        'cus_9',
+        { type: 'eu_vat', value: 'DE123456789' },
+        { timeout: 10_000 },
+      );
+      expect(customers.deleteTaxId).toHaveBeenCalledWith(
+        'cus_9',
+        'txi_old',
+        undefined,
+        { timeout: 10_000 },
+      );
+      // A refused new ID must never have cost the customer the old one.
+      expect(order).toEqual(['create', 'delete']);
+    });
+
+    it('keeps an unchanged tax ID without touching it', async () => {
+      const { adapter, customers } = build({
+        stripeCustomers: [{ id: 'cus_9' }],
+        taxIds: [{ id: 'txi_1', type: 'eu_vat', value: 'DE123456789' }],
+      });
+
+      await adapter.updateBillingDetails(1, DETAILS);
+
+      expect(customers.createTaxId).not.toHaveBeenCalled();
+      expect(customers.deleteTaxId).not.toHaveBeenCalled();
+    });
+
+    it('removes every tax ID when it is cleared', async () => {
+      const { adapter, customers } = build({
+        stripeCustomers: [{ id: 'cus_9' }],
+        taxIds: [
+          { id: 'txi_1', type: 'eu_vat', value: 'DE1' },
+          { id: 'txi_2', type: 'eu_vat', value: 'DE2' },
+        ],
+      });
+
+      await adapter.updateBillingDetails(1, { ...DETAILS, taxId: null });
+
+      expect(customers.createTaxId).not.toHaveBeenCalled();
+      expect(customers.deleteTaxId.mock.calls.map((c) => c[1])).toEqual([
+        'txi_1',
+        'txi_2',
+      ]);
+    });
+
+    it('refuses a tax ID for a country it has no type for, saving nothing', async () => {
+      const { adapter, customers } = build({
+        stripeCustomers: [{ id: 'cus_9' }],
+      });
+
+      const err = await adapter
+        .updateBillingDetails(1, {
+          ...DETAILS,
+          address: { ...DETAILS.address, country: 'PK' },
+        })
+        .catch((e: unknown) => e);
+
+      expect(err).toMatchObject({ field: 'taxId' });
+      expect(customers.update).not.toHaveBeenCalled();
+    });
+
+    it('pins a tax ID Stripe refuses to the tax ID field', async () => {
+      const Stripe = jest.requireActual<typeof import('stripe')>('stripe');
+      const { adapter, customers } = build({
+        stripeCustomers: [{ id: 'cus_9' }],
+        taxIds: [{ id: 'txi_old', type: 'gb_vat', value: 'GB123' }],
+      });
+      customers.createTaxId.mockRejectedValue(
+        new Stripe.default.errors.StripeInvalidRequestError({
+          type: 'invalid_request_error',
+          code: 'tax_id_invalid',
+          message: 'Invalid value for eu_vat.',
+        } as never),
+      );
+
+      await expect(
+        adapter.updateBillingDetails(1, DETAILS),
+      ).rejects.toMatchObject({ field: 'taxId' });
+      expect(customers.deleteTaxId).not.toHaveBeenCalled();
+    });
+
+    it('refuses, without calling Stripe, when there is no Stripe customer', async () => {
+      const { adapter, customers } = build({});
+      await expect(adapter.updateBillingDetails(1, DETAILS)).rejects.toThrow(
+        /no Stripe customer/,
+      );
+      expect(customers.update).not.toHaveBeenCalled();
     });
   });
 });
