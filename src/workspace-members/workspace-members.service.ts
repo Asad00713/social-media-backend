@@ -1140,6 +1140,7 @@ export class WorkspaceMembersService {
     // changes the seats in use, so it is checked and counted like an accept.
     // The row is read again inside the lock, so the move is judged against
     // the role it really has by then.
+    let previousRole: MemberRoleName | null = null;
     const updated = await this.db.transaction(async (tx) => {
       await lockWorkspaceSeats(tx, workspaceId);
 
@@ -1153,6 +1154,7 @@ export class WorkspaceMembersService {
       if (!current) {
         throw new NotFoundException('Member not found in this workspace');
       }
+      previousRole = current.role as MemberRoleName;
       // The row as it is now, in case it was made an ADMIN since it was read.
       this.assertMayManageRole(
         mayManageAdmins,
@@ -1224,7 +1226,60 @@ export class WorkspaceMembersService {
       return row;
     });
 
+    // After the commit, and not awaited: the change has happened, and a slow
+    // or failed notification must not hold it up or undo it (QA #30).
+    if (
+      previousRole &&
+      previousRole !== newRole &&
+      updated.userId
+    ) {
+      void this.notifyRoleChanged(
+        workspaceData,
+        updated.userId,
+        newRole,
+        previousRole,
+        currentUserId,
+      );
+    }
+
     return withoutToken(updated);
+  }
+
+  /**
+   * The bell, to the member whose role changed, pushed live over the
+   * /notifications socket so their open app refreshes its permissions.
+   * Never throws.
+   */
+  private async notifyRoleChanged(
+    workspaceData: { id: string; name: string | null },
+    memberUserId: string,
+    role: MemberRoleName,
+    previousRole: MemberRoleName,
+    changedById: string,
+  ): Promise<void> {
+    try {
+      const changer = await this.recipients.user(changedById);
+      const changedByName = changer
+        ? this.recipients.displayName(changer)
+        : 'A workspace admin';
+      await this.notifyService.notify({
+        userId: memberUserId,
+        workspaceId: workspaceData.id,
+        event: null,
+        bell: () =>
+          this.notifications.roleChanged(memberUserId, {
+            workspaceId: workspaceData.id,
+            workspaceName: workspaceData.name ?? 'the workspace',
+            role,
+            previousRole,
+            changedByName,
+          }),
+      });
+    } catch (err) {
+      this.logger.warn(
+        `Role-changed notice for workspace ${workspaceData.id} failed: ${(err as Error)?.message ?? String(err)}`,
+      );
+    }
   }
 
   // Remove member (only ACCEPTED members)
