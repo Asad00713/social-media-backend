@@ -251,6 +251,9 @@ export class DraftApprovalService {
         request.requestedById,
         request.requestedAt,
       );
+      // And live, like every other request, so open boards and planners
+      // show it waiting without a reload.
+      this.announce(workspaceId, postId, 'pending', request.requestedById);
     } catch (err) {
       this.logger.warn(
         `Could not tell the approvers about post ${postId}: ${(err as Error).message}`,

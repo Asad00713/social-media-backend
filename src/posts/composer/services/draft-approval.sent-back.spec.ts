@@ -24,17 +24,22 @@ function setup(row: Record<string, any> | null) {
       },
     }),
   };
+  // The workspace's live channel: open boards and planners refresh on it.
+  const realtime = { emit: jest.fn() };
   const service = new DraftApprovalService(
     db as any,
     {} as any,
     {} as any,
     {} as any,
     {} as any,
+    undefined,
+    undefined,
+    realtime as any,
   );
   const notifyApprovers = jest
     .spyOn(service as any, 'notifyApprovers')
     .mockResolvedValue(undefined);
-  return { service, notifyApprovers };
+  return { service, notifyApprovers, realtime };
 }
 
 const draftRow = (metadata: Record<string, unknown>) => ({
@@ -51,6 +56,29 @@ const draftRow = (metadata: Record<string, unknown>) => ({
 });
 
 describe('DraftApprovalService.notifySentBack', () => {
+  it('announces the pending approval live, like every other request', async () => {
+    const request = newApprovalRequest('member');
+    const h = setup(draftRow({ approval: request }));
+    await h.service.notifySentBack(WS, POST);
+    expect(h.realtime.emit).toHaveBeenCalledWith(
+      WS,
+      'approval.changed',
+      expect.objectContaining({
+        workspaceId: WS,
+        postId: POST,
+        state: 'pending',
+        scheduled: false,
+        actorId: 'member',
+      }),
+    );
+  });
+
+  it('announces nothing when there is no pending request', async () => {
+    const h = setup(draftRow({}));
+    await h.service.notifySentBack(WS, POST);
+    expect(h.realtime.emit).not.toHaveBeenCalled();
+  });
+
   it('tells the approvers, as the editor, at the request time', async () => {
     const request = newApprovalRequest('member');
     const h = setup(draftRow({ approval: request }));
