@@ -140,15 +140,31 @@ interface PostCardFacts {
 }
 
 /**
- * Who may switch approval on for a draft: its author or an approver. One rule
- * for the write (setRequired) and for the view's `canRequest`, so the two
- * cannot drift.
+ * Who may switch approval on for a draft: its author or an approver, but
+ * never the owner. The owner is the last word on the workspace, so a request
+ * from them would wait on nobody. One rule for the write (setRequired) and
+ * for the view's `canRequest`, so the two cannot drift.
  */
 const mayRequestApproval = (
   row: Pick<ApprovalRow, 'createdById'>,
   userId: string,
   role: CallerRole,
-): boolean => row.createdById === userId || may(role, APPROVE_CAPABILITY);
+): boolean =>
+  role !== 'OWNER' &&
+  (row.createdById === userId || may(role, APPROVE_CAPABILITY));
+
+/** A request the workspace policy wrote on the first save, not sent yet. */
+const policyNotSentYet = (current: DraftApproval): boolean =>
+  !!current.byPolicy && !current.notifiedAt && !current.approvedAt;
+
+/**
+ * Whether asking for approval now would tell the approvers anything: there
+ * is no request yet, the policy's request was never sent, or the draft was
+ * sent back and this is the resubmission. Asking on a pending or approved
+ * draft changes nothing, so the view does not offer it.
+ */
+const askingWouldWrite = (current: DraftApproval | null): boolean =>
+  !current || policyNotSentYet(current) || !!current.rejectedAt;
 
 const may = (role: CallerRole, cap: typeof APPROVE_CAPABILITY): boolean =>
   role === 'SUPER_ADMIN' || (role !== undefined && roleCan(role, cap));
@@ -220,12 +236,16 @@ export class DraftApprovalService {
       // member who can see the draft. Only a call that would write is gated:
       // when approval is already on and nothing would change, anyone who
       // reaches this route (posts:draft) gets the current view back.
-      const policyNotSentYet =
-        !!current?.byPolicy && !current.notifiedAt && !current.approvedAt;
+      const policyUnsent = !!current && policyNotSentYet(current);
       // A rejected draft is asked about again by its author. Without this the
       // "already on" no-op below would leave the stale reason on it for good.
       const resubmitting = !!current?.rejectedAt;
-      const wouldWrite = !current || policyNotSentYet || resubmitting;
+      const wouldWrite = askingWouldWrite(current);
+      if (wouldWrite && role === 'OWNER') {
+        throw new ForbiddenException(
+          "The owner's posts don't need approval, so the owner can't ask for it.",
+        );
+      }
       if (wouldWrite && !mayRequestApproval(row, userId, role)) {
         throw new ForbiddenException(
           'Only the author or an approver can ask for approval on this draft.',
@@ -262,7 +282,7 @@ export class DraftApprovalService {
       // A request the policy wrote silently on the first save: sending it
       // for approval tells the approvers, once. Not once it is approved
       // (an approver can approve before the author sends it).
-      if (current && policyNotSentYet) {
+      if (current && policyUnsent) {
         const stamped = await this.stampNotified(workspaceId, postId, userId);
         if (stamped) {
           // Not awaited, like below. The author is the requester.
@@ -716,8 +736,11 @@ export class DraftApprovalService {
         canApprove: false,
         canReject: false,
         canTurnOff,
-        // Nothing saved yet: whoever saves it is its author.
-        canRequest: !row || mayRequestApproval(row, userId, role),
+        // Nothing saved yet: whoever saves it is its author (and the owner
+        // never asks).
+        canRequest: row
+          ? mayRequestApproval(row, userId, role)
+          : role !== 'OWNER',
         scheduled,
       };
     }
@@ -764,7 +787,8 @@ export class DraftApprovalService {
         may(role, APPROVE_CAPABILITY) &&
         (ALLOW_SELF_APPROVAL || approval.requestedById !== userId),
       canTurnOff,
-      canRequest: mayRequestApproval(row, userId, role),
+      canRequest:
+        mayRequestApproval(row, userId, role) && askingWouldWrite(approval),
       scheduled,
     };
   }
