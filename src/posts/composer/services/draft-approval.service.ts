@@ -231,6 +231,34 @@ export class DraftApprovalService {
   }
 
   /**
+   * Tell the approvers about the request ComposerSchedulingService wrote
+   * when a content edit sent a scheduled post back to drafts (QA #19). The
+   * request is already on the row, written with the edit; this is the
+   * notification "Send for approval" would send. Never throws: the edit has
+   * happened, and a failed fan-out must not turn it into an error.
+   */
+  async notifySentBack(workspaceId: string, postId: string): Promise<void> {
+    try {
+      const row = await this.findRow(workspaceId, postId);
+      const request = row ? readApproval(row.metadata) : null;
+      if (!row || row.status !== 'draft' || !request || request.approvedAt) {
+        return;
+      }
+      // Not awaited, like every other request's fan-out.
+      void this.notifyApprovers(
+        workspaceId,
+        row,
+        request.requestedById,
+        request.requestedAt,
+      );
+    } catch (err) {
+      this.logger.warn(
+        `Could not tell the approvers about post ${postId}: ${(err as Error).message}`,
+      );
+    }
+  }
+
+  /**
    * Switch the requirement on (the draft's author or an approver) or off
    * (approvers only: otherwise the person waiting for approval could simply
    * turn it off and schedule). Turning it on again after it was on is a

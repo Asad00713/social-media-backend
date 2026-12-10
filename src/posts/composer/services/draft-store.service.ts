@@ -5,6 +5,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import type { CallerRole } from '../../../workspace-members/caller-role';
+import { assertMayRemoveFromPlan } from '../../lib/others-post';
 import { carryFirstWeekMeta } from '../../../first-week/lib/first-week-metadata';
 import { carryApproval, newApprovalRequest } from '../../lib/draft-approval';
 import { carryScheduleGroup } from '../lib/per-channel-schedule';
@@ -65,6 +66,12 @@ export class DraftStoreService {
         ),
       )
       .limit(1);
+
+    // A save writes `status: 'draft'`, so over a scheduled (or failed) post
+    // it is a move back to drafts: someone else's needs an approver (QA #19).
+    if (existing[0] && existing[0].status !== 'draft') {
+      assertMayRemoveFromPlan(existing[0], userId, role, 'move_to_drafts');
+    }
 
     const metadata: Record<string, unknown> = {
       hashtags: dto.base.hashtags,
@@ -267,9 +274,24 @@ export class DraftStoreService {
     workspaceId: string,
     draftId: string,
     userId?: string,
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- kept so callers need no change; nothing branches on the role now
     role?: CallerRole,
   ): Promise<{ success: true }> {
+    // Deleting someone else's post is an approver's call (QA #19). Internal
+    // callers pass no role and are not gated, so the row is only read here.
+    if (role !== undefined) {
+      const [row] = await this.db
+        .select()
+        .from(posts)
+        .where(
+          and(
+            eq(posts.id, draftId),
+            eq(posts.workspaceId, workspaceId),
+            livePosts(),
+          ),
+        )
+        .limit(1);
+      if (row) assertMayRemoveFromPlan(row, userId, role, 'delete');
+    }
     // Soft delete (migration 0088): a discarded draft is recoverable for 30
     // days. See post.service.deletePost for the same treatment of a post.
     await this.db
