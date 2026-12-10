@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Inject,
   Injectable,
   Logger,
@@ -16,14 +17,17 @@ import {
   carryApproval,
   contentFingerprint,
   newApprovalRequest,
+  readApproval,
   type ApprovableContent,
   type DraftApproval,
 } from '../../lib/draft-approval';
 import { assertMayRemoveFromPlan } from '../../lib/others-post';
+import { publishedTargetState, type TargetLike } from '../../lib/post-status';
+import { refusal } from '../../lib/refusal';
 import type { CallerRole } from '../../../workspace-members/caller-role';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import { DRIZZLE } from '../../../drizzle/drizzle.module';
 import { posts, postHistory } from '../../../drizzle/schema/posts.schema';
 import { QUEUES } from '../../../queue/queue.module';
@@ -68,6 +72,12 @@ export interface ScheduleResult {
   movedToDrafts?: true;
   /** ...and a fresh approval request was written; the approvers are told. */
   approvalRequested?: true;
+  /**
+   * Internal, never sent: THIS call wrote the request, so the approvers must
+   * be told. A repeat submit that finds the post already sent back gets the
+   * same answer without it, so nobody is told twice. The controller strips it.
+   */
+  notifyApprovers?: true;
   /**
    * Only when the draft was split into one post per distinct time: every
    * sibling, earliest first (the first is `postId`), and their family id.
@@ -609,10 +619,30 @@ export class ComposerSchedulingService {
     workspaceId: string,
     userId: string,
     dto: ScheduleDraftDto,
-    stored: { jobId?: string | null; status?: string | null },
+    stored: {
+      jobId?: string | null;
+      status?: string | null;
+      targets?: unknown;
+    },
     metadata: Record<string, unknown>,
     scheduledAt: Date,
   ): Promise<ScheduleResult> {
+    // A channel that already went out (a paused or partly published post)
+    // must never go out again: approving would schedule every target. The
+    // refusals PostService.updatePost gives a move of such a post.
+    const published = publishedTargetState(
+      (Array.isArray(stored.targets) ? stored.targets : []) as TargetLike[],
+    );
+    if (published === 'all') {
+      throw refusal('Cannot update a published post', 'POST_ALREADY_PUBLISHED');
+    }
+    if (published === 'some') {
+      throw refusal(
+        'Some channels already published this post. It cannot be rescheduled or moved to drafts.',
+        'POST_PARTLY_PUBLISHED',
+      );
+    }
+
     const byPolicy =
       (await this.approvalPolicy?.coversAuthor(workspaceId, userId)) ?? false;
     const now = new Date();
@@ -623,31 +653,52 @@ export class ComposerSchedulingService {
       ...(byPolicy ? { notifiedAt: now.toISOString() } : {}),
     };
 
-    await this.removeJobs(`composer-publish-${dto.draftId}`, stored.jobId);
-
-    await this.db
-      .update(posts)
-      .set({
-        content: dto.base.text,
-        mediaItems: dto.base.mediaItems as any,
-        targets: legacyTargetsOf(dto.channels ?? []) as any,
-        status: 'draft',
-        scheduledAt,
-        jobId: null,
-        platformContent: (dto.perPlatform ?? {}) as any,
-        metadata: { ...metadata, approval: request } as any,
-        updatedAt: now,
-      })
-      .where(
-        and(eq(posts.id, dto.draftId), eq(posts.workspaceId, workspaceId)),
-      );
-    await this.db.insert(postHistory).values({
-      postId: dto.draftId,
-      action: 'approval_requested',
-      previousStatus: stored.status ?? 'scheduled',
-      newStatus: 'draft',
-      performedById: userId,
+    // One conditional claim, with its history row in the same transaction:
+    // only while the post is still scheduled under the job that was read.
+    // A double submit claims it once, and a post the worker has already
+    // taken ('publishing') is never turned back into a draft.
+    const claimed: boolean = await this.db.transaction(async (tx: any) => {
+      const rows = await tx
+        .update(posts)
+        .set({
+          content: dto.base.text,
+          mediaItems: dto.base.mediaItems as any,
+          targets: legacyTargetsOf(dto.channels ?? []) as any,
+          status: 'draft',
+          scheduledAt,
+          jobId: null,
+          platformContent: (dto.perPlatform ?? {}) as any,
+          metadata: { ...metadata, approval: request } as any,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(posts.id, dto.draftId),
+            eq(posts.workspaceId, workspaceId),
+            eq(posts.status, 'scheduled'),
+            stored.jobId ? eq(posts.jobId, stored.jobId) : isNull(posts.jobId),
+            livePosts(),
+          ),
+        )
+        .returning({ id: posts.id });
+      if (rows.length === 0) return false;
+      await tx.insert(postHistory).values({
+        postId: dto.draftId,
+        action: 'approval_requested',
+        previousStatus: 'scheduled',
+        newStatus: 'draft',
+        performedById: userId,
+      });
+      return true;
     });
+    if (!claimed) {
+      return this.afterLostSendBack(workspaceId, dto.draftId, scheduledAt);
+    }
+
+    // After the claim, never before: a post this call did not move keeps its
+    // job. The worker skips a post that is no longer scheduled, so a job that
+    // fires in between publishes nothing.
+    await this.removeJobs(`composer-publish-${dto.draftId}`, stored.jobId);
 
     if (dto.labels !== undefined) {
       await this.setLabelsAfter(workspaceId, dto.draftId, dto.labels);
@@ -673,7 +724,54 @@ export class ComposerSchedulingService {
       status: 'draft',
       movedToDrafts: true,
       approvalRequested: true,
+      notifyApprovers: true,
     };
+  }
+
+  /**
+   * The send-back claim matched no row: something else moved the post
+   * between our read and our write. A post that is now a draft waiting for
+   * approval was sent back by a repeat of this submit: the same answer, but
+   * nobody is told twice. Anything else - it started publishing, was
+   * published, rescheduled or unscheduled - means this edit was not saved,
+   * and the editor has to know.
+   */
+  private async afterLostSendBack(
+    workspaceId: string,
+    draftId: string,
+    scheduledAt: Date,
+  ): Promise<ScheduleResult> {
+    const [row] = (await this.db
+      .select()
+      .from(posts)
+      .where(
+        and(
+          eq(posts.id, draftId),
+          eq(posts.workspaceId, workspaceId),
+          livePosts(),
+        ),
+      )
+      .limit(1)) as Array<
+      Pick<typeof posts.$inferSelect, 'status' | 'metadata' | 'scheduledAt'>
+    >;
+    const request = row?.status === 'draft' ? readApproval(row.metadata) : null;
+    if (request && !request.approvedAt) {
+      return {
+        postId: draftId,
+        scheduledAt: (row.scheduledAt
+          ? new Date(row.scheduledAt)
+          : scheduledAt
+        ).toISOString(),
+        status: 'draft',
+        movedToDrafts: true,
+        approvalRequested: true,
+      };
+    }
+    throw new ConflictException(
+      row?.status === 'publishing' || row?.status === 'published'
+        ? 'This post started publishing while you were editing it, so your changes were not saved.'
+        : 'This post changed while you were saving it. Open it again to see the latest version.',
+    );
   }
 
   /**

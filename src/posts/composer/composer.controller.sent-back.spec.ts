@@ -27,7 +27,7 @@ function make(result: Record<string, unknown>) {
 const dto = { draftId: 'd1' } as any;
 
 describe('ComposerController schedule and unschedule', () => {
-  it('passes the role and tells the approvers when the edit went back to drafts', async () => {
+  it('passes the role and tells the approvers when this call sent the edit back', async () => {
     const sentBack = {
       postId: 'd1',
       scheduledAt: '2026-12-11T10:00:00.000Z',
@@ -35,7 +35,8 @@ describe('ComposerController schedule and unschedule', () => {
       movedToDrafts: true,
       approvalRequested: true,
     };
-    const h = make(sentBack);
+    const h = make({ ...sentBack, notifyApprovers: true });
+    // The internal flag never reaches the client.
     await expect(
       h.controller.schedule('w1', { userId: 'u1' }, dto, 'MEMBER'),
     ).resolves.toEqual(sentBack);
@@ -46,6 +47,18 @@ describe('ComposerController schedule and unschedule', () => {
       'MEMBER',
     );
     expect(h.approvals.notifySentBack).toHaveBeenCalledWith('w1', 'd1');
+  });
+
+  it('a repeat submit that found the post already sent back tells nobody', async () => {
+    const h = make({
+      postId: 'd1',
+      scheduledAt: '2026-12-11T10:00:00.000Z',
+      status: 'draft',
+      movedToDrafts: true,
+      approvalRequested: true,
+    });
+    await h.controller.schedule('w1', { userId: 'u1' }, dto, 'MEMBER');
+    expect(h.approvals.notifySentBack).not.toHaveBeenCalled();
   });
 
   it('a plain schedule tells nobody', async () => {

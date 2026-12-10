@@ -1,4 +1,6 @@
 /* eslint-disable @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-return, @typescript-eslint/require-await -- test doubles are loosely typed */
+import { ConflictException } from '@nestjs/common';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import { ComposerSchedulingService } from './composer-scheduling.service';
 import {
   contentFingerprint,
@@ -47,12 +49,49 @@ function storedRow(over: Record<string, unknown> = {}) {
   };
 }
 
-function make(existing: any[], opts: { covers?: boolean } = {}) {
+function make(
+  existing: any[],
+  opts: {
+    covers?: boolean;
+    /** False: the conditional claim matches no row (someone got there first). */
+    claims?: boolean;
+    /** What a read after a missed claim finds. */
+    after?: any[];
+  } = {},
+) {
   const updates: any[] = [];
   const inserts: any[] = [];
+  const txUpdates: any[] = [];
+  const txWheres: any[] = [];
+  const txInserts: any[] = [];
+  let reads = 0;
+  const tx = {
+    update: () => ({
+      set: (v: any) => {
+        txUpdates.push(v);
+        return {
+          where: (w: any) => {
+            txWheres.push(w);
+            return {
+              returning: async () => (opts.claims === false ? [] : [{ id: 'd1' }]),
+            };
+          },
+        };
+      },
+    }),
+    insert: () => ({
+      values: async (v: any) => {
+        txInserts.push(v);
+      },
+    }),
+  };
   const db = {
     select: () => ({
-      from: () => ({ where: () => ({ limit: async () => existing }) }),
+      from: () => ({
+        where: () => ({
+          limit: async () => (reads++ === 0 ? existing : (opts.after ?? existing)),
+        }),
+      }),
     }),
     insert: () => ({
       values: async (v: any) => {
@@ -65,6 +104,7 @@ function make(existing: any[], opts: { covers?: boolean } = {}) {
         return { where: async () => undefined };
       },
     }),
+    transaction: async (fn: (t: unknown) => unknown) => fn(tx),
   };
   const removed: string[] = [];
   const queue = {
@@ -90,8 +130,22 @@ function make(existing: any[], opts: { covers?: boolean } = {}) {
     undefined,
     policy as any,
   );
-  return { svc, updates, inserts, queue, removed, calendar };
+  return {
+    svc,
+    updates,
+    inserts,
+    txUpdates,
+    txWheres,
+    txInserts,
+    queue,
+    removed,
+    calendar,
+  };
 }
+
+/** The bound parameters of a drizzle WHERE, as Postgres would receive them. */
+const paramsOf = (where: any): unknown[] =>
+  new PgDialect().sqlToQuery(where).params;
 
 const dto = (text: string, scheduledAt = LATER()) => ({
   draftId: 'd1',
@@ -128,13 +182,18 @@ describe('ComposerSchedulingService: an edit sends a scheduled post back for app
         status: 'draft',
         movedToDrafts: true,
         approvalRequested: true,
+        // Internal: this call wrote the request, so the approvers are told
+        // (the controller strips it from the response).
+        notifyApprovers: true,
       });
       // Nothing is queued, and the old job is gone (both names, as cancel does).
       expect(h.queue.add).not.toHaveBeenCalled();
       expect(h.removed.sort()).toEqual(['composer-publish-d1', 'post-d1-123']);
       expect(h.calendar.removePostEvent).toHaveBeenCalledWith('d1');
 
-      const write = h.updates.find((u) => u.status === 'draft');
+      // One transaction: the claim and its history row.
+      expect(h.updates.find((u) => u.status === 'draft')).toBeUndefined();
+      const write = h.txUpdates.find((u) => u.status === 'draft');
       expect(write).toMatchObject({
         status: 'draft',
         jobId: null,
@@ -150,7 +209,7 @@ describe('ComposerSchedulingService: an edit sends a scheduled post back for app
         rejectedAt: null,
       });
       expect(approval?.byPolicy).toBeUndefined();
-      expect(h.inserts).toContainEqual(
+      expect(h.txInserts).toContainEqual(
         expect.objectContaining({
           postId: 'd1',
           action: 'approval_requested',
@@ -178,7 +237,7 @@ describe('ComposerSchedulingService: an edit sends a scheduled post back for app
       movedToDrafts: true,
       approvalRequested: true,
     });
-    const write = h.updates.find((u) => u.status === 'draft');
+    const write = h.txUpdates.find((u) => u.status === 'draft');
     const approval = readApproval(write.metadata);
     expect(approval).toMatchObject({
       requestedById: 'member',
@@ -227,4 +286,90 @@ describe('ComposerSchedulingService: an edit sends a scheduled post back for app
     ).toBe('APPROVAL_STALE');
     expect(h.updates).toEqual([]);
   });
+});
+
+describe('ComposerSchedulingService: the send-back is one conditional claim', () => {
+  it('claims the row only while it is still scheduled under the job that was read', async () => {
+    const h = make([storedRow()]);
+    await h.svc.schedule('w1', 'editor', dto('edited') as any, 'MEMBER');
+    expect(h.txWheres).toHaveLength(1);
+    const params = paramsOf(h.txWheres[0]);
+    expect(params).toEqual(
+      expect.arrayContaining(['d1', 'w1', 'scheduled', 'post-d1-123']),
+    );
+  });
+
+  it('a second submit that loses the claim returns the same answer, tells nobody and touches nothing', async () => {
+    const pending = {
+      ...storedRow({ status: 'draft', jobId: null }),
+      metadata: {
+        ...STORED_META,
+        approval: newApprovalRequest('editor'),
+      },
+    };
+    const h = make([storedRow()], { claims: false, after: [pending] });
+    const when = LATER();
+    const result = await h.svc.schedule(
+      'w1',
+      'editor',
+      dto('edited', when) as any,
+      'MEMBER',
+    );
+    expect(result).toEqual({
+      postId: 'd1',
+      scheduledAt: new Date(when).toISOString(),
+      status: 'draft',
+      movedToDrafts: true,
+      approvalRequested: true,
+    });
+    expect(result).not.toHaveProperty('notifyApprovers');
+    expect(h.txInserts).toEqual([]);
+    expect(h.removed).toEqual([]);
+    expect(h.calendar.removePostEvent).not.toHaveBeenCalled();
+  });
+
+  it.each(['publishing', 'published', 'scheduled'])(
+    'a post that is %s by the time of the claim is never overwritten: 409, its job kept',
+    async (status) => {
+      const h = make([storedRow()], {
+        claims: false,
+        after: [storedRow({ status, jobId: 'post-d1-999' })],
+      });
+      await expect(
+        h.svc.schedule('w1', 'editor', dto('edited') as any, 'MEMBER'),
+      ).rejects.toBeInstanceOf(ConflictException);
+      expect(h.txInserts).toEqual([]);
+      expect(h.removed).toEqual([]);
+      expect(h.calendar.removePostEvent).not.toHaveBeenCalled();
+    },
+  );
+});
+
+describe('ComposerSchedulingService: a published channel is never sent back', () => {
+  it.each([
+    [
+      'POST_PARTLY_PUBLISHED',
+      [
+        { channelId: '7', platform: 'facebook', publishStatus: 'published' },
+        { channelId: '8', platform: 'instagram', status: 'draft' },
+      ],
+    ],
+    [
+      'POST_ALREADY_PUBLISHED',
+      [{ channelId: '7', platform: 'facebook', status: 'published' }],
+    ],
+  ])(
+    'refuses with %s before any write, so approving can never republish it',
+    async (code, targets) => {
+      const h = make([storedRow({ targets })]);
+      expect(
+        await codeOf(
+          h.svc.schedule('w1', 'editor', dto('edited') as any, 'MEMBER'),
+        ),
+      ).toBe(code);
+      expect(h.txUpdates).toEqual([]);
+      expect(h.updates).toEqual([]);
+      expect(h.removed).toEqual([]);
+    },
+  );
 });

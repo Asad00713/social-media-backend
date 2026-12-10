@@ -210,8 +210,14 @@ export class ComposerController {
     @Body() dto: ScheduleDraftDto,
     @CurrentWorkspaceRole() role: CallerRole,
   ) {
-    const result = await this.scheduling.schedule(wsId, user.userId, dto, role);
-    if (result.movedToDrafts) {
+    const { notifyApprovers, ...result } = await this.scheduling.schedule(
+      wsId,
+      user.userId,
+      dto,
+      role,
+    );
+    // Only the call that wrote the request tells the approvers.
+    if (notifyApprovers) {
       await this.approvals.notifySentBack(wsId, result.postId);
     }
     return result;
