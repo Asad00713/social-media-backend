@@ -877,6 +877,54 @@ describe('DraftApprovalService emails', () => {
         ).toBe(false);
       });
 
+      it('is false on a draft approved after it was sent back: approving clears the rejection', async () => {
+        const h = setup();
+        pending(h);
+        await h.service.reject(WS, POST, ADMIN, 'ADMIN', 'Fix the date');
+        await settle();
+        await approve(h);
+        expect(h.row.metadata.approval.rejectedAt).toBeNull();
+        expect(h.row.metadata.approval.rejectionReason).toBeNull();
+        expect(
+          (await h.service.get(WS, POST, REQUESTER, 'MEMBER')).canRequest,
+        ).toBe(false);
+      });
+
+      it('is true for the author once an approved draft is edited: the grant no longer covers it', async () => {
+        const h = setup();
+        pending(h);
+        await approve(h);
+        h.row.content = 'Summer menu is here, now with prices';
+        expect(
+          (await h.service.get(WS, POST, REQUESTER, 'MEMBER')).canRequest,
+        ).toBe(true);
+      });
+
+      it('asking on an edited approved draft drops the old grant and tells the approvers again', async () => {
+        const h = setup();
+        pending(h);
+        await approve(h);
+        h.row.content = 'Summer menu is here, now with prices';
+        h.bell.approvalRequested.mockClear();
+        h.history.length = 0;
+        const view = await ask(h);
+        const stored = h.row.metadata.approval;
+        expect(stored.approvedById).toBeNull();
+        expect(stored.approvedAt).toBeNull();
+        expect(stored.approvedFingerprint).toBeNull();
+        expect(stored.requestedById).toBe(REQUESTER);
+        expect(stored.requestedAt).not.toBe('2026-10-26T09:00:00.000Z');
+        expect(h.history.map((r) => r.action)).toEqual(['approval_requested']);
+        expect(
+          h.bell.approvalRequested.mock.calls.map((c) => c[0]).sort(),
+        ).toEqual([ADMIN, OWNER]);
+        expect(view.state).toBe('pending');
+        expect(view.canRequest).toBe(false);
+        expect((await h.service.get(WS, POST, ADMIN, 'ADMIN')).canApprove).toBe(
+          true,
+        );
+      });
+
       // The button the view offers must do something: canRequest is true
       // exactly when setRequired(true) would tell the approvers.
       it('agrees with setRequired(true): canRequest is true exactly when asking tells the approvers', async () => {
@@ -889,7 +937,24 @@ describe('DraftApprovalService emails', () => {
           await settle();
           h.bell.approvalRequested.mockClear();
         };
+        const approvedAfterSentBack: Prep = async (h) => {
+          await sentBack(h);
+          await approve(h);
+          h.bell.approvalRequested.mockClear();
+        };
+        const editedAfterApproval: Prep = async (h) => {
+          pending(h);
+          await approve(h);
+          h.row.content = 'Summer menu is here, now with prices';
+          h.bell.approvalRequested.mockClear();
+        };
         const cases = [
+          [approvedAfterSentBack, REQUESTER, 'MEMBER'],
+          [approvedAfterSentBack, ADMIN, 'ADMIN'],
+          [editedAfterApproval, REQUESTER, 'MEMBER'],
+          [editedAfterApproval, ADMIN, 'ADMIN'],
+          [editedAfterApproval, OTHER_MEMBER, 'MEMBER'],
+          [editedAfterApproval, OWNER, 'OWNER'],
           [fresh, REQUESTER, 'MEMBER'],
           [fresh, ADMIN, 'ADMIN'],
           [fresh, OTHER_MEMBER, 'MEMBER'],
@@ -1211,6 +1276,22 @@ describe('the workspace hears about every approval change', () => {
           scheduled: false,
           actorId: REQUESTER,
         }),
+      ],
+    ]);
+  });
+
+  it('says pending when an edited draft goes back for approval', async () => {
+    const h = setup();
+    pending(h);
+    await approve(h);
+    h.row.content = 'Summer menu is here, now with prices';
+    h.realtime.emit.mockClear();
+    await ask(h);
+    expect(live(h)).toEqual([
+      [
+        WS,
+        'approval.changed',
+        expect.objectContaining({ state: 'pending', actorId: REQUESTER }),
       ],
     ]);
   });
