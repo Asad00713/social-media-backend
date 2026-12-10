@@ -4,7 +4,14 @@ export type Capability =
   | 'workspace:delete'
   | 'team:view'
   | 'team:manage'
+  /** Refresh a channel, rename or pin it, reorder channels, manage Pinterest boards. */
   | 'channels:manage'
+  /**
+   * Connect, reconnect, pause, resume or disconnect a channel, delete its
+   * history, restore it, purge its YouTube data, and send connect links.
+   * These spend plan channel slots or stop the whole team's publishing.
+   */
+  | 'channels:connect'
   | 'posts:publish'
   /** See posts, the planner and insights. A Viewer (GUEST) holds it. */
   | 'posts:view'
@@ -41,6 +48,7 @@ export const CAPABILITY_MIN_ROLE: Record<Capability, WorkspaceRole> = {
   'team:view': 'GUEST',
   'team:manage': 'ADMIN',
   'channels:manage': 'MEMBER',
+  'channels:connect': 'ADMIN',
   'posts:publish': 'MEMBER',
   'posts:approve': 'ADMIN',
   'inbox:reply': 'MEMBER',

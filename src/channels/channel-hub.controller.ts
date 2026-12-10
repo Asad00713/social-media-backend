@@ -57,8 +57,11 @@ export class ChannelHubController {
     return this.summaries.getSummary(workspaceId);
   }
 
-  /** Same capability as editing or disconnecting a channel. */
-  @RequireCapability('channels:manage')
+  /**
+   * Same capability as disconnecting a channel: a pause stops the whole
+   * team's publishing to it, so it is an admin action (QA #24).
+   */
+  @RequireCapability('channels:connect')
   @Post(':channelId/pause')
   @HttpCode(HttpStatus.OK)
   async pause(
@@ -69,7 +72,7 @@ export class ChannelHubController {
     return this.pauses.pause(workspaceId, channelId, user.userId);
   }
 
-  @RequireCapability('channels:manage')
+  @RequireCapability('channels:connect')
   @Post(':channelId/resume')
   @HttpCode(HttpStatus.OK)
   async resume(
@@ -81,7 +84,7 @@ export class ChannelHubController {
 
   /**
    * The channel page's Settings tab: nickname and the sidebar pin. Same
-   * capability as editing or disconnecting a channel. A channel of another
+   * capability as editing a channel; a member holds it. A channel of another
    * workspace is a 404.
    */
   @RequireCapability('channels:manage')
@@ -94,7 +97,7 @@ export class ChannelHubController {
     return this.settings.update(workspaceId, channelId, dto);
   }
 
-  /** Whoever can connect channels can ask for one we do not support yet. */
+  /** Asking for a network we do not support yet spends nothing, so a member may. */
   @RequireCapability('channels:manage')
   @Post('network-requests')
   @HttpCode(HttpStatus.CREATED)

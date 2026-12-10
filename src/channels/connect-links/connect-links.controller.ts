@@ -23,7 +23,7 @@ import {
 
 /**
  * The sender side of connect links ("Ask someone to connect"). Everything here
- * needs `channels:manage`, the same capability as connecting a channel; a
+ * needs `channels:connect`, the same capability as connecting a channel; a
  * `:linkId` of another workspace is a 404.
  *
  * Shares the `channels/workspaces/:workspaceId` prefix with ChannelsController,
@@ -32,7 +32,7 @@ import {
  */
 @Controller('channels/workspaces/:workspaceId/connect-links')
 @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
-@RequireCapability('channels:manage')
+@RequireCapability('channels:connect')
 export class ConnectLinksController {
   constructor(private readonly links: ConnectLinksService) {}
 

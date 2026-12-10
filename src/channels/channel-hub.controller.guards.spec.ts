@@ -21,9 +21,9 @@ const EXPECTED: Record<
   { cap: Capability; method: string; path: string }
 > = {
   summary: { cap: 'posts:view', method: 'GET', path: 'summary' },
-  pause: { cap: 'channels:manage', method: 'POST', path: ':channelId/pause' },
+  pause: { cap: 'channels:connect', method: 'POST', path: ':channelId/pause' },
   resume: {
-    cap: 'channels:manage',
+    cap: 'channels:connect',
     method: 'POST',
     path: ':channelId/resume',
   },
@@ -83,18 +83,48 @@ describe('ChannelHubController', () => {
     },
   );
 
-  it('the pause routes need the same capability as editing a channel', () => {
+  it('pausing needs the same capability as disconnecting; settings the same as editing', () => {
     const channels = ChannelsController.prototype as unknown as Record<
       string,
       object
     >;
-    const editCap: unknown = Reflect.getMetadata(
-      REQUIRE_CAPABILITY,
-      channels.updateChannel,
+    const capOf = (h: string): unknown =>
+      Reflect.getMetadata(REQUIRE_CAPABILITY, channels[h]);
+    expect(EXPECTED.pause.cap).toBe(capOf('deleteChannel'));
+    expect(EXPECTED.resume.cap).toBe(capOf('deleteChannel'));
+    expect(EXPECTED.updateSettings.cap).toBe(capOf('updateChannel'));
+  });
+
+  describe('POST :channelId/pause through the real role guard (QA #24)', () => {
+    const run = (role: WorkspaceRole) => {
+      const roles = {
+        getRole: jest.fn(() => Promise.resolve(role)),
+        isPlatformSuperAdmin: jest.fn(() => Promise.resolve(false)),
+      } as unknown as WorkspaceRoleService;
+      const guard = new WorkspaceRoleGuard(new Reflector(), roles);
+      const ctx = {
+        switchToHttp: () => ({
+          getRequest: () => ({
+            user: { userId: 'u1' },
+            params: { workspaceId: 'w1', channelId: '7' },
+          }),
+        }),
+        getHandler: () => proto.pause,
+        getClass: () => ChannelHubController,
+      } as unknown as ExecutionContext;
+      return guard.canActivate(ctx);
+    };
+
+    it.each<WorkspaceRole>(['GUEST', 'MEMBER'])('refuses a %s', async (role) => {
+      await expect(run(role)).rejects.toBeInstanceOf(ForbiddenException);
+    });
+
+    it.each<WorkspaceRole>(['ADMIN', 'OWNER'])(
+      'lets a %s through',
+      async (role) => {
+        await expect(run(role)).resolves.toBe(true);
+      },
     );
-    expect(EXPECTED.pause.cap).toBe(editCap);
-    expect(EXPECTED.resume.cap).toBe(editCap);
-    expect(EXPECTED.updateSettings.cap).toBe(editCap);
   });
 
   describe('PATCH :channelId/settings through the real role guard', () => {

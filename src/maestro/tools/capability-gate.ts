@@ -36,7 +36,7 @@ export const TOOL_ACCESS: Record<string, Capability | 'read'> = {
   create_snippet: 'posts:draft',
   save_link: 'posts:draft',
   // channels. connect_channel only offers the user a button; the connection
-  // itself is made by the user's own call to a channels:manage route.
+  // itself is made by the user's own call to a channels:connect route.
   list_channels: 'read',
   get_channel_stats: 'read',
   connect_channel: 'read',

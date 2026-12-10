@@ -38,12 +38,13 @@ describe('roleCan', () => {
   });
 
   /** Mirrored by the frontend's `capabilities.ts`; this list pins the shared keys. */
-  it('the map has exactly these 18 keys', () => {
+  it('the map has exactly these 19 keys', () => {
     expect(Object.keys(CAPABILITY_MIN_ROLE).sort()).toEqual(
       [
         'analytics:view',
         'billing:manage',
         'brand:manage',
+        'channels:connect',
         'channels:manage',
         'inbox:reply',
         'inbox:view',
@@ -61,6 +62,21 @@ describe('roleCan', () => {
         'workspace:manage',
       ].sort(),
     );
+  });
+
+  /**
+   * Connecting, reconnecting, pausing and disconnecting a channel (and
+   * deleting its history) spend plan slots or stop the whole team's
+   * publishing, so they are admin actions; a member keeps channels:manage
+   * for refresh, nickname, pin, reorder and Pinterest boards (QA #24).
+   */
+  it('keeps connecting channels ADMIN+ while a member still manages them', () => {
+    expect(CAPABILITY_MIN_ROLE['channels:connect']).toBe('ADMIN');
+    expect(roleCan('GUEST', 'channels:connect')).toBe(false);
+    expect(roleCan('MEMBER', 'channels:connect')).toBe(false);
+    expect(roleCan('ADMIN', 'channels:connect')).toBe(true);
+    expect(roleCan('OWNER', 'channels:connect')).toBe(true);
+    expect(roleCan('MEMBER', 'channels:manage')).toBe(true);
   });
 
   it('ADMIN cannot manage billing', () => {
