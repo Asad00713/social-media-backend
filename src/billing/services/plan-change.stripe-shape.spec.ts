@@ -524,3 +524,183 @@ describe('upgrading while a downgrade is scheduled', () => {
     expect(written.some((v) => 'scheduledPlanCode' in v)).toBe(false);
   });
 });
+
+/**
+ * Choosing a plan after cancelling at period end.
+ *
+ * Sandbox E2E, 2026-12-09: cancel, then upgrade. The upgrade was charged, but
+ * Stripe's `cancel_at_period_end` stayed on (and so did our row), so the
+ * subscription the customer had just paid more for still ended at the period
+ * end. Picking a plan IS choosing to stay, both ways: up and down.
+ */
+describe('choosing a plan after cancelling at period end', () => {
+  const CANCELLING = {
+    ...STRIPE_SUBSCRIPTION,
+    planCode: 'PRO',
+    cancelAtPeriodEnd: true,
+    // What the cancel path writes beside the flag.
+    scheduledPlanCode: 'FREE',
+    scheduledChangeAt: STRIPE_SUBSCRIPTION.currentPeriodEnd,
+  };
+  const MAX_PLAN = {
+    ...PRO_PLAN,
+    id: 3,
+    code: 'MAX',
+    name: 'Max',
+    basePriceCents: 79000,
+    stripePriceId: 'price_max',
+  };
+  const BASIC_PLAN = {
+    ...PRO_PLAN,
+    id: 4,
+    code: 'BASIC',
+    name: 'Basic',
+    basePriceCents: 10000,
+    stripePriceId: 'price_basic',
+  };
+
+  function preview(
+    service: PlanChangeService,
+    to: { code: string; name: string; priceCents: number },
+  ) {
+    jest.spyOn(service, 'previewPlanChange').mockResolvedValue({
+      currentPlan: { code: 'PRO', name: 'Pro', priceCents: 20000 },
+      newPlan: to,
+      isUpgrade: to.priceCents > 20000,
+      proratedAmountCents: 0,
+      effectiveDate: '2026-10-01',
+      newLimits: {
+        channelsPerWorkspace: 10,
+        membersPerWorkspace: 5,
+        maxWorkspaces: 3,
+      },
+      validationIssues: [],
+      canChange: true,
+    });
+  }
+
+  function recordWrites(): Record<string, unknown>[] {
+    const written: Record<string, unknown>[] = [];
+    mockDb.update.mockImplementation(() => {
+      const chain: any = {
+        set: (values: Record<string, unknown>) => {
+          written.push(values);
+          return chain;
+        },
+        where: () => chain,
+        returning: () => Promise.resolve([{ id: 1 }]),
+        then: (resolve: (v: unknown) => unknown) =>
+          Promise.resolve([{ id: 1 }]).then(resolve),
+      };
+      return chain;
+    });
+    return written;
+  }
+
+  it('an upgrade ends the cancellation at Stripe and on our row', async () => {
+    const { service, adapter } = makeService();
+    preview(service, { code: 'MAX', name: 'Max', priceCents: 79000 });
+    const written = recordWrites();
+    selectResults = [[{ ...CANCELLING }], [MAX_PLAN], NO_PROVIDER_ROWS, []];
+
+    await service.changePlan('ws-1', 'user-1', 'MAX');
+
+    expect(adapter.changePlan.mock.calls).toEqual([
+      [42, 'MAX', 'up', { endCancellation: true }],
+    ]);
+    expect(written).toContainEqual(
+      expect.objectContaining({ planCode: 'MAX', cancelAtPeriodEnd: false }),
+    );
+  });
+
+  it('a downgrade ends the cancellation too, and schedules the lower plan', async () => {
+    const { service, adapter } = makeService();
+    preview(service, { code: 'BASIC', name: 'Basic', priceCents: 10000 });
+    const written = recordWrites();
+    selectResults = [[{ ...CANCELLING }], [BASIC_PLAN], NO_PROVIDER_ROWS];
+
+    await service.changePlan('ws-1', 'user-1', 'BASIC');
+
+    expect(adapter.changePlan.mock.calls).toEqual([
+      [42, 'BASIC', 'down', { endCancellation: true }],
+    ]);
+    expect(written).toContainEqual(
+      expect.objectContaining({
+        scheduledPlanCode: 'BASIC',
+        cancelAtPeriodEnd: false,
+      }),
+    );
+  });
+
+  it('a refused upgrade leaves the cancellation on our row', async () => {
+    const { service, adapter } = makeService();
+    preview(service, { code: 'MAX', name: 'Max', priceCents: 79000 });
+    const refusal = new Error('Your card was declined');
+    adapter.changePlan.mockRejectedValue(refusal);
+    const written = recordWrites();
+    selectResults = [[{ ...CANCELLING }], [MAX_PLAN], NO_PROVIDER_ROWS, []];
+
+    await expect(service.changePlan('ws-1', 'user-1', 'MAX')).rejects.toBe(
+      refusal,
+    );
+
+    expect(written.some((v) => 'cancelAtPeriodEnd' in v)).toBe(false);
+  });
+});
+
+/**
+ * Cancelling while a paid downgrade is scheduled.
+ *
+ * The scheduled downgrade already moved Stripe to the LOWER price, and the
+ * cancel overwrites our schedule with FREE. Nothing then remembered that
+ * Stripe was on the lower price: an upgrade after that prorated from it
+ * (Max - Basic instead of Max - Pro), and a reactivation from the portal
+ * renewed at it. The cancel puts the paid plan back first.
+ */
+describe('cancelling while a paid downgrade is scheduled', () => {
+  it('puts Stripe back on the plan being paid for, then cancels', async () => {
+    const { service, adapter } = makeService();
+    const order: string[] = [];
+    adapter.changePlan.mockImplementation((_id: number, code: string) => {
+      order.push(`changePlan:${code}`);
+      return Promise.resolve(undefined);
+    });
+    adapter.cancel.mockImplementation(() => {
+      order.push('cancel');
+      return Promise.resolve(undefined);
+    });
+    selectResults = [
+      [WORKSPACE_ROW],
+      [
+        {
+          ...STRIPE_SUBSCRIPTION,
+          planCode: 'PRO',
+          scheduledPlanCode: 'BASIC',
+          scheduledChangeAt: STRIPE_SUBSCRIPTION.currentPeriodEnd,
+        },
+      ],
+      [FREE_PLAN],
+      NO_PROVIDER_ROWS,
+    ];
+
+    await service.downgradeToFree('ws-1', 'user-1');
+
+    expect(order).toEqual(['changePlan:PRO', 'cancel']);
+    expect(adapter.changePlan).toHaveBeenCalledWith(42, 'PRO', 'down');
+  });
+
+  it('touches no price when nothing was scheduled', async () => {
+    const { service, adapter } = makeService();
+    selectResults = [
+      [WORKSPACE_ROW],
+      [{ ...STRIPE_SUBSCRIPTION, scheduledPlanCode: null }],
+      [FREE_PLAN],
+      NO_PROVIDER_ROWS,
+    ];
+
+    await service.downgradeToFree('ws-1', 'user-1');
+
+    expect(adapter.changePlan).not.toHaveBeenCalled();
+    expect(adapter.cancel).toHaveBeenCalledWith(42, true);
+  });
+});

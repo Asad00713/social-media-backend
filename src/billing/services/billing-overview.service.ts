@@ -12,8 +12,11 @@ import { and, desc, eq, gte, notLike, sql } from 'drizzle-orm';
 import { DRIZZLE } from '../../drizzle/drizzle.module';
 import type { DbType } from '../../drizzle/db';
 import {
+  addonPricing,
   aiUsageLog,
   billingPaymentAlerts,
+  plans,
+  subscriptionItems,
   type Subscription,
 } from '../../drizzle/schema';
 import { BestTimesCache } from '../../planner/lib/best-times-cache';
@@ -206,15 +209,19 @@ export class BillingOverviewService {
     const periodEnd = paidSub?.currentPeriodEnd?.toISOString() ?? null;
     const monthlyTotal = dash.billing.monthlyTotal;
 
-    const [profile, paymentFailure, byFeature] = await Promise.all([
-      paidSub && adapter
-        ? this.profileOf(adapter, paidSub)
-        : Promise.resolve({ profile: null, unavailable: false }),
-      status === 'past_due' && paidSub && adapter
-        ? this.paymentFailureOf(adapter, paidSub, ownerId, monthlyTotal)
-        : Promise.resolve(null),
-      this.aiUsageByFeature(workspaceId),
-    ]);
+    const [profile, paymentFailure, byFeature, nextInvoiceCents] =
+      await Promise.all([
+        paidSub && adapter
+          ? this.profileOf(adapter, paidSub)
+          : Promise.resolve({ profile: null, unavailable: false }),
+        status === 'past_due' && paidSub && adapter
+          ? this.paymentFailureOf(adapter, paidSub, ownerId, monthlyTotal)
+          : Promise.resolve(null),
+        this.aiUsageByFeature(workspaceId),
+        paidSub && !cancelling
+          ? this.nextInvoiceCents(paidSub, monthlyTotal)
+          : Promise.resolve(monthlyTotal),
+      ]);
 
     const usage = dash.usage;
     return {
@@ -235,7 +242,7 @@ export class BillingOverviewService {
       paymentFailure,
       nextInvoice:
         paidSub && !cancelling && periodEnd
-          ? { amountCents: monthlyTotal, currency: 'USD', date: periodEnd }
+          ? { amountCents: nextInvoiceCents, currency: 'USD', date: periodEnd }
           : null,
       usage: {
         channels: {
@@ -399,6 +406,58 @@ export class BillingOverviewService {
     if (!(await isWorkspaceLive(this.db, workspaceId))) {
       throw new NotFoundException('Workspace not found');
     }
+  }
+
+  /**
+   * What the renewal will bill. With a paid downgrade scheduled that is NOT
+   * the current total: `scheduleDowngrade` already moved every provider line
+   * to the lower plan's price, so the renewal bills the lower base plus each
+   * add-on at the lower plan's add-on price. An add-on the lower plan does not
+   * price keeps its current one; a scheduled plan that no longer exists falls
+   * back to the current total rather than inventing a number.
+   */
+  private async nextInvoiceCents(
+    sub: Subscription,
+    currentTotal: number,
+  ): Promise<number> {
+    const code = sub.scheduledPlanCode;
+    if (!code || code === 'FREE') return currentTotal;
+
+    const [plan] = await this.db
+      .select({ basePriceCents: plans.basePriceCents })
+      .from(plans)
+      .where(eq(plans.code, code))
+      .limit(1);
+    if (!plan) return currentTotal;
+
+    const [items, prices] = await Promise.all([
+      this.db
+        .select({
+          itemType: subscriptionItems.itemType,
+          quantity: subscriptionItems.quantity,
+          unitPriceCents: subscriptionItems.unitPriceCents,
+        })
+        .from(subscriptionItems)
+        .where(eq(subscriptionItems.subscriptionId, sub.id)),
+      this.db
+        .select({
+          addonType: addonPricing.addonType,
+          pricePerUnitCents: addonPricing.pricePerUnitCents,
+        })
+        .from(addonPricing)
+        .where(eq(addonPricing.planCode, code)),
+    ]);
+    const priceOf = new Map(
+      prices.map((p) => [p.addonType, p.pricePerUnitCents]),
+    );
+
+    let total = plan.basePriceCents;
+    for (const item of items) {
+      if (item.itemType === 'BASE_PLAN') continue;
+      total +=
+        (priceOf.get(item.itemType) ?? item.unitPriceCents) * item.quantity;
+    }
+    return total;
   }
 
   private statusOf(sub: Subscription): BillingOverview['status'] {

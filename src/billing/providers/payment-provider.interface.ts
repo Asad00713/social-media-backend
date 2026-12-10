@@ -28,6 +28,10 @@ export type PurchaseResult =
  */
 export type PlanChangeDirection = 'up' | 'down';
 
+export interface PlanChangeOptions {
+  endCancellation?: boolean;
+}
+
 /**
  * What the hosted billing portal should open on. `update_payment_method` goes
  * straight to the card form where the provider supports it; `portal` is the
@@ -53,7 +57,7 @@ export interface ProviderInvoice {
 
 /**
  * The card and billing contact on file. `billingDetails` is null where the
- * provider does not hand them over (Stripe: we mirror cards, not customers).
+ * provider does not hand them over.
  */
 export interface BillingProfile {
   card: { brand: string | null; last4: string | null } | null;
@@ -175,11 +179,18 @@ export interface PaymentProviderAdapter {
    * inferring it means reading the old and new prices and comparing them,
    * which is a second source of truth about which direction a change is, next
    * to the `PLAN_HIERARCHY` the service already decided it with.
+   *
+   * `opts.endCancellation`: the account had cancelled at period end and is now
+   * choosing a plan, i.e. choosing to stay. The cancellation ends in the SAME
+   * provider call as the plan change, so a refused upgrade charge leaves it
+   * cancelled exactly as before. Only Stripe honours it today; the adapters
+   * being retired ignore it.
    */
   changePlan(
     subscriptionId: number,
     newPlanCode: string,
     direction: PlanChangeDirection,
+    opts?: PlanChangeOptions,
   ): Promise<void>;
 
   purchaseAddon(

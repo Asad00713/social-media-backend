@@ -150,6 +150,7 @@ const EXPECTED: Array<
       getBillingOverview: 'billing:manage',
       getProviderInvoices: 'billing:manage',
       createPortalLink: 'billing:manage',
+      updateBillingDetails: 'billing:manage',
     },
   ],
   [
