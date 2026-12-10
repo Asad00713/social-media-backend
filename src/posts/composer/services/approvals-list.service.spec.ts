@@ -162,6 +162,27 @@ describe('ApprovalsListService', () => {
     expect(list.approved[0].state).toBe('approved');
   });
 
+  it('says who approved an approved draft, and when', async () => {
+    const { svc } = service([approvedRow()]);
+    const list = await svc.list(WS, AUTHOR, 'ADMIN');
+    expect(list.approved[0].approvedBy).toEqual({
+      id: APPROVER,
+      name: 'Sana Noor',
+    });
+    expect(list.approved[0].approvedAt).toBe('2026-11-28T10:00:00.000Z');
+  });
+
+  it('carries no approver on a waiting draft, even one whose grant an edit voided', async () => {
+    const edited = approvedRow();
+    edited.content = 'Launch day, edited after the grant';
+    const { svc } = service([awaitingRow({ id: 'p2' }), edited]);
+    const list = await svc.list(WS, APPROVER, 'ADMIN');
+    for (const item of list.awaiting) {
+      expect(item.approvedBy).toBeNull();
+      expect(item.approvedAt).toBeNull();
+    }
+  });
+
   it('buckets a sent-back draft as rejected, with the reason', async () => {
     const { svc } = service([
       awaitingRow({
