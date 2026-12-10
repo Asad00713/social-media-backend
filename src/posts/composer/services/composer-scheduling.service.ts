@@ -28,6 +28,7 @@ import type { CallerRole } from '../../../workspace-members/caller-role';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
 import { and, eq, isNull } from 'drizzle-orm';
+import type { DbType } from '../../../drizzle/db';
 import { DRIZZLE } from '../../../drizzle/drizzle.module';
 import { posts, postHistory } from '../../../drizzle/schema/posts.schema';
 import { QUEUES } from '../../../queue/queue.module';
@@ -657,7 +658,10 @@ export class ComposerSchedulingService {
     // only while the post is still scheduled under the job that was read.
     // A double submit claims it once, and a post the worker has already
     // taken ('publishing') is never turned back into a draft.
-    const claimed: boolean = await this.db.transaction(async (tx: any) => {
+    // Typed at the boundary (`this.db` is `any` in this service), so the
+    // claim's columns and the history row are checked by the compiler.
+    const db = this.db as DbType;
+    const claimed = await db.transaction(async (tx) => {
       const rows = await tx
         .update(posts)
         .set({
@@ -741,8 +745,13 @@ export class ComposerSchedulingService {
     draftId: string,
     scheduledAt: Date,
   ): Promise<ScheduleResult> {
-    const [row] = (await this.db
-      .select()
+    const db = this.db as DbType;
+    const [row] = await db
+      .select({
+        status: posts.status,
+        metadata: posts.metadata,
+        scheduledAt: posts.scheduledAt,
+      })
       .from(posts)
       .where(
         and(
@@ -751,9 +760,7 @@ export class ComposerSchedulingService {
           livePosts(),
         ),
       )
-      .limit(1)) as Array<
-      Pick<typeof posts.$inferSelect, 'status' | 'metadata' | 'scheduledAt'>
-    >;
+      .limit(1);
     const request = row?.status === 'draft' ? readApproval(row.metadata) : null;
     if (request && !request.approvedAt) {
       return {

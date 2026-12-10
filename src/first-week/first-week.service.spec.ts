@@ -779,7 +779,8 @@ describe('FirstWeekService.unschedule', () => {
             statusCode: 403,
             error: 'Forbidden',
             code: 'NOT_YOUR_POST',
-            message: 'Only an admin or the owner can move a post someone else made back to drafts.',
+            message:
+              'Only an admin or the owner can move a post someone else made back to drafts.',
           });
         }
         return { success: true };

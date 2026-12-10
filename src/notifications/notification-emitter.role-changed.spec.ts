@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/no-unsafe-argument -- test doubles are loosely typed */
+/* eslint-disable @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access -- test doubles are loosely typed */
 import { NOTIFICATION_TYPES } from '../drizzle/schema/notifications.schema';
 import { NotificationEmitterService } from './notification-emitter.service';
 

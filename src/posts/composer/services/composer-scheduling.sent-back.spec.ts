@@ -73,7 +73,8 @@ function make(
           where: (w: any) => {
             txWheres.push(w);
             return {
-              returning: async () => (opts.claims === false ? [] : [{ id: 'd1' }]),
+              returning: async () =>
+                opts.claims === false ? [] : [{ id: 'd1' }],
             };
           },
         };
@@ -89,7 +90,8 @@ function make(
     select: () => ({
       from: () => ({
         where: () => ({
-          limit: async () => (reads++ === 0 ? existing : (opts.after ?? existing)),
+          limit: async () =>
+            reads++ === 0 ? existing : (opts.after ?? existing),
         }),
       }),
     }),
