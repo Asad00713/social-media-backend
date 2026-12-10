@@ -29,6 +29,8 @@ import {
 import { NotificationEmitterService } from '../../../notifications/notification-emitter.service';
 import { NotifyService } from '../../../notifications/notify.service';
 import { RecipientsService } from '../../../notifications/recipients.service';
+import { AnalyticsEventEmitter } from '../../../realtime/analytics-event-emitter.service';
+import type { ApprovalChangedPayload } from '../../../realtime/types/analytics-events.types';
 import { assertRoleCan } from '../../../workspace-members/workspace-role.guard';
 import { roleCan } from '../../../workspace-members/role-capabilities';
 import type { CallerRole } from '../../../workspace-members/caller-role';
@@ -191,6 +193,9 @@ export class DraftApprovalService {
     // Likewise: the module provides it, and approving a dated draft needs it.
     // A test that only checks the grant can leave it out.
     private readonly scheduling?: ComposerSchedulingService,
+    // The workspace's live channel, so an open board, composer or planner
+    // refreshes without a reload. Optional in the type for the same reason.
+    private readonly realtime?: AnalyticsEventEmitter,
   ) {}
 
   /** A draft not saved to the server yet reads as "not required". */
@@ -271,6 +276,7 @@ export class DraftApprovalService {
         if (changed) {
           // Not awaited, like the first request.
           void this.notifyApprovers(workspaceId, row, userId, now);
+          this.announce(workspaceId, postId, 'pending', userId);
         }
         return this.view(
           workspaceId,
@@ -292,6 +298,7 @@ export class DraftApprovalService {
             current.requestedById,
             current.requestedAt,
           );
+          this.announce(workspaceId, postId, 'pending', userId);
         }
         return this.view(
           workspaceId,
@@ -318,6 +325,7 @@ export class DraftApprovalService {
           userId,
           request.requestedAt,
         );
+        this.announce(workspaceId, postId, 'pending', userId);
       }
     } else {
       if (!current) return this.view(workspaceId, row, userId, role);
@@ -327,13 +335,14 @@ export class DraftApprovalService {
           "The workspace approval policy covers this post's author, so its approval can't be switched off.",
         );
       }
-      await this.writeApproval(
+      const cleared = await this.writeApproval(
         workspaceId,
         postId,
         null,
         'approval_cleared',
         userId,
       );
+      if (cleared) this.announce(workspaceId, postId, 'none', userId);
     }
     return this.view(
       workspaceId,
@@ -436,9 +445,15 @@ export class DraftApprovalService {
     // any of its own refusals, so the draft is left approved and unscheduled
     // rather than half-scheduled.
     let scheduled = false;
-    if (row.scheduledAt && this.scheduling) {
-      await this.scheduling.scheduleApproved(workspaceId, userId, postId);
-      scheduled = true;
+    try {
+      if (row.scheduledAt && this.scheduling) {
+        await this.scheduling.scheduleApproved(workspaceId, userId, postId);
+        scheduled = true;
+      }
+    } finally {
+      // The grant stands even when scheduling is refused, so the board
+      // hears about it either way, and whether it reached the queue.
+      this.announce(workspaceId, postId, 'approved', userId, scheduled);
     }
 
     return this.view(
@@ -522,6 +537,7 @@ export class DraftApprovalService {
       current.requestedById,
       reason,
     );
+    this.announce(workspaceId, postId, 'rejected', userId);
     return this.view(
       workspaceId,
       await this.findRow(workspaceId, postId),
@@ -531,6 +547,34 @@ export class DraftApprovalService {
   }
 
   // ---------------------------------------------------------------------------
+
+  /**
+   * Tell the workspace's open boards, composers and planners that one
+   * draft's approval moved. Never throws: the write already happened, and a
+   * dead socket must not turn it into an error for the person who made it.
+   */
+  private announce(
+    workspaceId: string,
+    postId: string,
+    state: ApprovalChangedPayload['state'],
+    actorId: string,
+    scheduled = false,
+  ): void {
+    try {
+      this.realtime?.emit(workspaceId, 'approval.changed', {
+        workspaceId,
+        postId,
+        state,
+        scheduled,
+        actorId,
+        at: new Date().toISOString(),
+      });
+    } catch (err) {
+      this.logger.warn(
+        `Could not announce the approval change on ${postId}: ${(err as Error).message}`,
+      );
+    }
+  }
 
   private async findRow(
     workspaceId: string,

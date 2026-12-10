@@ -4,6 +4,7 @@ import { AppLinks } from '../../../email/links/app-links';
 import { NotificationEmitterService } from '../../../notifications/notification-emitter.service';
 import { NotifyService } from '../../../notifications/notify.service';
 import { RecipientsService } from '../../../notifications/recipients.service';
+import { AnalyticsEventEmitter } from '../../../realtime/analytics-event-emitter.service';
 import { ApprovalPolicyService } from './approval-policy.service';
 import { ComposerSchedulingService } from './composer-scheduling.service';
 import { DraftApprovalService } from './draft-approval.service';
@@ -20,7 +21,7 @@ import { DraftApprovalService } from './draft-approval.service';
  * what booting ComposerModule would prove.
  */
 describe('DraftApprovalService dependency injection', () => {
-  it('receives the scheduling service and the approval policy', async () => {
+  it('receives the scheduling service, the approval policy and the live channel', async () => {
     const moduleRef = await Test.createTestingModule({
       providers: [
         DraftApprovalService,
@@ -34,6 +35,7 @@ describe('DraftApprovalService dependency injection', () => {
           provide: ComposerSchedulingService,
           useValue: { marker: 'scheduling' },
         },
+        { provide: AnalyticsEventEmitter, useValue: { marker: 'realtime' } },
       ],
     }).compile();
 
@@ -44,8 +46,10 @@ describe('DraftApprovalService dependency injection', () => {
     const injected = service as unknown as {
       approvalPolicy?: { marker?: string };
       scheduling?: { marker?: string };
+      realtime?: { marker?: string };
     };
     expect(injected.approvalPolicy?.marker).toBe('policy');
     expect(injected.scheduling?.marker).toBe('scheduling');
+    expect(injected.realtime?.marker).toBe('realtime');
   });
 });

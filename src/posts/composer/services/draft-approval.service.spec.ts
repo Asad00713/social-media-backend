@@ -53,6 +53,8 @@ interface Harness {
   tables: Map<unknown, any[]>;
   /** The scheduling service approve() hands a granted, dated draft to. */
   scheduling: { scheduleApproved: jest.Mock };
+  /** The workspace's live channel: every board and composer listens. */
+  realtime: { emit: jest.Mock };
 }
 
 /**
@@ -205,6 +207,7 @@ function setup(
       status: 'scheduled' as const,
     })),
   };
+  const realtime = { emit: jest.fn() };
   const service = new DraftApprovalService(
     fakeDb(tables, {
       // A write lands on the row, so the next read sees what was stored.
@@ -219,6 +222,7 @@ function setup(
     links as any,
     undefined,
     scheduling as any,
+    realtime as any,
   );
   return {
     service,
@@ -232,6 +236,7 @@ function setup(
     recipients,
     tables,
     scheduling,
+    realtime,
   };
 }
 
@@ -829,9 +834,9 @@ describe('DraftApprovalService emails', () => {
         expect(
           (await h.service.get(WS, POST, REQUESTER, 'MEMBER')).canRequest,
         ).toBe(false);
-        expect(
-          (await h.service.get(WS, POST, ADMIN, 'ADMIN')).canRequest,
-        ).toBe(false);
+        expect((await h.service.get(WS, POST, ADMIN, 'ADMIN')).canRequest).toBe(
+          false,
+        );
       });
 
       it('is true for the author again once the draft was sent back', async () => {
@@ -1183,6 +1188,87 @@ describe('DraftApprovalService emails', () => {
         ).toBe(false);
       });
     });
+  });
+});
+
+describe('the workspace hears about every approval change', () => {
+  const live = (h: Harness) =>
+    h.realtime.emit.mock.calls.filter(
+      ([, name]) => name === 'approval.changed',
+    );
+
+  it('says pending when a draft is sent for approval', async () => {
+    const h = setup();
+    await ask(h);
+    expect(live(h)).toEqual([
+      [
+        WS,
+        'approval.changed',
+        expect.objectContaining({
+          workspaceId: WS,
+          postId: POST,
+          state: 'pending',
+          scheduled: false,
+          actorId: REQUESTER,
+        }),
+      ],
+    ]);
+  });
+
+  it('says pending again when a sent-back draft is resubmitted', async () => {
+    const h = setup();
+    pending(h);
+    await h.service.reject(WS, POST, ADMIN, 'ADMIN', 'Fix it');
+    h.realtime.emit.mockClear();
+    await ask(h);
+    expect(live(h).map(([, , p]) => p.state)).toEqual(['pending']);
+  });
+
+  it('says approved, and whether the approval scheduled it', async () => {
+    const dated = setup();
+    pending(dated);
+    await approve(dated);
+    expect(live(dated).map(([, , p]) => [p.state, p.scheduled])).toEqual([
+      ['approved', true],
+    ]);
+
+    const undated = setup({ scheduledAt: null });
+    pending(undated);
+    await approve(undated);
+    expect(live(undated).map(([, , p]) => [p.state, p.scheduled])).toEqual([
+      ['approved', false],
+    ]);
+  });
+
+  it('says rejected when a draft is sent back', async () => {
+    const h = setup();
+    pending(h);
+    await h.service.reject(WS, POST, ADMIN, 'ADMIN', 'Fix it');
+    expect(live(h).map(([, , p]) => [p.state, p.actorId])).toEqual([
+      ['rejected', ADMIN],
+    ]);
+  });
+
+  it('says none when an approver turns approval off', async () => {
+    const h = setup();
+    pending(h);
+    await h.service.setRequired(WS, POST, ADMIN, 'ADMIN', false);
+    expect(live(h).map(([, , p]) => p.state)).toEqual(['none']);
+  });
+
+  it('stays quiet when asking changes nothing', async () => {
+    const h = setup();
+    pending(h);
+    await ask(h);
+    expect(live(h)).toEqual([]);
+  });
+
+  it('still answers the caller when the live channel throws', async () => {
+    const h = setup();
+    h.realtime.emit.mockImplementation(() => {
+      throw new Error('socket down');
+    });
+    await expect(ask(h)).resolves.toMatchObject({ required: true });
   });
 });
 
