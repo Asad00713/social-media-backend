@@ -967,8 +967,12 @@ describe('StripeAdapter portal, invoices and billing profile', () => {
       const { adapter } = build({
         invoices: [row({})],
         lines: [
-          { invoiceId: 1, description: '1 x Pro (at $19.00 / month)' },
-          { invoiceId: 1, description: 'Tax' },
+          {
+            invoiceId: 1,
+            description: '1 x Pro (at $19.00 / month)',
+            totalCents: 1900,
+          },
+          { invoiceId: 1, description: 'Tax', totalCents: 0 },
         ],
       });
 
@@ -983,6 +987,46 @@ describe('StripeAdapter portal, invoices and billing profile', () => {
           downloadUrl: 'https://stripe.test/in_1.pdf',
         },
       ]);
+    });
+
+    // Sandbox E2E: an upgrade's invoice listed as "Unused time on Schedura
+    // Basic…", the CREDIT line Stripe puts first, beside a $17 charge.
+    it('names an upgrade invoice by the line that was charged, not the credit', async () => {
+      const { adapter } = build({
+        invoices: [row({ totalCents: 1700 })],
+        lines: [
+          {
+            invoiceId: 1,
+            description: 'Unused time on Schedura Basic after 9 Dec 2026',
+            totalCents: -1200,
+          },
+          {
+            invoiceId: 1,
+            description: 'Remaining time on Schedura Pro after 9 Dec 2026',
+            totalCents: 2900,
+          },
+        ],
+      });
+
+      const [out] = await adapter.listInvoices(1, 10);
+
+      expect(out.description).toBe(
+        'Remaining time on Schedura Pro after 9 Dec 2026',
+      );
+    });
+
+    it('keeps the first of equal lines', async () => {
+      const { adapter } = build({
+        invoices: [row({})],
+        lines: [
+          { invoiceId: 1, description: 'Pro', totalCents: 500 },
+          { invoiceId: 1, description: 'Extra seat', totalCents: 500 },
+        ],
+      });
+
+      const [out] = await adapter.listInvoices(1, 10);
+
+      expect(out.description).toBe('Pro');
     });
 
     it('falls back to the plan name and the hosted page', async () => {

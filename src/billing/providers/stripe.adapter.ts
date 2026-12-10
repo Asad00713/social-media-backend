@@ -568,8 +568,10 @@ export class StripeAdapter implements PaymentProviderAdapter {
   /**
    * Read from the `invoices` mirror the webhooks keep, so listing costs no
    * Stripe call. The mirror stores no refund state and no line description of
-   * its own: a refund still reads `paid`, and the description is the first
-   * line item's, else the account's plan name.
+   * its own: a refund still reads `paid`, and the description is the largest
+   * line item's (the first of equals), else the account's plan name. Largest,
+   * not first: an upgrade's invoice opens with the CREDIT for unused time on
+   * the old plan, which named a $17 charge "Unused time on Basic".
    */
   async listInvoices(
     subscriptionId: number,
@@ -589,6 +591,7 @@ export class StripeAdapter implements PaymentProviderAdapter {
       .select({
         invoiceId: invoiceLineItems.invoiceId,
         description: invoiceLineItems.description,
+        totalCents: invoiceLineItems.totalCents,
       })
       .from(invoiceLineItems)
       .where(
@@ -598,10 +601,14 @@ export class StripeAdapter implements PaymentProviderAdapter {
         ),
       )
       .orderBy(asc(invoiceLineItems.id));
-    const firstLine = new Map<number, string>();
+    const mainLine = new Map<number, { description: string; cents: number }>();
     for (const line of lines) {
-      if (!firstLine.has(line.invoiceId))
-        firstLine.set(line.invoiceId, line.description);
+      const best = mainLine.get(line.invoiceId);
+      if (!best || line.totalCents > best.cents)
+        mainLine.set(line.invoiceId, {
+          description: line.description,
+          cents: line.totalCents,
+        });
     }
 
     const { planCode } = await this.accountOf(subscriptionId);
@@ -610,7 +617,7 @@ export class StripeAdapter implements PaymentProviderAdapter {
     return rows.map((r) => ({
       id: r.stripeInvoiceId,
       date: (r.paidAt ?? r.createdAt).toISOString(),
-      description: firstLine.get(r.id) ?? fallback,
+      description: mainLine.get(r.id)?.description ?? fallback,
       amountCents: r.totalCents,
       currency: r.currency.toUpperCase(),
       status: this.invoiceStatus(r.status),
