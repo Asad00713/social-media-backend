@@ -11,8 +11,11 @@ import {
 } from './billing-overview.service';
 import { PAYMENT_GRACE_DAYS } from './webhook.service';
 import {
+  addonPricing,
   aiUsageLog,
   billingPaymentAlerts,
+  plans,
+  subscriptionItems,
   workspace,
 } from '../../drizzle/schema';
 import type { BillingDashboard } from './dashboard.service';
@@ -141,6 +144,8 @@ function build(
     adapter?: Record<string, jest.Mock>;
     /** The workspace is soft-deleted (isWorkspaceLive finds no live row). */
     deleted?: boolean;
+    /** Rows for any other table the service reads. */
+    tables?: Array<[unknown, unknown[]]>;
   } = {},
 ) {
   const adapter = {
@@ -170,6 +175,7 @@ function build(
       [billingPaymentAlerts, opts.alerts ?? []],
       [aiUsageLog, opts.aiRows ?? []],
       [workspace, opts.deleted ? [] : [{ id: WS }]],
+      ...(opts.tables ?? []),
     ]),
   );
   const service = new BillingOverviewService(
@@ -295,6 +301,79 @@ describe('BillingOverviewService', () => {
       expect(out.endsAt).toBe(PERIOD_END.toISOString());
       expect(out.renewsAt).toBeNull();
       expect(out.nextInvoice).toBeNull();
+    });
+
+    // Sandbox E2E: Pro with Basic scheduled showed "Next invoice $29" when
+    // Stripe was going to bill $12. The scheduled downgrade has already moved
+    // every Stripe line to the lower plan's price; the overview still read
+    // the current plan's.
+    describe('next invoice with a paid downgrade scheduled', () => {
+      const scheduled = (over: Record<string, unknown> = {}) =>
+        sub({
+          scheduledPlanCode: 'BASIC',
+          scheduledChangeAt: PERIOD_END,
+          ...over,
+        });
+      const BASIC = { code: 'BASIC', basePriceCents: 1200 };
+      const ITEMS = [
+        { itemType: 'BASE_PLAN', quantity: 1, unitPriceCents: 2900 },
+        { itemType: 'EXTRA_MEMBER', quantity: 2, unitPriceCents: 600 },
+      ];
+      const BASIC_ADDONS = [
+        {
+          planCode: 'BASIC',
+          addonType: 'EXTRA_MEMBER',
+          pricePerUnitCents: 800,
+        },
+      ];
+
+      it('is the lower plan plus add-ons at the lower plan prices', async () => {
+        const { service } = build({
+          sub: scheduled(),
+          tables: [
+            [plans, [BASIC]],
+            [subscriptionItems, ITEMS],
+            [addonPricing, BASIC_ADDONS],
+          ],
+        });
+
+        const out = await service.overview(WS);
+
+        // 1200 + 2 x 800, not the current 2900 + 2 x 600.
+        expect(out.nextInvoice).toEqual({
+          amountCents: 2800,
+          currency: 'USD',
+          date: PERIOD_END.toISOString(),
+        });
+        // What is paid for NOW does not change until the period ends.
+        expect(out.plan.priceCents).toBe(2900);
+      });
+
+      it('keeps the current price for an add-on the lower plan does not list', async () => {
+        const { service } = build({
+          sub: scheduled(),
+          tables: [
+            [plans, [BASIC]],
+            [subscriptionItems, ITEMS],
+            [addonPricing, []],
+          ],
+        });
+
+        const out = await service.overview(WS);
+
+        expect(out.nextInvoice?.amountCents).toBe(1200 + 2 * 600);
+      });
+
+      it('falls back to the current total when the scheduled plan is gone', async () => {
+        const { service } = build({
+          sub: scheduled(),
+          tables: [[subscriptionItems, ITEMS]],
+        });
+
+        expect((await service.overview(WS)).nextInvoice?.amountCents).toBe(
+          4100,
+        );
+      });
     });
 
     it('still resolves, with no card, when the provider profile throws', async () => {
