@@ -53,6 +53,8 @@ interface Harness {
   tables: Map<unknown, any[]>;
   /** The scheduling service approve() hands a granted, dated draft to. */
   scheduling: { scheduleApproved: jest.Mock };
+  /** The workspace's live channel: every board and composer listens. */
+  realtime: { emit: jest.Mock };
 }
 
 /**
@@ -205,6 +207,7 @@ function setup(
       status: 'scheduled' as const,
     })),
   };
+  const realtime = { emit: jest.fn() };
   const service = new DraftApprovalService(
     fakeDb(tables, {
       // A write lands on the row, so the next read sees what was stored.
@@ -219,6 +222,7 @@ function setup(
     links as any,
     undefined,
     scheduling as any,
+    realtime as any,
   );
   return {
     service,
@@ -232,6 +236,7 @@ function setup(
     recipients,
     tables,
     scheduling,
+    realtime,
   };
 }
 
@@ -755,15 +760,34 @@ describe('DraftApprovalService emails', () => {
       expect(h.bell.approvalRequested).toHaveBeenCalled();
     });
 
-    it.each(['ADMIN', 'OWNER'] as const)(
-      'lets %s ask for a draft someone else wrote',
-      async (role) => {
-        const h = setup();
-        await h.service.setRequired(WS, POST, ADMIN, role, true);
-        await settle();
-        expect(h.bell.approvalRequested).toHaveBeenCalled();
-      },
-    );
+    it('lets an ADMIN ask for a draft someone else wrote', async () => {
+      const h = setup();
+      await h.service.setRequired(WS, POST, ADMIN, 'ADMIN', true);
+      await settle();
+      expect(h.bell.approvalRequested).toHaveBeenCalled();
+    });
+
+    // The owner is the last word on the workspace: there is nobody above
+    // them to wait for, so a request from the owner would sit unanswered.
+    it.each([
+      ['a draft someone else wrote', REQUESTER],
+      ['their own draft', OWNER],
+    ])('refuses the OWNER on %s, and writes nothing', async (_, author) => {
+      const h = setup();
+      h.row.createdById = author;
+      const call = h.service.setRequired(WS, POST, OWNER, 'OWNER', true);
+      await expect(call).rejects.toBeInstanceOf(ForbiddenException);
+      await settle();
+      expect(h.row.metadata.approval).toBeUndefined();
+      expect(h.bell.approvalRequested).not.toHaveBeenCalled();
+    });
+
+    it('still lets the OWNER turn approval off', async () => {
+      const h = setup();
+      pending(h);
+      await h.service.setRequired(WS, POST, OWNER, 'OWNER', false);
+      expect(h.history.map((r) => r.action)).toEqual(['approval_cleared']);
+    });
 
     describe('the view says whether you may ask (canRequest)', () => {
       it('is true for the author', async () => {
@@ -772,14 +796,28 @@ describe('DraftApprovalService emails', () => {
         expect(view.canRequest).toBe(true);
       });
 
-      it.each(['ADMIN', 'OWNER'] as const)(
-        'is true for %s who is not the author',
-        async (role) => {
-          const h = setup();
-          const view = await h.service.get(WS, POST, ADMIN, role);
-          expect(view.canRequest).toBe(true);
-        },
-      );
+      it('is true for an ADMIN who is not the author', async () => {
+        const h = setup();
+        const view = await h.service.get(WS, POST, ADMIN, 'ADMIN');
+        expect(view.canRequest).toBe(true);
+      });
+
+      it.each([
+        ['a draft someone else wrote', REQUESTER],
+        ['their own draft', OWNER],
+      ])('is false for the OWNER on %s', async (_, author) => {
+        const h = setup();
+        h.row.createdById = author;
+        const view = await h.service.get(WS, POST, OWNER, 'OWNER');
+        expect(view.canRequest).toBe(false);
+      });
+
+      it('is false for the OWNER before the draft is saved', async () => {
+        const h = setup();
+        h.tables.set(posts, []);
+        const view = await h.service.get(WS, POST, OWNER, 'OWNER');
+        expect(view.canRequest).toBe(false);
+      });
 
       it('is false for a MEMBER who is not the author', async () => {
         const h = setup();
@@ -787,7 +825,7 @@ describe('DraftApprovalService emails', () => {
         expect(view.canRequest).toBe(false);
       });
 
-      it('answers the same once approval is already on', async () => {
+      it('is false for everyone while the request is pending: asking again would change nothing', async () => {
         const h = setup();
         pending(h);
         expect(
@@ -795,22 +833,153 @@ describe('DraftApprovalService emails', () => {
         ).toBe(false);
         expect(
           (await h.service.get(WS, POST, REQUESTER, 'MEMBER')).canRequest,
+        ).toBe(false);
+        expect((await h.service.get(WS, POST, ADMIN, 'ADMIN')).canRequest).toBe(
+          false,
+        );
+      });
+
+      it('is true for the author again once the draft was sent back', async () => {
+        const h = setup();
+        pending(h);
+        await h.service.reject(WS, POST, ADMIN, 'ADMIN', 'Fix the date');
+        await settle();
+        expect(
+          (await h.service.get(WS, POST, REQUESTER, 'MEMBER')).canRequest,
         ).toBe(true);
       });
 
-      it('agrees with setRequired(true): whoever the view clears can ask, whoever it refuses cannot', async () => {
-        const cases = [
-          [REQUESTER, 'MEMBER'],
-          [ADMIN, 'ADMIN'],
-          [OTHER_MEMBER, 'MEMBER'],
-        ] as const;
-        for (const [user, role] of cases) {
-          const h = setup();
-          const { canRequest } = await h.service.get(WS, POST, user, role);
-          const asked = h.service.setRequired(WS, POST, user, role, true);
-          if (canRequest) await expect(asked).resolves.toBeDefined();
-          else await expect(asked).rejects.toBeInstanceOf(ForbiddenException);
+      it('is true for the author of a policy request nobody has sent yet', async () => {
+        const h = setup();
+        h.row.metadata = {
+          approval: {
+            required: true,
+            byPolicy: true,
+            requestedById: REQUESTER,
+            requestedAt: '2026-10-26T09:00:00.000Z',
+            notifiedAt: null,
+            approvedById: null,
+            approvedAt: null,
+            approvedFingerprint: null,
+          },
+        };
+        expect(
+          (await h.service.get(WS, POST, REQUESTER, 'MEMBER')).canRequest,
+        ).toBe(true);
+      });
+
+      it('is false once the draft is approved', async () => {
+        const h = setup();
+        pending(h);
+        await approve(h);
+        expect(
+          (await h.service.get(WS, POST, REQUESTER, 'MEMBER')).canRequest,
+        ).toBe(false);
+      });
+
+      it('is false on a draft approved after it was sent back: approving clears the rejection', async () => {
+        const h = setup();
+        pending(h);
+        await h.service.reject(WS, POST, ADMIN, 'ADMIN', 'Fix the date');
+        await settle();
+        await approve(h);
+        expect(h.row.metadata.approval.rejectedAt).toBeNull();
+        expect(h.row.metadata.approval.rejectionReason).toBeNull();
+        expect(
+          (await h.service.get(WS, POST, REQUESTER, 'MEMBER')).canRequest,
+        ).toBe(false);
+      });
+
+      it('is true for the author once an approved draft is edited: the grant no longer covers it', async () => {
+        const h = setup();
+        pending(h);
+        await approve(h);
+        h.row.content = 'Summer menu is here, now with prices';
+        expect(
+          (await h.service.get(WS, POST, REQUESTER, 'MEMBER')).canRequest,
+        ).toBe(true);
+      });
+
+      it('asking on an edited approved draft drops the old grant and tells the approvers again', async () => {
+        const h = setup();
+        pending(h);
+        await approve(h);
+        h.row.content = 'Summer menu is here, now with prices';
+        h.bell.approvalRequested.mockClear();
+        h.history.length = 0;
+        const view = await ask(h);
+        const stored = h.row.metadata.approval;
+        expect(stored.approvedById).toBeNull();
+        expect(stored.approvedAt).toBeNull();
+        expect(stored.approvedFingerprint).toBeNull();
+        expect(stored.requestedById).toBe(REQUESTER);
+        expect(stored.requestedAt).not.toBe('2026-10-26T09:00:00.000Z');
+        expect(h.history.map((r) => r.action)).toEqual(['approval_requested']);
+        expect(
+          h.bell.approvalRequested.mock.calls.map((c) => c[0]).sort(),
+        ).toEqual([ADMIN, OWNER]);
+        expect(view.state).toBe('pending');
+        expect(view.canRequest).toBe(false);
+        expect((await h.service.get(WS, POST, ADMIN, 'ADMIN')).canApprove).toBe(
+          true,
+        );
+      });
+
+      // The button the view offers must do something: canRequest is true
+      // exactly when setRequired(true) would tell the approvers.
+      it('agrees with setRequired(true): canRequest is true exactly when asking tells the approvers', async () => {
+        type Prep = (h: Harness) => Promise<void> | void;
+        const fresh: Prep = () => undefined;
+        const asPending: Prep = (h) => pending(h);
+        const sentBack: Prep = async (h) => {
+          pending(h);
+          await h.service.reject(WS, POST, ADMIN, 'ADMIN', 'No');
           await settle();
+          h.bell.approvalRequested.mockClear();
+        };
+        const approvedAfterSentBack: Prep = async (h) => {
+          await sentBack(h);
+          await approve(h);
+          h.bell.approvalRequested.mockClear();
+        };
+        const editedAfterApproval: Prep = async (h) => {
+          pending(h);
+          await approve(h);
+          h.row.content = 'Summer menu is here, now with prices';
+          h.bell.approvalRequested.mockClear();
+        };
+        const cases = [
+          [approvedAfterSentBack, REQUESTER, 'MEMBER'],
+          [approvedAfterSentBack, ADMIN, 'ADMIN'],
+          [editedAfterApproval, REQUESTER, 'MEMBER'],
+          [editedAfterApproval, ADMIN, 'ADMIN'],
+          [editedAfterApproval, OTHER_MEMBER, 'MEMBER'],
+          [editedAfterApproval, OWNER, 'OWNER'],
+          [fresh, REQUESTER, 'MEMBER'],
+          [fresh, ADMIN, 'ADMIN'],
+          [fresh, OTHER_MEMBER, 'MEMBER'],
+          [fresh, OWNER, 'OWNER'],
+          [asPending, REQUESTER, 'MEMBER'],
+          [asPending, ADMIN, 'ADMIN'],
+          [asPending, OWNER, 'OWNER'],
+          [sentBack, REQUESTER, 'MEMBER'],
+          [sentBack, OWNER, 'OWNER'],
+        ] as const;
+        for (const [prep, user, role] of cases) {
+          const h = setup();
+          await prep(h);
+          const { canRequest } = await h.service.get(WS, POST, user, role);
+          await h.service
+            .setRequired(WS, POST, user, role, true)
+            .catch(() => undefined);
+          await settle();
+          const told = h.bell.approvalRequested.mock.calls.length > 0;
+          expect({ user, role, prep: prep.name, canRequest }).toEqual({
+            user,
+            role,
+            prep: prep.name,
+            canRequest: told,
+          });
         }
       });
     });
@@ -1084,6 +1253,103 @@ describe('DraftApprovalService emails', () => {
         ).toBe(false);
       });
     });
+  });
+});
+
+describe('the workspace hears about every approval change', () => {
+  const live = (h: Harness) =>
+    h.realtime.emit.mock.calls.filter(
+      ([, name]) => name === 'approval.changed',
+    );
+
+  it('says pending when a draft is sent for approval', async () => {
+    const h = setup();
+    await ask(h);
+    expect(live(h)).toEqual([
+      [
+        WS,
+        'approval.changed',
+        expect.objectContaining({
+          workspaceId: WS,
+          postId: POST,
+          state: 'pending',
+          scheduled: false,
+          actorId: REQUESTER,
+        }),
+      ],
+    ]);
+  });
+
+  it('says pending when an edited draft goes back for approval', async () => {
+    const h = setup();
+    pending(h);
+    await approve(h);
+    h.row.content = 'Summer menu is here, now with prices';
+    h.realtime.emit.mockClear();
+    await ask(h);
+    expect(live(h)).toEqual([
+      [
+        WS,
+        'approval.changed',
+        expect.objectContaining({ state: 'pending', actorId: REQUESTER }),
+      ],
+    ]);
+  });
+
+  it('says pending again when a sent-back draft is resubmitted', async () => {
+    const h = setup();
+    pending(h);
+    await h.service.reject(WS, POST, ADMIN, 'ADMIN', 'Fix it');
+    h.realtime.emit.mockClear();
+    await ask(h);
+    expect(live(h).map(([, , p]) => p.state)).toEqual(['pending']);
+  });
+
+  it('says approved, and whether the approval scheduled it', async () => {
+    const dated = setup();
+    pending(dated);
+    await approve(dated);
+    expect(live(dated).map(([, , p]) => [p.state, p.scheduled])).toEqual([
+      ['approved', true],
+    ]);
+
+    const undated = setup({ scheduledAt: null });
+    pending(undated);
+    await approve(undated);
+    expect(live(undated).map(([, , p]) => [p.state, p.scheduled])).toEqual([
+      ['approved', false],
+    ]);
+  });
+
+  it('says rejected when a draft is sent back', async () => {
+    const h = setup();
+    pending(h);
+    await h.service.reject(WS, POST, ADMIN, 'ADMIN', 'Fix it');
+    expect(live(h).map(([, , p]) => [p.state, p.actorId])).toEqual([
+      ['rejected', ADMIN],
+    ]);
+  });
+
+  it('says none when an approver turns approval off', async () => {
+    const h = setup();
+    pending(h);
+    await h.service.setRequired(WS, POST, ADMIN, 'ADMIN', false);
+    expect(live(h).map(([, , p]) => p.state)).toEqual(['none']);
+  });
+
+  it('stays quiet when asking changes nothing', async () => {
+    const h = setup();
+    pending(h);
+    await ask(h);
+    expect(live(h)).toEqual([]);
+  });
+
+  it('still answers the caller when the live channel throws', async () => {
+    const h = setup();
+    h.realtime.emit.mockImplementation(() => {
+      throw new Error('socket down');
+    });
+    await expect(ask(h)).resolves.toMatchObject({ required: true });
   });
 });
 

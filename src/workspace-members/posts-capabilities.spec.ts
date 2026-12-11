@@ -44,6 +44,9 @@ type Row = [Controller, string, PostsCap];
 //  - the composer-only lookups that spend platform quota or make the server
 //    fetch a URL (channels lookups, Canva designs, composer link-preview,
 //    media-sources browse) are posts:draft even though they read.
+// Plus one later arrival (145 in all): the approvals board, posts:approve
+// until members got their own requests on it - a read, but posts:draft,
+// because only someone who drafts has requests to see.
 // A route missing here, or tagged differently, fails the spec.
 const ROWS: Row[] = [
   // ads/ads.controller.ts
@@ -195,6 +198,8 @@ const ROWS: Row[] = [
   [ComposerController, 'restoreVersion', 'posts:draft'],
   [ComposerController, 'getApproval', 'posts:view'],
   [ComposerController, 'setApproval', 'posts:draft'],
+  // Not one of the original 144: was posts:approve. A member reads their own.
+  [ComposerController, 'listApprovals', 'posts:draft'],
   [ComposerController, 'deleteDraft', 'posts:draft'],
   [ComposerController, 'listLabels', 'posts:view'],
   [ComposerController, 'linkPreview', 'posts:draft'],
@@ -244,8 +249,8 @@ function capOf(controller: Controller, method: string): string | undefined {
 }
 
 describe('posts capabilities on every formerly posts:draft route', () => {
-  it('covers all 144 routes without duplicates', () => {
-    expect(ROWS).toHaveLength(144);
+  it('covers all 145 routes without duplicates', () => {
+    expect(ROWS).toHaveLength(145);
     const keys = ROWS.map(([c, m]) => `${c.name}.${m}`);
     expect(new Set(keys).size).toBe(keys.length);
   });

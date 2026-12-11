@@ -22,9 +22,13 @@ import {
   assertApprovedFor,
   assertPolicyAllowsDirectSend,
   carryApproval,
+  effectiveMetadata,
   type ApprovableContent,
 } from '../../lib/draft-approval';
-import { ApprovalPolicyService } from './approval-policy.service';
+import {
+  ApprovalPolicyService,
+  NO_AUTHOR_POLICY,
+} from './approval-policy.service';
 import { socialMediaChannels } from '../../../drizzle/schema/channels.schema';
 import { channelSyncState } from '../../../drizzle/schema/channel-sync-state.schema';
 import type {
@@ -486,15 +490,19 @@ export class PublishOrchestratorService {
       // count, see NON_VOIDING_METADATA_KEYS).
       metadata: publishNowMetadata(draft),
     };
-    assertPolicyAllowsDirectSend(
-      (await this.approvalPolicy?.coversAuthor(
-        workspaceId,
-        draft.createdById,
-      )) ?? false,
-      existing?.metadata,
+    // One read of the author's policy serves both checks. Under `none` the
+    // stored approval is inert: not refused against, and not carried, so
+    // the row this publish writes drops it.
+    const { policy, covers } =
+      (await this.approvalPolicy?.forAuthor(workspaceId, draft.createdById)) ??
+      NO_AUTHOR_POLICY;
+    const stored = effectiveMetadata(
+      policy,
+      (existing as { metadata: unknown } | undefined)?.metadata,
     );
-    assertApprovedFor(existing?.metadata, outgoing);
-    return carryApproval(existing?.metadata, outgoing);
+    assertPolicyAllowsDirectSend(covers, stored);
+    assertApprovedFor(stored, outgoing);
+    return carryApproval(stored, outgoing);
   }
 
   private async upsertPostsRow(

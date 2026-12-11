@@ -1,4 +1,5 @@
 /* eslint-disable @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-return, @typescript-eslint/require-await -- test doubles are loosely typed */
+import type { ApprovalPolicy } from '../../drizzle/schema/workspace.schema';
 import { getTableName } from 'drizzle-orm';
 import { RepeatPostsService } from './repeat-posts.service';
 import { seriesPostId } from '../lib/recurrence';
@@ -63,6 +64,8 @@ function make(
     workspaceLive?: boolean;
     /** Whether the workspace approval policy covers the author. */
     covers?: boolean;
+    /** The workspace approval policy; on ('members') unless a test says. */
+    policy?: ApprovalPolicy;
   } = {},
 ) {
   const inserts: any[] = [];
@@ -116,7 +119,13 @@ function make(
   };
   const queue = { add: jest.fn(async () => ({})) };
   const calendar = { syncPost: jest.fn(async () => undefined) };
-  const policy = { coversAuthor: jest.fn(async () => opts.covers ?? false) };
+  // Only forAuthor: a path still asking coversAuthor would throw.
+  const policy = {
+    forAuthor: jest.fn(async () => ({
+      policy: opts.policy ?? 'members',
+      covers: opts.covers ?? false,
+    })),
+  };
   const svc = new RepeatPostsService(
     db as any,
     queue as any,
@@ -492,6 +501,37 @@ describe('RepeatPostsService.ensureNext with "Use your variations"', () => {
       await svc.ensureNext(fired, NOW);
       expect(inserts[0]).toMatchObject({ status: 'draft', jobId: null });
       expect(queue.add).not.toHaveBeenCalled();
+    });
+
+    describe('under policy none, approval data on the source is inert', () => {
+      it.each([
+        [
+          'a request nobody answered',
+          () => newApprovalRequest('u1', new Date('2026-10-01T00:00:00Z')),
+        ],
+        ['a grant an edit voided', () => grantFor(post())],
+        ['a grant that still covers it', () => grantFor(post())],
+      ])(
+        'a source carrying %s: the next post is scheduled, with no request',
+        async (label, approval) => {
+          const original = post();
+          const fired = post({
+            metadata: {
+              ...original.metadata,
+              ...(label === 'a grant an edit voided'
+                ? { firstComment: 'edited' }
+                : {}),
+              approval: approval(),
+            },
+          });
+          const { svc, inserts, queue } = make({ policy: 'none' });
+          await expect(svc.ensureNext(fired, NOW)).resolves.toBe(NEXT_ID);
+          expect(inserts).toHaveLength(1);
+          expect(inserts[0].status).toBe('scheduled');
+          expect(inserts[0].metadata).not.toHaveProperty('approval');
+          expect(queue.add).toHaveBeenCalledTimes(1);
+        },
+      );
     });
 
     it('a valid voluntary grant on an uncovered author still re-pins and schedules', async () => {

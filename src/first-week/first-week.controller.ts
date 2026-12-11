@@ -11,11 +11,17 @@ import {
 } from '@nestjs/common';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { CurrentWorkspaceRole } from '../workspace-members/current-workspace-role.decorator';
+import type { CallerRole } from '../workspace-members/caller-role';
 import { RequireCapability } from '../workspace-members/require-capability.decorator';
 import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
 import { PostIdsDto } from './dto/post-ids.dto';
 import { SaveBrandDto } from './dto/save-brand.dto';
-import { FirstWeekService, type ScheduleResult } from './first-week.service';
+import {
+  FirstWeekService,
+  type ScheduleResult,
+  type UnscheduleResult,
+} from './first-week.service';
 import type { FirstWeekProfileView, FirstWeekState } from './first-week.types';
 
 /** Home "first week". JWT first (sets req.user), then the workspace capability map. */
@@ -63,13 +69,21 @@ export class FirstWeekController {
     return this.firstWeek.schedule(workspaceId, user.userId, dto.postIds);
   }
 
+  /** Someone else's posts come back in `skipped` (QA #19). */
   @Post('unschedule')
   @HttpCode(200)
   @RequireCapability('posts:publish')
   unschedule(
     @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @CurrentUser() user: { userId: string },
+    @CurrentWorkspaceRole() role: CallerRole,
     @Body() dto: PostIdsDto,
-  ): Promise<{ unscheduled: string[] }> {
-    return this.firstWeek.unschedule(workspaceId, dto.postIds);
+  ): Promise<UnscheduleResult> {
+    return this.firstWeek.unschedule(
+      workspaceId,
+      user.userId,
+      dto.postIds,
+      role,
+    );
   }
 }

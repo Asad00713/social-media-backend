@@ -8,7 +8,12 @@ import { CampaignsController } from '../campaigns/campaigns.controller';
 import { EvergreenController } from '../campaigns/evergreen.controller';
 import { DripController } from '../drips/drip.controller';
 
-type Cap = 'posts:view' | 'posts:draft' | 'posts:publish' | 'posts:approve';
+type Cap =
+  | 'posts:view'
+  | 'posts:draft'
+  | 'posts:publish'
+  | 'posts:approve'
+  | 'approvals:manage';
 
 // Every workspace route and the capability it must demand. A route missing from
 // this table, or carrying a different capability, fails the spec.
@@ -48,6 +53,12 @@ const EXPECTED: Array<[string, new (...a: any[]) => object, Record<string, Cap |
       getApproval: 'posts:view',
       setApproval: 'posts:draft',
       approveDraft: 'posts:approve',
+      rejectDraft: 'posts:approve',
+      // Anyone who drafts reads the board; a member gets only their own.
+      listApprovals: 'posts:draft',
+      // The confirm dialog for "Approvals off": only the owner changes the
+      // policy (review I3).
+      countPendingApprovals: 'approvals:manage',
       cancelSchedule: 'posts:publish',
       publish: 'posts:publish',
       linkPreview: 'posts:draft',

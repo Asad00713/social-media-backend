@@ -116,10 +116,11 @@ export class SubscriptionLookupService {
    * counters — none of which has anything to do with history depth, and all of
    * which would need updating for a value they ignore.
    *
-   * Lives in `plans.features` (jsonb) rather than a column: it needed no
-   * migration, the seed already writes the whole object
-   * (`excluded.features`), and the comparison table already reads it from
-   * there.
+   * Lives in `plans.features` (jsonb) rather than a column: no schema change,
+   * and the comparison table already reads it from there. The seed writes it
+   * too, but the seed never runs on production: the live values come from
+   * migration 0105 (FREE 30, BASIC 90, PRO 365, MAX 730), and changing them
+   * takes another migration.
    *
    * Returns `UNLIMITED_HISTORY` whenever the answer is not a positive number —
    * a missing plan row, a plan whose features predate this key, or a bad

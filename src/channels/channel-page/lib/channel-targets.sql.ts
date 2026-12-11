@@ -14,7 +14,8 @@ import { hasTargetOnChannelSql } from '../../../posts/lib/workspace-posts.query'
  *             the post's own scheduled / draft
  *   tab       which Posts tab the post sits in (see `tabSql`)
  *   format    the channel's own format (see `formatSql`)
- *   pending   it waits for an approval (posts/lib/draft-approval.ts)
+ *   pending   it waits for an approval (posts/lib/draft-approval.ts); never
+ *             under the workspace's policy `none`
  *   at_ms     the Planner instant, ms (see `plannerAtSql`)
  *   upd_ms    `updated_at`, ms
  *
@@ -33,7 +34,7 @@ export function channelTargetsSql(workspaceId: string, channelId: number): SQL {
       t.e AS target,
       ${targetStatusSql()} AS tstatus,
       ${formatSql()} AS format,
-      ${pendingApprovalSql()} AS pending,
+      ${pendingApprovalSql(workspaceId)} AS pending,
       floor(extract(epoch from COALESCE(p.published_at, p.scheduled_at, p.updated_at)) * 1000)::bigint AS at_ms,
       floor(extract(epoch from p.updated_at) * 1000)::bigint AS upd_ms
     FROM posts p
@@ -77,12 +78,20 @@ export function targetStatusSql(): SQL {
 /**
  * A draft that asked for an approval nobody has granted yet: what
  * `readApproval` accepts (required === true, a requester) with no approver.
+ * Never under the workspace's policy `none`: approvals do not exist there,
+ * so a request still on the row is inert (posts/lib/draft-approval.ts,
+ * effectiveMetadata) and the draft sits in Drafts, not Approval. The policy
+ * check names the workspace by value, so Postgres evaluates it once.
  */
-export function pendingApprovalSql(): SQL {
+export function pendingApprovalSql(workspaceId: string): SQL {
   return sql`(
     p.metadata->'approval'->>'required' = 'true'
     AND jsonb_typeof(p.metadata->'approval'->'requestedById') = 'string'
     AND NULLIF(p.metadata->'approval'->>'approvedById', '') IS NULL
+    AND NOT EXISTS (
+      SELECT 1 FROM workspace w
+      WHERE w.id = ${workspaceId}::uuid AND w.approval_policy = 'none'
+    )
   )`;
 }
 

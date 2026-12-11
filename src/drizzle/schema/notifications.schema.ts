@@ -22,6 +22,8 @@ export const NOTIFICATION_TYPES = [
   'invitation_accepted',
   'invitation_rejected',
   'member_removed',
+  // A member's role in a workspace was changed by an admin or the owner (0104).
+  'role_changed',
   // Billing
   'payment_successful',
   'payment_failed',

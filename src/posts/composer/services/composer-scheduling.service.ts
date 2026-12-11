@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Inject,
   Injectable,
   Logger,
@@ -15,13 +16,21 @@ import {
   canonicalJson,
   carryApproval,
   contentFingerprint,
+  newApprovalRequest,
+  readApproval,
   type ApprovableContent,
+  type DraftApproval,
 } from '../../lib/draft-approval';
+import { assertMayRemoveFromPlan } from '../../lib/others-post';
+import { publishedTargetState, type TargetLike } from '../../lib/post-status';
+import { refusal } from '../../lib/refusal';
+import type { CallerRole } from '../../../workspace-members/caller-role';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
+import type { DbType } from '../../../drizzle/db';
 import { DRIZZLE } from '../../../drizzle/drizzle.module';
-import { posts } from '../../../drizzle/schema/posts.schema';
+import { posts, postHistory } from '../../../drizzle/schema/posts.schema';
 import { QUEUES } from '../../../queue/queue.module';
 import type { ScheduleDraftDto } from '../dto/schedule-draft.dto';
 import type { ChannelTarget } from '../types/draft.types';
@@ -38,7 +47,13 @@ import { resolveOrganise } from '../lib/draft-organise';
 import { PostLabelsService } from '../../../labels/post-labels.service';
 import { assertNoOpenBlanks } from '../lib/template-blanks';
 import { snapshotOf } from '../lib/draft-versions';
-import { ApprovalPolicyService } from './approval-policy.service';
+import {
+  ApprovalPolicyService,
+  lazyAuthorPolicy,
+  storedApprovalMetadata,
+  type AuthorPolicy,
+} from './approval-policy.service';
+import type { ApprovalPolicy } from '../../../drizzle/schema/workspace.schema';
 import { DraftVersionsService } from './draft-versions.service';
 import { CalendarPushSyncService } from '../../../calendar-sync/services/calendar-push-sync.service';
 import { PostQueueService } from '../../../billing/services/post-queue.service';
@@ -49,9 +64,27 @@ import { livePosts } from '../../soft-delete/soft-delete';
 
 export interface ScheduleResult {
   postId: string;
-  /** The earliest time, when the post was split by "a time per channel". */
+  /**
+   * The earliest time, when the post was split by "a time per channel". On
+   * a post sent back for approval, the time it goes out once approved.
+   */
   scheduledAt: string;
-  status: 'scheduled';
+  /** 'draft' only when an edit sent the post back for approval. */
+  status: 'scheduled' | 'draft';
+  /**
+   * A content edit of a scheduled post the approval rules cover (an approved
+   * post, or any post of a member the workspace policy covers) did not
+   * reschedule it: it went back to drafts, its job cancelled (QA #19).
+   */
+  movedToDrafts?: true;
+  /** ...and a fresh approval request was written; the approvers are told. */
+  approvalRequested?: true;
+  /**
+   * Internal, never sent: THIS call wrote the request, so the approvers must
+   * be told. A repeat submit that finds the post already sent back gets the
+   * same answer without it, so nobody is told twice. The controller strips it.
+   */
+  notifyApprovers?: true;
   /**
    * Only when the draft was split into one post per distinct time: every
    * sibling, earliest first (the first is `postId`), and their family id.
@@ -165,6 +198,31 @@ function legacyTargetsOf(channels: ChannelTarget[]): LegacyTarget[] {
   }));
 }
 
+/** The refusals an edit of a scheduled post answers by asking again. */
+const SENDS_BACK_CODES = new Set(['APPROVAL_REQUIRED', 'APPROVAL_STALE']);
+
+/**
+ * Whether a refused schedule is a content edit that should send the post
+ * back for approval instead (QA #19, decided 2026-12-10): the post is
+ * scheduled now, the refusal is about approval, and the caller is someone
+ * who asks for approval. The owner never asks, and an internal caller (no
+ * role) keeps the refusal. Never under policy `none`: approvals do not exist
+ * there, so nothing is sent back to wait for one.
+ */
+function sendsBackForApproval(
+  err: unknown,
+  stored: { status?: string | null } | undefined,
+  role: CallerRole,
+  policy: ApprovalPolicy | null,
+): boolean {
+  if (policy === 'none') return false;
+  if (stored?.status !== 'scheduled') return false;
+  if (role !== 'ADMIN' && role !== 'MEMBER') return false;
+  if (!(err instanceof BadRequestException)) return false;
+  const body = err.getResponse() as { code?: unknown };
+  return typeof body?.code === 'string' && SENDS_BACK_CODES.has(body.code);
+}
+
 /** The metadata every scheduled row starts from. */
 function sharedMetadata(dto: ScheduleDraftDto): Record<string, unknown> {
   return {
@@ -210,8 +268,7 @@ export class ComposerSchedulingService {
    * shared metadata, the repeat rule and the rotating variations).
    */
   private async assertPolicyAllows(
-    workspaceId: string,
-    userId: string,
+    authorPolicy: () => Promise<AuthorPolicy>,
     stored: PolicyRow | undefined,
     outgoing: ApprovableContent,
     outgoingExtras: PublishExtras,
@@ -228,7 +285,7 @@ export class ComposerSchedulingService {
       return;
     }
     assertPolicyAllowsDirectSend(
-      (await this.approvalPolicy?.coversAuthor(workspaceId, userId)) ?? false,
+      (await authorPolicy()).covers,
       stored?.metadata,
     );
   }
@@ -305,6 +362,10 @@ export class ComposerSchedulingService {
     workspaceId: string,
     userId: string,
     dto: ScheduleDraftDto,
+    // The caller's role: a member's or an admin's content edit of a
+    // scheduled post can send it back for approval. Internal callers pass
+    // none and keep the refusal.
+    role?: CallerRole,
   ): Promise<ScheduleResult> {
     // A series repeats one time; a time per channel is several.
     if (dto.scheduleMode === 'per_channel' && dto.recurrence != null) {
@@ -368,6 +429,14 @@ export class ComposerSchedulingService {
     // every channel on the post.
     const metadata: Record<string, unknown> = sharedMetadata(dto);
 
+    // The author's approval policy, read at most once, and only if a check
+    // below needs it.
+    const authorPolicy = lazyAuthorPolicy(
+      this.approvalPolicy,
+      workspaceId,
+      userId,
+    );
+
     // Upsert posts row in 'scheduled' state.
     const existing = await this.db
       .select()
@@ -426,13 +495,47 @@ export class ComposerSchedulingService {
       targets: dto.channels,
       metadata,
     };
-    await this.assertPolicyAllows(workspaceId, userId, existing[0], outgoing, {
-      shared: pickShared(metadata),
-      rule: rule ?? null,
-      ...(variations === undefined ? {} : { variations }),
-    });
-    assertApprovedFor(existing[0]?.metadata, outgoing);
-    Object.assign(metadata, carryApproval(existing[0]?.metadata, outgoing));
+    // The stored approval counts only while approvals exist: under policy
+    // `none` a leftover request or grant is inert, never refused against and
+    // never carried forward (so this save drops it).
+    const storedRow = (existing as StoredPost[])[0];
+    const storedMetadata = await storedApprovalMetadata(
+      authorPolicy,
+      storedRow?.metadata,
+    );
+    const stored = storedRow && { ...storedRow, metadata: storedMetadata };
+    try {
+      await this.assertPolicyAllows(authorPolicy, stored, outgoing, {
+        shared: pickShared(metadata),
+        rule: rule ?? null,
+        ...(variations === undefined ? {} : { variations }),
+      });
+      assertApprovedFor(storedMetadata, outgoing);
+    } catch (err) {
+      // A content edit of a scheduled post the approval covers: back to
+      // drafts with a fresh request, rather than a refusal (QA #19). A
+      // time-only move never gets here - it passes both checks.
+      if (
+        !sendsBackForApproval(
+          err,
+          storedRow,
+          role,
+          (await authorPolicy()).policy,
+        )
+      ) {
+        throw err;
+      }
+      return this.sendBackForApproval(
+        workspaceId,
+        userId,
+        dto,
+        existing[0],
+        metadata,
+        scheduledAt,
+        authorPolicy,
+      );
+    }
+    Object.assign(metadata, carryApproval(storedMetadata, outgoing));
 
     // The same per-channel queue ceiling PostService.createPost enforces. This
     // is a second, independent path to `status: 'scheduled'`, so a check on
@@ -527,6 +630,187 @@ export class ComposerSchedulingService {
   }
 
   /**
+   * A content edit of a scheduled post that the approval rules cover goes
+   * back to drafts instead of being refused (QA #19, decided 2026-12-10):
+   *
+   * - its publish job is cancelled, both names, as `cancel` does;
+   * - the edit is stored as a draft that keeps the new time, so approving it
+   *   schedules it then (`DraftApprovalService.approve`);
+   * - it carries a fresh approval request from the editor in place of the
+   *   old grant (or of none), written in the same update, so the post is
+   *   never a draft without its request. `byPolicy` when the workspace
+   *   policy covers the editor, so an approver cannot simply switch it off;
+   * - its calendar event is removed, like an unscheduled post's.
+   *
+   * The approvers are told by the controller, through DraftApprovalService
+   * (which depends on this service, not the other way round).
+   */
+  private async sendBackForApproval(
+    workspaceId: string,
+    userId: string,
+    dto: ScheduleDraftDto,
+    stored: {
+      jobId?: string | null;
+      status?: string | null;
+      targets?: unknown;
+    },
+    metadata: Record<string, unknown>,
+    scheduledAt: Date,
+    authorPolicy: () => Promise<AuthorPolicy>,
+  ): Promise<ScheduleResult> {
+    // A channel that already went out (a paused or partly published post)
+    // must never go out again: approving would schedule every target. The
+    // refusals PostService.updatePost gives a move of such a post.
+    const published = publishedTargetState(
+      (Array.isArray(stored.targets) ? stored.targets : []) as TargetLike[],
+    );
+    if (published === 'all') {
+      throw refusal('Cannot update a published post', 'POST_ALREADY_PUBLISHED');
+    }
+    if (published === 'some') {
+      throw refusal(
+        'Some channels already published this post. It cannot be rescheduled or moved to drafts.',
+        'POST_PARTLY_PUBLISHED',
+      );
+    }
+
+    const byPolicy = (await authorPolicy()).covers;
+    const now = new Date();
+    const request: DraftApproval = {
+      ...newApprovalRequest(userId, now, { byPolicy }),
+      // Told now (by the controller), so the author's "Send for approval"
+      // does not tell the approvers a second time.
+      ...(byPolicy ? { notifiedAt: now.toISOString() } : {}),
+    };
+
+    // One conditional claim, with its history row in the same transaction:
+    // only while the post is still scheduled under the job that was read.
+    // A double submit claims it once, and a post the worker has already
+    // taken ('publishing') is never turned back into a draft.
+    // Typed at the boundary (`this.db` is `any` in this service), so the
+    // claim's columns and the history row are checked by the compiler.
+    const db = this.db as DbType;
+    const claimed = await db.transaction(async (tx) => {
+      const rows = await tx
+        .update(posts)
+        .set({
+          content: dto.base.text,
+          mediaItems: dto.base.mediaItems as any,
+          targets: legacyTargetsOf(dto.channels ?? []) as any,
+          status: 'draft',
+          scheduledAt,
+          jobId: null,
+          platformContent: (dto.perPlatform ?? {}) as any,
+          metadata: { ...metadata, approval: request } as any,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(posts.id, dto.draftId),
+            eq(posts.workspaceId, workspaceId),
+            eq(posts.status, 'scheduled'),
+            stored.jobId ? eq(posts.jobId, stored.jobId) : isNull(posts.jobId),
+            livePosts(),
+          ),
+        )
+        .returning({ id: posts.id });
+      if (rows.length === 0) return false;
+      await tx.insert(postHistory).values({
+        postId: dto.draftId,
+        action: 'approval_requested',
+        previousStatus: 'scheduled',
+        newStatus: 'draft',
+        performedById: userId,
+      });
+      return true;
+    });
+    if (!claimed) {
+      return this.afterLostSendBack(workspaceId, dto.draftId, scheduledAt);
+    }
+
+    // After the claim, never before: a post this call did not move keeps its
+    // job. The worker skips a post that is no longer scheduled, so a job that
+    // fires in between publishes nothing.
+    await this.removeJobs(`composer-publish-${dto.draftId}`, stored.jobId);
+
+    if (dto.labels !== undefined) {
+      await this.setLabelsAfter(workspaceId, dto.draftId, dto.labels);
+    }
+    // An edit is a save, for version history too.
+    await this.versions?.record(dto.draftId, userId, snapshotOf(dto));
+
+    void this.calendarPushSync.removePostEvent(dto.draftId).catch((error) => {
+      this.logger.warn(
+        `Calendar event removal failed for post ${dto.draftId} sent back for approval: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    });
+
+    this.logger.log(
+      `Post ${dto.draftId} edited by ${userId} went back to drafts for approval`,
+    );
+
+    return {
+      postId: dto.draftId,
+      scheduledAt: scheduledAt.toISOString(),
+      status: 'draft',
+      movedToDrafts: true,
+      approvalRequested: true,
+      notifyApprovers: true,
+    };
+  }
+
+  /**
+   * The send-back claim matched no row: something else moved the post
+   * between our read and our write. A post that is now a draft waiting for
+   * approval was sent back by a repeat of this submit: the same answer, but
+   * nobody is told twice. Anything else - it started publishing, was
+   * published, rescheduled or unscheduled - means this edit was not saved,
+   * and the editor has to know.
+   */
+  private async afterLostSendBack(
+    workspaceId: string,
+    draftId: string,
+    scheduledAt: Date,
+  ): Promise<ScheduleResult> {
+    const db = this.db as DbType;
+    const [row] = await db
+      .select({
+        status: posts.status,
+        metadata: posts.metadata,
+        scheduledAt: posts.scheduledAt,
+      })
+      .from(posts)
+      .where(
+        and(
+          eq(posts.id, draftId),
+          eq(posts.workspaceId, workspaceId),
+          livePosts(),
+        ),
+      )
+      .limit(1);
+    const request = row?.status === 'draft' ? readApproval(row.metadata) : null;
+    if (request && !request.approvedAt) {
+      return {
+        postId: draftId,
+        scheduledAt: (row.scheduledAt
+          ? new Date(row.scheduledAt)
+          : scheduledAt
+        ).toISOString(),
+        status: 'draft',
+        movedToDrafts: true,
+        approvalRequested: true,
+      };
+    }
+    throw new ConflictException(
+      row?.status === 'publishing' || row?.status === 'published'
+        ? 'This post started publishing while you were editing it, so your changes were not saved.'
+        : 'This post changed while you were saving it. Open it again to see the latest version.',
+    );
+  }
+
+  /**
    * "Different time for each channel" with more than one distinct time:
    * one sibling `posts` row per time, each holding only its own channels
    * and their per-platform content (captions, settings, first comments,
@@ -544,6 +828,11 @@ export class ComposerSchedulingService {
     dto: ScheduleDraftDto,
     groups: ScheduleGroup[],
   ): Promise<ScheduleResult> {
+    const authorPolicy = lazyAuthorPolicy(
+      this.approvalPolicy,
+      workspaceId,
+      userId,
+    );
     const existing: StoredPost[] = await this.db
       .select()
       .from(posts)
@@ -576,17 +865,24 @@ export class ComposerSchedulingService {
     // The policy, once for the whole; approvalForPart then runs
     // assertApprovedFor for the whole and for each part.
     // A time per channel never repeats (refused above), so no rule.
-    await this.assertPolicyAllows(workspaceId, userId, stored, whole, {
-      shared: pickShared(shared),
-      rule: null,
-    });
+    // As in schedule(): the stored approval counts only while approvals exist.
+    const storedMetadata = await storedApprovalMetadata(
+      authorPolicy,
+      stored?.metadata,
+    );
+    await this.assertPolicyAllows(
+      authorPolicy,
+      stored && { ...stored, metadata: storedMetadata },
+      whole,
+      { shared: pickShared(shared), rule: null },
+    );
 
     const siblings = groups.map((group, i) => {
       const perPlatform = overridesFor(dto.perPlatform, group.channels);
       const metadata: Record<string, unknown> = {
         ...shared,
         // "Needs approval", refused here for the whole and for this part.
-        ...approvalForPart(stored?.metadata, whole, {
+        ...approvalForPart(storedMetadata, whole, {
           content: dto.base.text,
           mediaItems: dto.base.mediaItems,
           platformContent: perPlatform,
@@ -853,6 +1149,10 @@ export class ComposerSchedulingService {
   async cancel(
     workspaceId: string,
     draftId: string,
+    // The caller: unscheduling someone else's post is an approver's call
+    // (QA #19). Internal callers pass neither and are not gated.
+    userId?: string,
+    role?: CallerRole,
   ): Promise<{ success: true }> {
     const [row] = await this.db
       .select()
@@ -865,6 +1165,9 @@ export class ComposerSchedulingService {
         ),
       )
       .limit(1);
+    if (row && row.status !== 'draft') {
+      assertMayRemoveFromPlan(row, userId, role, 'move_to_drafts');
+    }
     await this.removeJobs(`composer-publish-${draftId}`, row?.jobId);
 
     await this.db

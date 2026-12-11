@@ -174,8 +174,13 @@ export class ComposerController {
     return this.approvals.reject(wsId, draftId, user.userId, role, dto.reason);
   }
 
-  /** Every draft waiting on an approver, bucketed for the approvals board. */
-  @RequireCapability('posts:approve')
+  /**
+   * The approvals board, for anyone who drafts. An approver gets every
+   * request (`scope: 'all'`); anyone else the drafts they asked about or
+   * wrote (`scope: 'mine'`). Under policy `none`, `approvalsOff: true` and
+   * three empty buckets.
+   */
+  @RequireCapability('posts:draft')
   @Get('approvals')
   async listApprovals(
     @Param('wsId', ParseUUIDPipe) wsId: string,
@@ -183,6 +188,20 @@ export class ComposerController {
     @CurrentWorkspaceRole() role: CallerRole,
   ) {
     return this.approvalsList.list(wsId, user.userId, role);
+  }
+
+  /**
+   * `{ pending }`: drafts awaiting approval or sent back, for the confirm
+   * dialog before the policy is switched to `none`. The owner alone, who
+   * alone can change the policy (`approvals:manage`).
+   */
+  @RequireCapability('approvals:manage')
+  @Get('approvals/pending-count')
+  async countPendingApprovals(
+    @Param('wsId', ParseUUIDPipe) wsId: string,
+    @CurrentWorkspaceRole() role: CallerRole,
+  ) {
+    return this.approvalsList.pendingCount(wsId, role);
   }
 
   @RequireCapability('posts:draft')
@@ -196,23 +215,43 @@ export class ComposerController {
     return this.drafts.delete(wsId, draftId, user.userId, role);
   }
 
+  /**
+   * Schedule (or re-schedule) a draft. A member's or an admin's content edit
+   * of a scheduled post the approval rules cover goes back to drafts with a
+   * fresh request instead (`movedToDrafts`, `approvalRequested`); the
+   * approvers are told here. A time-only move stays a reschedule.
+   */
   @RequireCapability('posts:publish')
   @Post('schedule')
   async schedule(
     @Param('wsId') wsId: string,
     @CurrentUser() user: { userId: string },
     @Body() dto: ScheduleDraftDto,
+    @CurrentWorkspaceRole() role: CallerRole,
   ) {
-    return this.scheduling.schedule(wsId, user.userId, dto);
+    const { notifyApprovers, ...result } = await this.scheduling.schedule(
+      wsId,
+      user.userId,
+      dto,
+      role,
+    );
+    // Only the call that wrote the request tells the approvers.
+    if (notifyApprovers) {
+      await this.approvals.notifySentBack(wsId, result.postId);
+    }
+    return result;
   }
 
+  /** Unscheduling someone else's post needs posts:approve (QA #19). */
   @RequireCapability('posts:publish')
   @Delete('schedule/:draftId')
   async cancelSchedule(
     @Param('wsId') wsId: string,
     @Param('draftId') draftId: string,
+    @CurrentUser() user: { userId: string },
+    @CurrentWorkspaceRole() role: CallerRole,
   ) {
-    return this.scheduling.cancel(wsId, draftId);
+    return this.scheduling.cancel(wsId, draftId, user.userId, role);
   }
 
   @RequireCapability('posts:publish')

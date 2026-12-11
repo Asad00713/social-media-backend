@@ -29,11 +29,15 @@ export async function seedPlans() {
       queuedPostsPerChannel: 10,
       aiTokensPerMonth: 100, // Enough for the first week (about 33) plus a few captions
       features: {
-        // Two weeks. Buffer's and Metricool's free tiers both give 30 days,
-        // so a week read as stingy against the market we are priced under;
-        // 14 days is short of them without looking like nothing. Read by
-        // `clampHistory` and clamped silently, never refused.
-        insightsHistoryDays: 14,
+        // Insights history, in days, per plan: FREE 30, BASIC 90, PRO 365,
+        // MAX 730 (owner decision 2026-12-11, matching competitors; Buffer's
+        // and Metricool's free tiers give 30 days). Read by
+        // `getInsightsHistoryDays`, applied by `clampHistory`: clamped
+        // silently, never refused.
+        // This seed never runs on production. Migration 0105 wrote these
+        // numbers there; a change here needs a new migration too, and
+        // `plan-insights-history.spec.ts` fails until the two agree.
+        insightsHistoryDays: 30,
         basicScheduling: true,
         analytics: false,
         advancedScheduling: false,
@@ -55,8 +59,8 @@ export async function seedPlans() {
       queuedPostsPerChannel: 100,
       aiTokensPerMonth: 10000, // 10k AI tokens per month
       features: {
-        // A month, matching what Buffer and Metricool give free.
-        insightsHistoryDays: 30,
+        // A quarter. See the FREE note for the ladder and where it lives.
+        insightsHistoryDays: 90,
         basicScheduling: true,
         analytics: true,
         advancedScheduling: true,
@@ -78,10 +82,11 @@ export async function seedPlans() {
       queuedPostsPerChannel: UNLIMITED,
       aiTokensPerMonth: 20000, // 20k AI tokens per month
       features: {
-        // A quarter. Buffer's paid tiers give 2 years; 90 days is what our
-        // rollup tables actually hold today, so promising more would be a
-        // promise the data cannot keep.
-        insightsHistoryDays: 90,
+        // A year. A ceiling, not a guarantee: nothing purges the snapshot
+        // tables, but a channel only holds history from its connect date
+        // (plus the last 90 days of posts the connect backfill reads), so a
+        // young channel shows less than this until it ages into it.
+        insightsHistoryDays: 365,
         basicScheduling: true,
         analytics: true,
         advancedScheduling: true,
@@ -106,10 +111,9 @@ export async function seedPlans() {
       queuedPostsPerChannel: UNLIMITED,
       aiTokensPerMonth: 50000, // 50k AI tokens per month
       features: {
-        // A quarter. Buffer's paid tiers give 2 years; 90 days is what our
-        // rollup tables actually hold today, so promising more would be a
-        // promise the data cannot keep.
-        insightsHistoryDays: 90,
+        // Two years, like Buffer's paid tiers. A ceiling, as on PRO: history
+        // starts at the channel's connect date.
+        insightsHistoryDays: 730,
         basicScheduling: true,
         analytics: true,
         advancedScheduling: true,

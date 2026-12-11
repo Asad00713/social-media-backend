@@ -9,6 +9,7 @@ import {
   Param,
   Query,
   UseGuards,
+  UseInterceptors,
   HttpCode,
   HttpStatus,
   Res,
@@ -32,6 +33,7 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
 import { RequireCapability } from '../workspace-members/require-capability.decorator';
+import { PublicChannelsInterceptor } from './lib/public-channels.interceptor';
 import { WorkspaceAccessService } from '../workspace-members/workspace-access.service';
 import type { Capability } from '../workspace-members/role-capabilities';
 import { ChannelService } from './services/channel.service';
@@ -143,7 +145,10 @@ import {
   type CallbackTarget,
 } from './connect-links/lib/callback-target';
 
+// Every response through the public channel serializer: no token or secret
+// from a channel's metadata reaches a client (see lib/public-channel.ts).
 @Controller('channels')
+@UseInterceptors(PublicChannelsInterceptor)
 export class ChannelsController {
   private readonly logger = new Logger(ChannelsController.name);
 
@@ -278,7 +283,7 @@ export class ChannelsController {
    */
   @Post('workspaces/:workspaceId/oauth/initiate')
   @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
-  @RequireCapability('channels:manage')
+  @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.OK)
   async initiateOAuth(
     @Param('workspaceId') workspaceId: string,
@@ -1169,7 +1174,7 @@ export class ChannelsController {
    */
   @Post('workspaces/:workspaceId/complete-oauth')
   @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
-  @RequireCapability('channels:manage')
+  @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.CREATED)
   async completeOAuth(
     @Param('workspaceId') workspaceId: string,
@@ -1295,7 +1300,7 @@ export class ChannelsController {
    */
   @Delete('workspaces/:workspaceId/:channelId')
   @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
-  @RequireCapability('channels:manage')
+  @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.OK)
   async deleteChannel(
     @Param('workspaceId') workspaceId: string,
@@ -1320,7 +1325,7 @@ export class ChannelsController {
    */
   @Post('workspaces/:workspaceId/:channelId/restore')
   @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
-  @RequireCapability('channels:manage')
+  @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.OK)
   async restoreChannel(
     @Param('workspaceId') workspaceId: string,
@@ -1349,7 +1354,7 @@ export class ChannelsController {
    */
   @Delete('workspaces/:workspaceId/:channelId/youtube-data')
   @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
-  @RequireCapability('channels:manage')
+  @RequireCapability('channels:connect')
   async deleteYoutubeData(
     @Param('workspaceId') workspaceId: string,
     @Param('channelId') channelId: string,
@@ -1454,7 +1459,7 @@ export class ChannelsController {
    */
   @Post('workspaces/:workspaceId/:channelId/reconnect')
   @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
-  @RequireCapability('channels:manage')
+  @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.OK)
   async reconnectChannel(
     @Param('workspaceId') workspaceId: string,
@@ -1481,7 +1486,7 @@ export class ChannelsController {
    */
   @Post('workspaces/:workspaceId/:channelId/force-connected')
   @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
-  @RequireCapability('channels:manage')
+  @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.OK)
   async forceConnected(
     @Param('workspaceId') workspaceId: string,
@@ -1560,7 +1565,7 @@ export class ChannelsController {
    */
   @Post('workspaces/:workspaceId/facebook/connect-page')
   @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
-  @RequireCapability('channels:manage')
+  @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.CREATED)
   async connectFacebookPage(
     @Param('workspaceId') workspaceId: string,
@@ -1603,7 +1608,7 @@ export class ChannelsController {
    */
   @Post('workspaces/:workspaceId/pinterest/connect')
   @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
-  @RequireCapability('channels:manage')
+  @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.CREATED)
   async connectPinterest(
     @Param('workspaceId') workspaceId: string,
@@ -2034,7 +2039,7 @@ export class ChannelsController {
    */
   @Post('workspaces/:workspaceId/youtube/connect')
   @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
-  @RequireCapability('channels:manage')
+  @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.CREATED)
   async connectYouTube(
     @Param('workspaceId') workspaceId: string,
@@ -2162,7 +2167,7 @@ export class ChannelsController {
    */
   @Post('workspaces/:workspaceId/linkedin/connect')
   @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
-  @RequireCapability('channels:manage')
+  @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.CREATED)
   async connectLinkedIn(
     @Param('workspaceId') workspaceId: string,
@@ -2328,7 +2333,7 @@ export class ChannelsController {
    */
   @Post('workspaces/:workspaceId/tiktok/connect')
   @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
-  @RequireCapability('channels:manage')
+  @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.CREATED)
   async connectTikTok(
     @Param('workspaceId') workspaceId: string,
@@ -2583,7 +2588,7 @@ export class ChannelsController {
    */
   @Post('workspaces/:workspaceId/twitter/connect')
   @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
-  @RequireCapability('channels:manage')
+  @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.CREATED)
   async connectTwitter(
     @Param('workspaceId') workspaceId: string,
@@ -2748,7 +2753,7 @@ export class ChannelsController {
    */
   @Post('workspaces/:workspaceId/:channelId/twitter/oauth1/initiate')
   @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
-  @RequireCapability('channels:manage')
+  @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.OK)
   async initiateTwitterOAuth1(
     @Param('workspaceId') workspaceId: string,
@@ -2868,16 +2873,15 @@ export class ChannelsController {
         return res.redirect(target.error('Channel not found'));
       }
 
-      const updatedMetadata = {
-        ...(channel.metadata || {}),
-        oauthToken: credentials.oauthToken,
-        oauthTokenSecret: credentials.oauthTokenSecret,
-      };
-
-      await this.channelService.updateChannel(
+      // A server write: the client-facing updateChannel drops server-owned
+      // metadata keys such as these.
+      await this.channelService.mergeServerMetadata(
         parseInt(channelId, 10),
         oauthState.workspaceId,
-        { metadata: updatedMetadata },
+        {
+          oauthToken: credentials.oauthToken,
+          oauthTokenSecret: credentials.oauthTokenSecret,
+        },
       );
 
       // Mark the oauth state as used
@@ -2911,7 +2915,7 @@ export class ChannelsController {
    */
   @Post('workspaces/:workspaceId/instagram/connect')
   @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
-  @RequireCapability('channels:manage')
+  @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.CREATED)
   async connectInstagram(
     @Param('workspaceId') workspaceId: string,
@@ -3010,7 +3014,7 @@ export class ChannelsController {
    */
   @Post('workspaces/:workspaceId/instagram/connect-with-token')
   @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
-  @RequireCapability('channels:manage')
+  @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.CREATED)
   async connectInstagramWithUserToken(
     @Param('workspaceId') workspaceId: string,
@@ -3467,7 +3471,7 @@ export class ChannelsController {
    */
   @Post('workspaces/:workspaceId/threads/connect')
   @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
-  @RequireCapability('channels:manage')
+  @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.CREATED)
   async connectThreads(
     @Param('workspaceId') workspaceId: string,
@@ -3773,7 +3777,7 @@ export class ChannelsController {
    */
   @Post('workspaces/:workspaceId/bluesky/connect')
   @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
-  @RequireCapability('channels:manage')
+  @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.CREATED)
   async connectBluesky(
     @Param('workspaceId') workspaceId: string,
@@ -4199,7 +4203,7 @@ export class ChannelsController {
    */
   @Post('workspaces/:workspaceId/mastodon/oauth/initiate')
   @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
-  @RequireCapability('channels:manage')
+  @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.OK)
   async initiateMastodonOAuth(
     @Param('workspaceId') workspaceId: string,
@@ -4681,7 +4685,7 @@ export class ChannelsController {
    */
   @Post('workspaces/:workspaceId/google-drive/connect')
   @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
-  @RequireCapability('channels:manage')
+  @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.CREATED)
   async connectGoogleDrive(
     @Param('workspaceId') workspaceId: string,
@@ -4780,7 +4784,7 @@ export class ChannelsController {
    */
   @Post('workspaces/:workspaceId/google-photos/connect')
   @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
-  @RequireCapability('channels:manage')
+  @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.CREATED)
   async connectGooglePhotos(
     @Param('workspaceId') workspaceId: string,
@@ -5411,7 +5415,7 @@ export class ChannelsController {
    */
   @Post('workspaces/:workspaceId/onedrive/connect')
   @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
-  @RequireCapability('channels:manage')
+  @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.CREATED)
   async connectOneDrive(
     @Param('workspaceId') workspaceId: string,
@@ -5629,7 +5633,7 @@ export class ChannelsController {
    */
   @Post('workspaces/:workspaceId/dropbox/connect')
   @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
-  @RequireCapability('channels:manage')
+  @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.CREATED)
   async connectDropbox(
     @Param('workspaceId') workspaceId: string,
@@ -6210,7 +6214,7 @@ export class ChannelsController {
 
   @Post('workspaces/:workspaceId/telegram/connect')
   @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
-  @RequireCapability('channels:manage')
+  @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.OK)
   async connectTelegramBot(
     @Param('workspaceId') workspaceId: string,
@@ -6243,7 +6247,7 @@ export class ChannelsController {
 
   @Post('workspaces/:workspaceId/whatsapp/connect')
   @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
-  @RequireCapability('channels:manage')
+  @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.OK)
   async connectWhatsApp(
     @Param('workspaceId') workspaceId: string,
@@ -6327,7 +6331,7 @@ export class ChannelsController {
 
   @Post('workspaces/:workspaceId/whatsapp/embedded-signup')
   @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
-  @RequireCapability('channels:manage')
+  @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.OK)
   async connectWhatsAppEmbeddedSignup(
     @Param('workspaceId') workspaceId: string,

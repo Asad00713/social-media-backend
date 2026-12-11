@@ -161,6 +161,26 @@ function seatLimitExceeded(
   });
 }
 
+/**
+ * Why an invite is skipped: the address is the owner's, already a member's,
+ * already invited, or repeated in the same batch. The batch response carries
+ * it per row (`code`) so the invite dialog can say "That's you", "Already a
+ * member" or "Already invited" (QA #28).
+ */
+export type InviteSkipCode =
+  | 'IS_OWNER'
+  | 'ALREADY_MEMBER'
+  | 'ALREADY_INVITED'
+  | 'DUPLICATE_IN_BATCH';
+
+/** The words each skip always had (the single invite's 409 messages). */
+export const INVITE_SKIP_MESSAGES: Record<InviteSkipCode, string> = {
+  IS_OWNER: 'User is already the workspace owner',
+  ALREADY_MEMBER: 'User is already a member of this workspace',
+  ALREADY_INVITED: 'An invitation has already been sent to this email',
+  DUPLICATE_IN_BATCH: 'This email is in the list more than once',
+};
+
 @Injectable()
 export class WorkspaceMembersService {
   private readonly logger = new Logger(WorkspaceMembersService.name);
@@ -273,41 +293,13 @@ export class WorkspaceMembersService {
     const owner = await tx.query.users.findFirst({
       where: eq(users.id, ownerId),
     });
-    if (owner && normalizeEmail(owner.email) === email) {
-      throw new ConflictException('User is already the workspace owner');
-    }
-
-    const userToInvite = await tx.query.users.findFirst({
-      where: sql`lower(${users.email}) = ${email}`,
-    });
-
-    if (userToInvite) {
-      const existingMember = await tx.query.workspaceInvitation.findFirst({
-        where: and(
-          eq(workspaceInvitation.workspaceId, workspaceId),
-          eq(workspaceInvitation.userId, userToInvite.id),
-          eq(workspaceInvitation.status, 'ACCEPTED'),
-        ),
-      });
-      if (existingMember) {
-        throw new ConflictException(
-          'User is already a member of this workspace',
-        );
-      }
-    }
-
-    const existingInvitation = await tx.query.workspaceInvitation.findFirst({
-      where: and(
-        eq(workspaceInvitation.workspaceId, workspaceId),
-        sql`lower(${workspaceInvitation.email}) = ${email}`,
-        eq(workspaceInvitation.status, 'PENDING'),
-      ),
-    });
-    if (existingInvitation) {
-      throw new ConflictException(
-        'An invitation has already been sent to this email',
-      );
-    }
+    const { code, userToInvite } = await this.inviteSkip(
+      tx,
+      owner?.email ?? null,
+      workspaceId,
+      email,
+    );
+    if (code) throw new ConflictException(INVITE_SKIP_MESSAGES[code]);
 
     const expiresAt = new Date();
     expiresAt.setDate(expiresAt.getDate() + INVITATION_TTL_DAYS);
@@ -326,6 +318,51 @@ export class WorkspaceMembersService {
       })
       .returning();
     return invitation;
+  }
+
+  /**
+   * Whether an address would be skipped: the owner's, an existing member's,
+   * or one with a pending invitation. `email` is already normalised. Also
+   * returns the account behind it, which createInvitation links.
+   */
+  private async inviteSkip(
+    tx: Queryable,
+    ownerEmail: string | null,
+    workspaceId: string,
+    email: string,
+  ): Promise<{
+    code: Exclude<InviteSkipCode, 'DUPLICATE_IN_BATCH'> | null;
+    userToInvite?: typeof users.$inferSelect;
+  }> {
+    if (ownerEmail && normalizeEmail(ownerEmail) === email) {
+      return { code: 'IS_OWNER' };
+    }
+
+    const userToInvite = await tx.query.users.findFirst({
+      where: sql`lower(${users.email}) = ${email}`,
+    });
+
+    if (userToInvite) {
+      const existingMember = await tx.query.workspaceInvitation.findFirst({
+        where: and(
+          eq(workspaceInvitation.workspaceId, workspaceId),
+          eq(workspaceInvitation.userId, userToInvite.id),
+          eq(workspaceInvitation.status, 'ACCEPTED'),
+        ),
+      });
+      if (existingMember) return { code: 'ALREADY_MEMBER', userToInvite };
+    }
+
+    const existingInvitation = await tx.query.workspaceInvitation.findFirst({
+      where: and(
+        eq(workspaceInvitation.workspaceId, workspaceId),
+        sql`lower(${workspaceInvitation.email}) = ${email}`,
+        eq(workspaceInvitation.status, 'PENDING'),
+      ),
+    });
+    if (existingInvitation) return { code: 'ALREADY_INVITED', userToInvite };
+
+    return { code: null, userToInvite };
   }
 
   // Step 1b: Batch invite (seat-gated up front)
@@ -360,9 +397,37 @@ export class WorkspaceMembersService {
     // only that address). Emails go out after the commit.
     const outcomes = await this.db.transaction(async (tx) => {
       await lockWorkspaceSeats(tx, workspaceId);
+
+      // The owner, existing members, pending invites and repeats are skipped
+      // anyway, so they are set aside BEFORE the seats are counted: a batch
+      // must not be refused for seats it would never take (QA #28). Under
+      // the seat lock, so nothing can change between this and the inserts.
+      const owner = await tx.query.users.findFirst({
+        where: eq(users.id, workspaceData.ownerId),
+      });
+      const seen = new Set<string>();
+      const setAside = new Map<number, InviteSkipCode>();
+      for (const [i, item] of invites.entries()) {
+        const email = normalizeEmail(item.email);
+        if (seen.has(email)) {
+          setAside.set(i, 'DUPLICATE_IN_BATCH');
+          continue;
+        }
+        seen.add(email);
+        const { code } = await this.inviteSkip(
+          tx,
+          owner?.email ?? null,
+          workspaceId,
+          email,
+        );
+        if (code) setAside.set(i, code);
+      }
+
       // Only the invites that take a seat are counted: guests are free, so a
       // full workspace still takes a batch of guests.
-      const seatsNeeded = invites.filter((i) => usesSeat(i.role)).length;
+      const seatsNeeded = invites.filter(
+        (item, i) => !setAside.has(i) && usesSeat(item.role),
+      ).length;
       if (seatsNeeded > 0) {
         const free = await this.freeSeats(workspaceId, undefined, tx);
         if (seatsNeeded > free) {
@@ -375,9 +440,19 @@ export class WorkspaceMembersService {
         invitation?: Awaited<
           ReturnType<WorkspaceMembersService['createInvitation']>
         >;
+        code?: InviteSkipCode;
         reason?: string;
       }[] = [];
-      for (const item of invites) {
+      for (const [i, item] of invites.entries()) {
+        const skipped = setAside.get(i);
+        if (skipped) {
+          out.push({
+            email: item.email,
+            code: skipped,
+            reason: INVITE_SKIP_MESSAGES[skipped],
+          });
+          continue;
+        }
         try {
           const invitation = await tx.transaction((sp) =>
             this.createInvitation(sp, workspaceData.ownerId, workspaceId, {
@@ -400,6 +475,8 @@ export class WorkspaceMembersService {
       status: 'invited' | 'skipped';
       /** The new invitation, for the Invitation sent toast's Copy invite link. */
       invitationId?: string;
+      /** Why a skipped row was skipped, when it is one of the known reasons. */
+      code?: InviteSkipCode;
       reason?: string;
     }[] = [];
     for (const o of outcomes) {
@@ -416,7 +493,12 @@ export class WorkspaceMembersService {
           invitationId: o.invitation.id,
         });
       } else {
-        results.push({ email: o.email, status: 'skipped', reason: o.reason });
+        results.push({
+          email: o.email,
+          status: 'skipped',
+          ...(o.code ? { code: o.code } : {}),
+          reason: o.reason,
+        });
       }
     }
     return { results };
@@ -1058,6 +1140,10 @@ export class WorkspaceMembersService {
     // changes the seats in use, so it is checked and counted like an accept.
     // The row is read again inside the lock, so the move is judged against
     // the role it really has by then.
+    // Set inside the transaction. Cast, not annotated: an annotated `= null`
+    // would stay narrowed to null here, since TS does not see the callback
+    // assign it.
+    let previousRole = null as MemberRoleName | null;
     const updated = await this.db.transaction(async (tx) => {
       await lockWorkspaceSeats(tx, workspaceId);
 
@@ -1071,6 +1157,7 @@ export class WorkspaceMembersService {
       if (!current) {
         throw new NotFoundException('Member not found in this workspace');
       }
+      previousRole = current.role as MemberRoleName;
       // The row as it is now, in case it was made an ADMIN since it was read.
       this.assertMayManageRole(
         mayManageAdmins,
@@ -1142,7 +1229,78 @@ export class WorkspaceMembersService {
       return row;
     });
 
+    // After the commit, and not awaited: the change has happened, and a slow
+    // or failed notification must not hold it up or undo it (QA #30).
+    if (previousRole && previousRole !== newRole && updated.userId) {
+      void this.notifyRoleChanged(
+        workspaceData,
+        updated.userId,
+        newRole,
+        previousRole,
+        currentUserId,
+      );
+    }
+
     return withoutToken(updated);
+  }
+
+  /**
+   * The bell, to the member whose role changed, pushed live over the
+   * /notifications socket so their open app refreshes its permissions.
+   * Never throws.
+   */
+  private async notifyRoleChanged(
+    workspaceData: { id: string; name: string | null; ownerId: string },
+    memberUserId: string,
+    role: MemberRoleName,
+    previousRole: MemberRoleName,
+    changedById: string,
+  ): Promise<void> {
+    try {
+      const changedByName = await this.memberNameOf(workspaceData, changedById);
+      await this.notifyService.notify({
+        userId: memberUserId,
+        workspaceId: workspaceData.id,
+        event: null,
+        bell: () =>
+          this.notifications.roleChanged(memberUserId, {
+            workspaceId: workspaceData.id,
+            workspaceName: workspaceData.name ?? 'the workspace',
+            role,
+            previousRole,
+            ...(changedByName ? { changedByName } : {}),
+          }),
+      });
+    } catch (err) {
+      this.logger.warn(
+        `Role-changed notice for workspace ${workspaceData.id} failed: ${(err as Error)?.message ?? String(err)}`,
+      );
+    }
+  }
+
+  /**
+   * The name to show a workspace's member for the person who changed
+   * something there: only when that person is the owner or a member of the
+   * workspace, and only their name - never their email. A platform super
+   * admin acting on a customer's workspace is neither and stays unnamed, as
+   * does a member who never set a name. Null when there is nothing to show.
+   */
+  private async memberNameOf(
+    workspaceData: { id: string; ownerId: string },
+    userId: string,
+  ): Promise<string | null> {
+    if (workspaceData.ownerId !== userId) {
+      const membership = await this.db.query.workspaceInvitation.findFirst({
+        where: and(
+          eq(workspaceInvitation.workspaceId, workspaceData.id),
+          eq(workspaceInvitation.userId, userId),
+          eq(workspaceInvitation.status, 'ACCEPTED'),
+        ),
+      });
+      if (!membership) return null;
+    }
+    const person = await this.recipients.user(userId);
+    return person?.name?.trim() || null;
   }
 
   // Remove member (only ACCEPTED members)

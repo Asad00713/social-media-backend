@@ -221,7 +221,7 @@ export class ConnectLinkAccessService {
       link.workspaceId,
       link.createdByUserId,
     );
-    if (!role || !roleCan(role, 'channels:manage')) throw unavailable();
+    if (!role || !roleCan(role, 'channels:connect')) throw unavailable();
 
     // A suspended sender (admin suspension sets is_active = false, and the
     // JWT strategy then refuses them everywhere) stops acting through their

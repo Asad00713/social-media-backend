@@ -7,6 +7,7 @@ import {
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
 import type { CallerRole } from '../../workspace-members/caller-role';
+import { assertMayRemoveFromPlan } from '../lib/others-post';
 import {
   eq,
   and,
@@ -33,11 +34,17 @@ import {
   canonicalJson,
   carryApproval,
   contentFingerprint,
+  effectiveMetadata,
   readApproval,
   withoutApproval,
   type ApprovableContent,
 } from '../lib/draft-approval';
-import { ApprovalPolicyService } from '../composer/services/approval-policy.service';
+import {
+  ApprovalPolicyService,
+  lazyAuthorPolicy,
+  storedApprovalMetadata,
+  type AuthorPolicy,
+} from '../composer/services/approval-policy.service';
 import { calendarRangeWhere, occurredAtSql } from '../lib/post-status.sql';
 import {
   posts,
@@ -159,14 +166,16 @@ export class PostService {
     private readonly approvalPolicy?: ApprovalPolicyService,
   ) {}
 
-  /** Whether the workspace approval policy covers this person. */
-  private async policyCovers(
+  /**
+   * This person's approval policy, read at most once per call and only when
+   * a check needs it: `covers` (must a post carry a request) and `policy`
+   * (under `none` stored approval data is inert, see effectiveMetadata).
+   */
+  private authorPolicy(
     workspaceId: string,
     userId: string,
-  ): Promise<boolean> {
-    return (
-      (await this.approvalPolicy?.coversAuthor(workspaceId, userId)) ?? false
-    );
+  ): () => Promise<AuthorPolicy> {
+    return lazyAuthorPolicy(this.approvalPolicy, workspaceId, userId);
   }
 
   /**
@@ -272,7 +281,7 @@ export class PostService {
       // (the insert strips any a client sends), so a covered author cannot
       // create one already scheduled.
       assertPolicyAllowsDirectSend(
-        await this.policyCovers(workspaceId, userId),
+        (await this.authorPolicy(workspaceId, userId)()).covers,
         undefined,
       );
       await this.postQueue.enforceQueueLimit(
@@ -414,10 +423,16 @@ export class PostService {
     workspaceId: string,
     userId: string,
     dto: UpdatePostDto,
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- kept so callers need no change; nothing branches on the role now
     role?: CallerRole,
   ): Promise<typeof posts.$inferSelect> {
     const existingPost = await this.getPost(postId, workspaceId);
+    const authorPolicy = this.authorPolicy(workspaceId, userId);
+
+    // Moving someone else's post back to drafts is an approver's call
+    // (QA #19). Editing and rescheduling it are not.
+    if (dto.scheduledAt === null && existingPost.status !== 'draft') {
+      assertMayRemoveFromPlan(existingPost, userId, role, 'move_to_drafts');
+    }
 
     // Can't update published posts
     if (existingPost.status === 'published') {
@@ -520,18 +535,24 @@ export class PostService {
         contentFingerprint(nextContent) !== contentFingerprint(existingPost))
     ) {
       assertPolicyAllowsDirectSend(
-        await this.policyCovers(workspaceId, userId),
+        (await authorPolicy()).covers,
         existingPost.metadata,
       );
     }
     if (readApproval(existingPost.metadata)) {
+      // Under policy `none` the stored approval is inert: nothing is refused
+      // against it and nothing is carried, so this write drops it.
+      const stored = effectiveMetadata(
+        (await authorPolicy()).policy,
+        existingPost.metadata,
+      );
       if (willBeScheduled) {
-        assertApprovedFor(existingPost.metadata, nextContent);
+        assertApprovedFor(stored, nextContent);
       }
       updateData.metadata = {
         ...(withoutApproval(updateData.metadata ?? existingPost.metadata) ??
           {}),
-        ...carryApproval(existingPost.metadata, nextContent),
+        ...carryApproval(stored, nextContent),
       };
     } else if (updateData.metadata) {
       updateData.metadata = withoutApproval(updateData.metadata) ?? {};
@@ -629,10 +650,12 @@ export class PostService {
     postId: string,
     workspaceId: string,
     userId: string,
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- kept so callers need no change; nothing branches on the role now
     role?: CallerRole,
   ): Promise<void> {
     const post = await this.getPost(postId, workspaceId);
+
+    // Deleting someone else's post is an approver's call (QA #19).
+    assertMayRemoveFromPlan(post, userId, role, 'delete');
 
     // Some channels published and others did not: deleting the row would
     // orphan the live posts (spec §6.5). Checked before the plain published
@@ -798,16 +821,16 @@ export class PostService {
     // is already guarded, and a refusal at fire time would leave the post
     // stuck in 'scheduled'.
     if (triggeredBy === 'user') {
+      const authorPolicy = this.authorPolicy(workspaceId, userId);
+      // Under policy `none` the stored approval is inert.
+      const stored = await storedApprovalMetadata(authorPolicy, post.metadata);
       // The workspace approval policy, on a person's own "Publish now" only:
       // a drip occurrence calls with the default triggeredBy and
       // trigger 'scheduled', and its posts never carry an approval.
       if (trigger === 'publish_now') {
-        assertPolicyAllowsDirectSend(
-          await this.policyCovers(workspaceId, userId),
-          post.metadata,
-        );
+        assertPolicyAllowsDirectSend((await authorPolicy()).covers, stored);
       }
-      assertApprovedFor(post.metadata, post);
+      assertApprovedFor(stored, post);
     }
 
     // Channels the user paused or disconnected. A person publishing now is

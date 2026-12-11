@@ -50,7 +50,12 @@ function realPostService(
     { send: jest.fn() } as any, // PostReminderService
     { onPublishOutcome: jest.fn(async () => undefined) } as any, // PublishFailureNotifier
     {} as any, // StrandedPostSweeperService (main, #234)
-    { coversAuthor: jest.fn(async () => policyCovers) } as any, // ApprovalPolicyService
+    // ApprovalPolicyService: a policy that is on.
+    {
+      forAuthor: jest.fn(() =>
+        Promise.resolve({ policy: 'members', covers: policyCovers }),
+      ),
+    } as any,
   );
   jest.spyOn(svc, 'getPost').mockResolvedValue(existing as any);
   jest.spyOn(svc as any, 'validateChannels').mockResolvedValue([]);
@@ -62,7 +67,7 @@ function realPostService(
 }
 
 function build(
-  role: 'GUEST' | 'MEMBER' | 'none',
+  role: 'GUEST' | 'MEMBER' | 'ADMIN' | 'none',
   existing: Record<string, unknown> = {
     id: 'p1',
     status: 'draft',
@@ -216,8 +221,37 @@ describe('chatbot delete_post', () => {
     expect(spy).not.toHaveBeenCalled();
   });
 
-  it('a member may delete a scheduled post', async () => {
+  it('a member may delete their own scheduled post', async () => {
     const { tool } = build('MEMBER', {
+      id: 'p1',
+      status: 'scheduled',
+      createdById: 'u1',
+      jobId: 'j',
+    });
+    const res = await tool('delete_post').execute({ postId: 'p1' }, CTX);
+    expect(res.success).toBe(true);
+  });
+
+  /**
+   * QA #19 (decided 2026-12-10): deleting a post someone else made needs
+   * posts:approve. This replaces "a member may delete a scheduled post"
+   * (someone else's), on purpose: the assistant follows the same rule as the
+   * planner.
+   */
+  it("a member may not delete someone else's scheduled post", async () => {
+    const { tool } = build('MEMBER', {
+      id: 'p1',
+      status: 'scheduled',
+      createdById: 'someone-else',
+      jobId: 'j',
+    });
+    const res = await tool('delete_post').execute({ postId: 'p1' }, CTX);
+    expect(res.success).toBe(false);
+    expect(res.error).toContain('Only an admin or the owner');
+  });
+
+  it("an admin may delete someone else's scheduled post", async () => {
+    const { tool } = build('ADMIN', {
       id: 'p1',
       status: 'scheduled',
       createdById: 'someone-else',

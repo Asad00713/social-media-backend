@@ -76,8 +76,13 @@ describe('FirstWeekController delegation', () => {
     expect(service.schedule).toHaveBeenCalledWith(WS, 'user-1', ['p1']);
   });
 
-  it('POST /unschedule', async () => {
-    await controller.unschedule(WS, { postIds: ['p1'] });
-    expect(service.unschedule).toHaveBeenCalledWith(WS, ['p1']);
+  it('POST /unschedule passes the caller and their role', async () => {
+    await controller.unschedule(WS, USER, 'MEMBER', { postIds: ['p1'] });
+    expect(service.unschedule).toHaveBeenCalledWith(
+      WS,
+      'user-1',
+      ['p1'],
+      'MEMBER',
+    );
   });
 });

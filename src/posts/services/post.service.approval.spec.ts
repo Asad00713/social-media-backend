@@ -40,12 +40,22 @@ jest.mock('../../drizzle/db', () => {
 });
 
 import { PostService } from './post.service';
-import { contentFingerprint, newApprovalRequest } from '../lib/draft-approval';
+import type { ApprovalPolicy } from '../../drizzle/schema/workspace.schema';
+import {
+  contentFingerprint,
+  newApprovalRequest,
+  newRejection,
+} from '../lib/draft-approval';
 import { buildDuplicate } from '../lib/duplicate-post';
 
 const WS = 'ws1';
 
-function makeService(existing: Record<string, unknown>, policyCovers = false) {
+function makeService(
+  existing: Record<string, unknown>,
+  policyCovers = false,
+  // On unless a test says otherwise: approval data counts while it is.
+  policy: ApprovalPolicy = 'members',
+) {
   const noop = async () => undefined;
   const svc = new PostService(
     {} as any,
@@ -61,7 +71,11 @@ function makeService(existing: Record<string, unknown>, policyCovers = false) {
     { send: jest.fn() } as any, // PostReminderService
     { onPublishOutcome: jest.fn(async () => undefined) } as any, // PublishFailureNotifier
     {} as any, // StrandedPostSweeperService (main, #234)
-    { coversAuthor: jest.fn(async () => policyCovers) } as any, // ApprovalPolicyService
+    // ApprovalPolicyService. Only forAuthor: a path still asking coversAuthor
+    // would throw.
+    {
+      forAuthor: jest.fn(async () => ({ policy, covers: policyCovers })),
+    } as any,
   );
   jest.spyOn(svc, 'getPost').mockResolvedValue(existing as any);
   jest.spyOn(svc as any, 'validateChannels').mockResolvedValue([]);
@@ -438,6 +452,87 @@ describe('buildDuplicate and approvals', () => {
       } as any,
       'u9',
     );
+    expect(copy.metadata).not.toHaveProperty('approval');
+  });
+});
+
+describe('PostService under policy none: leftover approval data is inert', () => {
+  /** Every metadata object the service wrote. */
+  const writtenMetadata = () =>
+    [...writes.sets, ...writes.inserts]
+      .map((w) => w.metadata)
+      .filter((m) => m !== undefined);
+
+  it.each([
+    ['a request nobody answered', pending()],
+    [
+      'a sent-back request',
+      {
+        ...pending(),
+        metadata: {
+          title: 'T',
+          approval: newRejection(newApprovalRequest('u1'), 'admin', 'Fix'),
+        },
+      },
+    ],
+  ])(
+    'the planner schedules a draft carrying %s, and writes no request',
+    async (_l, row) => {
+      const svc = makeService(row, false, 'none');
+      await svc.updatePost(
+        'p1',
+        WS,
+        'u1',
+        { scheduledAt: later() } as any,
+        'MEMBER',
+      );
+      expect(writes.sets.length).toBeGreaterThan(0);
+      expect(writtenMetadata().length).toBeGreaterThan(0);
+      for (const m of writtenMetadata()) {
+        expect(m).not.toHaveProperty('approval');
+      }
+    },
+  );
+
+  it('an edit to a scheduled post the old grant does not cover goes through', async () => {
+    const svc = makeService(approved('scheduled'), false, 'none');
+    await svc.updatePost(
+      'p1',
+      WS,
+      'u1',
+      { content: 'Hot latte' } as any,
+      'MEMBER',
+    );
+    expect(writes.sets.length).toBeGreaterThan(0);
+    for (const m of writtenMetadata()) {
+      expect(m).not.toHaveProperty('approval');
+    }
+  });
+
+  /** Stops publishPost at the first step after the approval guard. */
+  const pastTheGuard = (svc: PostService) =>
+    jest
+      .spyOn(svc as any, 'pausedChannelsOf')
+      .mockRejectedValue(new Error('past the approval guard'));
+
+  it('a person can publish a post carrying a pending request', async () => {
+    const svc = makeService(pending('scheduled'), false, 'none');
+    pastTheGuard(svc);
+    await expect(svc.publishPost('p1', WS, 'u1')).rejects.toThrow(
+      'past the approval guard',
+    );
+  });
+
+  it('the same publish is still refused while approvals are on (control)', async () => {
+    const svc = makeService(pending('scheduled'), false, 'members');
+    pastTheGuard(svc);
+    expect(await codeOf(svc.publishPost('p1', WS, 'u1'))).toBe(
+      'APPROVAL_REQUIRED',
+    );
+  });
+
+  it('a copy carries no request', () => {
+    const copy = buildDuplicate(pending() as any, 'u9', {}, 'none');
     expect(copy.metadata).not.toHaveProperty('approval');
   });
 });

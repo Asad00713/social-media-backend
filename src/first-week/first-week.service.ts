@@ -11,6 +11,8 @@ import { AiTokenService } from '../ai/services/ai-token.service';
 import { BrandVoiceService } from '../brand-voice/brand-voice.service';
 import { ComposerSchedulingService } from '../posts/composer/services/composer-scheduling.service';
 import { DraftStoreService } from '../posts/composer/services/draft-store.service';
+import { isNotYourPost } from '../posts/lib/others-post';
+import type { CallerRole } from '../workspace-members/caller-role';
 import { FirstWeekQueueService } from './first-week-queue.service';
 import { FirstWeekRepository } from './first-week.repository';
 import {
@@ -31,6 +33,15 @@ import { toDraftView, toProfileView } from './lib/first-week-view';
 export interface ScheduleResult {
   scheduled: string[];
   skipped: Array<{ id: string; reason: SkipReason }>;
+}
+
+export interface UnscheduleResult {
+  unscheduled: string[];
+  /**
+   * Posts someone else made: unscheduling them is an admin's or the
+   * owner's call (QA #19), so they stay scheduled.
+   */
+  skipped: Array<{ id: string; reason: 'not_your_post' }>;
 }
 
 /** A reading/drafting run that has gone quiet for STALE_RUN_MS. */
@@ -262,22 +273,34 @@ export class FirstWeekService {
     return result;
   }
 
-  /** Cancel the jobs and return posts to draft. Only first-week posts that are still `scheduled`. */
+  /**
+   * Cancel the jobs and return posts to draft. Only first-week posts that are
+   * still `scheduled`, and only as the caller: cancel refuses someone else's
+   * post unless the caller can approve (QA #19), and those come back as
+   * skipped rather than failing the rest.
+   */
   async unschedule(
     workspaceId: string,
+    userId: string,
     postIds: string[],
-  ): Promise<{ unscheduled: string[] }> {
+    role: CallerRole,
+  ): Promise<UnscheduleResult> {
     const rows = await this.repo.listFirstWeekDrafts(workspaceId);
     const scheduled = new Set(
       rows.filter((r) => r.status === 'scheduled').map((r) => r.id),
     );
-    const unscheduled: string[] = [];
+    const result: UnscheduleResult = { unscheduled: [], skipped: [] };
     for (const id of unique(postIds)) {
       if (!scheduled.has(id)) continue;
-      await this.scheduling.cancel(workspaceId, id);
-      unscheduled.push(id);
+      try {
+        await this.scheduling.cancel(workspaceId, id, userId, role);
+        result.unscheduled.push(id);
+      } catch (err) {
+        if (!isNotYourPost(err)) throw err;
+        result.skipped.push({ id, reason: 'not_your_post' });
+      }
     }
-    return { unscheduled };
+    return result;
   }
 
   /** Read-time only: a stalled run is shown as failed, nothing is written. */

@@ -4,7 +4,14 @@ export type Capability =
   | 'workspace:delete'
   | 'team:view'
   | 'team:manage'
+  /** Refresh a channel, rename or pin it, reorder channels, manage Pinterest boards. */
   | 'channels:manage'
+  /**
+   * Connect, reconnect, pause, resume or disconnect a channel, delete its
+   * history, restore it, purge its YouTube data, and send connect links.
+   * These spend plan channel slots or stop the whole team's publishing.
+   */
+  | 'channels:connect'
   | 'posts:publish'
   /** See posts, the planner and insights. A Viewer (GUEST) holds it. */
   | 'posts:view'
@@ -12,6 +19,13 @@ export type Capability =
   | 'posts:comment'
   /** Approve a draft someone asked to have approved ("Needs approval"). */
   | 'posts:approve'
+  /**
+   * Change the workspace approval policy, and read how many drafts a switch
+   * to `none` would release. The owner alone: under `everyone` an admin is
+   * covered too, and must not be able to switch approvals off to wipe their
+   * own sent-back request (owner decision, review I3).
+   */
+  | 'approvals:manage'
   | 'inbox:reply'
   /** Create and edit drafts, and use the composer. A Viewer (GUEST) does not hold it. */
   | 'posts:draft'
@@ -41,8 +55,10 @@ export const CAPABILITY_MIN_ROLE: Record<Capability, WorkspaceRole> = {
   'team:view': 'GUEST',
   'team:manage': 'ADMIN',
   'channels:manage': 'MEMBER',
+  'channels:connect': 'ADMIN',
   'posts:publish': 'MEMBER',
   'posts:approve': 'ADMIN',
+  'approvals:manage': 'OWNER',
   'inbox:reply': 'MEMBER',
   'posts:view': 'GUEST',
   'posts:comment': 'GUEST',

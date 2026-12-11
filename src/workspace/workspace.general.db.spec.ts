@@ -148,11 +148,17 @@ describeDb('WorkspaceService General (database)', () => {
         utmDefault: false,
       });
 
-      await svc.update(ws, {
-        approvalPolicy: 'members',
-        shortenLinksDefault: true,
-        utmDefault: true,
-      });
+      // Changing the approval policy is the owner's alone.
+      await svc.update(
+        ws,
+        {
+          approvalPolicy: 'members',
+          shortenLinksDefault: true,
+          utmDefault: true,
+        },
+        null,
+        'OWNER',
+      );
 
       expect(await svc.getPublishingDefaults(ws)).toEqual({
         approvalPolicy: 'members',
