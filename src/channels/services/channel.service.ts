@@ -58,6 +58,7 @@ import {
   isLongLivedPlatform,
   shouldRenew,
 } from '../lib/long-lived-token';
+import { blueskyAccessJwtNeedsRefresh } from '../lib/bluesky-session';
 import {
   CHANNEL_RESTORE_WINDOW_MS,
   mustDeleteOnDisconnect,
@@ -1381,21 +1382,6 @@ export class ChannelService {
   }
 
   /**
-   * Bluesky-specific token resolution.
-   *
-   * Bluesky `accessJwt` lives ~2h (per AT Protocol) and we never populate
-   * `tokenExpiresAt` for Bluesky channels (the OAuth-shaped `tokenExpirationDays`
-   * is null), so the standard OAuth refresh path can't fire. Without inline
-   * refresh, every inbox poll / publishing call would fail with `ExpiredToken`
-   * 2 hours after the user last connected/refreshed.
-   *
-   * Strategy: keep `updated_at` as a proxy for last-refresh timestamp. If it's
-   * older than 90 minutes, proactively refresh via `com.atproto.server.refreshSession`
-   * and persist the new accessJwt + refreshJwt. Refresh failure falls back to
-   * returning the existing token (caller may still succeed, or will get a
-   * fresh error to surface).
-   */
-  /**
    * The publish-time backstop for Instagram and Threads.
    *
    * Their 60-day token has no refresh token, so it is RENEWED: handed back to
@@ -1479,26 +1465,40 @@ export class ChannelService {
     }
   }
 
+  /**
+   * Bluesky-specific token resolution.
+   *
+   * Bluesky's `accessJwt` lives ~2h and is renewed with
+   * `com.atproto.server.refreshSession`, not OAuth2, so the generic refresh
+   * path above cannot handle it. Every inbox poll (30 s) and publish comes
+   * through here, which keeps the STORED token fresh too, and that matters:
+   * the profile snapshot reads the stored token as-is.
+   *
+   * Freshness comes from the JWT's own `exp` (`blueskyAccessJwtNeedsRefresh`),
+   * never `updatedAt`: the inbox poll rewrites `updatedAt` every 30 s, so a
+   * clock based on it never fired and the token died. `tokenExpiresAt` is
+   * deliberately left null (see `lib/bluesky-session.ts`).
+   *
+   * Persists the new accessJwt and the rotated refreshJwt. A refresh failure
+   * falls back to the existing token; a 400/401 marks the channel expired.
+   */
   private async getBlueskyAccessToken(
     channelData: typeof socialMediaChannels.$inferSelect,
   ): Promise<string> {
-    const REFRESH_AFTER_MS = 90 * 60 * 1000; // 90 min — comfortable margin under the 2h JWT TTL
-    const lastTouched = channelData.updatedAt?.getTime() ?? 0;
-    const ageMs = Date.now() - lastTouched;
-
-    if (ageMs < REFRESH_AFTER_MS) {
-      return decrypt(channelData.accessToken);
+    const current = decrypt(channelData.accessToken);
+    if (!blueskyAccessJwtNeedsRefresh(current)) {
+      return current;
     }
 
     if (!channelData.refreshToken) {
       this.logger.warn(
         `Bluesky channel ${channelData.id} has no refresh token — returning existing access token`,
       );
-      return decrypt(channelData.accessToken);
+      return current;
     }
 
     this.logger.log(
-      `Bluesky channel ${channelData.id}: token ${Math.round(ageMs / 60_000)}min old, refreshing session`,
+      `Bluesky channel ${channelData.id}: access token expiring or unreadable, refreshing session`,
     );
 
     try {
@@ -1526,7 +1526,7 @@ export class ChannelService {
             updatedAt: new Date(),
           });
         }
-        return decrypt(channelData.accessToken);
+        return current;
       }
 
       const data = (await res.json()) as {
@@ -1540,7 +1540,7 @@ export class ChannelService {
         this.logger.warn(
           `Bluesky refresh returned no accessJwt for channel ${channelData.id}`,
         );
-        return decrypt(channelData.accessToken);
+        return current;
       }
 
       const newAccessToken = encrypt(data.accessJwt);
@@ -1569,7 +1569,7 @@ export class ChannelService {
       this.logger.error(
         `Bluesky refresh threw for channel ${channelData.id}: ${(err as Error).message}`,
       );
-      return decrypt(channelData.accessToken);
+      return current;
     }
   }
 
