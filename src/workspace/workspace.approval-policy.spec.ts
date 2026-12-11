@@ -5,6 +5,7 @@ import type { SQL } from 'drizzle-orm';
 import { posts, postHistory, workspace } from '../drizzle/schema';
 import { newApprovalRequest } from '../posts/lib/draft-approval';
 import type { CloudflareR2Service } from '../media/cloudflare-r2.service';
+import { rescheduleWorkspaceReports } from '../insights/reports/lib/reschedule';
 import { WorkspaceService } from './workspace.service';
 import type { WorkspaceTimezoneMoveService } from './workspace-timezone-move.service';
 
@@ -37,7 +38,10 @@ function makeService(
   opts: {
     cleared?: number;
     rowGone?: boolean;
+    /** The policy the read before the transaction sees. */
     policy?: string;
+    /** The policy the locked read inside the transaction sees (defaults to policy). */
+    lockedPolicy?: string;
     /** The time-zone move refuses (409) before it writes anything. */
     moveRefuses?: boolean;
     /** The live channel throws on emit. */
@@ -47,6 +51,12 @@ function makeService(
   const writes: Write[] = [];
   /** Commits and emits, in the order they happened. */
   const timeline: string[] = [];
+  /** Every locked read: which executor, which table, which lock. */
+  const locks: Array<{ on: string; table: unknown; lock: string }> = [];
+  jest.mocked(rescheduleWorkspaceReports).mockImplementation(async () => {
+    timeline.push('reports');
+    return 0;
+  });
   const realtime = {
     emit: jest.fn(() => {
       timeline.push('emit');
@@ -69,7 +79,16 @@ function makeService(
     select: () => ({
       from: (table: unknown) => ({
         where: () => ({
-          for: async () => (table === posts ? cleared : []),
+          for: async (lock: string) => {
+            locks.push({ on, table, lock });
+            if (table === posts) return cleared;
+            return [
+              {
+                approvalPolicy:
+                  opts.lockedPolicy ?? opts.policy ?? EXISTING.approvalPolicy,
+              },
+            ];
+          },
         }),
       }),
     }),
@@ -151,7 +170,15 @@ function makeService(
     {} as never,
     realtime as never,
   );
-  return { service, writes, transaction, timezoneMove, realtime, timeline };
+  return {
+    service,
+    writes,
+    transaction,
+    timezoneMove,
+    realtime,
+    timeline,
+    locks,
+  };
 }
 
 const postClears = (writes: Write[]) => writes.filter((w) => w.table === posts);
@@ -344,7 +371,8 @@ describe('WorkspaceService.update tells open tabs the policy changed', () => {
       'approval.policy_changed',
       expect.objectContaining({ policy: 'none', clearedApprovals: 2 }),
     );
-    expect(timeline).toEqual(['commit', 'emit']);
+    // The zone changed too, so the reports follow - after the event.
+    expect(timeline).toEqual(['commit', 'emit', 'reports']);
   });
 
   it.each(['none', 'members', 'everyone'] as const)(
@@ -403,5 +431,56 @@ describe('WorkspaceService.update tells open tabs the policy changed', () => {
     expect(res.clearedApprovals).toBe(2);
     expect(postClears(writes)).toHaveLength(1);
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('socket gone'));
+  });
+});
+
+describe('WorkspaceService.update reads the policy it changes under a lock', () => {
+  it('locks the workspace row in the same transaction as the write, before it', async () => {
+    const { service, locks, writes, transaction } = makeService();
+
+    await service.update('ws-1', { approvalPolicy: 'everyone' }, 'u-owner');
+
+    expect(transaction).toHaveBeenCalledTimes(1);
+    expect(locks[0]).toEqual({ on: 'tx', table: workspace, lock: 'update' });
+    expect(writes.map((w) => [w.on, w.table])).toEqual([['tx', workspace]]);
+  });
+
+  it('decides "changed" from the locked read, not the read before it', async () => {
+    // Someone switched it to none between the two reads: saving none again
+    // changes nothing, so no tab is told.
+    const same = makeService({ policy: 'members', lockedPolicy: 'none' });
+    await same.service.update('ws-1', { approvalPolicy: 'none' }, 'u-owner');
+    expect(same.realtime.emit).not.toHaveBeenCalled();
+
+    // And the other way: it was switched back on in between, so none is a
+    // real change again.
+    const moved = makeService({ policy: 'none', lockedPolicy: 'members' });
+    await moved.service.update('ws-1', { approvalPolicy: 'none' }, 'u-owner');
+    expect(moved.realtime.emit).toHaveBeenCalledWith(
+      'ws-1',
+      'approval.policy_changed',
+      expect.objectContaining({ policy: 'none' }),
+    );
+  });
+
+  it('tells open tabs before rescheduling reports, so a reports failure cannot skip it', async () => {
+    const { service, timeline } = makeService();
+
+    await service.update(
+      'ws-1',
+      { approvalPolicy: 'none', timezone: 'Asia/Karachi' },
+      'u-owner',
+    );
+
+    expect(timeline).toEqual(['commit', 'emit', 'reports']);
+  });
+
+  it('a save without the policy takes no lock and opens no transaction', async () => {
+    const { service, locks, transaction } = makeService();
+
+    await service.update('ws-1', { name: 'Renamed' }, 'u-owner');
+
+    expect(locks).toEqual([]);
+    expect(transaction).not.toHaveBeenCalled();
   });
 });

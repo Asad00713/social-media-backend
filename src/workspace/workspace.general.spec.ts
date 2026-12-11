@@ -39,10 +39,21 @@ function makeService() {
     .fn()
     .mockResolvedValueOnce(EXISTING)
     .mockResolvedValue(undefined);
-  const db = {
+  const db: Record<string, unknown> = {
     query: { workspace: { findFirst } },
     update: jest.fn(() => ({ set })),
+    // A save that names the approval policy reads it locked, in a
+    // transaction (workspace.approval-policy.spec.ts is the unit for that).
+    select: () => ({
+      from: () => ({
+        where: () => ({
+          for: () => Promise.resolve([{ approvalPolicy: 'none' }]),
+        }),
+      }),
+    }),
   };
+  db.transaction = (fn: (tx: unknown) => unknown) =>
+    Promise.resolve(fn(db));
   returning.mockImplementation(() =>
     Promise.resolve([{ ...EXISTING, ...set.mock.calls.at(-1)?.[0] }]),
   );

@@ -594,14 +594,31 @@ export class WorkspaceService {
     // save wrote back just as the policy changed is cleared by saving again.
     const clearsApprovals = columns.approvalPolicy === 'none';
 
+    // A save that names the policy reads the stored one under a row lock in
+    // its own transaction: whether the policy changed is decided against
+    // what is committed, not against the read above, which a concurrent
+    // save can overtake.
+    const touchesPolicy = columns.approvalPolicy !== undefined;
+
     // Filled by whichever path writes the row.
-    const saved: { row?: Workspace; clearedApprovals: number } = {
-      clearedApprovals: 0,
-    };
-    // The row, then (approvals off) the clear, on one executor.
+    const saved: {
+      row?: Workspace;
+      clearedApprovals: number;
+      /** The policy as stored, read under the lock; set when touchesPolicy. */
+      storedPolicy?: ApprovalPolicy | null;
+    } = { clearedApprovals: 0 };
+    // The lock, the row, then (approvals off) the clear, on one executor.
     const writeSettings = async (
       db: Pick<DbType, 'select' | 'update' | 'insert'>,
     ): Promise<void> => {
+      if (touchesPolicy) {
+        const [locked] = await db
+          .select({ approvalPolicy: workspace.approvalPolicy })
+          .from(workspace)
+          .where(eq(workspace.id, workspaceId))
+          .for('update');
+        saved.storedPolicy = locked?.approvalPolicy ?? null;
+      }
       saved.row = await writeRow(db);
       // No row: the workspace went in between, and there is nothing to clear.
       if (clearsApprovals && saved.row) {
@@ -614,7 +631,7 @@ export class WorkspaceService {
     };
     let timezoneMove: TimezoneMoveResult | null = null;
     if (moveToZone === undefined) {
-      if (clearsApprovals) {
+      if (touchesPolicy) {
         await this.db.transaction((tx) => writeSettings(tx));
       } else {
         // A plain save is one statement: no transaction to open.
@@ -635,19 +652,14 @@ export class WorkspaceService {
       );
     }
 
-    // One tail for a rename and a plain save alike.
-    if (
-      columns.timezone !== undefined &&
-      columns.timezone !== existingWorkspace.timezone
-    ) {
-      await this.rescheduleReports(workspaceId, columns.timezone);
-    }
-
     // Committed by now, so a tab that refetches on it reads the new state.
-    // Only a real move: a save that keeps the policy tells nobody anything.
+    // Only a real move against what was stored: a save that keeps the
+    // policy tells nobody anything. Before the reports tail, so nothing
+    // after the commit can skip it.
     if (
       columns.approvalPolicy !== undefined &&
-      columns.approvalPolicy !== existingWorkspace.approvalPolicy
+      saved.storedPolicy !== undefined &&
+      columns.approvalPolicy !== saved.storedPolicy
     ) {
       this.announcePolicyChange(
         workspaceId,
@@ -655,6 +667,14 @@ export class WorkspaceService {
         saved.clearedApprovals,
         actorId,
       );
+    }
+
+    // One tail for a rename and a plain save alike.
+    if (
+      columns.timezone !== undefined &&
+      columns.timezone !== existingWorkspace.timezone
+    ) {
+      await this.rescheduleReports(workspaceId, columns.timezone);
     }
 
     return {
