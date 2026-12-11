@@ -52,8 +52,7 @@ function makeService() {
       }),
     }),
   };
-  db.transaction = (fn: (tx: unknown) => unknown) =>
-    Promise.resolve(fn(db));
+  db.transaction = (fn: (tx: unknown) => unknown) => Promise.resolve(fn(db));
   returning.mockImplementation(() =>
     Promise.resolve([{ ...EXISTING, ...set.mock.calls.at(-1)?.[0] }]),
   );
