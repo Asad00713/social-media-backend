@@ -778,6 +778,9 @@ export class StripeAdapter implements PaymentProviderAdapter {
    * prices, the same `always_invoice`. A preview is the whole next invoice,
    * so only the proration lines are kept: those are what `always_invoice`
    * bills at once; the rest is the renewal. Nothing changes at Stripe.
+   *
+   * The subscription is read alongside for its billing mode, which decides
+   * which price Stripe credited the unused time at (see `creditBasis`).
    */
   async quotePlanChange(
     subscriptionId: number,
@@ -787,13 +790,24 @@ export class StripeAdapter implements PaymentProviderAdapter {
       subscriptionId,
       newPlanCode,
     );
-    const preview = await this.stripe.getClient().invoices.createPreview(
-      {
-        subscription: stripeSubscriptionId,
-        subscription_details: { items, proration_behavior: 'always_invoice' },
-      },
-      { timeout: STRIPE_REQUEST_TIMEOUT_MS },
-    );
+    const client = this.stripe.getClient();
+    const [preview, subscription] = await Promise.all([
+      client.invoices.createPreview(
+        {
+          subscription: stripeSubscriptionId,
+          subscription_details: {
+            items,
+            proration_behavior: 'always_invoice',
+          },
+        },
+        { timeout: STRIPE_REQUEST_TIMEOUT_MS },
+      ),
+      client.subscriptions.retrieve(
+        stripeSubscriptionId,
+        {},
+        { timeout: STRIPE_REQUEST_TIMEOUT_MS },
+      ),
+    ]);
     if (preview.lines.has_more) {
       throw new Error(
         `Stripe's preview for subscription ${subscriptionId} has more lines than one page; not quoting from part of it.`,
@@ -803,8 +817,18 @@ export class StripeAdapter implements PaymentProviderAdapter {
     const typeOf = new Map(
       lines.map((r) => [r.providerItemId, r.itemType as ProviderItemType]),
     );
+    // `classic` credits unused time at the price the item holds now;
+    // `flexible` at the amount it was last billed.
+    const mode = subscription.billing_mode?.type;
+    const creditBasis =
+      mode === 'flexible'
+        ? 'last_billed'
+        : mode === 'classic'
+          ? 'current_price'
+          : null;
     return {
       currency: preview.currency,
+      creditBasis,
       lines: preview.lines.data
         .filter((l) => l.parent?.subscription_item_details?.proration)
         .map((l) => ({

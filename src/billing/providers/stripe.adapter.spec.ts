@@ -90,8 +90,19 @@ function makeAdapter(rows: Record<string, unknown>[] = []) {
       currency: 'usd',
       lines: { data: [], has_more: false },
     });
+  // Every subscription we create is on API 2025-12-15.clover, where Stripe's
+  // default billing mode is `flexible`.
+  const retrieveSubscription = jest
+    .fn<
+      Promise<unknown>,
+      [string, Record<string, unknown>?, Record<string, unknown>?]
+    >()
+    .mockResolvedValue({ id: 'sub_1', billing_mode: { type: 'flexible' } });
   const stripe = {
-    getClient: jest.fn(() => ({ invoices: { createPreview } })),
+    getClient: jest.fn(() => ({
+      invoices: { createPreview },
+      subscriptions: { retrieve: retrieveSubscription },
+    })),
     addSubscriptionItem: jest.fn().mockResolvedValue({ id: 'si_new' }),
     updateSubscriptionItem: jest.fn().mockResolvedValue({ id: 'si_new' }),
     updateSubscription: jest
@@ -127,6 +138,7 @@ function makeAdapter(rows: Record<string, unknown>[] = []) {
     adapter,
     stripe,
     createPreview,
+    retrieveSubscription,
     customers,
     catalogue,
     inserts,
@@ -745,6 +757,7 @@ describe('StripeAdapter.quotePlanChange', () => {
 
     expect(quote).toEqual({
       currency: 'usd',
+      creditBasis: 'last_billed',
       lines: [
         { itemType: 'BASE_PLAN', amountCents: -1450 },
         { itemType: 'BASE_PLAN', amountCents: 3950 },
@@ -752,6 +765,43 @@ describe('StripeAdapter.quotePlanChange', () => {
         { itemType: 'EXTRA_CHANNEL', amountCents: 150 },
       ],
     });
+  });
+
+  // Which price a credit line is at depends on the subscription's billing
+  // mode: `classic` credits the price the item holds NOW, `flexible` the
+  // amount it was last BILLED. After a scheduled downgrade the two differ, so
+  // the caller must know which one Stripe used.
+  it.each([
+    ['flexible', 'last_billed'],
+    ['classic', 'current_price'],
+  ])('says a %s subscription credits at the %s', async (mode, basis) => {
+    const { adapter, retrieveSubscription } = quoting([
+      line('si_base', 3950, true),
+    ]);
+    retrieveSubscription.mockResolvedValue({
+      id: 'sub_1',
+      billing_mode: { type: mode },
+    });
+
+    const quote = await adapter.quotePlanChange(1, 'MAX');
+
+    expect(retrieveSubscription).toHaveBeenCalledWith(
+      'sub_1',
+      expect.anything(),
+      expect.anything(),
+    );
+    expect(quote.creditBasis).toBe(basis);
+  });
+
+  it('says it does not know the credit basis when Stripe names no billing mode', async () => {
+    const { adapter, retrieveSubscription } = quoting([
+      line('si_base', 3950, true),
+    ]);
+    retrieveSubscription.mockResolvedValue({ id: 'sub_1' });
+
+    const quote = await adapter.quotePlanChange(1, 'MAX');
+
+    expect(quote.creditBasis).toBeNull();
   });
 
   it('names no item type for a line on an item we do not hold', async () => {

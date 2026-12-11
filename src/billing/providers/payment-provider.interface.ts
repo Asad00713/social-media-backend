@@ -43,8 +43,19 @@ export interface ProrationQuoteLine {
   amountCents: number;
 }
 
+/**
+ * Which price a credit line was priced at. `current_price`: the price the item
+ * holds now (Stripe's `classic` billing mode). `last_billed`: the amount the
+ * item was last invoiced at (Stripe's `flexible` mode, the default for every
+ * subscription created on API 2025-09-30.clover or later). The two differ only
+ * after a price swap that billed nothing, such as a scheduled downgrade.
+ */
+export type ProrationCreditBasis = 'current_price' | 'last_billed';
+
 export interface ProrationQuote {
   currency: string;
+  /** Null when the provider did not say; a caller that depends on it has no figure. */
+  creditBasis: ProrationCreditBasis | null;
   lines: ProrationQuoteLine[];
 }
 

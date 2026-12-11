@@ -1098,10 +1098,19 @@ export class PlanChangeService {
 
   /**
    * The sum `changePlan` will collect. With a paid downgrade scheduled, Stripe
-   * already holds the lower prices and its preview credits the unused time at
-   * them; `changePlan` restores the paid prices first, so each credit is
-   * really that same share of the paid price. Throws when a credited line has
-   * no price to scale by, which `quoteUpgrade` turns into "no figure".
+   * already holds the lower prices; `changePlan` restores the paid prices
+   * first, so the real credit is the paid price's share of the unused time.
+   *
+   * Whether the preview needs correcting depends on the billing mode:
+   * - `last_billed` (flexible, every subscription we create): Stripe credits
+   *   the amount the item was last billed, the paid price, already. The lower
+   *   price billed nothing, so the preview is the charge as it stands.
+   * - `current_price` (classic): Stripe credits the lower price the item holds
+   *   now, so each credit is scaled by paid/lower.
+   * - unknown: no figure, rather than a guess off by the whole difference.
+   *
+   * Throws for unknown or for a credited line with no price to scale by, which
+   * `quoteUpgrade` turns into "no figure".
    */
   private async chargedNow(
     sub: typeof subscriptions.$inferSelect,
@@ -1109,9 +1118,15 @@ export class PlanChangeService {
   ): Promise<number> {
     const scheduled = sub.scheduledPlanCode;
     const restoresPaidPrice = !!scheduled && scheduled !== 'FREE';
-    const factor = restoresPaidPrice
-      ? await this.paidOverScheduled(sub.planCode, scheduled)
-      : null;
+    if (restoresPaidPrice && !quote.creditBasis) {
+      throw new Error(
+        'the provider did not say which price it credited the unused time at',
+      );
+    }
+    const factor =
+      restoresPaidPrice && quote.creditBasis === 'current_price'
+        ? await this.paidOverScheduled(sub.planCode, scheduled)
+        : null;
 
     let total = 0;
     for (const line of quote.lines) {

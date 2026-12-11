@@ -3,11 +3,12 @@
  *
  * The figure comes from Stripe's own preview of the prorations, so it is the
  * number the upgrade then collects, not an estimate from the plan prices. One
- * case needs our help: a paid downgrade already moved the Stripe item to the
- * lower price, Stripe would credit the unused time at THAT price, but
- * `changePlan` puts the paid price back first, so the credit is really at the
- * paid price. The quote must match what `changePlan` charges, not what a bare
- * preview says.
+ * case can need our help: a paid downgrade already moved the Stripe item to
+ * the lower price, and `changePlan` puts the paid price back first, so the
+ * real credit is at the paid price. A `flexible` subscription (all of ours)
+ * already credits the last BILLED amount, the paid price, so its preview is
+ * right as it stands; only a `classic` one credits the lower price and needs
+ * scaling. The quote must match what `changePlan` charges.
  *
  * ts-jest runs transpile-only here (`isolatedModules`); every assertion below
  * is on a runtime value.
@@ -231,11 +232,62 @@ describe('previewPlanChange: upgrading while a paid downgrade is scheduled', () 
     { planCode: 'BASIC', addonType: 'EXTRA_CHANNEL', pricePerUnitCents: 400 },
   ];
 
-  it('credits the unused time at the paid price, as changePlan will', async () => {
+  // Flexible billing mode (the default for every subscription created on API
+  // 2025-09-30.clover or later, which is all of ours) credits the unused time
+  // at the amount the item was last BILLED, not at the price it holds now. The
+  // Basic swap billed nothing, so Stripe already credits Pro's $29: scaling it
+  // again would quote $4.46 for an upgrade that charges $25.00.
+  it('leaves the credit alone when Stripe already credits the last billed amount (flexible)', async () => {
     const { service } = build({
       sub: SCHEDULED,
       quote: jest.fn().mockResolvedValue({
         currency: 'usd',
+        creditBasis: 'last_billed',
+        lines: [
+          // Half the period left: half of Pro's billed $29 credited, half of Max charged.
+          { itemType: 'BASE_PLAN', amountCents: -1450 },
+          { itemType: 'BASE_PLAN', amountCents: 3950 },
+          { itemType: 'EXTRA_CHANNEL', amountCents: -250 },
+          { itemType: 'EXTRA_CHANNEL', amountCents: 150 },
+        ],
+      }),
+      extraSelects: [PLANS, ADDON_PRICES],
+    });
+
+    const preview = await service.previewPlanChange('ws-1', 'user-1', 'MAX', {
+      quote: true,
+    });
+
+    expect(preview.amountDueNowCents).toBe(2400);
+  });
+
+  it('returns no figure when it cannot tell which price Stripe credited at', async () => {
+    const { service } = build({
+      sub: SCHEDULED,
+      quote: jest.fn().mockResolvedValue({
+        currency: 'usd',
+        creditBasis: null,
+        lines: [
+          { itemType: 'BASE_PLAN', amountCents: -600 },
+          { itemType: 'BASE_PLAN', amountCents: 3950 },
+        ],
+      }),
+      extraSelects: [PLANS, ADDON_PRICES],
+    });
+
+    const preview = await service.previewPlanChange('ws-1', 'user-1', 'MAX', {
+      quote: true,
+    });
+
+    expect(preview.amountDueNowCents).toBeNull();
+  });
+
+  it('credits the unused time at the paid price, as changePlan will (classic)', async () => {
+    const { service } = build({
+      sub: SCHEDULED,
+      quote: jest.fn().mockResolvedValue({
+        currency: 'usd',
+        creditBasis: 'current_price',
         lines: [
           // Half the period left: half of Basic's $12 credited, half of Max charged.
           { itemType: 'BASE_PLAN', amountCents: -600 },
@@ -253,11 +305,12 @@ describe('previewPlanChange: upgrading while a paid downgrade is scheduled', () 
     expect(preview.amountDueNowCents).toBe(2500);
   });
 
-  it('scales an add-on credit by its own two prices', async () => {
+  it('scales an add-on credit by its own two prices (classic)', async () => {
     const { service } = build({
       sub: SCHEDULED,
       quote: jest.fn().mockResolvedValue({
         currency: 'usd',
+        creditBasis: 'current_price',
         lines: [
           { itemType: 'BASE_PLAN', amountCents: -600 },
           { itemType: 'BASE_PLAN', amountCents: 3950 },
@@ -281,6 +334,7 @@ describe('previewPlanChange: upgrading while a paid downgrade is scheduled', () 
       sub: SCHEDULED,
       quote: jest.fn().mockResolvedValue({
         currency: 'usd',
+        creditBasis: 'current_price',
         lines: [
           { itemType: 'BASE_PLAN', amountCents: -600 },
           { itemType: 'BASE_PLAN', amountCents: 3950 },
