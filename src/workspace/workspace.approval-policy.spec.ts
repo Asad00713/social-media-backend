@@ -19,7 +19,8 @@ jest.mock('../insights/reports/lib/reschedule');
 /**
  * Switching the approval policy to `none` clears every live post's approval
  * request in the SAME transaction as the policy write, and says how many.
- * Switching between `members` and `everyone` clears nothing.
+ * Switching between `members` and `everyone` clears nothing. Turning
+ * approvals on from `none` clears leftovers too, so approvals start clean.
  */
 const EXISTING = {
   id: 'ws-1',
@@ -253,6 +254,7 @@ describe('WorkspaceService.update approval policy', () => {
         previousStatus: 'draft',
         newStatus: 'draft',
         performedById: 'u-owner',
+        details: { reason: 'approvals_turned_off' },
       }),
     ]);
   });
@@ -274,6 +276,58 @@ describe('WorkspaceService.update approval policy', () => {
       expect(historyRows(writes)).toEqual([]);
     },
   );
+
+  it.each(['members', 'everyone'] as const)(
+    'turning approvals on (none -> %s) starts clean: leftover requests go, recorded as approvals_turned_on',
+    async (approvalPolicy) => {
+      // Requests left from before (old code let anyone ask under none, and a
+      // save can race the switch off). Under none they were inert; turning
+      // approvals on must not bring them back to life.
+      const { service, writes } = makeService({ cleared: 2, policy: 'none' });
+
+      const res = await service.update(
+        'ws-1',
+        { approvalPolicy },
+        'u-owner',
+        'OWNER',
+      );
+
+      expect(res.clearedApprovals).toBe(2);
+      expect(writes.map((w) => [w.on, w.table])).toEqual([
+        ['tx', workspace],
+        ['tx', posts],
+        ['tx', postHistory],
+      ]);
+      expect(historyRows(writes)).toEqual([
+        expect.objectContaining({
+          postId: 'p-0',
+          details: { reason: 'approvals_turned_on' },
+        }),
+        expect.objectContaining({
+          postId: 'p-1',
+          details: { reason: 'approvals_turned_on' },
+        }),
+      ]);
+    },
+  );
+
+  it('turning on is judged by the locked read: stored none (read before said members) still starts clean', async () => {
+    const { service, writes } = makeService({
+      cleared: 1,
+      policy: 'members',
+      lockedPolicy: 'none',
+    });
+
+    const res = await service.update(
+      'ws-1',
+      { approvalPolicy: 'everyone' },
+      'u-owner',
+      'OWNER',
+    );
+
+    expect(res.clearedApprovals).toBe(1);
+    expect(postClears(writes)).toHaveLength(1);
+  });
 
   it('saving none again clears what a save wrote back just as it changed', async () => {
     // Already off, yet one request is left: a composer save that read the
@@ -369,8 +423,6 @@ describe('WorkspaceService.update tells open tabs the policy changed', () => {
   });
 
   it.each([
-    ['none', 'members'],
-    ['none', 'everyone'],
     ['members', 'everyone'],
     ['everyone', 'members'],
   ] as const)('%s to %s emits once, clearing nothing', async (from, to) => {
@@ -385,6 +437,25 @@ describe('WorkspaceService.update tells open tabs the policy changed', () => {
       expect.objectContaining({ policy: to, clearedApprovals: 0 }),
     );
   });
+
+  it.each([
+    ['none', 'members'],
+    ['none', 'everyone'],
+  ] as const)(
+    '%s to %s emits once, with the leftovers it cleared',
+    async (from, to) => {
+      const { service, realtime } = makeService({ cleared: 4, policy: from });
+
+      await service.update('ws-1', { approvalPolicy: to }, 'u-owner', 'OWNER');
+
+      expect(realtime.emit).toHaveBeenCalledTimes(1);
+      expect(realtime.emit).toHaveBeenCalledWith(
+        'ws-1',
+        'approval.policy_changed',
+        expect.objectContaining({ policy: to, clearedApprovals: 4 }),
+      );
+    },
+  );
 
   it('with a time-zone move too, emits after the move commits', async () => {
     const { service, realtime, timeline } = makeService({ cleared: 2 });
@@ -492,7 +563,14 @@ describe('WorkspaceService.update reads the policy it changes under a lock', () 
     );
 
     expect(transaction).toHaveBeenCalledTimes(1);
-    expect(locks[0]).toEqual({ on: 'tx', table: workspace, lock: 'update' });
+    // NO KEY UPDATE: it still serialises policy saves, but does not
+    // conflict with the KEY SHARE lock every foreign-key insert takes, so
+    // new posts, notifications and inbox rows keep flowing meanwhile.
+    expect(locks[0]).toEqual({
+      on: 'tx',
+      table: workspace,
+      lock: 'no key update',
+    });
     expect(writes.map((w) => [w.on, w.table])).toEqual([['tx', workspace]]);
   });
 

@@ -38,10 +38,20 @@ const HISTORY_BATCH = 1_000;
  * the key, so an answer read before this runs cannot write it back).
  * Announces nothing per post: the settings page refetches after the save.
  */
+/**
+ * Why a workspace's requests were cleared: approvals switched off, or
+ * switched back on from `none` (leftovers start clean rather than coming
+ * back to life).
+ */
+export type ApprovalClearReason =
+  | 'approvals_turned_off'
+  | 'approvals_turned_on';
+
 export async function clearWorkspaceApprovals(
   db: Pick<DbType, 'select' | 'update' | 'insert'>,
   workspaceId: string,
   actorId: string | null,
+  reason: ApprovalClearReason = 'approvals_turned_off',
 ): Promise<number> {
   const carryingRequest = and(
     eq(posts.workspaceId, workspaceId),
@@ -80,7 +90,7 @@ export async function clearWorkspaceApprovals(
         previousStatus: 'draft',
         newStatus: 'draft',
         performedById: actorId,
-        details: { reason: 'approvals_turned_off' },
+        details: { reason },
       })),
     );
   }

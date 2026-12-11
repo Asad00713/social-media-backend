@@ -502,14 +502,18 @@ export class WorkspaceService {
   }
 
   /**
-   * Who may call this is decided by the route (`workspace:manage`), not here:
-   * an ADMIN edits General as readily as the owner, so there is no owner check.
+   * The route lets `workspace:manage` (ADMIN and up) edit General, but
+   * changing `approvalPolicy` is owner-only (`approvals:manage`), judged
+   * here against the stored policy read under a lock: a save that sends the
+   * policy back unchanged still saves the rest.
    *
    * Saving `approvalPolicy: 'none'` ("None" in Planable: approvals do not
    * exist) also clears every live post's approval request, in the same
-   * transaction as the policy write, and records each as `approval_cleared`
-   * by `actorId`. `clearedApprovals` says how many; it is 0 for any other
-   * save, a switch between `members` and `everyone` included.
+   * transaction as the policy write, and records each waiting draft as
+   * `approval_cleared` by `actorId`. Turning approvals back on from `none`
+   * clears leftovers the same way, so they start clean instead of coming
+   * back to life. `clearedApprovals` says how many drafts; it is 0 for any
+   * other save, a switch between `members` and `everyone` included.
    */
   async update(
     workspaceId: string,
@@ -632,7 +636,11 @@ export class WorkspaceService {
           .select({ approvalPolicy: workspace.approvalPolicy })
           .from(workspace)
           .where(eq(workspace.id, workspaceId))
-          .for('update');
+          // NO KEY UPDATE, not UPDATE: it still serialises policy saves, but
+          // does not conflict with the KEY SHARE lock every foreign-key
+          // insert takes, so new posts, notifications and inbox rows for
+          // this workspace keep flowing while the clear runs.
+          .for('no key update');
         saved.storedPolicy = locked?.approvalPolicy ?? null;
         // Only the owner changes it, judged against the committed value: a
         // form that sends the policy back unchanged saves the rest. Thrown
@@ -652,12 +660,19 @@ export class WorkspaceService {
         }
       }
       saved.row = await writeRow(db);
+      // Back on from none: requests left from before (inert while off) go
+      // too, so approvals start clean rather than reviving stale ones.
+      const turnsOn =
+        saved.storedPolicy === 'none' &&
+        columns.approvalPolicy !== undefined &&
+        columns.approvalPolicy !== 'none';
       // No row: the workspace went in between, and there is nothing to clear.
-      if (clearsApprovals && saved.row) {
+      if ((clearsApprovals || turnsOn) && saved.row) {
         saved.clearedApprovals = await clearWorkspaceApprovals(
           db,
           workspaceId,
           actorId,
+          turnsOn ? 'approvals_turned_on' : 'approvals_turned_off',
         );
       }
     };
