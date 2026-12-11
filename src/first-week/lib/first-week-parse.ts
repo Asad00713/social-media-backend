@@ -8,6 +8,18 @@ export class LlmOutputError extends Error {
   }
 }
 
+/**
+ * The model read the posts and answered `{"enough": false}`: they do not say
+ * what the business does. Not a failure to retry; the person describes the
+ * brand instead.
+ */
+export class NotEnoughToLearnError extends Error {
+  constructor() {
+    super('The posts do not say enough to learn a brand from');
+    this.name = 'NotEnoughToLearnError';
+  }
+}
+
 const FENCE = '`'.repeat(3);
 const FENCE_OPEN = new RegExp(`^${FENCE}(?:json)?\\s*`, 'i');
 const FENCE_CLOSE = new RegExp(`\\s*${FENCE}$`);
@@ -77,8 +89,10 @@ export function normaliseBrand(input: {
   return { sells, voice, audience };
 }
 
+/** Throws NotEnoughToLearnError for `{"enough": false}`, with or without a guessed brand beside it. */
 export function parseBrandJson(raw: string): BrandInput {
   const obj = extractJsonObject(raw);
+  if (obj.enough === false) throw new NotEnoughToLearnError();
   return normaliseBrand({
     sells: obj.sells,
     voice: obj.voice,

@@ -12,7 +12,11 @@ import { FirstWeekRepository, type NewDraftRow } from './first-week.repository';
 import { FirstWeekStockImageService } from './first-week-stock-image.service';
 import type { BrandInput, FirstWeekJobData } from './first-week.types';
 import { FIRST_WEEK_SOURCE, firstWeekDraftId } from './lib/first-week-metadata';
-import { parseBrandJson, parseDraftJson } from './lib/first-week-parse';
+import {
+  NotEnoughToLearnError,
+  parseBrandJson,
+  parseDraftJson,
+} from './lib/first-week-parse';
 import { buildBrandPrompt, buildDraftPrompt } from './lib/first-week-prompts';
 import {
   computeSlots,
@@ -20,8 +24,10 @@ import {
   resolveWeekStart,
 } from './lib/first-week-slots';
 import {
+  MAX_CAPTIONS,
   MIN_CAPTIONS,
   chooseSourceChannel,
+  cleanCaptions,
   selectTargets,
 } from './lib/first-week-targets';
 import { slotOf } from './lib/first-week-view';
@@ -110,11 +116,15 @@ export class FirstWeekRunService {
       brand = learned.brand;
       samples = learned.captions.slice(0, SAMPLE_CAPTIONS);
     } else if (profile.source === 'posts' && profile.sourceChannelId != null) {
-      samples = await this.repo.getCaptionsForChannel(
-        workspaceId,
-        profile.sourceChannelId,
-        SAMPLE_CAPTIONS,
-      );
+      // The same cleaning the brand was learned through: a "test" post or a
+      // stock credit line is no example of how the person writes.
+      samples = cleanCaptions(
+        await this.repo.getCaptionsForChannel(
+          workspaceId,
+          profile.sourceChannelId,
+          MAX_CAPTIONS,
+        ),
+      ).slice(0, SAMPLE_CAPTIONS);
     }
 
     return this.draftWeek({
@@ -168,7 +178,9 @@ export class FirstWeekRunService {
     });
     // Parse AND save INSIDE the metered operation: executeWithTokens only
     // deducts when the callback resolves, so an unparseable answer or a failed
-    // save costs the person nothing and a retry never charges twice.
+    // save costs the person nothing and a retry never charges twice. The same
+    // holds for `{"enough": false}`: parseBrandJson throws before anything is
+    // saved, so no brand, no voice seed, no "learned from N posts", no charge.
     let started = false;
     let brand: BrandInput;
     try {
@@ -207,6 +219,12 @@ export class FirstWeekRunService {
         },
       ));
     } catch (err) {
+      // The posts do not say what the business does: ask the person, rather
+      // than retrying into the same answer or storing a guess.
+      if (err instanceof NotEnoughToLearnError) {
+        await this.repo.setStatus(workspaceId, 'needs_description');
+        return { kind: 'needs_description' };
+      }
       // Only a refusal before the callback ran is "no tokens"; anything the
       // callback threw propagates so the job retries.
       if (!started && isTokenShortage(err)) {

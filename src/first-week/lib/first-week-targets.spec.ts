@@ -67,10 +67,13 @@ describe('first-week targets', () => {
   });
 
   describe('cleanCaptions', () => {
+    const ROAST = 'Our autumn blend is roasting today, come by for a cup';
+    const BREAD = 'Fresh sourdough on the counter from seven every morning';
+
     it('trims, drops empties and nulls, and caps at 24', () => {
-      const raw = ['  hello  ', '', '   ', null, undefined, 'world'];
-      expect(cleanCaptions(raw)).toEqual(['hello', 'world']);
-      const many = Array.from({ length: 40 }, (_, i) => `post ${i}`);
+      const raw = [`  ${ROAST}  `, '', '   ', null, undefined, BREAD];
+      expect(cleanCaptions(raw)).toEqual([ROAST, BREAD]);
+      const many = Array.from({ length: 40 }, (_, i) => `${BREAD}, batch ${i}`);
       expect(cleanCaptions(many)).toHaveLength(MAX_CAPTIONS);
     });
 
@@ -78,6 +81,44 @@ describe('first-week targets', () => {
       expect(cleanCaptions(['x'.repeat(2000)])[0].length).toBeLessThanOrEqual(
         600,
       );
+    });
+
+    // QA: a test account's three posts taught Maestro a made-up dev-tool
+    // brand. A caption with no words of its own says nothing about the brand,
+    // so it never counts towards the three a brand is learned from.
+    it('drops captions with no words to learn from: tests, emoji, hashtags, links, mentions', () => {
+      expect(
+        cleanCaptions([
+          'test',
+          'Test post 2',
+          '🔥🔥🔥',
+          '#tbt #mood #coffee #latte',
+          'https://example.com/some/long/path',
+          '@friend @another_friend',
+          'Happy Friday!',
+        ]),
+      ).toEqual([]);
+    });
+
+    it('drops a stock-photo credit line and keeps the words around it', () => {
+      expect(
+        cleanCaptions([`${ROAST}\n\nPhoto by Jane Doe on Unsplash`]),
+      ).toEqual([ROAST]);
+      expect(
+        cleanCaptions([
+          'Photo by Jane Doe on Unsplash',
+          'Video by Sam Lee on Pexels',
+          'Photos by A and B on Unsplash',
+        ]),
+      ).toEqual([]);
+    });
+
+    it('keeps a real caption whole, hashtags and links included, and text in scripts without spaces', () => {
+      const real = `${BREAD}. Come early! #bakery https://shop.example/menu`;
+      expect(cleanCaptions([real])).toEqual([real]);
+      const japanese =
+        '新しいコーヒー豆が入荷しました。週末にぜひお越しください';
+      expect(cleanCaptions([japanese])).toEqual([japanese]);
     });
   });
 

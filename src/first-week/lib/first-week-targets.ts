@@ -30,7 +30,7 @@ export interface SourceCandidate {
   platform: string;
   profilePictureUrl: string | null;
   backfilledAt: Date | null;
-  /** Newest first, already cleaned. */
+  /** Newest first, already through cleanCaptions: only captions with words of their own. */
   captions: string[];
 }
 
@@ -49,14 +49,49 @@ export function selectTargets(channels: ChannelLite[]): ChannelTarget[] {
     }));
 }
 
-/** Trim, drop empties, clip each caption, keep the newest 24. Input is newest first. */
+/**
+ * Letters a caption needs, once links, @mentions and #hashtags are set aside,
+ * before it says anything about a brand: about four short words, or a short
+ * sentence in a script written without spaces. "test", "Happy Friday!" or a
+ * row of emoji fall short.
+ */
+export const MIN_CAPTION_LETTERS = 20;
+
+/**
+ * The line the composer appends for a stock photo ("Photo by Jane Doe on
+ * Unsplash"). It names a photographer, not the brand, so it is never read as
+ * the person's own words.
+ */
+const STOCK_CREDIT_LINE =
+  /^[ \t]*(?:photo|video)s? by .+ on (?:unsplash|pexels)\.?[ \t]*$/gim;
+/** Links, @mentions and #hashtags: they carry no sentence of their own. */
+const NOT_WORDS = /https?:\/\/\S+|www\.\S+|[@#][\p{L}\p{N}_.]+/gu;
+const LETTER = /\p{L}/gu;
+
+function letterCount(text: string): number {
+  return text.replace(NOT_WORDS, ' ').match(LETTER)?.length ?? 0;
+}
+
+/**
+ * The captions a brand can be learned from, newest first: stock-photo credit
+ * lines removed, trimmed, and kept only when they hold MIN_CAPTION_LETTERS of
+ * their own; each clipped, the newest 24 kept. Hashtags and links stay in a
+ * caption that passes: they tell the model about the brand, they just do not
+ * make a caption on their own.
+ */
 export function cleanCaptions(
   raw: ReadonlyArray<string | null | undefined>,
 ): string[] {
   const out: string[] = [];
   for (const item of raw) {
-    const text = typeof item === 'string' ? item.trim() : '';
-    if (!text) continue;
+    const text =
+      typeof item === 'string'
+        ? item
+            .replace(STOCK_CREDIT_LINE, '')
+            .replace(/\n{3,}/g, '\n\n')
+            .trim()
+        : '';
+    if (letterCount(text) < MIN_CAPTION_LETTERS) continue;
     out.push(text.slice(0, MAX_CAPTION_CHARS));
     if (out.length === MAX_CAPTIONS) break;
   }
