@@ -804,6 +804,56 @@ describe('StripeAdapter.quotePlanChange', () => {
     expect(quote.creditBasis).toBeNull();
   });
 
+  // With Stripe Tax on (STRIPE_AUTOMATIC_TAX), the subscription keeps
+  // automatic tax and the upgrade invoice is taxed. A line's `amount` is
+  // before exclusive tax, so the quote must add it: a $25.00 upgrade with 20%
+  // VAT collects $30.00. Inclusive tax is already inside `amount`.
+  it('adds the exclusive tax Stripe charges on each line, not tax already in its amount', async () => {
+    const { adapter, createPreview } = quoting([]);
+    createPreview.mockResolvedValue({
+      currency: 'usd',
+      automatic_tax: { enabled: true, status: 'complete' },
+      lines: {
+        has_more: false,
+        data: [
+          {
+            ...line('si_base', -1450, true),
+            taxes: [{ amount: -290, tax_behavior: 'exclusive' }],
+          },
+          {
+            ...line('si_base', 3950, true),
+            taxes: [{ amount: 790, tax_behavior: 'exclusive' }],
+          },
+          {
+            ...line('si_ch', 150, true),
+            taxes: [{ amount: 25, tax_behavior: 'inclusive' }],
+          },
+        ],
+      },
+    });
+
+    const quote = await adapter.quotePlanChange(1, 'MAX');
+
+    expect(quote.lines).toEqual([
+      { itemType: 'BASE_PLAN', amountCents: -1740 },
+      { itemType: 'BASE_PLAN', amountCents: 4740 },
+      { itemType: 'EXTRA_CHANNEL', amountCents: 150 },
+    ]);
+  });
+
+  // An automatic-tax invoice whose tax could not be computed is not a figure
+  // anyone should be shown: the pre-tax sum would understate the charge.
+  it('refuses to quote when Stripe could not compute the tax', async () => {
+    const { adapter, createPreview } = quoting([]);
+    createPreview.mockResolvedValue({
+      currency: 'usd',
+      automatic_tax: { enabled: true, status: 'requires_location_inputs' },
+      lines: { has_more: false, data: [line('si_base', 3950, true)] },
+    });
+
+    await expect(adapter.quotePlanChange(1, 'MAX')).rejects.toThrow(/tax/i);
+  });
+
   it('names no item type for a line on an item we do not hold', async () => {
     const { adapter } = quoting([line('si_unknown', 500, true)]);
 

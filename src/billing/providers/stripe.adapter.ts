@@ -813,6 +813,17 @@ export class StripeAdapter implements PaymentProviderAdapter {
         `Stripe's preview for subscription ${subscriptionId} has more lines than one page; not quoting from part of it.`,
       );
     }
+    // With Stripe Tax on, the upgrade invoice is taxed too. A tax Stripe could
+    // not compute (no address, a system error) leaves only the pre-tax sum,
+    // which would understate the charge.
+    if (
+      preview.automatic_tax?.enabled &&
+      preview.automatic_tax.status !== 'complete'
+    ) {
+      throw new Error(
+        `Stripe could not compute the tax on subscription ${subscriptionId}'s upgrade (${preview.automatic_tax.status ?? 'no status'}); not quoting a pre-tax figure.`,
+      );
+    }
 
     const typeOf = new Map(
       lines.map((r) => [r.providerItemId, r.itemType as ProviderItemType]),
@@ -836,7 +847,12 @@ export class StripeAdapter implements PaymentProviderAdapter {
             typeOf.get(
               l.parent?.subscription_item_details?.subscription_item ?? null,
             ) ?? null,
-          amountCents: l.amount,
+          // `amount` is before exclusive tax and already holds inclusive tax.
+          amountCents:
+            l.amount +
+            (l.taxes ?? [])
+              .filter((t) => t.tax_behavior === 'exclusive')
+              .reduce((sum, t) => sum + t.amount, 0),
         })),
     };
   }
