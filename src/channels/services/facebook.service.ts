@@ -141,9 +141,9 @@ const MAX_ACCOUNTS_REQUESTS = 10;
 
 /**
  * Anything shaped like a Facebook access token: user and Page tokens both
- * start with `EAA`.
+ * start with `EAA`; an app token is `{app-id}|{app-secret}`.
  */
-const FACEBOOK_TOKEN = /EAA[A-Za-z0-9_-]{10,}/g;
+const FACEBOOK_TOKEN = /EAA[A-Za-z0-9_-]{10,}|\d+\|[A-Za-z0-9_-]{16,}/g;
 
 /** Cuts anything token-shaped out of text that is about to be logged. */
 function redactTokens(text: string): string {
@@ -406,27 +406,69 @@ export class FacebookService {
    * granted to it through granular scopes (the Pages ticked on the consent
    * screen). Returns an empty array if the token has no granular_scopes
    * (i.e. a classic-Login token) or cannot be inspected.
+   *
+   * Graph answers `/debug_token` only for "an app access token or an app
+   * developer's user access token" (debug_token reference); a customer's own
+   * token is refused with (#100). So the app token (`{app-id}|{app-secret}`,
+   * from the Facebook Login credentials in the environment) asks first. The
+   * user token asks only after it: the one way left when the credentials are
+   * not in the environment (OAuth can also read them from the database, see
+   * `OAuthService.getPlatformCredentials`), and enough for a developer.
    */
   private async getGrantedPageIdsFromToken(
     userAccessToken: string,
   ): Promise<string[]> {
+    const appId = process.env.FACEBOOK_CLIENT_ID;
+    const appSecret = process.env.FACEBOOK_CLIENT_SECRET;
+    const askers = [
+      ...(appId && appSecret
+        ? [{ label: 'app token', token: `${appId}|${appSecret}` }]
+        : []),
+      { label: 'user token', token: userAccessToken },
+    ];
+
+    for (const [index, asker] of askers.entries()) {
+      const inspected = await this.inspectGrant(userAccessToken, asker.token);
+      if ('grantedIds' in inspected) return inspected.grantedIds;
+      const failure = `debug_token with the ${asker.label} failed: ${inspected.reason}`;
+      if (index < askers.length - 1) {
+        this.logger.warn(`${failure}; trying the user token`);
+      } else {
+        this.logger.error(failure);
+      }
+    }
+    return [];
+  }
+
+  /**
+   * One `/debug_token` call: the Page ids `inputToken`'s granular scopes
+   * grant, or why they could not be read. Never throws.
+   */
+  private async inspectGrant(
+    inputToken: string,
+    accessToken: string,
+  ): Promise<{ grantedIds: string[] } | { reason: string }> {
     const url = new URL(`${this.graphApiUrl}/debug_token`);
-    url.searchParams.set('input_token', userAccessToken);
-    url.searchParams.set('access_token', userAccessToken);
+    url.searchParams.set('input_token', inputToken);
+    url.searchParams.set('access_token', accessToken);
 
     try {
       const response = await fetch(url.toString());
-      const data = await response.json();
+      const data = (await response.json()) as {
+        data?: {
+          is_valid?: boolean;
+          error?: unknown;
+          granular_scopes?: Array<{
+            scope: string;
+            target_ids?: Array<string | number>;
+          }>;
+        };
+      };
       if (!response.ok || !data.data) {
-        this.logger.error(
-          `debug_token call failed: ${describeGraphError(data)}`,
-        );
-        return [];
+        return { reason: describeGraphError(data) };
       }
-      if (data.data.error) {
-        this.logger.warn(
-          `debug_token could not inspect the token: ${describeGraphError({ error: data.data.error })}`,
-        );
+      if (data.data.is_valid === false || data.data.error) {
+        return { reason: describeGraphError({ error: data.data.error }) };
       }
 
       // Page-related scopes whose target_ids identify granted Pages.
@@ -439,23 +481,17 @@ export class FacebookService {
         'pages_read_user_content',
       ]);
 
-      const granularScopes: Array<{
-        scope: string;
-        target_ids?: Array<string | number>;
-      }> = data.data.granular_scopes || [];
-
       // The reference types target_ids as int[]; Page ids are strings
       // everywhere else, so they are compared as strings.
       const ids = new Set<string>();
-      for (const scope of granularScopes) {
+      for (const scope of data.data.granular_scopes ?? []) {
         if (!pageScopes.has(scope.scope)) continue;
-        for (const id of scope.target_ids || []) ids.add(String(id));
+        for (const id of scope.target_ids ?? []) ids.add(String(id));
       }
 
-      return Array.from(ids);
+      return { grantedIds: Array.from(ids) };
     } catch (err) {
-      this.logger.error(`debug_token request threw: ${describeThrown(err)}`);
-      return [];
+      return { reason: `request threw: ${describeThrown(err)}` };
     }
   }
 

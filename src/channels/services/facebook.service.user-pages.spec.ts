@@ -400,6 +400,145 @@ describe('FacebookService.getUserPages', () => {
     });
   });
 
+  /**
+   * `/debug_token` answers only "an app access token or an app developer's
+   * user access token" (debug_token reference). A customer's own token gets
+   * "(#100) You must provide an app access token, or a user access token
+   * that is an owner or developer of the app", so asking with the user
+   * token read the grant for the app's developers alone.
+   */
+  describe('reading the grant (/debug_token)', () => {
+    const APP_ID = '999000111';
+    const APP_SECRET = 'appSECRETabcdef0123456789abcdef01';
+    const APP_TOKEN = `${APP_ID}|${APP_SECRET}`;
+    const saved = {
+      id: process.env.FACEBOOK_CLIENT_ID,
+      secret: process.env.FACEBOOK_CLIENT_SECRET,
+    };
+    const restore = (key: string, value: string | undefined) => {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    };
+    const debugCalls = () =>
+      urls().filter((u) => u.pathname.endsWith('/debug_token'));
+    const NOT_A_DEVELOPER: Reply = {
+      status: 400,
+      body: {
+        error: {
+          message:
+            '(#100) You must provide an app access token, or a user access token that is an owner or developer of the app',
+          type: 'OAuthException',
+          code: 100,
+        },
+      },
+    };
+
+    beforeEach(() => {
+      process.env.FACEBOOK_CLIENT_ID = APP_ID;
+      process.env.FACEBOOK_CLIENT_SECRET = APP_SECRET;
+      accounts = () => accountsPage(['111']);
+      pages = { '222': { body: rawPage('222') } };
+    });
+
+    afterEach(() => {
+      restore('FACEBOOK_CLIENT_ID', saved.id);
+      restore('FACEBOOK_CLIENT_SECRET', saved.secret);
+    });
+
+    it('asks with the app access token, so a customer who is not a developer gets their Pages', async () => {
+      debugToken = (url) =>
+        url.searchParams.get('access_token') === APP_TOKEN
+          ? grant('111', '222')
+          : NOT_A_DEVELOPER;
+
+      const result = await service.getUserPages(USER_TOKEN);
+
+      expect(result.map((p) => p.id)).toEqual(['111', '222']);
+      expect(debugCalls()).toHaveLength(1);
+      expect(debugCalls()[0].searchParams.get('access_token')).toBe(APP_TOKEN);
+      expect(debugCalls()[0].searchParams.get('input_token')).toBe(USER_TOKEN);
+    });
+
+    it('falls back to the user token when Graph refuses the app token', async () => {
+      debugToken = (url) =>
+        url.searchParams.get('access_token') === USER_TOKEN
+          ? grant('111', '222')
+          : {
+              status: 400,
+              body: {
+                error: {
+                  message: 'Invalid OAuth access token signature.',
+                  type: 'OAuthException',
+                  code: 190,
+                },
+              },
+            };
+
+      const result = await service.getUserPages(USER_TOKEN);
+
+      expect(result.map((p) => p.id)).toEqual(['111', '222']);
+      expect(
+        debugCalls().map((u) => u.searchParams.get('access_token')),
+      ).toEqual([APP_TOKEN, USER_TOKEN]);
+    });
+
+    it('falls back when Graph answers but says the token is not valid for that app', async () => {
+      debugToken = (url) =>
+        url.searchParams.get('access_token') === USER_TOKEN
+          ? grant('111', '222')
+          : {
+              body: {
+                data: {
+                  is_valid: false,
+                  error: {
+                    code: 190,
+                    message: 'The token does not belong to this application',
+                  },
+                },
+              },
+            };
+
+      const result = await service.getUserPages(USER_TOKEN);
+
+      expect(result.map((p) => p.id)).toEqual(['111', '222']);
+      expect(debugCalls()).toHaveLength(2);
+    });
+
+    it('asks with the user token, as before, when the app credentials are not set', async () => {
+      delete process.env.FACEBOOK_CLIENT_ID;
+      delete process.env.FACEBOOK_CLIENT_SECRET;
+      debugToken = () => grant('111', '222');
+
+      const result = await service.getUserPages(USER_TOKEN);
+
+      expect(result.map((p) => p.id)).toEqual(['111', '222']);
+      expect(
+        debugCalls().map((u) => u.searchParams.get('access_token')),
+      ).toEqual([USER_TOKEN]);
+    });
+
+    it('never logs the app secret, even when Graph echoes the app token', async () => {
+      debugToken = () => ({
+        status: 400,
+        body: {
+          error: {
+            message: `Malformed access token ${APP_TOKEN}`,
+            type: 'OAuthException',
+            code: 190,
+          },
+        },
+      });
+
+      await service.getUserPages(USER_TOKEN);
+
+      expect(logged.length).toBeGreaterThan(0);
+      for (const line of logged) {
+        expect(line).not.toContain(APP_SECRET);
+        expect(line).not.toContain(USER_TOKEN);
+      }
+    });
+  });
+
   describe('logging', () => {
     const secrets = () => [
       USER_TOKEN,
