@@ -92,10 +92,13 @@ describe('first-week targets', () => {
           'test',
           'Test post 2',
           '🔥🔥🔥',
-          '#tbt #mood #coffee #latte',
-          'https://example.com/some/long/path',
-          '@friend @another_friend',
           'Happy Friday!',
+          // Each of these has well over 20 letters: only setting links,
+          // hashtags and mentions aside drops them.
+          '#throwbackthursday #morningcoffee #latteart #weekendvibes',
+          'https://example.com/some/really/long/path/to/a/landing/page',
+          'www.example.com/another/rather/long/landing/page',
+          '@my_best_friend_forever @another_wonderful_friend',
         ]),
       ).toEqual([]);
     });
