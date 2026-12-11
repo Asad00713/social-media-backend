@@ -498,6 +498,11 @@ export class DraftApprovalService {
             eq(posts.workspaceId, workspaceId),
             eq(posts.status, 'draft'),
             sql`(extract(epoch from ${posts.updatedAt}) * 1000000)::bigint = ${row.versionMicros}::bigint`,
+            // Still carrying the request. Switching the policy to `none`
+            // clears it without touching updated_at, so the edit stamp
+            // alone would let an answer read before the switch write the
+            // key back.
+            sql`${posts.metadata} ? 'approval'`,
           ),
         )
         .returning({ id: posts.id });
@@ -608,6 +613,11 @@ export class DraftApprovalService {
             eq(posts.workspaceId, workspaceId),
             eq(posts.status, 'draft'),
             sql`(extract(epoch from ${posts.updatedAt}) * 1000000)::bigint = ${row.versionMicros}::bigint`,
+            // Still carrying the request. Switching the policy to `none`
+            // clears it without touching updated_at, so the edit stamp
+            // alone would let an answer read before the switch write the
+            // key back.
+            sql`${posts.metadata} ? 'approval'`,
           ),
         )
         .returning({ id: posts.id });

@@ -1,5 +1,7 @@
 /* eslint-disable @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/require-await, @typescript-eslint/no-unsafe-return -- test doubles are loosely typed */
 import { ForbiddenException } from '@nestjs/common';
+import { PgDialect } from 'drizzle-orm/pg-core';
+import type { SQL } from 'drizzle-orm';
 import { posts } from '../../../drizzle/schema/posts.schema';
 import { users } from '../../../drizzle/schema/users.schema';
 import {
@@ -95,13 +97,15 @@ function setup(
     },
   });
   const writes: Array<Record<string, unknown>> = [];
+  const wheres: SQL[] = [];
   const history: Array<Record<string, unknown>> = [];
   const tx = {
     update: () => ({
       set: (values: Record<string, unknown>) => ({
-        where: () => ({
+        where: (w: SQL) => ({
           returning: async () => {
             writes.push(values);
+            wheres.push(w);
             // The write lands on the row, so the next read sees it.
             const approval = approvalWrittenBy(values.metadata);
             if (approval) row.metadata = { ...row.metadata, approval };
@@ -139,6 +143,7 @@ function setup(
     service,
     row,
     writes,
+    wheres,
     history,
     transaction,
     realtime,
@@ -275,4 +280,26 @@ describe('DraftApprovalService under a policy that is on', () => {
       expect(view.state).toBe('pending');
     },
   );
+});
+
+describe('approve and reject claim only a row that still carries the request', () => {
+  // Switching the policy to none clears the key without touching
+  // updated_at (clearing is not an edit). An approve or reject that read the
+  // row before the switch would still match on updated_at alone and write
+  // the key back; the claim also requires the key to be there.
+  const claimSql = (w: SQL) => new PgDialect().sqlToQuery(w).sql;
+
+  it('approve', async () => {
+    const h = setup('members', { approval: PENDING });
+    await h.service.approve(WS, POST, ADMIN, 'ADMIN');
+    expect(h.wheres).toHaveLength(1);
+    expect(claimSql(h.wheres[0])).toContain(`"posts"."metadata" ? 'approval'`);
+  });
+
+  it('reject', async () => {
+    const h = setup('members', { approval: PENDING });
+    await h.service.reject(WS, POST, ADMIN, 'ADMIN', 'Fix it');
+    expect(h.wheres).toHaveLength(1);
+    expect(claimSql(h.wheres[0])).toContain(`"posts"."metadata" ? 'approval'`);
+  });
 });
