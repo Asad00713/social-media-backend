@@ -54,6 +54,7 @@ import { readMigrations } from './runner';
  * 0100 ALTERs users (ACCESS EXCLUSIVE, catalog-only ADD COLUMN).
  * 0101 creates workspace_brand_voice; its FK takes SHARE ROW EXCLUSIVE on
  * workspace; the backfill only reads workspace_brand_profiles.
+ * 0105 updates up to five rows of plans (ROW EXCLUSIVE).
  */
 const FILES = [
   '0046_inbox_items_thread_key.sql',
@@ -84,6 +85,7 @@ const FILES = [
   '0099_two_factor.sql',
   '0100_mfa_lock_escalation.sql',
   '0101_brand_voice.sql',
+  '0105_plan_insights_history_days.sql',
 ];
 
 const firstStatement = (sql: string): string =>
