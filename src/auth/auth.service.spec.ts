@@ -579,3 +579,110 @@ describe('AuthService.whoAmI memberships', () => {
     );
   });
 });
+
+describe('AuthService.whoAmI approvalPolicy', () => {
+  /**
+   * A relational read that, like the real one, hands back only the columns
+   * it was asked for. Asserting on a fake that returned whole rows would pass
+   * on a service that never selected the policy.
+   */
+  function project(
+    row: Record<string, unknown>,
+    columns: Record<string, boolean> | undefined,
+  ): Record<string, unknown> {
+    return Object.fromEntries(
+      Object.entries(row).filter(([key]) => columns?.[key] === true),
+    );
+  }
+
+  const base = {
+    name: 'W',
+    slug: 'w',
+    description: null,
+    logo: null,
+    ownerId: 'u-1',
+    timezone: 'UTC',
+    isActive: true,
+    createdAt: new Date('2026-01-01T00:00:00Z'),
+    updatedAt: new Date('2026-01-01T00:00:00Z'),
+    // A secret on the row: the lean record must still never carry it.
+    inviteLinkCode: 'join-secret',
+  };
+  const OWNED = { ...base, id: 'ws-owned', approvalPolicy: 'members' };
+  const JOINED = {
+    ...base,
+    id: 'ws-joined',
+    ownerId: 'u-2',
+    approvalPolicy: 'none',
+  };
+
+  function serviceWith() {
+    const select = jest.fn();
+    const db = {
+      // Any extra per-workspace read would go through here.
+      select,
+      query: {
+        workspace: {
+          findMany: jest.fn(
+            async ({ columns }: { columns?: Record<string, boolean> }) => [
+              project(OWNED, columns),
+            ],
+          ),
+          findFirst: jest.fn(),
+        },
+        workspaceInvitation: {
+          findMany: jest.fn(
+            async ({
+              with: w,
+            }: {
+              with: { workspace: { columns?: Record<string, boolean> } };
+            }) => [
+              {
+                role: 'MEMBER',
+                workspace: project(JOINED, w.workspace.columns),
+              },
+            ],
+          ),
+        },
+      },
+    };
+    const usersService = {
+      findOne: jest
+        .fn()
+        .mockResolvedValue({ id: 'u-1', email: 'a@b.test', role: 'USER' }),
+    };
+    const { service } = makeAuthService({ db, usersService });
+    return { service, select };
+  }
+
+  it('carries each workspace approval policy, owned and joined alike', async () => {
+    const { service } = serviceWith();
+
+    const me = await service.whoAmI('u-1');
+
+    expect(
+      me.workspaces.map((w) => [w.id, w.role, w.approvalPolicy]),
+    ).toEqual([
+      ['ws-owned', 'OWNER', 'members'],
+      ['ws-joined', 'MEMBER', 'none'],
+    ]);
+  });
+
+  it('reads it in the same queries, with no extra read per workspace', async () => {
+    const { service, select } = serviceWith();
+
+    await service.whoAmI('u-1');
+
+    expect(select).not.toHaveBeenCalled();
+  });
+
+  it('still never carries the join-link secret', async () => {
+    const { service } = serviceWith();
+
+    const me = await service.whoAmI('u-1');
+
+    for (const w of me.workspaces) {
+      expect(w).not.toHaveProperty('inviteLinkCode');
+    }
+  });
+});
