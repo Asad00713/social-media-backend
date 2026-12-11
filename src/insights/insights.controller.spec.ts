@@ -635,10 +635,10 @@ describe('the plan shortens how far back Insights reads', () => {
     postMetrics: jest.fn(),
   };
 
-  // Free: a week of history. The point of this block is that the clamp
-  // reaches the service — a unit test of clampHistory cannot show that the
-  // controller actually applies it.
-  const HISTORY_DAYS = 7;
+  // Free: 30 days of history (migration 0105). The point of this block is
+  // that the clamp reaches the service — a unit test of clampHistory cannot
+  // show that the controller actually applies it.
+  const HISTORY_DAYS = 30;
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({
@@ -685,7 +685,7 @@ describe('the plan shortens how far back Insights reads', () => {
     insights.posts.mockResolvedValue({ rows: [] });
   });
 
-  it('hands the service a 7-day window when 90 days are asked for', async () => {
+  it('hands the service a 30-day window when 90 days are asked for', async () => {
     await request(app.getHttpServer())
       .get(`/insights/workspaces/${WS}/overview?days=90`)
       .expect(200);

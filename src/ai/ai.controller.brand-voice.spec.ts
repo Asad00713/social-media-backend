@@ -1,5 +1,7 @@
 import { Test } from '@nestjs/testing';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { PlanFeatureGuard } from '../billing/plan/plan-feature.guard';
+import { SubscriptionLookupService } from '../billing/services/subscription-lookup.service';
 import {
   BrandVoiceService,
   EMPTY_PROMPT_SOURCE,
@@ -94,6 +96,9 @@ describe('AiController brand voice', () => {
           provide: WorkspaceRoleService,
           useValue: { getRole: jest.fn(), isPlatformSuperAdmin: jest.fn() },
         },
+        // On the controller for the transcribe route; resolved, never asked.
+        PlanFeatureGuard,
+        { provide: SubscriptionLookupService, useValue: {} },
         { provide: GroqService, useValue: groq },
         { provide: AiTokenService, useValue: { executeWithTokens } },
         { provide: ElevenLabsSttService, useValue: {} },

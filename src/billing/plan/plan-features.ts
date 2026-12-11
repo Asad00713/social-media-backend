@@ -87,7 +87,18 @@ export type PlanFeature =
   /** Workspace brand kit: colours, default logo, composer presets. */
   | 'brand:kit'
   /** Import a design from Canva. We re-host the export, so it costs bytes. */
-  | 'library:canva-import';
+  | 'library:canva-import'
+  /**
+   * The composer's video editor: trim, reframe, captions, text, audio, cover
+   * and watermark on a video. Owner decision 2026-12-11, matching the market:
+   * the video editor is paid, the PHOTO editor stays on every plan (so there
+   * is deliberately no photo entry here).
+   *
+   * The editor renders in the browser. Its one server-side step is
+   * auto-captions, `POST /ai/workspaces/:workspaceId/transcribe`, which pays
+   * a speech-to-text provider per call; that route is what this gates.
+   */
+  | 'media:video-edit';
 
 /**
  * The cheapest plan that includes each feature.
@@ -102,6 +113,7 @@ export const FEATURE_MIN_PLAN: Record<PlanFeature, PlanCode> = {
   'campaigns:drip': 'BASIC',
   'campaigns:multi-channel': 'BASIC',
   'library:canva-import': 'BASIC',
+  'media:video-edit': 'BASIC',
   'campaigns:evergreen': 'PRO',
   'calendar:sync': 'PRO',
   'insights:export': 'PRO',

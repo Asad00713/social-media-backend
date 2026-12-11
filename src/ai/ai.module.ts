@@ -16,6 +16,7 @@ import { DrizzleModule } from '../drizzle/drizzle.module';
 import { GeminiChatProvider } from '../chatbot/llm/gemini.provider';
 import { WorkspaceRoleModule } from '../workspace-members/workspace-role.module';
 import { BrandVoiceModule } from '../brand-voice/brand-voice.module';
+import { BillingModule } from '../billing/billing.module';
 
 // GeminiChatProvider is provided here directly (not imported from
 // ChatbotModule) to avoid a circular module dependency: ChatbotModule
@@ -24,7 +25,16 @@ import { BrandVoiceModule } from '../brand-voice/brand-voice.module';
 // (already available via ConfigModule here), so instantiating a second,
 // AiModule-scoped copy is cheap and side-effect-free.
 @Module({
-  imports: [WorkspaceRoleModule, ConfigModule, DrizzleModule, BrandVoiceModule],
+  imports: [
+    WorkspaceRoleModule,
+    ConfigModule,
+    DrizzleModule,
+    BrandVoiceModule,
+    // PlanFeatureGuard (on AiController, for the transcribe route) needs
+    // SubscriptionLookupService. Plain import, not forwardRef: nothing that
+    // BillingModule imports, directly or through its chain, imports AiModule.
+    BillingModule,
+  ],
   controllers: [AiController, ComposerAssistController],
   providers: [
     ClaudeTextService,

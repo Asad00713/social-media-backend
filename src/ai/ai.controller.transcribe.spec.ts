@@ -4,6 +4,8 @@ import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import type { App } from 'supertest/types';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { PlanFeatureGuard } from '../billing/plan/plan-feature.guard';
+import { SubscriptionLookupService } from '../billing/services/subscription-lookup.service';
 import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
 import { WorkspaceRoleService } from '../workspace-members/workspace-role.service';
 import { AiController, type TranscribeResponse } from './ai.controller';
@@ -34,6 +36,9 @@ describe('AiController transcribe over HTTP', () => {
   let fetchMock: jest.SpyInstance;
 
   const roles = { getRole: jest.fn(), isPlatformSuperAdmin: jest.fn() };
+  // The REAL PlanFeatureGuard reads the plan through this. Basic by default:
+  // the cheapest plan that has the video editor.
+  const lookup = { findByWorkspaceId: jest.fn() };
   // Runs the operation the way the real metering wrapper does, so the reply
   // is built from the real speech service's result.
   const executeWithTokens = jest.fn();
@@ -98,6 +103,8 @@ describe('AiController transcribe over HTTP', () => {
       providers: [
         WorkspaceRoleGuard,
         { provide: WorkspaceRoleService, useValue: roles },
+        PlanFeatureGuard,
+        { provide: SubscriptionLookupService, useValue: lookup },
         { provide: GroqService, useValue: {} },
         { provide: AiTokenService, useValue: { executeWithTokens } },
         ElevenLabsSttService,
@@ -140,6 +147,7 @@ describe('AiController transcribe over HTTP', () => {
     jest.clearAllMocks();
     roles.getRole.mockResolvedValue('MEMBER');
     roles.isPlatformSuperAdmin.mockResolvedValue(false);
+    lookup.findByWorkspaceId.mockResolvedValue({ planCode: 'BASIC' });
     executeWithTokens.mockImplementation(
       async (
         _ws: string,
@@ -227,6 +235,63 @@ describe('AiController transcribe over HTTP', () => {
     roles.getRole.mockResolvedValue(null);
     await send().expect(403);
     expect(executeWithTokens).not.toHaveBeenCalled();
+    // Membership is decided first: a stranger is told "not your workspace",
+    // never "upgrade", and costs no plan lookup.
+    expect(lookup.findByWorkspaceId).not.toHaveBeenCalled();
+  });
+
+  describe('the video editor plan gate (media:video-edit, Basic and up)', () => {
+    it('refuses a Free workspace, naming the plan that has it', async () => {
+      lookup.findByWorkspaceId.mockResolvedValue({ planCode: 'FREE' });
+
+      const res = await send().expect(403);
+
+      // The shape the frontend branches on to say "Available on Basic".
+      expect(res.body).toMatchObject({
+        code: 'PLAN_FEATURE_REQUIRED',
+        feature: 'media:video-edit',
+        requiredPlan: 'BASIC',
+        currentPlan: 'FREE',
+      });
+    });
+
+    it('refuses before anything is metered or sent to the speech API', async () => {
+      lookup.findByWorkspaceId.mockResolvedValue({ planCode: 'FREE' });
+      await send().expect(403);
+      expect(executeWithTokens).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('treats a workspace with no subscription as Free', async () => {
+      lookup.findByWorkspaceId.mockResolvedValue(null);
+      const res = await send().expect(403);
+      expect(res.body).toMatchObject({
+        code: 'PLAN_FEATURE_REQUIRED',
+        requiredPlan: 'BASIC',
+      });
+    });
+
+    it('reads the plan of the workspace in the path', async () => {
+      await send().expect(200);
+      expect(lookup.findByWorkspaceId).toHaveBeenCalledWith(WS);
+    });
+
+    it.each(['BASIC', 'PRO', 'MAX', 'ENTERPRISE'])(
+      'lets %s through, still metered as one speech_to_text',
+      async (planCode) => {
+        lookup.findByWorkspaceId.mockResolvedValue({ planCode });
+        await send().expect(200);
+        expect(executeWithTokens).toHaveBeenCalledTimes(1);
+        expect(executeWithTokens).toHaveBeenCalledWith(
+          WS,
+          'user-1',
+          'speech_to_text',
+          undefined,
+          expect.any(String),
+          expect.any(Function),
+        );
+      },
+    );
   });
 
   it('refuses a request with no audio before spending anything', async () => {
