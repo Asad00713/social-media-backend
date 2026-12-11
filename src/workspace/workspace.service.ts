@@ -50,6 +50,8 @@ import {
 import { QUEUES } from '../queue/queue.module';
 import { clearWorkspaceApprovals } from '../posts/lib/clear-approvals';
 import { AnalyticsEventEmitter } from '../realtime/analytics-event-emitter.service';
+import type { CallerRole } from '../workspace-members/caller-role';
+import { roleCan } from '../workspace-members/role-capabilities';
 
 export type { TimezoneMoveResult };
 import { livePosts, liveWorkspaces } from '../posts/soft-delete/soft-delete';
@@ -109,6 +111,17 @@ export interface DeletionPreview {
 
 /** Subscription states that mean the owner is on their plan (Task 10). */
 const LIVE_SUBSCRIPTION_STATUSES = ['active', 'trialing', 'past_due'];
+
+/** 403 code: only the owner changes the approval policy (review I3). */
+export const APPROVAL_POLICY_OWNER_ONLY = 'APPROVAL_POLICY_OWNER_ONLY';
+
+/** May this caller change the workspace approval policy? */
+function mayManageApprovals(role: CallerRole): boolean {
+  return (
+    role === 'SUPER_ADMIN' ||
+    (role !== undefined && roleCan(role, 'approvals:manage'))
+  );
+}
 
 /** A 400 with a machine-readable `code` the frontend reads. */
 function badRequest(code: string, message: string): BadRequestException {
@@ -504,6 +517,9 @@ export class WorkspaceService {
     // Optional for the specs that predate it; the controller always passes
     // the caller. Only a clear's history rows read it (null = no actor).
     actorId: string | null = null,
+    // The caller's role. Changing `approvalPolicy` needs approvals:manage
+    // (the owner); without a role (an internal call) it is refused.
+    role?: CallerRole,
   ): Promise<{
     workspace: Workspace;
     timezoneMove: TimezoneMoveResult | null;
@@ -618,6 +634,22 @@ export class WorkspaceService {
           .where(eq(workspace.id, workspaceId))
           .for('update');
         saved.storedPolicy = locked?.approvalPolicy ?? null;
+        // Only the owner changes it, judged against the committed value: a
+        // form that sends the policy back unchanged saves the rest. Thrown
+        // before the first write, so the transaction saves nothing at all
+        // (no other field of the request either).
+        if (
+          saved.storedPolicy !== null &&
+          columns.approvalPolicy !== saved.storedPolicy &&
+          !mayManageApprovals(role)
+        ) {
+          throw new ForbiddenException({
+            statusCode: 403,
+            error: 'Forbidden',
+            code: APPROVAL_POLICY_OWNER_ONLY,
+            message: 'Only the workspace owner can change approvals.',
+          });
+        }
       }
       saved.row = await writeRow(db);
       // No row: the workspace went in between, and there is nothing to clear.

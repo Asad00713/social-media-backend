@@ -19,6 +19,13 @@ export type Capability =
   | 'posts:comment'
   /** Approve a draft someone asked to have approved ("Needs approval"). */
   | 'posts:approve'
+  /**
+   * Change the workspace approval policy, and read how many drafts a switch
+   * to `none` would release. The owner alone: under `everyone` an admin is
+   * covered too, and must not be able to switch approvals off to wipe their
+   * own sent-back request (owner decision, review I3).
+   */
+  | 'approvals:manage'
   | 'inbox:reply'
   /** Create and edit drafts, and use the composer. A Viewer (GUEST) does not hold it. */
   | 'posts:draft'
@@ -51,6 +58,7 @@ export const CAPABILITY_MIN_ROLE: Record<Capability, WorkspaceRole> = {
   'channels:connect': 'ADMIN',
   'posts:publish': 'MEMBER',
   'posts:approve': 'ADMIN',
+  'approvals:manage': 'OWNER',
   'inbox:reply': 'MEMBER',
   'posts:view': 'GUEST',
   'posts:comment': 'GUEST',

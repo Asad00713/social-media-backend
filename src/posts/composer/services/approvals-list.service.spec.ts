@@ -499,7 +499,7 @@ describe('ApprovalsListService.pendingCount', () => {
       approvedRow({ id: 'p-approved-2' }),
       row({ id: 'p-plain' }),
     ]);
-    await expect(svc.pendingCount(WS, 'ADMIN')).resolves.toEqual({
+    await expect(svc.pendingCount(WS, 'OWNER')).resolves.toEqual({
       pending: 3,
     });
   });
@@ -517,15 +517,25 @@ describe('ApprovalsListService.pendingCount', () => {
 
   it('is zero for a workspace with nothing waiting', async () => {
     const { svc } = service([approvedRow()]);
-    await expect(svc.pendingCount(WS, 'ADMIN')).resolves.toEqual({
+    await expect(svc.pendingCount(WS, 'OWNER')).resolves.toEqual({
       pending: 0,
     });
   });
 
-  it('refuses a caller who cannot change the policy (a member)', async () => {
+  it.each(['ADMIN', 'MEMBER'] as const)(
+    'refuses a caller who cannot change the policy (%s): only the owner can',
+    async (role) => {
+      const { svc } = service([awaitingRow()]);
+      await expect(svc.pendingCount(WS, role)).rejects.toBeInstanceOf(
+        ForbiddenException,
+      );
+    },
+  );
+
+  it('answers a platform super admin', async () => {
     const { svc } = service([awaitingRow()]);
-    await expect(svc.pendingCount(WS, 'MEMBER')).rejects.toBeInstanceOf(
-      ForbiddenException,
-    );
+    await expect(svc.pendingCount(WS, 'SUPER_ADMIN')).resolves.toEqual({
+      pending: 1,
+    });
   });
 });

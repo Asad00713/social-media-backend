@@ -31,9 +31,10 @@ const BOARD_CAPABILITY = 'posts:draft' as const;
 
 /**
  * The confirm dialog's count is read by whoever can change the policy: the
- * same capability PATCH /workspace/:id (which writes `approvalPolicy`) needs.
+ * owner alone (`approvals:manage`), as PATCH /workspace/:id enforces for a
+ * change of `approvalPolicy`.
  */
-const POLICY_CAPABILITY = 'workspace:manage' as const;
+const POLICY_CAPABILITY = 'approvals:manage' as const;
 
 /** One draft on the approvals board. */
 export interface ApprovalListItem {

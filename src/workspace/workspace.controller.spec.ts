@@ -124,11 +124,18 @@ describe('WorkspaceController behaviour', () => {
 
   it('update answers the detail, never the raw row, plus timezoneMove and clearedApprovals', async () => {
     const { controller, service, detail } = make();
-    const res = await controller.update('ws-1', { name: 'Acme' }, user);
+    const res = await controller.update(
+      'ws-1',
+      { name: 'Acme' },
+      user,
+      'ADMIN',
+    );
     expect(service.update).toHaveBeenCalledWith(
       'ws-1',
       { name: 'Acme' },
       'user-1',
+      // The service decides whether this caller may change approvals.
+      'ADMIN',
     );
     expect(res).toEqual({
       success: true,
@@ -152,12 +159,14 @@ describe('WorkspaceController behaviour', () => {
       'ws-1',
       { approvalPolicy: 'none' },
       user,
+      'OWNER',
     );
     // The caller is who the history rows name for each cleared request.
     expect(service.update).toHaveBeenCalledWith(
       'ws-1',
       { approvalPolicy: 'none' },
       'user-1',
+      'OWNER',
     );
     expect(res.clearedApprovals).toBe(7);
   });

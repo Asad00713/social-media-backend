@@ -13,7 +13,7 @@ type Cap =
   | 'posts:draft'
   | 'posts:publish'
   | 'posts:approve'
-  | 'workspace:manage';
+  | 'approvals:manage';
 
 // Every workspace route and the capability it must demand. A route missing from
 // this table, or carrying a different capability, fails the spec.
@@ -56,9 +56,9 @@ const EXPECTED: Array<[string, new (...a: any[]) => object, Record<string, Cap |
       rejectDraft: 'posts:approve',
       // Anyone who drafts reads the board; a member gets only their own.
       listApprovals: 'posts:draft',
-      // The confirm dialog for "Approvals off": whoever may change the policy
-      // (PATCH /workspace/:id is workspace:manage).
-      countPendingApprovals: 'workspace:manage',
+      // The confirm dialog for "Approvals off": only the owner changes the
+      // policy (review I3).
+      countPendingApprovals: 'approvals:manage',
       cancelSchedule: 'posts:publish',
       publish: 'posts:publish',
       linkPreview: 'posts:draft',

@@ -206,11 +206,17 @@ describe('WorkspaceService.update (General)', () => {
 
   it('writes the publishing defaults', async () => {
     const { service, set } = makeService();
-    await service.update('ws-1', {
-      approvalPolicy: 'members',
-      shortenLinksDefault: true,
-      utmDefault: true,
-    });
+    // Changing the approval policy is the owner's alone.
+    await service.update(
+      'ws-1',
+      {
+        approvalPolicy: 'members',
+        shortenLinksDefault: true,
+        utmDefault: true,
+      },
+      null,
+      'OWNER',
+    );
     expect(set.mock.calls[0][0]).toMatchObject({
       approvalPolicy: 'members',
       shortenLinksDefault: true,

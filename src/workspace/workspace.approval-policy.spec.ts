@@ -1,5 +1,10 @@
 /* eslint-disable @typescript-eslint/require-await, @typescript-eslint/no-unsafe-assignment -- test doubles are loosely typed; jest's asymmetric matchers are typed any */
-import { ConflictException, Logger, NotFoundException } from '@nestjs/common';
+import {
+  ConflictException,
+  ForbiddenException,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import type { SQL } from 'drizzle-orm';
 import { posts, postHistory, workspace } from '../drizzle/schema';
@@ -192,7 +197,8 @@ describe('WorkspaceService.update approval policy', () => {
     const res = await service.update(
       'ws-1',
       { approvalPolicy: 'none' },
-      'u-admin',
+      'u-owner',
+      'OWNER',
     );
 
     expect(res.clearedApprovals).toBe(3);
@@ -210,7 +216,12 @@ describe('WorkspaceService.update approval policy', () => {
   it("clears this workspace's posts only", async () => {
     const { service, writes } = makeService({ cleared: 1 });
 
-    await service.update('ws-1', { approvalPolicy: 'none' }, 'u-admin');
+    await service.update(
+      'ws-1',
+      { approvalPolicy: 'none' },
+      'u-owner',
+      'OWNER',
+    );
 
     const [clear] = postClears(writes);
     const { sql, params } = new PgDialect().sqlToQuery(clear.where!);
@@ -221,7 +232,12 @@ describe('WorkspaceService.update approval policy', () => {
   it('records each cleared post as approval_cleared by the caller', async () => {
     const { service, writes } = makeService({ cleared: 2 });
 
-    await service.update('ws-1', { approvalPolicy: 'none' }, 'u-admin');
+    await service.update(
+      'ws-1',
+      { approvalPolicy: 'none' },
+      'u-owner',
+      'OWNER',
+    );
 
     expect(historyRows(writes)).toEqual([
       expect.objectContaining({
@@ -229,14 +245,14 @@ describe('WorkspaceService.update approval policy', () => {
         action: 'approval_cleared',
         previousStatus: 'draft',
         newStatus: 'draft',
-        performedById: 'u-admin',
+        performedById: 'u-owner',
       }),
       expect.objectContaining({
         postId: 'p-1',
         action: 'approval_cleared',
         previousStatus: 'draft',
         newStatus: 'draft',
-        performedById: 'u-admin',
+        performedById: 'u-owner',
       }),
     ]);
   });
@@ -246,7 +262,12 @@ describe('WorkspaceService.update approval policy', () => {
     async (approvalPolicy) => {
       const { service, writes } = makeService({ cleared: 5 });
 
-      const res = await service.update('ws-1', { approvalPolicy }, 'u-admin');
+      const res = await service.update(
+        'ws-1',
+        { approvalPolicy },
+        'u-owner',
+        'OWNER',
+      );
 
       expect(res.clearedApprovals).toBe(0);
       expect(postClears(writes)).toEqual([]);
@@ -262,7 +283,8 @@ describe('WorkspaceService.update approval policy', () => {
     const res = await service.update(
       'ws-1',
       { approvalPolicy: 'none' },
-      'u-admin',
+      'u-owner',
+      'OWNER',
     );
 
     expect(res.clearedApprovals).toBe(1);
@@ -272,7 +294,12 @@ describe('WorkspaceService.update approval policy', () => {
   it('a save that does not name the policy clears nothing and answers 0', async () => {
     const { service, writes } = makeService({ cleared: 5 });
 
-    const res = await service.update('ws-1', { name: 'Renamed' }, 'u-admin');
+    const res = await service.update(
+      'ws-1',
+      { name: 'Renamed' },
+      'u-owner',
+      'OWNER',
+    );
 
     expect(res.clearedApprovals).toBe(0);
     expect(postClears(writes)).toEqual([]);
@@ -288,7 +315,8 @@ describe('WorkspaceService.update approval policy', () => {
         timezone: 'Asia/Karachi',
         applyTimezoneToChannels: true,
       },
-      'u-admin',
+      'u-owner',
+      'OWNER',
     );
 
     expect(res.clearedApprovals).toBe(2);
@@ -305,7 +333,7 @@ describe('WorkspaceService.update approval policy', () => {
     const { service, writes } = makeService({ cleared: 2, rowGone: true });
 
     await expect(
-      service.update('ws-1', { approvalPolicy: 'none' }, 'u-admin'),
+      service.update('ws-1', { approvalPolicy: 'none' }, 'u-owner', 'OWNER'),
     ).rejects.toBeInstanceOf(NotFoundException);
     expect(postClears(writes)).toEqual([]);
   });
@@ -317,7 +345,12 @@ describe('WorkspaceService.update tells open tabs the policy changed', () => {
   it('switching to none emits once, after the commit, with how many it cleared', async () => {
     const { service, realtime, timeline } = makeService({ cleared: 3 });
 
-    await service.update('ws-1', { approvalPolicy: 'none' }, 'u-admin');
+    await service.update(
+      'ws-1',
+      { approvalPolicy: 'none' },
+      'u-owner',
+      'OWNER',
+    );
 
     expect(realtime.emit).toHaveBeenCalledTimes(1);
     expect(realtime.emit).toHaveBeenCalledWith(
@@ -327,7 +360,7 @@ describe('WorkspaceService.update tells open tabs the policy changed', () => {
         workspaceId: 'ws-1',
         policy: 'none',
         clearedApprovals: 3,
-        actorId: 'u-admin',
+        actorId: 'u-owner',
         at: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
       },
     );
@@ -343,7 +376,7 @@ describe('WorkspaceService.update tells open tabs the policy changed', () => {
   ] as const)('%s to %s emits once, clearing nothing', async (from, to) => {
     const { service, realtime } = makeService({ cleared: 4, policy: from });
 
-    await service.update('ws-1', { approvalPolicy: to }, 'u-admin');
+    await service.update('ws-1', { approvalPolicy: to }, 'u-owner', 'OWNER');
 
     expect(realtime.emit).toHaveBeenCalledTimes(1);
     expect(realtime.emit).toHaveBeenCalledWith(
@@ -363,7 +396,8 @@ describe('WorkspaceService.update tells open tabs the policy changed', () => {
         timezone: 'Asia/Karachi',
         applyTimezoneToChannels: true,
       },
-      'u-admin',
+      'u-owner',
+      'OWNER',
     );
 
     expect(realtime.emit).toHaveBeenCalledWith(
@@ -382,7 +416,12 @@ describe('WorkspaceService.update tells open tabs the policy changed', () => {
       // itself did not move, so no tab needs telling.
       const { service, realtime } = makeService({ cleared: 1, policy });
 
-      await service.update('ws-1', { approvalPolicy: policy }, 'u-admin');
+      await service.update(
+        'ws-1',
+        { approvalPolicy: policy },
+        'u-owner',
+        'OWNER',
+      );
 
       expect(realtime.emit).not.toHaveBeenCalled();
     },
@@ -391,7 +430,7 @@ describe('WorkspaceService.update tells open tabs the policy changed', () => {
   it('a save that does not name the policy emits nothing', async () => {
     const { service, realtime } = makeService();
 
-    await service.update('ws-1', { name: 'Renamed' }, 'u-admin');
+    await service.update('ws-1', { name: 'Renamed' }, 'u-owner', 'OWNER');
 
     expect(realtime.emit).not.toHaveBeenCalled();
   });
@@ -399,7 +438,12 @@ describe('WorkspaceService.update tells open tabs the policy changed', () => {
   it('emits nothing when the save fails', async () => {
     const gone = makeService({ rowGone: true });
     await expect(
-      gone.service.update('ws-1', { approvalPolicy: 'none' }, 'u-admin'),
+      gone.service.update(
+        'ws-1',
+        { approvalPolicy: 'none' },
+        'u-owner',
+        'OWNER',
+      ),
     ).rejects.toBeInstanceOf(NotFoundException);
     expect(gone.realtime.emit).not.toHaveBeenCalled();
 
@@ -412,7 +456,8 @@ describe('WorkspaceService.update tells open tabs the policy changed', () => {
           timezone: 'Asia/Karachi',
           applyTimezoneToChannels: true,
         },
-        'u-admin',
+        'u-owner',
+        'OWNER',
       ),
     ).rejects.toBeInstanceOf(ConflictException);
     expect(refused.realtime.emit).not.toHaveBeenCalled();
@@ -425,7 +470,8 @@ describe('WorkspaceService.update tells open tabs the policy changed', () => {
     const res = await service.update(
       'ws-1',
       { approvalPolicy: 'none' },
-      'u-admin',
+      'u-owner',
+      'OWNER',
     );
 
     expect(res.clearedApprovals).toBe(2);
@@ -438,7 +484,12 @@ describe('WorkspaceService.update reads the policy it changes under a lock', () 
   it('locks the workspace row in the same transaction as the write, before it', async () => {
     const { service, locks, writes, transaction } = makeService();
 
-    await service.update('ws-1', { approvalPolicy: 'everyone' }, 'u-owner');
+    await service.update(
+      'ws-1',
+      { approvalPolicy: 'everyone' },
+      'u-owner',
+      'OWNER',
+    );
 
     expect(transaction).toHaveBeenCalledTimes(1);
     expect(locks[0]).toEqual({ on: 'tx', table: workspace, lock: 'update' });
@@ -449,13 +500,23 @@ describe('WorkspaceService.update reads the policy it changes under a lock', () 
     // Someone switched it to none between the two reads: saving none again
     // changes nothing, so no tab is told.
     const same = makeService({ policy: 'members', lockedPolicy: 'none' });
-    await same.service.update('ws-1', { approvalPolicy: 'none' }, 'u-owner');
+    await same.service.update(
+      'ws-1',
+      { approvalPolicy: 'none' },
+      'u-owner',
+      'OWNER',
+    );
     expect(same.realtime.emit).not.toHaveBeenCalled();
 
     // And the other way: it was switched back on in between, so none is a
     // real change again.
     const moved = makeService({ policy: 'none', lockedPolicy: 'members' });
-    await moved.service.update('ws-1', { approvalPolicy: 'none' }, 'u-owner');
+    await moved.service.update(
+      'ws-1',
+      { approvalPolicy: 'none' },
+      'u-owner',
+      'OWNER',
+    );
     expect(moved.realtime.emit).toHaveBeenCalledWith(
       'ws-1',
       'approval.policy_changed',
@@ -470,6 +531,7 @@ describe('WorkspaceService.update reads the policy it changes under a lock', () 
       'ws-1',
       { approvalPolicy: 'none', timezone: 'Asia/Karachi' },
       'u-owner',
+      'OWNER',
     );
 
     expect(timeline).toEqual(['commit', 'emit', 'reports']);
@@ -478,9 +540,132 @@ describe('WorkspaceService.update reads the policy it changes under a lock', () 
   it('a save without the policy takes no lock and opens no transaction', async () => {
     const { service, locks, transaction } = makeService();
 
-    await service.update('ws-1', { name: 'Renamed' }, 'u-owner');
+    await service.update('ws-1', { name: 'Renamed' }, 'u-owner', 'OWNER');
 
     expect(locks).toEqual([]);
     expect(transaction).not.toHaveBeenCalled();
+  });
+});
+
+describe('WorkspaceService.update: only the owner changes the approval policy', () => {
+  // Owner decision (review I3). Under `everyone` an admin is covered too:
+  // without this an admin whose post was sent back could switch approvals
+  // off and wipe their own request.
+  async function refusal(p: Promise<unknown>) {
+    try {
+      await p;
+    } catch (err) {
+      expect(err).toBeInstanceOf(ForbiddenException);
+      return (err as ForbiddenException).getResponse();
+    }
+    throw new Error('expected a 403');
+  }
+
+  const OWNER_ONLY = {
+    statusCode: 403,
+    error: 'Forbidden',
+    code: 'APPROVAL_POLICY_OWNER_ONLY',
+    message: 'Only the workspace owner can change approvals.',
+  };
+
+  it.each([
+    ['members', 'none'],
+    ['everyone', 'members'],
+    ['none', 'everyone'],
+  ] as const)(
+    'an admin changing %s to %s is refused, and nothing is written or announced',
+    async (from, to) => {
+      const { service, writes, realtime } = makeService({
+        cleared: 2,
+        policy: from,
+      });
+
+      await expect(
+        refusal(
+          service.update(
+            'ws-1',
+            { approvalPolicy: to, name: 'Renamed' },
+            'u-admin',
+            'ADMIN',
+          ),
+        ),
+      ).resolves.toEqual(OWNER_ONLY);
+      // Not the policy, not the name, not a single cleared request.
+      expect(writes).toEqual([]);
+      expect(realtime.emit).not.toHaveBeenCalled();
+    },
+  );
+
+  it('is decided against the stored policy read under the lock', async () => {
+    // The read before the transaction says members; the committed value is
+    // none, so an admin sending none is not a change.
+    const { service, writes } = makeService({
+      policy: 'members',
+      lockedPolicy: 'none',
+    });
+    await service.update(
+      'ws-1',
+      { approvalPolicy: 'none', name: 'Renamed' },
+      'u-admin',
+      'ADMIN',
+    );
+    expect(writes.map((w) => w.table)).toContain(workspace);
+  });
+
+  it('with a time-zone move too, the refusal rolls the move back: nothing saved', async () => {
+    const { service, writes } = makeService({ policy: 'members' });
+    await expect(
+      refusal(
+        service.update(
+          'ws-1',
+          {
+            approvalPolicy: 'none',
+            timezone: 'Asia/Karachi',
+            applyTimezoneToChannels: true,
+          },
+          'u-admin',
+          'ADMIN',
+        ),
+      ),
+    ).resolves.toEqual(OWNER_ONLY);
+    expect(writes).toEqual([]);
+  });
+
+  it('an admin saving other fields with the same policy succeeds', async () => {
+    // The settings form may send the whole object back.
+    const { service, writes } = makeService({ policy: 'everyone' });
+    await service.update(
+      'ws-1',
+      { approvalPolicy: 'everyone', name: 'Renamed' },
+      'u-admin',
+      'ADMIN',
+    );
+    expect(writes[0].set).toMatchObject({ name: 'Renamed' });
+  });
+
+  it('an admin saving without the policy succeeds', async () => {
+    const { service, writes } = makeService();
+    await service.update('ws-1', { name: 'Renamed' }, 'u-admin', 'ADMIN');
+    expect(writes[0].set).toMatchObject({ name: 'Renamed' });
+  });
+
+  it.each(['OWNER', 'SUPER_ADMIN'] as const)('%s changes it', async (role) => {
+    const { service, realtime } = makeService({ policy: 'members' });
+    const res = await service.update(
+      'ws-1',
+      { approvalPolicy: 'everyone' },
+      'u-1',
+      role,
+    );
+    expect(res.workspace).toMatchObject({ approvalPolicy: 'everyone' });
+    expect(realtime.emit).toHaveBeenCalledTimes(1);
+  });
+
+  it('a caller with no role (an internal call) cannot change it', async () => {
+    const { service, writes } = makeService({ policy: 'members' });
+    await expect(
+      refusal(service.update('ws-1', { approvalPolicy: 'none' })),
+    ).resolves.toEqual(OWNER_ONLY);
+    expect(writes).toEqual([]);
   });
 });

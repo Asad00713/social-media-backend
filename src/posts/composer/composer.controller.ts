@@ -192,10 +192,10 @@ export class ComposerController {
 
   /**
    * `{ pending }`: drafts awaiting approval or sent back, for the confirm
-   * dialog before the policy is switched to `none`. The capability that
-   * changes the policy (PATCH /workspace/:id).
+   * dialog before the policy is switched to `none`. The owner alone, who
+   * alone can change the policy (`approvals:manage`).
    */
-  @RequireCapability('workspace:manage')
+  @RequireCapability('approvals:manage')
   @Get('approvals/pending-count')
   async countPendingApprovals(
     @Param('wsId', ParseUUIDPipe) wsId: string,
