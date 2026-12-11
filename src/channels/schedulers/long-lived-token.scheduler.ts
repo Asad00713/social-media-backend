@@ -63,7 +63,6 @@ export class LongLivedTokenScheduler {
         workspaceId: socialMediaChannels.workspaceId,
         accessToken: socialMediaChannels.accessToken,
         tokenExpiresAt: socialMediaChannels.tokenExpiresAt,
-        updatedAt: socialMediaChannels.updatedAt,
         refreshToken: socialMediaChannels.refreshToken,
         refreshTokenIssuedAt: socialMediaChannels.refreshTokenIssuedAt,
       })

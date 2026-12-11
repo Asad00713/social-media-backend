@@ -1407,7 +1407,6 @@ export class ChannelService {
     const decision = shouldRenew({
       platform: channelData.platform,
       tokenExpiresAt: channelData.tokenExpiresAt,
-      updatedAt: channelData.updatedAt,
     });
 
     if (!decision.renew) {

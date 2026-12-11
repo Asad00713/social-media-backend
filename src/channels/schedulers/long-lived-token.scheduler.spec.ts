@@ -40,7 +40,7 @@ function row(id: number, daysLeft: number, platform = 'instagram'): Row {
     platform,
     accessToken: `enc(tok-${id})`,
     tokenExpiresAt: new Date(Date.now() + daysLeft * DAY),
-    // Connected long ago, so Meta's 24h minimum age is satisfied.
+    // Not read by the decision (the inbox poll rewrites it every 30s).
     updatedAt: new Date(Date.now() - 30 * DAY),
     accountName: `acct-${id}`,
     accountType: 'business_account',
@@ -187,14 +187,21 @@ describe('LongLivedTokenScheduler', () => {
     expect(updates).toHaveLength(1);
   });
 
-  it('respects Meta’s 24-hour minimum token age', async () => {
-    // A channel connected an hour ago cannot be renewed; Meta rejects it.
-    const fresh = { ...row(1, 5), updatedAt: new Date(Date.now() - 3600_000) };
-    const { scheduler, instagram } = setup([fresh]);
+  it('renews a token near expiry even though the inbox poll wrote the row seconds ago', async () => {
+    // The inbox poll rewrites updatedAt every 30 seconds. Read as the token's
+    // age, it made every token look younger than Meta's 24-hour minimum, so
+    // nothing was ever renewed and every token died at day 60.
+    const polled = { ...row(1, 5), updatedAt: new Date(Date.now() - 5_000) };
+    const threadsPolled = {
+      ...row(2, 3, 'threads'),
+      updatedAt: new Date(Date.now() - 5_000),
+    };
+    const { scheduler, instagram, threads } = setup([polled, threadsPolled]);
 
     await scheduler.renewLongLivedTokens();
 
-    expect(instagram.refreshLongLivedToken).not.toHaveBeenCalled();
+    expect(instagram.refreshLongLivedToken).toHaveBeenCalledWith('tok-1');
+    expect(threads.refreshLongLivedToken).toHaveBeenCalledWith('tok-2');
   });
 
   it('skips a channel with no recorded expiry', async () => {

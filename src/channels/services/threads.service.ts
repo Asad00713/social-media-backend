@@ -925,7 +925,9 @@ export class ThreadsService {
    *
    * Meta requires the token to be at least 24 hours old and not yet expired;
    * an expired one cannot be renewed at all and needs the user to reconnect.
-   * `shouldRenew` in `lib/long-lived-token.ts` enforces both before we call.
+   * `shouldRenew` in `lib/long-lived-token.ts` covers both before we call:
+   * it skips expired tokens, and a 60-day token inside its renewal window is
+   * always well past 24 hours old.
    */
   async refreshLongLivedToken(longLivedToken: string): Promise<{
     accessToken: string;

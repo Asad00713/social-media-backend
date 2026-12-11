@@ -2,19 +2,25 @@ import {
   expiryFrom,
   isLongLivedPlatform,
   shouldRenew,
+  LONG_LIVED_TOKEN_SECONDS,
   MIN_TOKEN_AGE_HOURS,
   RENEW_BEFORE_DAYS,
 } from './long-lived-token';
 
 const NOW = new Date('2026-11-26T12:00:00Z');
-const DAY = 24 * 60 * 60 * 1000;
+const HOUR = 60 * 60 * 1000;
+const DAY = 24 * HOUR;
 
-/** A channel whose token expires `days` from NOW, last written long ago. */
+/**
+ * A channel row whose token expires `days` from NOW, as the database really
+ * holds it: `updatedAt` seconds old, because the inbox poll rewrites it every
+ * 30 seconds. `updatedAt` says nothing about the token.
+ */
 function channel(platform: string, days: number | null) {
   return {
     platform,
     tokenExpiresAt: days === null ? null : new Date(NOW.getTime() + days * DAY),
-    updatedAt: new Date(NOW.getTime() - 30 * DAY),
+    updatedAt: new Date(NOW.getTime() - 5 * 1000),
   };
 }
 
@@ -94,40 +100,33 @@ describe('shouldRenew', () => {
     });
   });
 
-  it('respects Meta’s 24-hour minimum token age', () => {
-    // Meta rejects a renewal for a token younger than 24h. A channel
-    // connected an hour ago is inside the window only if its expiry is odd,
-    // but the guard must hold regardless.
-    const justConnected = {
-      platform: 'instagram',
-      tokenExpiresAt: new Date(NOW.getTime() + 2 * DAY),
-      updatedAt: new Date(NOW.getTime() - 1 * 60 * 60 * 1000),
+  it('renews a token 5 days from expiry whose row was written seconds ago', () => {
+    // The regression. `updatedAt` was read as "when the token was stored",
+    // for Meta's 24-hour minimum age, but the inbox poll rewrites it every
+    // 30 seconds: every token read as too young, neither the daily cron nor
+    // the publish-time backstop ever renewed, and every token died at day 60.
+    const polledJustNow = {
+      platform: 'threads',
+      tokenExpiresAt: new Date(NOW.getTime() + 5 * DAY),
+      updatedAt: NOW,
     };
-    expect(shouldRenew(justConnected, NOW)).toEqual({
-      renew: false,
-      reason: 'too-young',
-    });
-
-    const oldEnough = {
-      ...justConnected,
-      updatedAt: new Date(NOW.getTime() - (MIN_TOKEN_AGE_HOURS + 1) * 3600_000),
-    };
-    expect(shouldRenew(oldEnough, NOW).renew).toBe(true);
+    expect(shouldRenew(polledJustNow, NOW)).toEqual({ renew: true });
+    expect(
+      shouldRenew({ ...polledJustNow, platform: 'instagram' }, NOW),
+    ).toEqual({ renew: true });
   });
 
-  it('renews when the row has no updatedAt rather than never renewing', () => {
-    // A missing timestamp must not become a permanent block: the cost of
-    // being wrong is one rejected API call, versus the token lapsing.
-    expect(
-      shouldRenew(
-        {
-          platform: 'threads',
-          tokenExpiresAt: new Date(NOW.getTime() + 3 * DAY),
-          updatedAt: null,
-        },
-        NOW,
-      ),
-    ).toEqual({ renew: true });
+  it('only opens the window once every token is past Meta’s 24-hour minimum age', () => {
+    // Meta refuses to renew a token younger than 24h. Every token stored here
+    // is a 60-day one (an exchange or a renewal), so one inside the window is
+    // at least (lifetime - window) old. The age rule therefore holds by
+    // construction, with no clock of our own. Pinned so a wider window
+    // cannot quietly start asking for renewals Meta refuses.
+    const youngestInWindowMs =
+      LONG_LIVED_TOKEN_SECONDS * 1000 - RENEW_BEFORE_DAYS * DAY;
+    expect(youngestInWindowMs).toBeGreaterThanOrEqual(
+      MIN_TOKEN_AGE_HOURS * HOUR,
+    );
   });
 
   it('does not invent a renewal from an unparseable expiry', () => {
