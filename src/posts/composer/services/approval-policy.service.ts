@@ -39,6 +39,34 @@ export function policyCovers(
 }
 
 /**
+ * The workspace's approval policy, or null for a workspace that is gone. One
+ * primary-key read; the single place the column is read for a decision, so
+ * the board, the per-draft view and the send-time guards cannot disagree.
+ */
+export async function readApprovalPolicy(
+  db: Pick<DbType, 'select'>,
+  workspaceId: string,
+): Promise<ApprovalPolicy | null> {
+  const [ws] = await db
+    .select({ approvalPolicy: workspace.approvalPolicy })
+    .from(workspace)
+    .where(and(eq(workspace.id, workspaceId), liveWorkspaces()))
+    .limit(1);
+  return ws?.approvalPolicy ?? null;
+}
+
+/**
+ * Policy `none` ("None" in Planable): approvals do not exist in the
+ * workspace, for anyone. Nobody can ask, approve or send back; the board is
+ * empty; switching to it clears every request (clearWorkspaceApprovals). A
+ * workspace that is gone is not "off": every caller has been refused by the
+ * route guard before this is asked.
+ */
+export function approvalsOffUnder(policy: ApprovalPolicy | null): boolean {
+  return policy === 'none';
+}
+
+/**
  * Reads the workspace approval policy for a post's author. Used when a draft
  * is first saved (a covered author's draft starts out needing approval), by
  * the approval view (an approver cannot switch a policy request off while the
@@ -61,19 +89,20 @@ export class ApprovalPolicyService {
     return (await this.coveringPolicy(workspaceId, userId)) !== null;
   }
 
+  /** The workspace has approvals switched off (policy `none`). */
+  async isOff(workspaceId: string): Promise<boolean> {
+    return approvalsOffUnder(await readApprovalPolicy(this.db, workspaceId));
+  }
+
   /** The policy that covers this person, or null when none does. */
   private async coveringPolicy(
     workspaceId: string,
     userId: string,
   ): Promise<Exclude<ApprovalPolicy, 'none'> | null> {
-    const [ws] = await this.db
-      .select({ approvalPolicy: workspace.approvalPolicy })
-      .from(workspace)
-      .where(and(eq(workspace.id, workspaceId), liveWorkspaces()))
-      .limit(1);
-    if (!ws || ws.approvalPolicy === 'none') return null;
+    const policy = await readApprovalPolicy(this.db, workspaceId);
+    if (!policy || policy === 'none') return null;
     const role = await this.roles.getRole(workspaceId, userId);
-    return policyCovers(ws.approvalPolicy, role) ? ws.approvalPolicy : null;
+    return policyCovers(policy, role) ? policy : null;
   }
 
   /**

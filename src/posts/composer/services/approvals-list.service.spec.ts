@@ -3,6 +3,10 @@ import { ForbiddenException } from '@nestjs/common';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import { posts } from '../../../drizzle/schema/posts.schema';
 import { users } from '../../../drizzle/schema/users.schema';
+import {
+  workspace,
+  type ApprovalPolicy,
+} from '../../../drizzle/schema/workspace.schema';
 import { contentFingerprint } from '../../lib/draft-approval';
 import { ApprovalsListService } from './approvals-list.service';
 
@@ -22,7 +26,7 @@ const PEOPLE = [
  * because asserting on the returned rows alone would pass on a service that
  * read every workspace's drafts and filtered them in JS afterwards.
  */
-function fakeDb(rows: Record<string, any>[]) {
+function fakeDb(rows: Record<string, any>[], policy: ApprovalPolicy) {
   const wheres: unknown[] = [];
   const select = () => ({
     from: (table: unknown) => {
@@ -34,7 +38,13 @@ function fakeDb(rows: Record<string, any>[]) {
         orderBy: () => chain,
         limit: () => chain,
         then: (ok: (v: unknown) => unknown, bad?: (e: unknown) => unknown) =>
-          Promise.resolve(table === users ? PEOPLE : rows).then(ok, bad),
+          Promise.resolve(
+            table === users
+              ? PEOPLE
+              : table === workspace
+                ? [{ approvalPolicy: policy }]
+                : rows,
+          ).then(ok, bad),
       };
       return chain;
     },
@@ -111,9 +121,22 @@ function approvedRow(over: Record<string, any> = {}) {
   return r;
 }
 
-function service(rows: Record<string, any>[]) {
-  const { db, wheres } = fakeDb(rows);
+function service(
+  rows: Record<string, any>[],
+  policy: ApprovalPolicy = 'members',
+) {
+  const { db, wheres } = fakeDb(rows, policy);
   return { svc: new ApprovalsListService(db as any), wheres };
+}
+
+/** The posts query's WHERE as real SQL with its parameters. */
+function filterQuery(wheres: unknown[]): { sql: string; params: unknown[] } {
+  const dialect = new PgDialect();
+  const rendered = wheres.map((w) => dialect.sqlToQuery(w as never));
+  return {
+    sql: rendered.map((r) => r.sql).join(' '),
+    params: rendered.flatMap((r) => r.params),
+  };
 }
 
 describe('ApprovalsListService', () => {
@@ -224,9 +247,9 @@ describe('ApprovalsListService', () => {
     expect(byId.get('p2')!.author).toEqual({ id: 'u-gone', name: null });
   });
 
-  it('refuses a caller without posts:approve', async () => {
+  it('refuses a caller who cannot draft (a Viewer)', async () => {
     const { svc } = service([awaitingRow()]);
-    await expect(svc.list(WS, 'u-x', 'MEMBER')).rejects.toBeInstanceOf(
+    await expect(svc.list(WS, 'u-x', 'GUEST')).rejects.toBeInstanceOf(
       ForbiddenException,
     );
   });
@@ -238,5 +261,199 @@ describe('ApprovalsListService', () => {
     const list = await svc.list(WS, APPROVER, 'ADMIN');
     expect(list.awaiting[0].preview).toContain('Launch day');
     expect(list.awaiting[0].scheduledAt).toBe('2026-12-01T08:00:00.000Z');
+  });
+});
+
+describe('ApprovalsListService scope', () => {
+  const MEMBER = 'u-member';
+
+  it('gives an approver the whole board, scope all', async () => {
+    const { svc, wheres } = service([awaitingRow()]);
+    const list = await svc.list(WS, APPROVER, 'ADMIN');
+    expect(list.scope).toBe('all');
+    expect(list.approvalsOff).toBe(false);
+    expect(list.awaiting.map((i) => i.postId)).toEqual([POST]);
+    // Nobody's requests are filtered out of an approver's board.
+    expect(filterQuery(wheres).sql).not.toContain('"posts"."created_by_id"');
+  });
+
+  it('gives the owner and a platform super admin the whole board too', async () => {
+    for (const role of ['OWNER', 'SUPER_ADMIN'] as const) {
+      const { svc } = service([awaitingRow()]);
+      expect((await svc.list(WS, APPROVER, role)).scope).toBe('all');
+    }
+  });
+
+  it('gives a member only what they asked for or wrote, scope mine, in the query', async () => {
+    const { svc, wheres } = service([awaitingRow({ createdById: MEMBER })]);
+    const list = await svc.list(WS, MEMBER, 'MEMBER');
+    expect(list.scope).toBe('mine');
+    expect(list.approvalsOff).toBe(false);
+    expect(list.awaiting.map((i) => i.postId)).toEqual([POST]);
+
+    // In the SQL, not in JS: a JS filter would still read every draft in
+    // the workspace. Either one makes it theirs - `or`, never `and`, or a
+    // draft an admin asked about for them (or one they asked about on a
+    // teammate's draft) would vanish from their own tab.
+    const { sql, params } = filterQuery(wheres);
+    expect(sql).toMatch(
+      /\("posts"\."created_by_id" = \$(\d+) or "posts"\."metadata" -> 'approval' ->> 'requestedById' = \$(\d+)\)/,
+    );
+    const [, createdParam, requestedParam] = sql.match(
+      /"posts"\."created_by_id" = \$(\d+) or "posts"\."metadata" -> 'approval' ->> 'requestedById' = \$(\d+)/,
+    )!;
+    expect(params[Number(createdParam) - 1]).toBe(MEMBER);
+    expect(params[Number(requestedParam) - 1]).toBe(MEMBER);
+    // Still the same workspace, status and soft-delete filters.
+    expect(sql).toContain('"posts"."workspace_id" = ');
+    expect(sql).toContain('"posts"."deleted_at" is null');
+  });
+
+  it('keeps the same three buckets and item shape for a member', async () => {
+    const rejected = awaitingRow({
+      id: 'p-rejected',
+      createdById: MEMBER,
+      metadata: {
+        approval: {
+          required: true,
+          requestedById: MEMBER,
+          requestedAt: '2026-11-28T09:00:00.000Z',
+          rejectedById: APPROVER,
+          rejectedAt: '2026-11-28T11:00:00.000Z',
+          rejectionReason: 'Add the disclaimer',
+        },
+      },
+    });
+    const approved = approvedRow({ id: 'p-approved', createdById: MEMBER });
+    const { svc } = service([
+      awaitingRow({ id: 'p-awaiting', createdById: MEMBER }),
+      rejected,
+      approved,
+    ]);
+    const list = await svc.list(WS, MEMBER, 'MEMBER');
+    expect(list.awaiting.map((i) => i.postId)).toEqual(['p-awaiting']);
+    expect(list.rejected.map((i) => i.postId)).toEqual(['p-rejected']);
+    expect(list.rejected[0].rejectionReason).toBe('Add the disclaimer');
+    expect(list.approved.map((i) => i.postId)).toEqual(['p-approved']);
+    expect(Object.keys(list.awaiting[0]).sort()).toEqual(
+      [
+        'postId',
+        'preview',
+        'author',
+        'requestedAt',
+        'scheduledAt',
+        'state',
+        'rejectedAt',
+        'rejectionReason',
+        'approvedBy',
+        'approvedAt',
+        'canApprove',
+        'stale',
+      ].sort(),
+    );
+  });
+
+  it('never offers a member Approve, even on a draft someone else asked about', async () => {
+    // An admin asked for approval on the member's draft: the member did not
+    // request it, so the self-approval rule alone would say yes.
+    const { svc } = service([
+      awaitingRow({
+        createdById: MEMBER,
+        metadata: {
+          approval: {
+            required: true,
+            requestedById: APPROVER,
+            requestedAt: '2026-11-28T09:00:00.000Z',
+          },
+        },
+      }),
+    ]);
+    const list = await svc.list(WS, MEMBER, 'MEMBER');
+    expect(list.awaiting[0].canApprove).toBe(false);
+  });
+
+  it.each(['ADMIN', 'MEMBER'] as const)(
+    'answers approvalsOff and three empty buckets to a %s when the policy is none',
+    async (role) => {
+      const { svc, wheres } = service(
+        [awaitingRow(), approvedRow({ id: 'p2' })],
+        'none',
+      );
+      const list = await svc.list(WS, role === 'ADMIN' ? APPROVER : MEMBER, role);
+      expect(list).toEqual({
+        scope: role === 'ADMIN' ? 'all' : 'mine',
+        approvalsOff: true,
+        awaiting: [],
+        rejected: [],
+        approved: [],
+      });
+      // Nothing to read: approvals do not exist in this workspace.
+      expect(wheres).toEqual([]);
+    },
+  );
+
+  it('answers approvalsOff false under everyone', async () => {
+    const { svc } = service([awaitingRow()], 'everyone');
+    expect((await svc.list(WS, APPROVER, 'ADMIN')).approvalsOff).toBe(false);
+  });
+});
+
+describe('ApprovalsListService.pendingCount', () => {
+  const rejectedRow = (id: string) =>
+    awaitingRow({
+      id,
+      metadata: {
+        approval: {
+          required: true,
+          requestedById: AUTHOR,
+          requestedAt: '2026-11-28T09:00:00.000Z',
+          rejectedById: APPROVER,
+          rejectedAt: '2026-11-28T11:00:00.000Z',
+          rejectionReason: 'Fix it',
+        },
+      },
+    });
+
+  it('counts awaiting and sent back, never approved', async () => {
+    const edited = approvedRow({ id: 'p-stale' });
+    edited.content = 'Edited after the grant';
+    const { svc } = service([
+      awaitingRow({ id: 'p-awaiting' }),
+      // Approved, then edited: it needs an approver again, like the board's
+      // awaiting bucket says.
+      edited,
+      rejectedRow('p-rejected'),
+      approvedRow({ id: 'p-approved' }),
+      approvedRow({ id: 'p-approved-2' }),
+      row({ id: 'p-plain' }),
+    ]);
+    await expect(svc.pendingCount(WS, 'ADMIN')).resolves.toEqual({
+      pending: 3,
+    });
+  });
+
+  it('reads the same rows as the board: this workspace, drafts, live, with a request', async () => {
+    const { svc, wheres } = service([awaitingRow()]);
+    await svc.pendingCount(WS, 'OWNER');
+    const { sql, params } = filterQuery(wheres);
+    expect(sql).toContain('"posts"."workspace_id" = ');
+    expect(params).toContain(WS);
+    expect(sql).toContain('"posts"."status" = ');
+    expect(sql).toContain('"posts"."deleted_at" is null');
+    expect(sql).toContain(`"posts"."metadata" ? 'approval'`);
+  });
+
+  it('is zero for a workspace with nothing waiting', async () => {
+    const { svc } = service([approvedRow()]);
+    await expect(svc.pendingCount(WS, 'ADMIN')).resolves.toEqual({
+      pending: 0,
+    });
+  });
+
+  it('refuses a caller who cannot change the policy (a member)', async () => {
+    const { svc } = service([awaitingRow()]);
+    await expect(svc.pendingCount(WS, 'MEMBER')).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
   });
 });
