@@ -51,6 +51,11 @@ export interface ApprovalListItem {
   /** Who granted it; null unless the grant still covers the content. */
   approvedBy: ApprovalPerson | null;
   approvedAt: string | null;
+  /**
+   * Who sent it back ("Sent back by X"); null unless it sits in `rejected`,
+   * the same rule as `rejectedAt`.
+   */
+  rejectedBy: ApprovalPerson | null;
   /** The caller may grant it: an approver, and not their own request. */
   canApprove: boolean;
   /**
@@ -189,12 +194,17 @@ export class ApprovalsListService {
     );
     if (rows.length === 0) return list;
 
-    // Authors and approvers in one read. A voided grant's approver is
-    // looked up too; the board just does not show them.
+    // Authors, approvers and whoever sent a draft back, in one read. A
+    // voided grant's approver (or a settled rejection's rejecter) is looked
+    // up too; the board just does not show them.
     const people = await this.people(
       rows.flatMap((r) => {
-        const approverId = readApproval(r.metadata)?.approvedById;
-        return approverId ? [r.createdById, approverId] : [r.createdById];
+        const approval = readApproval(r.metadata);
+        return [
+          r.createdById,
+          ...(approval?.approvedById ? [approval.approvedById] : []),
+          ...(approval?.rejectedById ? [approval.rejectedById] : []),
+        ];
       }),
     );
 
@@ -223,6 +233,13 @@ export class ApprovalsListService {
               })
             : null,
         approvedAt: state === 'approved' ? approval.approvedAt : null,
+        rejectedBy:
+          showRejection && approval.rejectedById
+            ? (people.get(approval.rejectedById) ?? {
+                id: approval.rejectedById,
+                name: null,
+              })
+            : null,
         // Only an approver is ever offered it: on a member's own tab a draft
         // an admin asked about for them passes the self-approval rule.
         canApprove:

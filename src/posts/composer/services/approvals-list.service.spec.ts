@@ -30,9 +30,15 @@ function fakeDb(rows: Record<string, any>[], policy: ApprovalPolicy) {
   const wheres: unknown[] = [];
   const select = () => ({
     from: (table: unknown) => {
+      // The people read answers only the ids it asked for, like the real
+      // `inArray`: a person the service forgot to look up comes back missing.
+      let askedFor: unknown[] = [];
       const chain: any = {
         where: (w: unknown) => {
           if (table === posts) wheres.push(w);
+          if (table === users) {
+            askedFor = new PgDialect().sqlToQuery(w as never).params;
+          }
           return chain;
         },
         orderBy: () => chain,
@@ -40,7 +46,7 @@ function fakeDb(rows: Record<string, any>[], policy: ApprovalPolicy) {
         then: (ok: (v: unknown) => unknown, bad?: (e: unknown) => unknown) =>
           Promise.resolve(
             table === users
-              ? PEOPLE
+              ? PEOPLE.filter((p) => askedFor.includes(p.id))
               : table === workspace
                 ? [{ approvalPolicy: policy }]
                 : rows,
@@ -119,6 +125,22 @@ function approvedRow(over: Record<string, any> = {}) {
   // contentFingerprint is called everywhere else.
   approval.approvedFingerprint = contentFingerprint(r as any);
   return r;
+}
+
+/** A request an approver sent back with a reason, waiting on the author. */
+function sentBackRow(rejectedById: string) {
+  return awaitingRow({
+    metadata: {
+      approval: {
+        required: true,
+        requestedById: AUTHOR,
+        requestedAt: '2026-11-28T09:00:00.000Z',
+        rejectedById,
+        rejectedAt: '2026-11-28T11:00:00.000Z',
+        rejectionReason: 'Add the disclaimer',
+      },
+    },
+  });
 }
 
 function service(
@@ -226,6 +248,42 @@ describe('ApprovalsListService', () => {
     expect(list.rejected).toHaveLength(1);
     expect(list.rejected[0].rejectionReason).toBe('Add the disclaimer');
     expect(list.rejected[0].rejectedAt).toBe('2026-11-28T11:00:00.000Z');
+  });
+
+  it('says who sent a draft back, by name', async () => {
+    const { svc } = service([sentBackRow(APPROVER)]);
+    const list = await svc.list(WS, AUTHOR, 'MEMBER');
+    expect(list.rejected[0].rejectedBy).toEqual({
+      id: APPROVER,
+      name: 'Sana Noor',
+    });
+  });
+
+  it('names a sent-back draft whose rejecter account is gone with a null name', async () => {
+    const { svc } = service([sentBackRow('u-gone')]);
+    const list = await svc.list(WS, APPROVER, 'ADMIN');
+    expect(list.rejected[0].rejectedBy).toEqual({ id: 'u-gone', name: null });
+  });
+
+  it('carries no rejecter on an approved draft or a pending one never sent back', async () => {
+    // Approved over an old rejection: the grant wins, so the rejection - and
+    // who made it - is not shown, exactly as rejectedAt is not.
+    const regranted = approvedRow({ id: 'p-regranted' });
+    regranted.metadata.approval.rejectedById = 'u-approver';
+    regranted.metadata.approval.rejectedAt = '2026-11-28T09:30:00.000Z';
+    const { svc } = service([
+      approvedRow({ id: 'p-approved' }),
+      regranted,
+      awaitingRow({ id: 'p-pending' }),
+    ]);
+    const list = await svc.list(WS, APPROVER, 'ADMIN');
+    expect(list.approved.map((i) => [i.postId, i.rejectedBy])).toEqual([
+      ['p-approved', null],
+      ['p-regranted', null],
+    ]);
+    expect(list.awaiting.map((i) => [i.postId, i.rejectedBy])).toEqual([
+      ['p-pending', null],
+    ]);
   });
 
   it('sets canApprove false on the requester own request, true for anyone else', async () => {
@@ -347,6 +405,7 @@ describe('ApprovalsListService scope', () => {
         'rejectionReason',
         'approvedBy',
         'approvedAt',
+        'rejectedBy',
         'canApprove',
         'stale',
       ].sort(),
@@ -379,7 +438,11 @@ describe('ApprovalsListService scope', () => {
         [awaitingRow(), approvedRow({ id: 'p2' })],
         'none',
       );
-      const list = await svc.list(WS, role === 'ADMIN' ? APPROVER : MEMBER, role);
+      const list = await svc.list(
+        WS,
+        role === 'ADMIN' ? APPROVER : MEMBER,
+        role,
+      );
       expect(list).toEqual({
         scope: role === 'ADMIN' ? 'all' : 'mine',
         approvalsOff: true,
