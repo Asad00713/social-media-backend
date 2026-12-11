@@ -27,7 +27,7 @@ const CONTENT = {
   targets: [{ channelId: 'c1' }],
 };
 
-const draftRow = (id: string, approval: Record<string, unknown>) => ({
+const draftRow = (id: string, approval: object) => ({
   id,
   ...CONTENT,
   metadata: { approval },
