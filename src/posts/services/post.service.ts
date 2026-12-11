@@ -7,6 +7,7 @@ import {
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
 import type { CallerRole } from '../../workspace-members/caller-role';
+import { assertMayRemoveFromPlan } from '../lib/others-post';
 import {
   eq,
   and,
@@ -414,10 +415,15 @@ export class PostService {
     workspaceId: string,
     userId: string,
     dto: UpdatePostDto,
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- kept so callers need no change; nothing branches on the role now
     role?: CallerRole,
   ): Promise<typeof posts.$inferSelect> {
     const existingPost = await this.getPost(postId, workspaceId);
+
+    // Moving someone else's post back to drafts is an approver's call
+    // (QA #19). Editing and rescheduling it are not.
+    if (dto.scheduledAt === null && existingPost.status !== 'draft') {
+      assertMayRemoveFromPlan(existingPost, userId, role, 'move_to_drafts');
+    }
 
     // Can't update published posts
     if (existingPost.status === 'published') {
@@ -629,10 +635,12 @@ export class PostService {
     postId: string,
     workspaceId: string,
     userId: string,
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- kept so callers need no change; nothing branches on the role now
     role?: CallerRole,
   ): Promise<void> {
     const post = await this.getPost(postId, workspaceId);
+
+    // Deleting someone else's post is an approver's call (QA #19).
+    assertMayRemoveFromPlan(post, userId, role, 'delete');
 
     // Some channels published and others did not: deleting the row would
     // orphan the live posts (spec §6.5). Checked before the plain published

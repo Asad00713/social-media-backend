@@ -1,10 +1,14 @@
 import type { ChannelService } from '../../channels/services/channel.service';
 import { ChatbotTool, ToolContext, ToolResult } from './tool.interface';
+import { toPublicChannel } from '../../channels/lib/public-channel';
 
-function sanitizeChannel(channel: any) {
-  const { accessToken, refreshToken, tokenScope, tokenExpiresAt, ...safe } =
-    channel;
-  return safe;
+/**
+ * A channel as the model may see it: through the public channel serializer,
+ * so no token or secret - top-level or in `metadata` - reaches a third-party
+ * model or the chat history.
+ */
+function sanitizeChannel(channel: object): object {
+  return toPublicChannel(channel);
 }
 
 export function createChannelTools(

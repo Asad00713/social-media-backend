@@ -9,6 +9,13 @@ export interface BillingNotificationExtra {
   metadata?: Record<string, unknown>;
 }
 
+/** A role as the product names it, with its article (GUEST is a Viewer). */
+const ROLE_PHRASE: Record<'ADMIN' | 'MEMBER' | 'GUEST', string> = {
+  ADMIN: 'an Admin',
+  MEMBER: 'a Member',
+  GUEST: 'a Viewer',
+};
+
 /**
  * Helper service for emitting notifications from other services.
  * This provides a clean API for sending various types of notifications.
@@ -146,6 +153,43 @@ export class NotificationEmitterService {
       'Removed from Workspace',
       `You have been removed from "${workspaceName}" by ${removedBy}.`,
       { priority: 'medium', metadata: { workspaceName, removedBy } },
+    );
+  }
+
+  /**
+   * The member's role in a workspace changed (QA #30). Pushed live like
+   * every notification, so the member's open app can refresh its
+   * permissions on `type === 'role_changed'` without a reload.
+   */
+  async roleChanged(
+    userId: string,
+    args: {
+      workspaceId: string;
+      workspaceName: string;
+      role: 'ADMIN' | 'MEMBER' | 'GUEST';
+      previousRole: 'ADMIN' | 'MEMBER' | 'GUEST';
+      /**
+       * Left out unless the person who made the change belongs to the
+       * workspace and has a name: never an email, never platform staff.
+       */
+      changedByName?: string;
+    },
+  ) {
+    return this.emitNotification(
+      userId,
+      'role_changed',
+      'Your role changed',
+      `You're now ${ROLE_PHRASE[args.role]} in ${args.workspaceName}.`,
+      {
+        priority: 'medium',
+        metadata: {
+          workspaceId: args.workspaceId,
+          role: args.role,
+          previousRole: args.previousRole,
+          ...(args.changedByName ? { changedByName: args.changedByName } : {}),
+        },
+        actionUrl: `/w/${args.workspaceId}`,
+      },
     );
   }
 

@@ -141,7 +141,7 @@ function setup(opts: Opts = {}) {
     ],
   ]);
   const getRole = jest.fn(() =>
-    Promise.resolve(opts.role === undefined ? 'MEMBER' : opts.role),
+    Promise.resolve(opts.role === undefined ? 'ADMIN' : opts.role),
   );
   const initiateOAuth = jest.fn(() =>
     Promise.resolve({
@@ -252,10 +252,13 @@ describe('ConnectLinkAccessService', () => {
       expect(await codeOf(service.resolve('t'))).toBe('LINK_UNAVAILABLE');
     });
 
-    it('sender without channels:manage -> LINK_UNAVAILABLE', async () => {
-      const { service } = setup({ role: 'GUEST' });
-      expect(await codeOf(service.resolve('t'))).toBe('LINK_UNAVAILABLE');
-    });
+    it.each(['GUEST', 'MEMBER'] as const)(
+      'a %s sender (no channels:connect) -> LINK_UNAVAILABLE',
+      async (r) => {
+        const { service } = setup({ role: r });
+        expect(await codeOf(service.resolve('t'))).toBe('LINK_UNAVAILABLE');
+      },
+    );
 
     it('sender no longer a member -> LINK_UNAVAILABLE', async () => {
       const { service } = setup({ role: null });
@@ -268,13 +271,10 @@ describe('ConnectLinkAccessService', () => {
       expect(getRole).toHaveBeenCalledWith(WS, USER);
     });
 
-    it.each(['MEMBER', 'ADMIN'] as const)(
-      'a %s sender is allowed',
-      async (r) => {
-        const { service } = setup({ role: r });
-        await expect(service.resolve('t')).resolves.toBeDefined();
-      },
-    );
+    it.each(['ADMIN'] as const)('a %s sender is allowed', async (r) => {
+      const { service } = setup({ role: r });
+      await expect(service.resolve('t')).resolves.toBeDefined();
+    });
 
     it('returns the link, workspace and sender', async () => {
       const { service } = setup();

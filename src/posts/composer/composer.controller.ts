@@ -196,23 +196,43 @@ export class ComposerController {
     return this.drafts.delete(wsId, draftId, user.userId, role);
   }
 
+  /**
+   * Schedule (or re-schedule) a draft. A member's or an admin's content edit
+   * of a scheduled post the approval rules cover goes back to drafts with a
+   * fresh request instead (`movedToDrafts`, `approvalRequested`); the
+   * approvers are told here. A time-only move stays a reschedule.
+   */
   @RequireCapability('posts:publish')
   @Post('schedule')
   async schedule(
     @Param('wsId') wsId: string,
     @CurrentUser() user: { userId: string },
     @Body() dto: ScheduleDraftDto,
+    @CurrentWorkspaceRole() role: CallerRole,
   ) {
-    return this.scheduling.schedule(wsId, user.userId, dto);
+    const { notifyApprovers, ...result } = await this.scheduling.schedule(
+      wsId,
+      user.userId,
+      dto,
+      role,
+    );
+    // Only the call that wrote the request tells the approvers.
+    if (notifyApprovers) {
+      await this.approvals.notifySentBack(wsId, result.postId);
+    }
+    return result;
   }
 
+  /** Unscheduling someone else's post needs posts:approve (QA #19). */
   @RequireCapability('posts:publish')
   @Delete('schedule/:draftId')
   async cancelSchedule(
     @Param('wsId') wsId: string,
     @Param('draftId') draftId: string,
+    @CurrentUser() user: { userId: string },
+    @CurrentWorkspaceRole() role: CallerRole,
   ) {
-    return this.scheduling.cancel(wsId, draftId);
+    return this.scheduling.cancel(wsId, draftId, user.userId, role);
   }
 
   @RequireCapability('posts:publish')
