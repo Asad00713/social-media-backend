@@ -592,16 +592,9 @@ export class OAuthService {
 
     // Instagram Business Login token exchange
     if (platform === 'instagram') {
-      this.logger.log(
-        `Instagram token exchange - trying URLSearchParams approach`,
-      );
-      this.logger.log(`  - redirect_uri value: ${redirectUri}`);
-      this.logger.log(`  - Client ID: ${credentials.clientId}`);
-      this.logger.log(
-        `  - Client Secret (first 10): ${credentials.clientSecret.substring(0, 10)}...`,
-      );
-      this.logger.log(`  - Code (first 50 chars): ${code.substring(0, 50)}...`);
-      this.logger.log(`  - Code length: ${code.length}`);
+      // Never log the client secret (whole or partial), the authorization
+      // code, or the request body, which carries both.
+      this.logger.log(`Instagram token exchange - code length ${code.length}`);
 
       // Build the request body using URLSearchParams
       // Pass URLSearchParams object directly - fetch will set Content-Type automatically
@@ -612,9 +605,6 @@ export class OAuthService {
         redirect_uri: redirectUri,
         code: code,
       });
-
-      this.logger.log(`  - Request body: ${params.toString()}`);
-      this.logger.log(`  - Token URL: ${oauthConfig.tokenUrl}`);
 
       // Try with explicit x-www-form-urlencoded content type
       const response = await fetch(oauthConfig.tokenUrl, {
@@ -698,10 +688,9 @@ export class OAuthService {
       tokenParams.set('code_verifier', codeVerifier);
     }
 
+    // Never logged: the body carries the authorization code, the PKCE
+    // verifier and, for most platforms, the client secret.
     const requestBody = tokenParams.toString();
-    this.logger.log(
-      `Token exchange request body (first 500 chars): ${requestBody.substring(0, 500)}`,
-    );
 
     const response = await fetch(oauthConfig.tokenUrl, {
       method: 'POST',
