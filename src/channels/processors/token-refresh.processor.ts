@@ -12,6 +12,7 @@ import { OAuthService } from '../services/oauth.service';
 import { encrypt, decrypt } from '../../common/utils/encryption.util';
 import { ChannelHealthNotifier } from '../services/channel-health-notifier.service';
 import { isDisconnected, liveChannel } from '../lib/live-channel';
+import { isTransientRefreshFailure } from '../lib/token-refresh-error';
 
 export interface TokenRefreshJob {
   channelId: number;
@@ -101,6 +102,15 @@ export class TokenRefreshProcessor extends WorkerHost {
       this.logger.error(
         `Token refresh failed: channelId=${channelId} platform=${channel.platform}: ${message}`,
       );
+
+      // The platform did not decide (network, 5xx, 429): the refresh token
+      // still works. Leave the channel connected so the next run, 10 minutes
+      // on, retries it. Marking it expired would ask the user to reconnect a
+      // healthy channel and, since the scheduler only refreshes `connected`
+      // rows, stop the very refresh that would have kept it alive.
+      if (isTransientRefreshFailure(err)) {
+        return { ok: false };
+      }
 
       // Mark as expired so user is prompted to reconnect. The notifier flips
       // the status once and emails only the run that actually flipped it.

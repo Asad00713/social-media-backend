@@ -22,6 +22,11 @@ import {
 } from '../../common/utils/encryption.util';
 import { InitiateOAuthDto, OAuthUrlResponseDto } from '../dto/channel.dto';
 import { AccountChannelsService } from '../../billing/services/account-channels.service';
+import { ThreadsService } from './threads.service';
+import {
+  TokenRefreshError,
+  isDefinitiveRefreshStatus,
+} from '../lib/token-refresh-error';
 
 /**
  * Returns the scope subset to request based on the user's intent.
@@ -288,6 +293,8 @@ export class OAuthService {
   constructor(
     @Inject(forwardRef(() => AccountChannelsService))
     private readonly accountChannels: AccountChannelsService,
+    // No forwardRef needed: ThreadsService has no dependencies of its own.
+    private readonly threads: ThreadsService,
   ) {}
 
   /**
@@ -589,16 +596,9 @@ export class OAuthService {
 
     // Instagram Business Login token exchange
     if (platform === 'instagram') {
-      this.logger.log(
-        `Instagram token exchange - trying URLSearchParams approach`,
-      );
-      this.logger.log(`  - redirect_uri value: ${redirectUri}`);
-      this.logger.log(`  - Client ID: ${credentials.clientId}`);
-      this.logger.log(
-        `  - Client Secret (first 10): ${credentials.clientSecret.substring(0, 10)}...`,
-      );
-      this.logger.log(`  - Code (first 50 chars): ${code.substring(0, 50)}...`);
-      this.logger.log(`  - Code length: ${code.length}`);
+      // Never log the client secret (whole or partial), the authorization
+      // code, or the request body, which carries both.
+      this.logger.log(`Instagram token exchange - code length ${code.length}`);
 
       // Build the request body using URLSearchParams
       // Pass URLSearchParams object directly - fetch will set Content-Type automatically
@@ -609,9 +609,6 @@ export class OAuthService {
         redirect_uri: redirectUri,
         code: code,
       });
-
-      this.logger.log(`  - Request body: ${params.toString()}`);
-      this.logger.log(`  - Token URL: ${oauthConfig.tokenUrl}`);
 
       // Try with explicit x-www-form-urlencoded content type
       const response = await fetch(oauthConfig.tokenUrl, {
@@ -695,10 +692,9 @@ export class OAuthService {
       tokenParams.set('code_verifier', codeVerifier);
     }
 
+    // Never logged: the body carries the authorization code, the PKCE
+    // verifier and, for most platforms, the client secret.
     const requestBody = tokenParams.toString();
-    this.logger.log(
-      `Token exchange request body (first 500 chars): ${requestBody.substring(0, 500)}`,
-    );
 
     const response = await fetch(oauthConfig.tokenUrl, {
       method: 'POST',
@@ -731,6 +727,35 @@ export class OAuthService {
 
     const data = await response.json();
 
+    // Threads' code exchange returns a SHORT-lived token: one hour, no
+    // `expires_in`. Stored as-is it died an hour after every connect, with no
+    // `tokenExpiresAt` for the renewal cron to act on. Swap it for the 60-day
+    // token here, where every Threads connect and reconnect passes (team
+    // connect, reconnect, connect link). A failed swap fails the connect.
+    if (platform === 'threads') {
+      const short = data as {
+        access_token?: string;
+        token_type?: string;
+        scope?: string;
+      };
+      if (!short.access_token) {
+        throw new BadRequestException(
+          'Threads authorization returned no access token',
+        );
+      }
+      const longLived = await this.threads.exchangeForLongLivedToken(
+        short.access_token,
+        credentials.clientSecret,
+      );
+      return {
+        accessToken: longLived.accessToken,
+        refreshToken: null,
+        expiresIn: longLived.expiresIn,
+        tokenType: short.token_type || 'Bearer',
+        scope: short.scope || null,
+      };
+    }
+
     return {
       accessToken: data.access_token,
       refreshToken: data.refresh_token || null,
@@ -738,6 +763,25 @@ export class OAuthService {
       tokenType: data.token_type || 'Bearer',
       scope: data.scope || null,
     };
+  }
+
+  /**
+   * Swap a short-lived Threads user token for the 60-day one, with the
+   * secret of the app that issued it (`platform_credentials` first, then
+   * env, the same lookup the code exchange uses).
+   *
+   * For a Threads token that arrives outside the OAuth callback (the
+   * `threads/connect` endpoint), which would otherwise be stored with a
+   * one-hour life and no expiry.
+   */
+  async exchangeForLongLivedThreadsToken(
+    shortLivedToken: string,
+  ): Promise<{ accessToken: string; expiresIn: number }> {
+    const { clientSecret } = await this.getPlatformCredentials('threads');
+    return this.threads.exchangeForLongLivedToken(
+      shortLivedToken,
+      clientSecret,
+    );
   }
 
   /**
@@ -764,8 +808,16 @@ export class OAuthService {
       Accept: 'application/json',
     };
 
-    // Twitter requires Basic Auth for refresh token
-    if (platform === 'twitter') {
+    // The same client authentication as the code exchange: Pinterest,
+    // Twitter and Reddit require HTTP Basic on their token endpoint for the
+    // refresh_token grant too (Pinterest documents it; sending the secret in
+    // the body instead got the refresh refused and the channel marked
+    // expired every 30 days).
+    if (
+      platform === 'pinterest' ||
+      platform === 'twitter' ||
+      platform === 'reddit'
+    ) {
       const basicAuth = Buffer.from(
         `${credentials.clientId}:${credentials.clientSecret}`,
       ).toString('base64');
@@ -779,19 +831,55 @@ export class OAuthService {
       tokenParams.set('client_secret', credentials.clientSecret);
     }
 
-    const response = await fetch(oauthConfig.tokenUrl, {
-      method: 'POST',
-      headers,
-      body: tokenParams.toString(),
-    });
+    // Reddit spam-blocks generic User-Agents, as in the code exchange.
+    if (platform === 'reddit') {
+      headers['User-Agent'] = process.env.REDDIT_USER_AGENT ?? 'Schedura/1.0';
+    }
+
+    // Every failure says whether the platform refused the grant (definitive:
+    // the channel needs a reconnect) or did not decide (transient: try again
+    // later). Callers mark a channel expired only on the first.
+    let response: Response;
+    try {
+      response = await fetch(oauthConfig.tokenUrl, {
+        method: 'POST',
+        headers,
+        body: tokenParams.toString(),
+      });
+    } catch (err) {
+      throw new TokenRefreshError(
+        `Failed to refresh access token: ${platform} could not be reached (${(err as Error)?.message ?? 'network error'})`,
+        { definitive: false },
+      );
+    }
 
     if (!response.ok) {
       const errorData = await response.text();
-      this.logger.error(`Token refresh failed for ${platform}: ${errorData}`);
-      throw new BadRequestException('Failed to refresh access token');
+      this.logger.error(
+        `Token refresh failed for ${platform}: HTTP ${response.status} ${errorData}`,
+      );
+      throw new TokenRefreshError(
+        `Failed to refresh access token (HTTP ${response.status})`,
+        {
+          definitive: isDefinitiveRefreshStatus(response.status),
+          platformStatus: response.status,
+        },
+      );
     }
 
-    const data = await response.json();
+    const data = (await response.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+    };
+    if (!data.access_token) {
+      // A 200 that carries no token is a refusal too (some platforms answer
+      // errors with 200); storing `undefined` as the token helps nobody.
+      throw new TokenRefreshError(
+        'Failed to refresh access token: the response carried no access token',
+        { definitive: true, platformStatus: response.status },
+      );
+    }
 
     return {
       accessToken: data.access_token,

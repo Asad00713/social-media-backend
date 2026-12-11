@@ -55,17 +55,29 @@ export function isLongLivedPlatform(
  */
 export const RENEW_BEFORE_DAYS = 10;
 
-/** Meta refuses to renew a token younger than this. */
+/**
+ * Meta refuses to renew a token younger than this. Satisfied by construction
+ * inside the renewal window (see `shouldRenew`), not checked at run time.
+ */
 export const MIN_TOKEN_AGE_HOURS = 24;
+
+/**
+ * Meta's documented lifetime for every one of these long-lived tokens, in
+ * seconds: what an exchange or a renewal grants (Meta's real `expires_in` is
+ * ~5,183,944, a hair under this).
+ */
+export const LONG_LIVED_TOKEN_SECONDS = 60 * 24 * 60 * 60;
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 
+/**
+ * What the decision reads. Deliberately NOT `updatedAt`: the inbox poll
+ * rewrites it every 30 seconds, so it is no clock for the token.
+ */
 export interface RenewableChannel {
   platform: string;
   tokenExpiresAt: Date | string | null;
-  /** When the row was last written — our best proxy for the token's age. */
-  updatedAt?: Date | string | null;
 }
 
 /** Why a channel was passed over, for a log line that explains itself. */
@@ -73,7 +85,6 @@ export type SkipReason =
   | 'not-long-lived'
   | 'no-expiry'
   | 'not-due'
-  | 'too-young'
   | 'already-expired';
 
 export type RenewDecision =
@@ -118,20 +129,13 @@ export function shouldRenew(
     return { renew: false, reason: 'not-due' };
   }
 
-  // "At least 24 hours old" is Meta's rule. `updatedAt` is when we last wrote
-  // the row, which is when we last stored a token, so it is the closest thing
-  // we have to the token's age. A missing value is treated as old enough
-  // rather than blocking the renewal — the alternative is never renewing.
-  if (channel.updatedAt) {
-    const writtenAt = new Date(channel.updatedAt).getTime();
-    if (
-      !Number.isNaN(writtenAt) &&
-      now.getTime() - writtenAt < MIN_TOKEN_AGE_HOURS * HOUR_MS
-    ) {
-      return { renew: false, reason: 'too-young' };
-    }
-  }
-
+  // Meta also refuses a token younger than MIN_TOKEN_AGE_HOURS. That needs no
+  // check of its own: every token stored here is a 60-day one (an exchange or
+  // a renewal), so one inside the window is at least
+  // LONG_LIVED_TOKEN_SECONDS - RENEW_BEFORE_DAYS (50 days) old. The spec pins
+  // that inequality. This used to read `updatedAt` as the token's age, but
+  // the inbox poll rewrites `updatedAt` every 30 seconds, so every token
+  // looked too young and none was ever renewed.
   return { renew: true };
 }
 
@@ -146,6 +150,6 @@ export function expiryFrom(
   const seconds =
     typeof expiresInSeconds === 'number' && expiresInSeconds > 0
       ? expiresInSeconds
-      : 60 * 24 * 60 * 60;
+      : LONG_LIVED_TOKEN_SECONDS;
   return new Date(now.getTime() + seconds * 1000);
 }

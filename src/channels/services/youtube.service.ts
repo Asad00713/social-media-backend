@@ -218,7 +218,11 @@ export class YouTubeService {
     message?: string;
   }> {
     try {
-      await this.reserveQuota(1, 'publishing', 'channels.list (authorization check)');
+      await this.reserveQuota(
+        1,
+        'publishing',
+        'channels.list (authorization check)',
+      );
     } catch (err) {
       // Quota exhaustion is not evidence of revocation.
       return {
@@ -254,9 +258,17 @@ export class YouTubeService {
     }
 
     const bodyText = await response.text().catch(() => '');
+    // Google also answers its quota and rate limits with a 403
+    // (quotaExceeded, rateLimitExceeded, userRateLimitExceeded,
+    // dailyLimitExceeded). Those say nothing about the grant: read as
+    // revocation they flipped every channel in the weekly sweep to expired
+    // and emailed each owner to reconnect.
+    const isQuotaOrRateLimit =
+      response.status === 403 &&
+      /quota|ratelimit|limitexceeded/i.test(bodyText);
     const isAuthFailure =
       response.status === 401 ||
-      response.status === 403 ||
+      (response.status === 403 && !isQuotaOrRateLimit) ||
       /invalid_grant/i.test(bodyText);
 
     if (isAuthFailure) {

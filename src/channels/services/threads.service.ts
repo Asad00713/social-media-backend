@@ -1,4 +1,5 @@
 import { Injectable, Logger, BadRequestException } from '@nestjs/common';
+import { LONG_LIVED_TOKEN_SECONDS } from '../lib/long-lived-token';
 
 export interface ThreadsUser {
   id: string;
@@ -181,6 +182,22 @@ function applySettings(
  * file already uses so there is one Threads host to change, not two.
  */
 const THREADS_GRAPH_HOST = 'https://graph.threads.net';
+
+/**
+ * Meta's own error message from a failed token call, for the log and the
+ * thrown error. Only the parsed `error.message` (or a short plain body) is
+ * used: never the request, whose URL carries the token and the app secret.
+ */
+async function metaErrorMessage(response: Response): Promise<string> {
+  const body = await response.text().catch(() => '');
+  try {
+    const parsed = JSON.parse(body) as { error?: { message?: string } };
+    if (parsed.error?.message) return parsed.error.message;
+  } catch {
+    // not JSON; fall through
+  }
+  return body && body.length < 200 ? body : 'unknown error';
+}
 
 @Injectable()
 export class ThreadsService {
@@ -908,7 +925,9 @@ export class ThreadsService {
    *
    * Meta requires the token to be at least 24 hours old and not yet expired;
    * an expired one cannot be renewed at all and needs the user to reconnect.
-   * `shouldRenew` in `lib/long-lived-token.ts` enforces both before we call.
+   * `shouldRenew` in `lib/long-lived-token.ts` covers both before we call:
+   * it skips expired tokens, and a 60-day token inside its renewal window is
+   * always well past 24 hours old.
    */
   async refreshLongLivedToken(longLivedToken: string): Promise<{
     accessToken: string;
@@ -935,6 +954,64 @@ export class ThreadsService {
     return {
       accessToken: data.access_token,
       expiresIn: typeof data.expires_in === 'number' ? data.expires_in : null,
+    };
+  }
+
+  /**
+   * Swap a short-lived Threads user token for a long-lived (60-day) one.
+   *
+   * The OAuth code exchange returns a token that is valid for ONE hour and
+   * carries no `expires_in`. Stored as-is it dies an hour after every connect,
+   * with no expiry on the row for the renewal cron to act on. Meta's fix is
+   * `grant_type=th_exchange_token` with the app secret, which must happen
+   * while the short-lived token is still alive: "Expired short-lived tokens
+   * cannot be exchanged."
+   *
+   * Same graph-root host as `refreshLongLivedToken`. The secret is passed in
+   * by the caller (`OAuthService`), so it is the secret of the same app that
+   * issued the token, whether that lives in `platform_credentials` or env.
+   *
+   * Throws when Meta refuses: the connect must fail rather than store a token
+   * that silently dies within the hour. Never logs the secret or a token
+   * (the request URL carries both).
+   */
+  async exchangeForLongLivedToken(
+    shortLivedToken: string,
+    clientSecret: string,
+  ): Promise<{ accessToken: string; expiresIn: number }> {
+    const url = new URL(`${THREADS_GRAPH_HOST}/access_token`);
+    url.searchParams.set('grant_type', 'th_exchange_token');
+    url.searchParams.set('client_secret', clientSecret);
+    url.searchParams.set('access_token', shortLivedToken);
+
+    const response = await fetch(url.toString(), { method: 'GET' });
+    if (!response.ok) {
+      const reason = await metaErrorMessage(response);
+      this.logger.error(
+        `Threads long-lived token exchange failed: HTTP ${response.status} ${reason}`,
+      );
+      throw new BadRequestException(
+        `Could not get a long-lived Threads token: ${reason}`,
+      );
+    }
+
+    const data = (await response.json()) as {
+      access_token?: string;
+      expires_in?: number;
+    };
+    if (!data.access_token) {
+      throw new BadRequestException(
+        'Threads long-lived token exchange returned no access_token',
+      );
+    }
+    return {
+      accessToken: data.access_token,
+      // Never null: a null lifetime leaves tokenExpiresAt empty, and the
+      // renewal cron skips such rows, so the token would lapse at day 60.
+      expiresIn:
+        typeof data.expires_in === 'number' && data.expires_in > 0
+          ? data.expires_in
+          : LONG_LIVED_TOKEN_SECONDS,
     };
   }
 

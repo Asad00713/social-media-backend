@@ -22,6 +22,7 @@ jest.mock('../../drizzle/db', () => ({ db: mockDb }));
 import { BadRequestException, Logger } from '@nestjs/common';
 import { encrypt } from '../../common/utils/encryption.util';
 import { ChannelService } from './channel.service';
+import { TokenRefreshError } from '../lib/token-refresh-error';
 
 const HOUR = 60 * 60 * 1000;
 
@@ -76,6 +77,40 @@ describe('ChannelService.getAccessToken marks a dead channel expired through the
       updatedAt: expect.any(Date) as Date,
     });
     expect(mockDb.update).not.toHaveBeenCalled();
+  });
+
+  it('not when the platform did not decide (5xx, 429, network), though the call still fails', async () => {
+    // The refresh token still works; the next call or cron run refreshes it.
+    // Flipping the channel would ask the user to reconnect for nothing.
+    channelRow = row();
+    const { svc, health } = make(
+      jest.fn().mockRejectedValue(
+        new TokenRefreshError('Failed to refresh access token (HTTP 503)', {
+          definitive: false,
+          platformStatus: 503,
+        }),
+      ),
+    );
+    await expect(svc.getAccessToken(7, 'ws')).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
+    expect(health.markExpired).not.toHaveBeenCalled();
+  });
+
+  it('when the platform refuses the grant', async () => {
+    channelRow = row();
+    const { svc, health } = make(
+      jest.fn().mockRejectedValue(
+        new TokenRefreshError('Failed to refresh access token (HTTP 400)', {
+          definitive: true,
+          platformStatus: 400,
+        }),
+      ),
+    );
+    await expect(svc.getAccessToken(7, 'ws')).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
+    expect(health.markExpired).toHaveBeenCalledTimes(1);
   });
 
   it('not when the token is only about to expire and the refresh fails', async () => {
