@@ -297,6 +297,7 @@ export class BillingController {
       workspaceId,
       user.userId,
       body.newPlanCode,
+      { prorationDate: body.prorationDate },
     );
   }
 

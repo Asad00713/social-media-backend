@@ -1,6 +1,7 @@
 import { validate } from 'class-validator';
 import { plainToInstance } from 'class-transformer';
 import {
+  ChangePlanBodyDto,
   CreateSubscriptionBodyDto,
   PurchaseAddonBodyDto,
   MAX_TRIAL_PERIOD_DAYS,
@@ -118,4 +119,38 @@ describe('PurchaseAddonBodyDto', () => {
       }),
     ).toEqual(['quantity']);
   });
+});
+
+/**
+ * `prorationDate` is the moment the plan-change preview priced the upgrade at.
+ * The global pipe forbids unknown fields, so it must be declared before any
+ * client sends it.
+ */
+describe('ChangePlanBodyDto', () => {
+  it('accepts a plan code alone', async () => {
+    expect(await errorsFor(ChangePlanBodyDto, { newPlanCode: 'MAX' })).toEqual(
+      [],
+    );
+  });
+
+  it('accepts the moment a quote was priced at', async () => {
+    expect(
+      await errorsFor(ChangePlanBodyDto, {
+        newPlanCode: 'MAX',
+        prorationDate: 1_800_000_000,
+      }),
+    ).toEqual([]);
+  });
+
+  it.each([['soon'], [1_800_000_000.5], [-1], [0]])(
+    'rejects %p as a moment',
+    async (prorationDate) => {
+      expect(
+        await errorsFor(ChangePlanBodyDto, {
+          newPlanCode: 'MAX',
+          prorationDate,
+        }),
+      ).toEqual(['prorationDate']);
+    },
+  );
 });

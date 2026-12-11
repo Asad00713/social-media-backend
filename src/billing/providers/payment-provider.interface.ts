@@ -30,13 +30,21 @@ export type PlanChangeDirection = 'up' | 'down';
 
 export interface PlanChangeOptions {
   endCancellation?: boolean;
+  /**
+   * Unix seconds: prorate an `up` change as though made at this moment, the
+   * one its quote was priced at (`ProrationQuote.prorationDate`), so the charge
+   * equals the quote. Validated by the caller; ignored for `down`.
+   */
+  prorationDate?: number;
 }
 
 /**
  * One prorated line of an upgrade, as the provider would invoice it now: a
  * negative amount is the credit for the unused time on the old price, a
  * positive one the charge for the rest of the period on the new price.
- * `itemType` is null for a line the provider names no item of ours for.
+ * `amountCents` includes any tax the provider adds on top of the line, so the
+ * sum is what is collected. `itemType` is null for a line the provider names
+ * no item of ours for.
  */
 export interface ProrationQuoteLine {
   itemType: ProviderItemType | null;
@@ -56,6 +64,8 @@ export interface ProrationQuote {
   currency: string;
   /** Null when the provider did not say; a caller that depends on it has no figure. */
   creditBasis: ProrationCreditBasis | null;
+  /** Unix seconds the proration was priced at; charge with the same one. */
+  prorationDate: number;
   lines: ProrationQuoteLine[];
 }
 

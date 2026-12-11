@@ -725,10 +725,11 @@ describe('StripeAdapter.quotePlanChange', () => {
     return made;
   }
 
-  it('previews the same update changePlan sends', async () => {
+  it('previews the same update changePlan sends, at a fixed moment', async () => {
     const { adapter, createPreview } = quoting([]);
+    jest.spyOn(Date, 'now').mockReturnValue(1_800_000_000_500);
 
-    await adapter.quotePlanChange(1, 'MAX');
+    const quote = await adapter.quotePlanChange(1, 'MAX');
 
     expect(createPreview).toHaveBeenCalledTimes(1);
     const params = createPreview.mock.calls[0][0];
@@ -739,7 +740,38 @@ describe('StripeAdapter.quotePlanChange', () => {
         { id: 'si_ch', price: 'price_MAX_EXTRA_CHANNEL' },
       ],
       proration_behavior: 'always_invoice',
+      proration_date: 1_800_000_000,
     });
+    // Handed back so the upgrade can be charged at that same second.
+    expect(quote.prorationDate).toBe(1_800_000_000);
+  });
+
+  // Stripe prorates to the second: an upgrade confirmed a minute after the
+  // quote charges a little less than it said, unless both use one moment.
+  it('charges an upgrade at the moment it was quoted', async () => {
+    const { adapter, stripe } = quoting([]);
+
+    await adapter.changePlan(1, 'MAX', 'up', { prorationDate: 1_800_000_000 });
+
+    expect(stripe.updateSubscription.mock.calls[0][1]).toEqual(
+      expect.objectContaining({
+        proration_behavior: 'always_invoice',
+        proration_date: 1_800_000_000,
+      }),
+    );
+  });
+
+  it('sends no proration moment when none was quoted, or for a downgrade', async () => {
+    const { adapter, stripe } = quoting([]);
+
+    await adapter.changePlan(1, 'MAX', 'up');
+    await adapter.changePlan(1, 'BASIC', 'down', {
+      prorationDate: 1_800_000_000,
+    });
+
+    for (const [, params] of stripe.updateSubscription.mock.calls) {
+      expect(params).not.toHaveProperty('proration_date');
+    }
   });
 
   it('keeps only the proration lines, each named by its item type', async () => {
@@ -758,6 +790,7 @@ describe('StripeAdapter.quotePlanChange', () => {
     expect(quote).toEqual({
       currency: 'usd',
       creditBasis: 'last_billed',
+      prorationDate: expect.any(Number),
       lines: [
         { itemType: 'BASE_PLAN', amountCents: -1450 },
         { itemType: 'BASE_PLAN', amountCents: 3950 },

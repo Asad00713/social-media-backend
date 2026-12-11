@@ -97,6 +97,27 @@ describe('BillingController', () => {
     });
   });
 
+  describe('plan change', () => {
+    it('passes the quoted moment through to the change', async () => {
+      const changePlan = jest.fn().mockResolvedValue({ success: true });
+      (
+        controller as unknown as {
+          planChangeService: { changePlan: jest.Mock };
+        }
+      ).planChangeService.changePlan = changePlan;
+
+      await controller.changePlan(
+        'ws-1',
+        { userId: 'user-1', email: 'u@example.test' },
+        { newPlanCode: 'MAX', prorationDate: 1_800_000_000 },
+      );
+
+      expect(changePlan).toHaveBeenCalledWith('ws-1', 'user-1', 'MAX', {
+        prorationDate: 1_800_000_000,
+      });
+    });
+  });
+
   describe('Stripe webhook', () => {
     function stripeStubs(construct: () => unknown) {
       const handleWebhook = jest.fn().mockResolvedValue(undefined);

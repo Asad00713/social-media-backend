@@ -185,12 +185,17 @@ export class StripeAdapter implements PaymentProviderAdapter {
       await this.planChangeItems(subscriptionId, newPlanCode);
     const billing: Pick<
       Stripe.SubscriptionUpdateParams,
-      'proration_behavior' | 'payment_behavior'
+      'proration_behavior' | 'payment_behavior' | 'proration_date'
     > =
       direction === 'up'
         ? {
             proration_behavior: 'always_invoice',
             payment_behavior: 'error_if_incomplete',
+            // The moment the owner's quote was priced at, so the charge is
+            // the figure they confirmed (see `quotePlanChange`).
+            ...(opts.prorationDate
+              ? { proration_date: opts.prorationDate }
+              : {}),
           }
         : { proration_behavior: 'none' };
 
@@ -790,6 +795,9 @@ export class StripeAdapter implements PaymentProviderAdapter {
       subscriptionId,
       newPlanCode,
     );
+    // Stripe prorates to the second: one fixed moment, handed back so the
+    // upgrade itself is prorated at it and charges exactly this figure.
+    const prorationDate = Math.floor(Date.now() / 1000);
     const client = this.stripe.getClient();
     const [preview, subscription] = await Promise.all([
       client.invoices.createPreview(
@@ -798,6 +806,7 @@ export class StripeAdapter implements PaymentProviderAdapter {
           subscription_details: {
             items,
             proration_behavior: 'always_invoice',
+            proration_date: prorationDate,
           },
         },
         { timeout: STRIPE_REQUEST_TIMEOUT_MS },
@@ -840,6 +849,7 @@ export class StripeAdapter implements PaymentProviderAdapter {
     return {
       currency: preview.currency,
       creditBasis,
+      prorationDate,
       lines: preview.lines.data
         .filter((l) => l.parent?.subscription_item_details?.proration)
         .map((l) => ({

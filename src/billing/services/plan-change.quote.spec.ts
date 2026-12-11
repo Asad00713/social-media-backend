@@ -93,6 +93,8 @@ function build(opts: {
     opts.quote ??
     jest.fn().mockResolvedValue({
       currency: 'usd',
+      creditBasis: 'last_billed',
+      prorationDate: 1_800_000_000,
       lines: [
         { itemType: 'BASE_PLAN', amountCents: -1450 },
         { itemType: 'BASE_PLAN', amountCents: 3950 },
@@ -134,6 +136,39 @@ describe('previewPlanChange: what an upgrade charges today', () => {
     expect(preview.amountDueNowCents).toBe(2500);
     // The old field carries the same number, so nothing reads two answers.
     expect(preview.proratedAmountCents).toBe(2500);
+  });
+
+  // The confirm sends this back, so the upgrade is prorated at the very
+  // second the figure was priced at and charges exactly that figure.
+  it('returns the moment the quote was priced at', async () => {
+    const { service } = build({});
+
+    const preview = await service.previewPlanChange('ws-1', 'user-1', 'MAX', {
+      quote: true,
+    });
+
+    expect(preview.prorationDate).toBe(1_800_000_000);
+  });
+
+  it('returns no moment when there is no figure', async () => {
+    const unquoted = await build({}).service.previewPlanChange(
+      'ws-1',
+      'user-1',
+      'MAX',
+    );
+    const failed = await build({
+      quote: jest.fn().mockRejectedValue(new Error('Stripe timed out')),
+    }).service.previewPlanChange('ws-1', 'user-1', 'MAX', { quote: true });
+    const downgrade = await build({ target: BASIC }).service.previewPlanChange(
+      'ws-1',
+      'user-1',
+      'BASIC',
+      { quote: true },
+    );
+
+    expect(unquoted.prorationDate).toBeNull();
+    expect(failed.prorationDate).toBeNull();
+    expect(downgrade.prorationDate).toBeNull();
   });
 
   it('includes the add-on lines, which change price with the plan', async () => {

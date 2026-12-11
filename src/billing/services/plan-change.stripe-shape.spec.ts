@@ -704,3 +704,116 @@ describe('cancelling while a paid downgrade is scheduled', () => {
     expect(adapter.cancel).toHaveBeenCalledWith(42, true);
   });
 });
+
+/**
+ * Charging an upgrade at the moment it was quoted.
+ *
+ * Stripe prorates to the second, so the preview's figure and the upgrade's
+ * charge only match when both are priced at one moment. The preview hands back
+ * `prorationDate`; the confirm sends it; `changePlan` passes it to Stripe if
+ * it is a moment the preview could have used: not in the future, not older
+ * than an hour, not before the current period. Anything else is ignored and the
+ * upgrade prorates at now, as before, rather than failing the charge.
+ */
+describe('charging an upgrade at the moment it was quoted', () => {
+  const NOW_MS = Date.parse('2026-09-15T12:00:00Z');
+  const NOW_S = NOW_MS / 1000;
+  const ON_PRO = {
+    ...STRIPE_SUBSCRIPTION,
+    planCode: 'PRO',
+    currentPeriodStart: new Date('2026-09-01T00:00:00Z'),
+  };
+  const MAX_PLAN = {
+    ...PRO_PLAN,
+    id: 3,
+    code: 'MAX',
+    name: 'Max',
+    basePriceCents: 79000,
+    stripePriceId: 'price_max',
+  };
+  const BASIC_PLAN = {
+    ...PRO_PLAN,
+    id: 4,
+    code: 'BASIC',
+    name: 'Basic',
+    basePriceCents: 10000,
+    stripePriceId: 'price_basic',
+  };
+
+  function preview(
+    service: PlanChangeService,
+    to: { code: string; name: string; priceCents: number },
+  ) {
+    jest.spyOn(service, 'previewPlanChange').mockResolvedValue({
+      currentPlan: { code: 'PRO', name: 'Pro', priceCents: 20000 },
+      newPlan: to,
+      isUpgrade: to.priceCents > 20000,
+      proratedAmountCents: 0,
+      amountDueNowCents: null,
+      prorationDate: null,
+      effectiveDate: 'immediate',
+      newLimits: {
+        channelsPerWorkspace: 10,
+        membersPerWorkspace: 5,
+        maxWorkspaces: 3,
+      },
+      validationIssues: [],
+      canChange: true,
+    });
+  }
+
+  beforeEach(() => jest.spyOn(Date, 'now').mockReturnValue(NOW_MS));
+  afterEach(() => jest.restoreAllMocks());
+
+  async function upgradeWith(prorationDate: number, sub: object = ON_PRO) {
+    const { service, adapter } = makeService();
+    preview(service, { code: 'MAX', name: 'Max', priceCents: 79000 });
+    selectResults = [[{ ...sub }], [MAX_PLAN], NO_PROVIDER_ROWS, []];
+    await service.changePlan('ws-1', 'user-1', 'MAX', { prorationDate });
+    return adapter.changePlan.mock.calls;
+  }
+
+  it('passes the quoted moment to the upgrade', async () => {
+    expect(await upgradeWith(NOW_S - 120)).toEqual([
+      [42, 'MAX', 'up', { prorationDate: NOW_S - 120 }],
+    ]);
+  });
+
+  it('passes it beside ending a cancellation', async () => {
+    expect(
+      await upgradeWith(NOW_S - 120, {
+        ...ON_PRO,
+        cancelAtPeriodEnd: true,
+        scheduledPlanCode: 'FREE',
+      }),
+    ).toEqual([
+      [42, 'MAX', 'up', { endCancellation: true, prorationDate: NOW_S - 120 }],
+    ]);
+  });
+
+  it.each([
+    ['older than an hour', NOW_S - 3601, ON_PRO],
+    ['in the future', NOW_S + 61, ON_PRO],
+    // Inside the hour, but the period renewed in between: Stripe refuses a
+    // moment outside the current period, which would fail the charge.
+    [
+      'before the current period began',
+      NOW_S - 31 * 60,
+      { ...ON_PRO, currentPeriodStart: new Date(NOW_MS - 30 * 60 * 1000) },
+    ],
+  ])('ignores a moment %s and prorates at now', async (_why, moment, sub) => {
+    expect(await upgradeWith(moment, sub)).toEqual([[42, 'MAX', 'up']]);
+  });
+
+  it('never sends it with the price put back before an upgrade, nor with a downgrade', async () => {
+    const { service, adapter } = makeService();
+    preview(service, { code: 'BASIC', name: 'Basic', priceCents: 10000 });
+    selectResults = [[{ ...ON_PRO }], [BASIC_PLAN], NO_PROVIDER_ROWS];
+
+    await service.changePlan('ws-1', 'user-1', 'BASIC', {
+      prorationDate: NOW_S - 120,
+    });
+
+    expect(adapter.changePlan.mock.calls).toEqual([[42, 'BASIC', 'down']]);
+  });
+});

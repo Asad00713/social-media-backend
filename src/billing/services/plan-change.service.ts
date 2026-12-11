@@ -39,6 +39,11 @@ import {
 } from './billing-email.service';
 import { liveWorkspaces } from '../../posts/soft-delete/soft-delete';
 
+/** How old a quoted proration moment may be and still be charged at. */
+const PRORATION_DATE_MAX_AGE_S = 60 * 60;
+/** Clock drift allowed between the instance that quoted and the one charging. */
+const PRORATION_DATE_SKEW_S = 60;
+
 export interface PlanChangePreview {
   currentPlan: {
     code: string;
@@ -59,6 +64,12 @@ export interface PlanChangePreview {
    * or the quote failed. A null is shown as no figure, never as $0.
    */
   amountDueNowCents: number | null;
+  /**
+   * Unix seconds the quote was priced at, null with no figure. The confirm
+   * sends it back (`ChangePlanBodyDto.prorationDate`) so the upgrade is
+   * prorated at the same second and charges exactly `amountDueNowCents`.
+   */
+  prorationDate: number | null;
   effectiveDate: string;
   newLimits: {
     channelsPerWorkspace: number;
@@ -238,9 +249,13 @@ export class PlanChangeService {
     // one: the estimate ignores add-ons and reads a legacy Stripe column that
     // is empty on accounts the Stripe adapter created, where it said $0.
     let amountDueNowCents: number | null = null;
+    let prorationDate: number | null = null;
     if (!isUpgrade) amountDueNowCents = 0;
-    else if (opts.quote)
-      amountDueNowCents = await this.quoteUpgrade(sub, newPlanCode);
+    else if (opts.quote) {
+      const quoted = await this.quoteUpgrade(sub, newPlanCode);
+      amountDueNowCents = quoted?.amountCents ?? null;
+      prorationDate = quoted?.prorationDate ?? null;
+    }
     if (isUpgrade && amountDueNowCents !== null) {
       proratedAmountCents = amountDueNowCents;
     }
@@ -259,6 +274,7 @@ export class PlanChangeService {
       isUpgrade,
       proratedAmountCents,
       amountDueNowCents,
+      prorationDate,
       effectiveDate: isUpgrade ? 'immediate' : 'end_of_period',
       newLimits: {
         channelsPerWorkspace: target.channelsPerWorkspace,
@@ -278,6 +294,8 @@ export class PlanChangeService {
     options?: {
       forceDowngrade?: boolean; // Bypass validation (admin use)
       immediateDowngrade?: boolean; // Don't wait for period end
+      /** The preview's `prorationDate`; see `usableProrationDate`. */
+      prorationDate?: number;
     },
   ): Promise<PlanChangeResult> {
     this.logger.log(
@@ -430,12 +448,18 @@ export class PlanChangeService {
       if (pendingDowngrade) {
         await adapter.changePlan(sub.id, oldPlanCode, 'down');
       }
+      // Charge at the moment the owner's quote was priced at, so the charge
+      // is the figure they confirmed. Only for the upgrade call itself, never
+      // for the price put back above.
+      const prorationDate = preview.isUpgrade
+        ? this.usableProrationDate(options?.prorationDate, sub)
+        : undefined;
       try {
         await adapter.changePlan(
           sub.id,
           newPlanCode,
           preview.isUpgrade ? 'up' : 'down',
-          ...endCancellationIfAny(sub),
+          ...endCancellationIfAny(sub, prorationDate),
         );
       } catch (err) {
         if (pendingDowngrade) {
@@ -1073,6 +1097,38 @@ export class PlanChangeService {
   }
 
   /**
+   * The preview's `prorationDate`, if it is a moment that preview could have
+   * priced at: not in the future (beyond a minute of clock drift between
+   * instances), not older than an hour (a confirm dialog left open, not a
+   * replayed request), and not before the current period (Stripe rejects
+   * those). Anything else is ignored and the upgrade prorates at now, as it
+   * did before quotes existed: a few cents off the quote, never a failed
+   * charge. An earlier moment can only ever charge more, never less.
+   */
+  private usableProrationDate(
+    moment: number | undefined,
+    sub: Pick<typeof subscriptions.$inferSelect, 'id' | 'currentPeriodStart'>,
+  ): number | undefined {
+    if (moment === undefined) return undefined;
+    const nowS = Math.floor(Date.now() / 1000);
+    const periodStartS = sub.currentPeriodStart
+      ? Math.floor(new Date(sub.currentPeriodStart).getTime() / 1000)
+      : null;
+    const usable =
+      Number.isInteger(moment) &&
+      moment <= nowS + PRORATION_DATE_SKEW_S &&
+      moment >= nowS - PRORATION_DATE_MAX_AGE_S &&
+      (periodStartS === null || moment >= periodStartS);
+    if (!usable) {
+      this.logger.warn(
+        `Subscription ${sub.id}: ignoring proration moment ${moment} (now ${nowS}); prorating at now.`,
+      );
+      return undefined;
+    }
+    return moment;
+  }
+
+  /**
    * What an upgrade to `newPlanCode` charges today, from the provider's own
    * proration preview. Null when the provider cannot quote or the quote fails:
    * the preview still answers, just without a figure.
@@ -1080,12 +1136,15 @@ export class PlanChangeService {
   private async quoteUpgrade(
     sub: typeof subscriptions.$inferSelect,
     newPlanCode: string,
-  ): Promise<number | null> {
+  ): Promise<{ amountCents: number; prorationDate: number } | null> {
     try {
       const adapter = await this.providers.adapterForSubscription(sub.id);
       if (!adapter.quotePlanChange) return null;
       const quote = await adapter.quotePlanChange(sub.id, newPlanCode);
-      return Math.max(0, await this.chargedNow(sub, quote));
+      return {
+        amountCents: Math.max(0, await this.chargedNow(sub, quote)),
+        prorationDate: quote.prorationDate,
+      };
     } catch (err) {
       this.logger.warn(
         `Subscription ${sub.id}: no upgrade quote for ${newPlanCode}: ${
@@ -1184,11 +1243,16 @@ export class PlanChangeService {
 
 /**
  * The extra `changePlan` argument for an account that cancelled at period end
- * and is now picking a plan: none at all otherwise, so the provider call is
- * the same as it always was.
+ * and is now picking a plan, and for an upgrade the owner was quoted for: none
+ * at all otherwise, so the provider call is the same as it always was.
  */
 function endCancellationIfAny(
   sub: Pick<typeof subscriptions.$inferSelect, 'cancelAtPeriodEnd'>,
+  prorationDate?: number,
 ): [] | [PlanChangeOptions] {
-  return sub.cancelAtPeriodEnd ? [{ endCancellation: true }] : [];
+  const opts: PlanChangeOptions = {
+    ...(sub.cancelAtPeriodEnd ? { endCancellation: true } : {}),
+    ...(prorationDate !== undefined ? { prorationDate } : {}),
+  };
+  return Object.keys(opts).length > 0 ? [opts] : [];
 }

@@ -115,6 +115,16 @@ export class ChangePlanBodyDto {
   @IsString()
   @IsNotEmpty()
   newPlanCode: string;
+
+  /**
+   * Unix seconds: the `prorationDate` the plan-change preview returned. An
+   * upgrade is then prorated at that same moment and charges exactly the
+   * quoted `amountDueNowCents`. The service ignores a stale or future one.
+   */
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  prorationDate?: number;
 }
 
 export class AddPaymentMethodBodyDto {
