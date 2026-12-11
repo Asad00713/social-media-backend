@@ -111,8 +111,7 @@ function makeService(
   return { service, writes, transaction, timezoneMove };
 }
 
-const postClears = (writes: Write[]) =>
-  writes.filter((w) => w.table === posts);
+const postClears = (writes: Write[]) => writes.filter((w) => w.table === posts);
 const historyRows = (writes: Write[]) =>
   writes.filter((w) => w.table === postHistory).flatMap((w) => w.values ?? []);
 

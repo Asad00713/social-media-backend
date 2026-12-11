@@ -26,10 +26,7 @@ function make() {
   return { controller, approvalsList };
 }
 
-const proto = ComposerController.prototype as unknown as Record<
-  string,
-  object
->;
+const proto = ComposerController.prototype as unknown as Record<string, object>;
 
 describe('ComposerController approvals routes', () => {
   it.each([
@@ -52,9 +49,9 @@ describe('ComposerController approvals routes', () => {
 
   it('answers the pending count, with the caller role', async () => {
     const { controller, approvalsList } = make();
-    await expect(controller.countPendingApprovals('w1', 'ADMIN')).resolves.toEqual(
-      { pending: 4 },
-    );
+    await expect(
+      controller.countPendingApprovals('w1', 'ADMIN'),
+    ).resolves.toEqual({ pending: 4 });
     expect(approvalsList.pendingCount).toHaveBeenCalledWith('w1', 'ADMIN');
   });
 });

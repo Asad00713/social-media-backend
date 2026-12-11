@@ -61,7 +61,10 @@ function approvalWrittenBy(metadata: unknown): Record<string, any> | null {
 
 function setup(
   policy: ApprovalPolicy,
-  opts: { approval?: Record<string, unknown> | null; role?: WorkspaceRole } = {},
+  opts: {
+    approval?: Record<string, unknown> | null;
+    role?: WorkspaceRole;
+  } = {},
 ) {
   const row: Record<string, any> = {
     id: POST,

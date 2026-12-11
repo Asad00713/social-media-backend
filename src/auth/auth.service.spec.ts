@@ -624,24 +624,24 @@ describe('AuthService.whoAmI approvalPolicy', () => {
       query: {
         workspace: {
           findMany: jest.fn(
-            async ({ columns }: { columns?: Record<string, boolean> }) => [
-              project(OWNED, columns),
-            ],
+            ({ columns }: { columns?: Record<string, boolean> }) =>
+              Promise.resolve([project(OWNED, columns)]),
           ),
           findFirst: jest.fn(),
         },
         workspaceInvitation: {
           findMany: jest.fn(
-            async ({
+            ({
               with: w,
             }: {
               with: { workspace: { columns?: Record<string, boolean> } };
-            }) => [
-              {
-                role: 'MEMBER',
-                workspace: project(JOINED, w.workspace.columns),
-              },
-            ],
+            }) =>
+              Promise.resolve([
+                {
+                  role: 'MEMBER',
+                  workspace: project(JOINED, w.workspace.columns),
+                },
+              ]),
           ),
         },
       },
@@ -660,9 +660,7 @@ describe('AuthService.whoAmI approvalPolicy', () => {
 
     const me = await service.whoAmI('u-1');
 
-    expect(
-      me.workspaces.map((w) => [w.id, w.role, w.approvalPolicy]),
-    ).toEqual([
+    expect(me.workspaces.map((w) => [w.id, w.role, w.approvalPolicy])).toEqual([
       ['ws-owned', 'OWNER', 'members'],
       ['ws-joined', 'MEMBER', 'none'],
     ]);
