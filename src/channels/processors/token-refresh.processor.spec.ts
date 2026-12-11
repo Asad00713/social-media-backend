@@ -1,6 +1,7 @@
 import { Logger } from '@nestjs/common';
 import type { Job } from 'bullmq';
 import { TokenRefreshProcessor } from './token-refresh.processor';
+import { TokenRefreshError } from '../lib/token-refresh-error';
 
 jest.mock('../../common/utils/encryption.util', () => ({
   encrypt: (v: string) => `enc:${v}`,
@@ -64,6 +65,35 @@ describe('TokenRefreshProcessor expiry', () => {
       lastError: 'Refresh failed: invalid_grant',
       updatedAt: expect.any(Date) as Date,
     });
+    expect(sets).toHaveLength(0);
+  });
+
+  it('marks it expired when the platform refuses the grant', async () => {
+    const { processor, oauth, health } = setup();
+    oauth.refreshAccessToken.mockRejectedValue(
+      new TokenRefreshError('Failed to refresh access token (HTTP 400)', {
+        definitive: true,
+        platformStatus: 400,
+      }),
+    );
+    await processor.process(job);
+    expect(health.markExpired).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['a platform 5xx', { definitive: false, platformStatus: 503 }],
+    ['a rate limit', { definitive: false, platformStatus: 429 }],
+    ['a network failure', { definitive: false }],
+  ])('leaves a healthy channel connected on %s', async (_label, opts) => {
+    // The refresh token still works; the next run (10 minutes) retries.
+    // Flipping it would ask the user to reconnect for nothing AND stop the
+    // scheduler, which only refreshes `connected` rows, from fixing it.
+    const { processor, oauth, health, sets } = setup();
+    oauth.refreshAccessToken.mockRejectedValue(
+      new TokenRefreshError('Failed to refresh access token', opts),
+    );
+    await expect(processor.process(job)).resolves.toEqual({ ok: false });
+    expect(health.markExpired).not.toHaveBeenCalled();
     expect(sets).toHaveLength(0);
   });
 

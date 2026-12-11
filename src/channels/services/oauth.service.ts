@@ -23,6 +23,10 @@ import {
 import { InitiateOAuthDto, OAuthUrlResponseDto } from '../dto/channel.dto';
 import { AccountChannelsService } from '../../billing/services/account-channels.service';
 import { ThreadsService } from './threads.service';
+import {
+  TokenRefreshError,
+  isDefinitiveRefreshStatus,
+} from '../lib/token-refresh-error';
 
 /**
  * Returns the scope subset to request based on the user's intent.
@@ -819,19 +823,50 @@ export class OAuthService {
       tokenParams.set('client_secret', credentials.clientSecret);
     }
 
-    const response = await fetch(oauthConfig.tokenUrl, {
-      method: 'POST',
-      headers,
-      body: tokenParams.toString(),
-    });
+    // Every failure says whether the platform refused the grant (definitive:
+    // the channel needs a reconnect) or did not decide (transient: try again
+    // later). Callers mark a channel expired only on the first.
+    let response: Response;
+    try {
+      response = await fetch(oauthConfig.tokenUrl, {
+        method: 'POST',
+        headers,
+        body: tokenParams.toString(),
+      });
+    } catch (err) {
+      throw new TokenRefreshError(
+        `Failed to refresh access token: ${platform} could not be reached (${(err as Error)?.message ?? 'network error'})`,
+        { definitive: false },
+      );
+    }
 
     if (!response.ok) {
       const errorData = await response.text();
-      this.logger.error(`Token refresh failed for ${platform}: ${errorData}`);
-      throw new BadRequestException('Failed to refresh access token');
+      this.logger.error(
+        `Token refresh failed for ${platform}: HTTP ${response.status} ${errorData}`,
+      );
+      throw new TokenRefreshError(
+        `Failed to refresh access token (HTTP ${response.status})`,
+        {
+          definitive: isDefinitiveRefreshStatus(response.status),
+          platformStatus: response.status,
+        },
+      );
     }
 
-    const data = await response.json();
+    const data = (await response.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+    };
+    if (!data.access_token) {
+      // A 200 that carries no token is a refusal too (some platforms answer
+      // errors with 200); storing `undefined` as the token helps nobody.
+      throw new TokenRefreshError(
+        'Failed to refresh access token: the response carried no access token',
+        { definitive: true, platformStatus: response.status },
+      );
+    }
 
     return {
       accessToken: data.access_token,

@@ -59,6 +59,7 @@ import {
   shouldRenew,
 } from '../lib/long-lived-token';
 import { blueskyAccessJwtNeedsRefresh } from '../lib/bluesky-session';
+import { isTransientRefreshFailure } from '../lib/token-refresh-error';
 import {
   CHANNEL_RESTORE_WINDOW_MS,
   mustDeleteOnDisconnect,
@@ -1354,6 +1355,16 @@ export class ChannelService {
         await db
           .insert(tokenRefreshLogs)
           .values(failedRefreshLogData as NewTokenRefreshLog);
+
+        // Expired, but the platform did not decide (network, 5xx, 429): the
+        // refresh token still works and the next call or cron run refreshes
+        // it. This call fails; the channel is NOT marked expired, which would
+        // ask the user to reconnect a healthy channel.
+        if (isExpired && isTransientRefreshFailure(error)) {
+          throw new BadRequestException(
+            `Could not refresh the ${platform} access token right now: the platform did not answer. Try again shortly.`,
+          );
+        }
 
         // If token is expired (not just about to expire), throw error
         if (isExpired) {
