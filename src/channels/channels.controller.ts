@@ -875,7 +875,9 @@ export class ChannelsController {
         }
       }
 
-      // Threads: Auto-create channel
+      // Threads: Auto-create channel. `tokens` already holds the 60-day token
+      // and its lifetime: exchangeCodeForTokens swaps Threads' 1-hour token,
+      // so `tokenExpiresAt` above is set and the renewal cron can act on it.
       if (platform === 'threads') {
         try {
           console.log('[OAuth Callback] Threads: Auto-creating channel...');
@@ -3478,9 +3480,19 @@ export class ChannelsController {
     @CurrentUser() user: { userId: string; email: string },
     @Body() dto: FetchPagesDto,
   ) {
+    // A client can only hold a SHORT-lived (1 hour) Threads token: the swap
+    // for the 60-day one needs the app secret. Swap it before storing, or the
+    // channel dies within the hour with no expiry for the renewal cron.
+    const longLived = await this.oauthService.exchangeForLongLivedThreadsToken(
+      dto.accessToken,
+    );
+    const tokenExpiresAt = new Date(
+      Date.now() + longLived.expiresIn * 1000,
+    ).toISOString();
+
     // Get Threads profile info
     const threadsUser = await this.threadsService.getUserProfile(
-      dto.accessToken,
+      longLived.accessToken,
     );
 
     // Create the Threads channel
@@ -3494,7 +3506,8 @@ export class ChannelsController {
         accountName: threadsUser.name || threadsUser.username,
         username: threadsUser.username,
         profilePictureUrl: threadsUser.profilePictureUrl || undefined,
-        accessToken: dto.accessToken,
+        accessToken: longLived.accessToken,
+        tokenExpiresAt,
         permissions: PLATFORM_CONFIG.threads.oauthScopes,
         capabilities: {
           canPost: true,

@@ -22,6 +22,7 @@ import {
 } from '../../common/utils/encryption.util';
 import { InitiateOAuthDto, OAuthUrlResponseDto } from '../dto/channel.dto';
 import { AccountChannelsService } from '../../billing/services/account-channels.service';
+import { ThreadsService } from './threads.service';
 
 /**
  * Returns the scope subset to request based on the user's intent.
@@ -288,6 +289,8 @@ export class OAuthService {
   constructor(
     @Inject(forwardRef(() => AccountChannelsService))
     private readonly accountChannels: AccountChannelsService,
+    // No forwardRef needed: ThreadsService has no dependencies of its own.
+    private readonly threads: ThreadsService,
   ) {}
 
   /**
@@ -731,6 +734,35 @@ export class OAuthService {
 
     const data = await response.json();
 
+    // Threads' code exchange returns a SHORT-lived token: one hour, no
+    // `expires_in`. Stored as-is it died an hour after every connect, with no
+    // `tokenExpiresAt` for the renewal cron to act on. Swap it for the 60-day
+    // token here, where every Threads connect and reconnect passes (team
+    // connect, reconnect, connect link). A failed swap fails the connect.
+    if (platform === 'threads') {
+      const short = data as {
+        access_token?: string;
+        token_type?: string;
+        scope?: string;
+      };
+      if (!short.access_token) {
+        throw new BadRequestException(
+          'Threads authorization returned no access token',
+        );
+      }
+      const longLived = await this.threads.exchangeForLongLivedToken(
+        short.access_token,
+        credentials.clientSecret,
+      );
+      return {
+        accessToken: longLived.accessToken,
+        refreshToken: null,
+        expiresIn: longLived.expiresIn,
+        tokenType: short.token_type || 'Bearer',
+        scope: short.scope || null,
+      };
+    }
+
     return {
       accessToken: data.access_token,
       refreshToken: data.refresh_token || null,
@@ -738,6 +770,25 @@ export class OAuthService {
       tokenType: data.token_type || 'Bearer',
       scope: data.scope || null,
     };
+  }
+
+  /**
+   * Swap a short-lived Threads user token for the 60-day one, with the
+   * secret of the app that issued it (`platform_credentials` first, then
+   * env, the same lookup the code exchange uses).
+   *
+   * For a Threads token that arrives outside the OAuth callback (the
+   * `threads/connect` endpoint), which would otherwise be stored with a
+   * one-hour life and no expiry.
+   */
+  async exchangeForLongLivedThreadsToken(
+    shortLivedToken: string,
+  ): Promise<{ accessToken: string; expiresIn: number }> {
+    const { clientSecret } = await this.getPlatformCredentials('threads');
+    return this.threads.exchangeForLongLivedToken(
+      shortLivedToken,
+      clientSecret,
+    );
   }
 
   /**

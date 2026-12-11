@@ -58,6 +58,13 @@ export const RENEW_BEFORE_DAYS = 10;
 /** Meta refuses to renew a token younger than this. */
 export const MIN_TOKEN_AGE_HOURS = 24;
 
+/**
+ * Meta's documented lifetime for every one of these long-lived tokens, in
+ * seconds: what an exchange or a renewal grants (Meta's real `expires_in` is
+ * ~5,183,944, a hair under this).
+ */
+export const LONG_LIVED_TOKEN_SECONDS = 60 * 24 * 60 * 60;
+
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 
@@ -146,6 +153,6 @@ export function expiryFrom(
   const seconds =
     typeof expiresInSeconds === 'number' && expiresInSeconds > 0
       ? expiresInSeconds
-      : 60 * 24 * 60 * 60;
+      : LONG_LIVED_TOKEN_SECONDS;
   return new Date(now.getTime() + seconds * 1000);
 }

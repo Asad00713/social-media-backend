@@ -35,7 +35,7 @@ function make(opts: {
   const has = jest
     .spyOn(accountChannels, 'hasChannelOn')
     .mockResolvedValue(opts.hasXChannel);
-  const oauth = new OAuthService(accountChannels);
+  const oauth = new OAuthService(accountChannels, {} as never);
   jest
     .spyOn(
       oauth as unknown as { getPlatformCredentials: () => Promise<unknown> },

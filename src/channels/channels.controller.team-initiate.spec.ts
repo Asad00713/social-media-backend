@@ -32,9 +32,10 @@ const LINK = '33333333-3333-4333-8333-333333333333';
 function build() {
   // The paid-only start gate (oauth.service.paid-only.spec.ts) is not under
   // test here: these platforms are not paid-only.
-  const oauth = new OAuthService({
-    assertCanStartConnect: () => Promise.resolve(),
-  } as never);
+  const oauth = new OAuthService(
+    { assertCanStartConnect: () => Promise.resolve() } as never,
+    {} as never,
+  );
   jest
     .spyOn(
       oauth as unknown as { getPlatformCredentials: () => Promise<unknown> },
