@@ -15,12 +15,16 @@ import { applyVariationSources } from '../lib/rotating-variations';
 import {
   approvalState,
   contentFingerprint,
+  effectiveApproval,
   newApprovalRequest,
   readApproval,
   type ApprovableContent,
   type DraftApproval,
 } from '../lib/draft-approval';
-import { ApprovalPolicyService } from '../composer/services/approval-policy.service';
+import {
+  ApprovalPolicyService,
+  NO_AUTHOR_POLICY,
+} from '../composer/services/approval-policy.service';
 import { isWorkspaceLive, livePosts } from '../soft-delete/soft-delete';
 
 /** Job options the composer's own schedule endpoint uses. */
@@ -94,9 +98,17 @@ export class RepeatPostsService {
 
     const id = seriesPostId(current.seriesId, next.recurrence.occurrence);
     const jobId = composerJobId(id);
+    // The author's approval policy, read once: whether it covers them, and
+    // whether approvals exist at all (under `none` the source's approval
+    // data is inert - not copied, not carried, never holds the series).
+    const { policy, covers } =
+      (await this.approvalPolicy?.forAuthor(
+        post.workspaceId,
+        post.createdById,
+      )) ?? NO_AUTHOR_POLICY;
     // "Use your variations": the copy publishes each rotating channel's next
     // wording (nextPost already moved every source one place on).
-    const copy = buildDuplicate(post, post.createdById);
+    const copy = buildDuplicate(post, post.createdById, {}, policy);
     const base = next.recurrence.variations
       ? applyVariationSources(copy, next.recurrence.variations)
       : copy;
@@ -118,7 +130,7 @@ export class RepeatPostsService {
     // repeat rule added after the grant, or a grant voided by an edit, must
     // not keep publishing posts nobody approved. Fire time never checks
     // approvals (see PostService.publishPost), so this is the only gate.
-    const sourceApproval = readApproval(post.metadata);
+    const sourceApproval = effectiveApproval(policy, post.metadata);
     const sourceApproved =
       sourceApproval !== null &&
       approvalState(sourceApproval, contentFingerprint(approvable(post))) ===
@@ -137,14 +149,7 @@ export class RepeatPostsService {
     // publish as if approved; only a grant that still covers the source is
     // carried (re-pinned above). With NO approval at all, only the policy
     // holds it.
-    const held =
-      !sourceApproved &&
-      (sourceApproval !== null ||
-        ((await this.approvalPolicy?.coversAuthor(
-          post.workspaceId,
-          post.createdById,
-        )) ??
-          false));
+    const held = !sourceApproved && (sourceApproval !== null || covers);
     if (held) {
       // The policy demands a request on a covered author's post.
       if (!readApproval(nextMetadata)) {

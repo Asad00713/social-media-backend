@@ -47,7 +47,13 @@ import { resolveOrganise } from '../lib/draft-organise';
 import { PostLabelsService } from '../../../labels/post-labels.service';
 import { assertNoOpenBlanks } from '../lib/template-blanks';
 import { snapshotOf } from '../lib/draft-versions';
-import { ApprovalPolicyService } from './approval-policy.service';
+import {
+  ApprovalPolicyService,
+  lazyAuthorPolicy,
+  storedApprovalMetadata,
+  type AuthorPolicy,
+} from './approval-policy.service';
+import type { ApprovalPolicy } from '../../../drizzle/schema/workspace.schema';
 import { DraftVersionsService } from './draft-versions.service';
 import { CalendarPushSyncService } from '../../../calendar-sync/services/calendar-push-sync.service';
 import { PostQueueService } from '../../../billing/services/post-queue.service';
@@ -200,13 +206,16 @@ const SENDS_BACK_CODES = new Set(['APPROVAL_REQUIRED', 'APPROVAL_STALE']);
  * back for approval instead (QA #19, decided 2026-12-10): the post is
  * scheduled now, the refusal is about approval, and the caller is someone
  * who asks for approval. The owner never asks, and an internal caller (no
- * role) keeps the refusal.
+ * role) keeps the refusal. Never under policy `none`: approvals do not exist
+ * there, so nothing is sent back to wait for one.
  */
 function sendsBackForApproval(
   err: unknown,
   stored: { status?: string | null } | undefined,
   role: CallerRole,
+  policy: ApprovalPolicy | null,
 ): boolean {
+  if (policy === 'none') return false;
   if (stored?.status !== 'scheduled') return false;
   if (role !== 'ADMIN' && role !== 'MEMBER') return false;
   if (!(err instanceof BadRequestException)) return false;
@@ -259,8 +268,7 @@ export class ComposerSchedulingService {
    * shared metadata, the repeat rule and the rotating variations).
    */
   private async assertPolicyAllows(
-    workspaceId: string,
-    userId: string,
+    authorPolicy: () => Promise<AuthorPolicy>,
     stored: PolicyRow | undefined,
     outgoing: ApprovableContent,
     outgoingExtras: PublishExtras,
@@ -277,7 +285,7 @@ export class ComposerSchedulingService {
       return;
     }
     assertPolicyAllowsDirectSend(
-      (await this.approvalPolicy?.coversAuthor(workspaceId, userId)) ?? false,
+      (await authorPolicy()).covers,
       stored?.metadata,
     );
   }
@@ -421,6 +429,14 @@ export class ComposerSchedulingService {
     // every channel on the post.
     const metadata: Record<string, unknown> = sharedMetadata(dto);
 
+    // The author's approval policy, read at most once, and only if a check
+    // below needs it.
+    const authorPolicy = lazyAuthorPolicy(
+      this.approvalPolicy,
+      workspaceId,
+      userId,
+    );
+
     // Upsert posts row in 'scheduled' state.
     const existing = await this.db
       .select()
@@ -479,24 +495,36 @@ export class ComposerSchedulingService {
       targets: dto.channels,
       metadata,
     };
+    // The stored approval counts only while approvals exist: under policy
+    // `none` a leftover request or grant is inert, never refused against and
+    // never carried forward (so this save drops it).
+    const storedRow = (existing as StoredPost[])[0];
+    const storedMetadata = await storedApprovalMetadata(
+      authorPolicy,
+      storedRow?.metadata,
+    );
+    const stored = storedRow && { ...storedRow, metadata: storedMetadata };
     try {
-      await this.assertPolicyAllows(
-        workspaceId,
-        userId,
-        existing[0],
-        outgoing,
-        {
-          shared: pickShared(metadata),
-          rule: rule ?? null,
-          ...(variations === undefined ? {} : { variations }),
-        },
-      );
-      assertApprovedFor(existing[0]?.metadata, outgoing);
+      await this.assertPolicyAllows(authorPolicy, stored, outgoing, {
+        shared: pickShared(metadata),
+        rule: rule ?? null,
+        ...(variations === undefined ? {} : { variations }),
+      });
+      assertApprovedFor(storedMetadata, outgoing);
     } catch (err) {
       // A content edit of a scheduled post the approval covers: back to
       // drafts with a fresh request, rather than a refusal (QA #19). A
       // time-only move never gets here - it passes both checks.
-      if (!sendsBackForApproval(err, existing[0], role)) throw err;
+      if (
+        !sendsBackForApproval(
+          err,
+          storedRow,
+          role,
+          (await authorPolicy()).policy,
+        )
+      ) {
+        throw err;
+      }
       return this.sendBackForApproval(
         workspaceId,
         userId,
@@ -504,9 +532,10 @@ export class ComposerSchedulingService {
         existing[0],
         metadata,
         scheduledAt,
+        authorPolicy,
       );
     }
-    Object.assign(metadata, carryApproval(existing[0]?.metadata, outgoing));
+    Object.assign(metadata, carryApproval(storedMetadata, outgoing));
 
     // The same per-channel queue ceiling PostService.createPost enforces. This
     // is a second, independent path to `status: 'scheduled'`, so a check on
@@ -627,6 +656,7 @@ export class ComposerSchedulingService {
     },
     metadata: Record<string, unknown>,
     scheduledAt: Date,
+    authorPolicy: () => Promise<AuthorPolicy>,
   ): Promise<ScheduleResult> {
     // A channel that already went out (a paused or partly published post)
     // must never go out again: approving would schedule every target. The
@@ -644,8 +674,7 @@ export class ComposerSchedulingService {
       );
     }
 
-    const byPolicy =
-      (await this.approvalPolicy?.coversAuthor(workspaceId, userId)) ?? false;
+    const byPolicy = (await authorPolicy()).covers;
     const now = new Date();
     const request: DraftApproval = {
       ...newApprovalRequest(userId, now, { byPolicy }),
@@ -799,6 +828,11 @@ export class ComposerSchedulingService {
     dto: ScheduleDraftDto,
     groups: ScheduleGroup[],
   ): Promise<ScheduleResult> {
+    const authorPolicy = lazyAuthorPolicy(
+      this.approvalPolicy,
+      workspaceId,
+      userId,
+    );
     const existing: StoredPost[] = await this.db
       .select()
       .from(posts)
@@ -831,17 +865,24 @@ export class ComposerSchedulingService {
     // The policy, once for the whole; approvalForPart then runs
     // assertApprovedFor for the whole and for each part.
     // A time per channel never repeats (refused above), so no rule.
-    await this.assertPolicyAllows(workspaceId, userId, stored, whole, {
-      shared: pickShared(shared),
-      rule: null,
-    });
+    // As in schedule(): the stored approval counts only while approvals exist.
+    const storedMetadata = await storedApprovalMetadata(
+      authorPolicy,
+      stored?.metadata,
+    );
+    await this.assertPolicyAllows(
+      authorPolicy,
+      stored && { ...stored, metadata: storedMetadata },
+      whole,
+      { shared: pickShared(shared), rule: null },
+    );
 
     const siblings = groups.map((group, i) => {
       const perPlatform = overridesFor(dto.perPlatform, group.channels);
       const metadata: Record<string, unknown> = {
         ...shared,
         // "Needs approval", refused here for the whole and for this part.
-        ...approvalForPart(stored?.metadata, whole, {
+        ...approvalForPart(storedMetadata, whole, {
           content: dto.base.text,
           mediaItems: dto.base.mediaItems,
           platformContent: perPlatform,

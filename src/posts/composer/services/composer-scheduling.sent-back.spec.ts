@@ -122,7 +122,13 @@ function make(
     removePostEvent: jest.fn(async () => undefined),
   };
   const postQueue = { enforceQueueLimit: jest.fn(async () => undefined) };
-  const policy = { coversAuthor: jest.fn(async () => opts.covers ?? false) };
+  // A policy that is on: the send-back only exists while approvals do.
+  const policy = {
+    forAuthor: jest.fn(async () => ({
+      policy: 'members',
+      covers: opts.covers ?? false,
+    })),
+  };
   const svc = new ComposerSchedulingService(
     db as any,
     queue as any,

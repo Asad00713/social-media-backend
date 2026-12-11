@@ -17,7 +17,11 @@ import { PostLabelsService } from '../../../labels/post-labels.service';
 import { posts } from '../../../drizzle/schema/posts.schema';
 import type { SaveDraftDto } from '../dto/save-draft.dto';
 import { snapshotOf } from '../lib/draft-versions';
-import { ApprovalPolicyService } from './approval-policy.service';
+import {
+  ApprovalPolicyService,
+  lazyAuthorPolicy,
+  storedApprovalMetadata,
+} from './approval-policy.service';
 import { DraftVersionsService } from './draft-versions.service';
 import type {
   BaseContent,
@@ -101,15 +105,28 @@ export class DraftStoreService {
     };
     // "Needs approval" survives a save; a grant that no longer matches the
     // saved content - metadata and repeat rule included - is withdrawn.
+    // Under policy `none` approvals do not exist: a leftover request is not
+    // carried, so this save drops it. The policy is read only when needed.
+    const authorPolicy = lazyAuthorPolicy(
+      this.approvalPolicy,
+      workspaceId,
+      userId,
+    );
     Object.assign(
       metadata,
-      carryApproval(existing[0]?.metadata, {
-        content: dto.base.text,
-        mediaItems: dto.base.mediaItems,
-        platformContent: dto.perPlatform ?? {},
-        targets: dto.channels ?? [],
-        metadata,
-      }),
+      carryApproval(
+        await storedApprovalMetadata(
+          authorPolicy,
+          (existing as Array<{ metadata: unknown }>)[0]?.metadata,
+        ),
+        {
+          content: dto.base.text,
+          mediaItems: dto.base.mediaItems,
+          platformContent: dto.perPlatform ?? {},
+          targets: dto.channels ?? [],
+          metadata,
+        },
+      ),
     );
 
     if (existing.length === 0) {
@@ -117,7 +134,7 @@ export class DraftStoreService {
       // out needing approval. Written silently; the approvers are told when
       // the author sends it for approval. A draft that already exists keeps
       // whatever it had when the policy changed.
-      if (await this.approvalPolicy?.coversAuthor(workspaceId, userId)) {
+      if ((await authorPolicy()).covers) {
         Object.assign(metadata, {
           approval: newApprovalRequest(userId, new Date(), { byPolicy: true }),
         });

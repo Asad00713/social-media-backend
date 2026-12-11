@@ -50,7 +50,12 @@ function realPostService(
     { send: jest.fn() } as any, // PostReminderService
     { onPublishOutcome: jest.fn(async () => undefined) } as any, // PublishFailureNotifier
     {} as any, // StrandedPostSweeperService (main, #234)
-    { coversAuthor: jest.fn(async () => policyCovers) } as any, // ApprovalPolicyService
+    // ApprovalPolicyService: a policy that is on.
+    {
+      forAuthor: jest.fn(() =>
+        Promise.resolve({ policy: 'members', covers: policyCovers }),
+      ),
+    } as any,
   );
   jest.spyOn(svc, 'getPost').mockResolvedValue(existing as any);
   jest.spyOn(svc as any, 'validateChannels').mockResolvedValue([]);

@@ -1,5 +1,6 @@
 import { ForbiddenException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
+import type { ApprovalPolicy } from '../../drizzle/schema/workspace.schema';
 import { isComposerRow } from './publish-metadata';
 import { parseRule } from './recurrence';
 import { refusal } from './refusal';
@@ -179,6 +180,41 @@ export function readApproval(metadata: unknown): DraftApproval | null {
     ...(a.byPolicy === true ? { byPolicy: true as const } : {}),
     ...(typeof a.notifiedAt === 'string' ? { notifiedAt: a.notifiedAt } : {}),
   };
+}
+
+/**
+ * The metadata as the approval rules read it. Under policy `none` approvals
+ * do not exist, so a request or grant still on the row - written before the
+ * switch, by the old frontend while `none` was the default, or by a save
+ * racing the switch - is inert: the `approval` key is dropped. Any other
+ * policy (or none known) leaves the metadata as it is.
+ *
+ * Every send-time guard (`assertApprovedFor`, `approvalForPart`,
+ * `assertPolicyAllowsDirectSend`), the send-back decision, every
+ * carry-forward (`carryApproval`) and every copy reads through this, so a
+ * leftover never blocks a send and is not written forward: the next save
+ * drops it.
+ */
+export function effectiveMetadata<T>(
+  policy: ApprovalPolicy | null | undefined,
+  metadata: T,
+): T {
+  if (policy !== 'none') return metadata;
+  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) {
+    return metadata;
+  }
+  if (!('approval' in metadata)) return metadata;
+  const rest: Record<string, unknown> = { ...metadata };
+  delete rest.approval;
+  return rest as T;
+}
+
+/** The approval a post carries, as the rules read it: none under `none`. */
+export function effectiveApproval(
+  policy: ApprovalPolicy | null | undefined,
+  metadata: unknown,
+): DraftApproval | null {
+  return readApproval(effectiveMetadata(policy, metadata));
 }
 
 export function newApprovalRequest(

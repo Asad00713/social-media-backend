@@ -228,6 +228,15 @@ describe('DraftApprovalService under policy none', () => {
     );
   });
 
+  it('tells nobody about a sent-back post, and announces nothing', async () => {
+    // A send-back cannot happen under none any more; this is the last line
+    // if anything still asks.
+    const h = setup('none', { approval: PENDING });
+    await h.service.notifySentBack(WS, POST);
+    expect(h.notifyApprovers).not.toHaveBeenCalled();
+    expect(h.realtime.emit).not.toHaveBeenCalled();
+  });
+
   it('lets an approver clear a request left behind, and answers the off view', async () => {
     // A save that read the row just before the switch can write a request
     // back. Switching it off still works, so nothing stays blocked.
@@ -241,6 +250,12 @@ describe('DraftApprovalService under policy none', () => {
 });
 
 describe('DraftApprovalService under a policy that is on', () => {
+  it('still tells the approvers about a sent-back post', async () => {
+    const h = setup('members', { approval: PENDING });
+    await h.service.notifySentBack(WS, POST);
+    expect(h.notifyApprovers).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['members', 'everyone'] as const)(
     'under %s the author still asks, and the view says so',
     async (policy) => {

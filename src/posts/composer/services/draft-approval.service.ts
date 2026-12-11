@@ -262,6 +262,8 @@ export class DraftApprovalService {
    */
   async notifySentBack(workspaceId: string, postId: string): Promise<void> {
     try {
+      // Policy `none`: approvals do not exist, so there is nobody to tell.
+      if (await this.approvalsAreOff(workspaceId)) return;
       const row = await this.findRow(workspaceId, postId);
       const request = row ? readApproval(row.metadata) : null;
       if (!row || row.status !== 'draft' || !request || request.approvedAt) {

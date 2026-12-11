@@ -12,6 +12,8 @@ import { liveWorkspaces } from '../../soft-delete/soft-delete';
 import {
   activationNeedsApproverMessage,
   approvalRequiredByPolicy,
+  effectiveMetadata,
+  readApproval,
 } from '../../lib/draft-approval';
 
 /**
@@ -66,6 +68,48 @@ export function approvalsOffUnder(policy: ApprovalPolicy | null): boolean {
   return policy === 'none';
 }
 
+/** The policy one author sends under: one read serves every check of a send. */
+export interface AuthorPolicy {
+  /** The workspace policy; null for a workspace that is gone. */
+  policy: ApprovalPolicy | null;
+  /** The policy covers this author (see policyCovers). */
+  covers: boolean;
+}
+
+/** No policy service wired (a unit test): nothing is covered or switched off. */
+export const NO_AUTHOR_POLICY: AuthorPolicy = { policy: null, covers: false };
+
+/**
+ * The author's policy, read at most once and only when first asked for. A
+ * send asks for it only when it needs it - the policy covers a new post, or
+ * the stored row carries approval data - so a send with neither costs no
+ * read at all.
+ */
+export function lazyAuthorPolicy(
+  service: ApprovalPolicyService | undefined,
+  workspaceId: string,
+  userId: string,
+): () => Promise<AuthorPolicy> {
+  let read: Promise<AuthorPolicy> | undefined;
+  return () =>
+    (read ??= service
+      ? service.forAuthor(workspaceId, userId)
+      : Promise.resolve(NO_AUTHOR_POLICY));
+}
+
+/**
+ * A stored row's metadata as the approval rules read it (effectiveMetadata:
+ * inert under `none`). Asks for the policy only when the row carries
+ * approval data, so a row without any costs no read.
+ */
+export async function storedApprovalMetadata<T>(
+  authorPolicy: () => Promise<AuthorPolicy>,
+  metadata: T,
+): Promise<T> {
+  if (readApproval(metadata) === null) return metadata;
+  return effectiveMetadata((await authorPolicy()).policy, metadata);
+}
+
 /**
  * Reads the workspace approval policy for a post's author. Used when a draft
  * is first saved (a covered author's draft starts out needing approval), by
@@ -86,7 +130,21 @@ export class ApprovalPolicyService {
   ) {}
 
   async coversAuthor(workspaceId: string, userId: string): Promise<boolean> {
-    return (await this.coveringPolicy(workspaceId, userId)) !== null;
+    return (await this.forAuthor(workspaceId, userId)).covers;
+  }
+
+  /**
+   * The policy and whether it covers this author, in one policy read (plus
+   * the author's role, only when the policy is on). The send paths read
+   * this once: `covers` decides whether a post must carry a request, and
+   * `policy` whether the approval data it carries counts at all (under
+   * `none` it is inert - see effectiveMetadata).
+   */
+  async forAuthor(workspaceId: string, userId: string): Promise<AuthorPolicy> {
+    const policy = await readApprovalPolicy(this.db, workspaceId);
+    if (!policy || policy === 'none') return { policy, covers: false };
+    const role = await this.roles.getRole(workspaceId, userId);
+    return { policy, covers: policyCovers(policy, role) };
   }
 
   /** The workspace has approvals switched off (policy `none`). */
@@ -99,10 +157,8 @@ export class ApprovalPolicyService {
     workspaceId: string,
     userId: string,
   ): Promise<Exclude<ApprovalPolicy, 'none'> | null> {
-    const policy = await readApprovalPolicy(this.db, workspaceId);
-    if (!policy || policy === 'none') return null;
-    const role = await this.roles.getRole(workspaceId, userId);
-    return policyCovers(policy, role) ? policy : null;
+    const { policy, covers } = await this.forAuthor(workspaceId, userId);
+    return covers && policy && policy !== 'none' ? policy : null;
   }
 
   /**

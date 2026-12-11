@@ -26,6 +26,8 @@ import type { DraftsPageDto } from '../dto/draft-ops.dto';
 import type { PlannerPostDto } from '../dto/planner-post.dto';
 import type { CallerRole } from '../../workspace-members/caller-role';
 import { buildDuplicate, type DuplicateOptions } from '../lib/duplicate-post';
+import { readApproval } from '../lib/draft-approval';
+import { readApprovalPolicy } from '../composer/services/approval-policy.service';
 import { decodeDraftCursor, encodeDraftCursor } from '../lib/draft-cursor';
 import { PlannerPostsService } from './planner-posts.service';
 import { liveWorkspaces } from '../soft-delete/soft-delete';
@@ -144,9 +146,14 @@ export class PostDraftsService {
       .from(posts)
       .where(and(eq(posts.id, postId), eq(posts.workspaceId, workspaceId)));
     if (!source) throw new NotFoundException('Post not found');
+    // The policy decides whether a request on the source is copied (under
+    // `none` it is inert), so it is read only when there is one.
+    const policy = readApproval(source.metadata)
+      ? await readApprovalPolicy(this.db, workspaceId)
+      : null;
     const [created] = await this.db
       .insert(posts)
-      .values(buildDuplicate(source, userId, opts))
+      .values(buildDuplicate(source, userId, opts, policy))
       .returning({ id: posts.id });
     return this.planner.getOne(workspaceId, created.id);
   }
