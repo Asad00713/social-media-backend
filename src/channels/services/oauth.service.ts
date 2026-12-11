@@ -808,8 +808,16 @@ export class OAuthService {
       Accept: 'application/json',
     };
 
-    // Twitter requires Basic Auth for refresh token
-    if (platform === 'twitter') {
+    // The same client authentication as the code exchange: Pinterest,
+    // Twitter and Reddit require HTTP Basic on their token endpoint for the
+    // refresh_token grant too (Pinterest documents it; sending the secret in
+    // the body instead got the refresh refused and the channel marked
+    // expired every 30 days).
+    if (
+      platform === 'pinterest' ||
+      platform === 'twitter' ||
+      platform === 'reddit'
+    ) {
       const basicAuth = Buffer.from(
         `${credentials.clientId}:${credentials.clientSecret}`,
       ).toString('base64');
@@ -821,6 +829,11 @@ export class OAuthService {
     } else {
       tokenParams.set('client_id', credentials.clientId);
       tokenParams.set('client_secret', credentials.clientSecret);
+    }
+
+    // Reddit spam-blocks generic User-Agents, as in the code exchange.
+    if (platform === 'reddit') {
+      headers['User-Agent'] = process.env.REDDIT_USER_AGENT ?? 'Schedura/1.0';
     }
 
     // Every failure says whether the platform refused the grant (definitive:
