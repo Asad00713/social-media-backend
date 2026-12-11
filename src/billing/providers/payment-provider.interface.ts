@@ -30,6 +30,43 @@ export type PlanChangeDirection = 'up' | 'down';
 
 export interface PlanChangeOptions {
   endCancellation?: boolean;
+  /**
+   * Unix seconds: prorate an `up` change as though made at this moment, the
+   * one its quote was priced at (`ProrationQuote.prorationDate`), so the charge
+   * equals the quote. Validated by the caller; ignored for `down`.
+   */
+  prorationDate?: number;
+}
+
+/**
+ * One prorated line of an upgrade, as the provider would invoice it now: a
+ * negative amount is the credit for the unused time on the old price, a
+ * positive one the charge for the rest of the period on the new price.
+ * `amountCents` includes any tax the provider adds on top of the line, so the
+ * sum is what is collected. `itemType` is null for a line the provider names
+ * no item of ours for.
+ */
+export interface ProrationQuoteLine {
+  itemType: ProviderItemType | null;
+  amountCents: number;
+}
+
+/**
+ * Which price a credit line was priced at. `current_price`: the price the item
+ * holds now (Stripe's `classic` billing mode). `last_billed`: the amount the
+ * item was last invoiced at (Stripe's `flexible` mode, the default for every
+ * subscription created on API 2025-09-30.clover or later). The two differ only
+ * after a price swap that billed nothing, such as a scheduled downgrade.
+ */
+export type ProrationCreditBasis = 'current_price' | 'last_billed';
+
+export interface ProrationQuote {
+  currency: string;
+  /** Null when the provider did not say; a caller that depends on it has no figure. */
+  creditBasis: ProrationCreditBasis | null;
+  /** Unix seconds the proration was priced at; charge with the same one. */
+  prorationDate: number;
+  lines: ProrationQuoteLine[];
 }
 
 /**
@@ -192,6 +229,17 @@ export interface PaymentProviderAdapter {
     direction: PlanChangeDirection,
     opts?: PlanChangeOptions,
   ): Promise<void>;
+
+  /**
+   * The prorated lines an UPGRADE to `newPlanCode` would invoice right now,
+   * priced by the provider itself, so the owner sees the amount the upgrade
+   * then collects. Nothing changes at the provider. Optional: only Stripe
+   * can preview a proration, and a caller without it shows no figure.
+   */
+  quotePlanChange?(
+    subscriptionId: number,
+    newPlanCode: string,
+  ): Promise<ProrationQuote>;
 
   purchaseAddon(
     subscriptionId: number,

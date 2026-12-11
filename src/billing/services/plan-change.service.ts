@@ -11,6 +11,7 @@ import {
   subscriptions,
   subscriptionItems,
   plans,
+  addonPricing,
   workspaceUsage,
   subscriptionChanges,
   workspace,
@@ -27,13 +28,21 @@ import { ProviderRegistryService } from '../providers/provider-registry.service'
 import { createStripeSubscriptionDirect } from '../providers/stripe-direct-subscribe.util';
 import { writeStripeBasePlanRow } from '../providers/stripe-provider-row.util';
 import { clearStaleStripeSubscription } from '../providers/stripe-stale-subscription.util';
-import type { PlanChangeOptions } from '../providers/payment-provider.interface';
+import type {
+  PlanChangeOptions,
+  ProrationQuote,
+} from '../providers/payment-provider.interface';
 import {
   BillingEmailService,
   billingEmailKey,
   formatMonthlyPrice,
 } from './billing-email.service';
 import { liveWorkspaces } from '../../posts/soft-delete/soft-delete';
+
+/** How old a quoted proration moment may be and still be charged at. */
+const PRORATION_DATE_MAX_AGE_S = 60 * 60;
+/** Clock drift allowed between the instance that quoted and the one charging. */
+const PRORATION_DATE_SKEW_S = 60;
 
 export interface PlanChangePreview {
   currentPlan: {
@@ -48,6 +57,19 @@ export interface PlanChangePreview {
   };
   isUpgrade: boolean;
   proratedAmountCents: number;
+  /**
+   * What confirming charges today, in cents: the provider's own proration for
+   * an upgrade, 0 for a downgrade (it starts at renewal). Null when it is not
+   * known: the caller did not ask for a quote, the provider cannot give one,
+   * or the quote failed. A null is shown as no figure, never as $0.
+   */
+  amountDueNowCents: number | null;
+  /**
+   * Unix seconds the quote was priced at, null with no figure. The confirm
+   * sends it back (`ChangePlanBodyDto.prorationDate`) so the upgrade is
+   * prorated at the same second and charges exactly `amountDueNowCents`.
+   */
+  prorationDate: number | null;
   effectiveDate: string;
   newLimits: {
     channelsPerWorkspace: number;
@@ -112,11 +134,16 @@ export class PlanChangeService {
     return rows as ProviderSubscription[];
   }
 
-  // Preview plan change (shows proration, validation issues)
+  /**
+   * Preview a plan change: validation issues, and with `quote` what it charges
+   * today. `quote` asks the provider (one Stripe call), so only the preview the
+   * owner reads sets it; `changePlan` validates through here without it.
+   */
   async previewPlanChange(
     workspaceId: string,
     userId: string,
     newPlanCode: string,
+    opts: { quote?: boolean } = {},
   ): Promise<PlanChangePreview> {
     // 1. Verify ownership
     const ws = await db
@@ -218,6 +245,21 @@ export class PlanChangeService {
       }
     }
 
+    // The provider's own figure replaces the estimate above whenever there is
+    // one: the estimate ignores add-ons and reads a legacy Stripe column that
+    // is empty on accounts the Stripe adapter created, where it said $0.
+    let amountDueNowCents: number | null = null;
+    let prorationDate: number | null = null;
+    if (!isUpgrade) amountDueNowCents = 0;
+    else if (opts.quote) {
+      const quoted = await this.quoteUpgrade(sub, newPlanCode);
+      amountDueNowCents = quoted?.amountCents ?? null;
+      prorationDate = quoted?.prorationDate ?? null;
+    }
+    if (isUpgrade && amountDueNowCents !== null) {
+      proratedAmountCents = amountDueNowCents;
+    }
+
     return {
       currentPlan: {
         code: current.code,
@@ -231,6 +273,8 @@ export class PlanChangeService {
       },
       isUpgrade,
       proratedAmountCents,
+      amountDueNowCents,
+      prorationDate,
       effectiveDate: isUpgrade ? 'immediate' : 'end_of_period',
       newLimits: {
         channelsPerWorkspace: target.channelsPerWorkspace,
@@ -250,6 +294,8 @@ export class PlanChangeService {
     options?: {
       forceDowngrade?: boolean; // Bypass validation (admin use)
       immediateDowngrade?: boolean; // Don't wait for period end
+      /** The preview's `prorationDate`; see `usableProrationDate`. */
+      prorationDate?: number;
     },
   ): Promise<PlanChangeResult> {
     this.logger.log(
@@ -402,12 +448,18 @@ export class PlanChangeService {
       if (pendingDowngrade) {
         await adapter.changePlan(sub.id, oldPlanCode, 'down');
       }
+      // Charge at the moment the owner's quote was priced at, so the charge
+      // is the figure they confirmed. Only for the upgrade call itself, never
+      // for the price put back above.
+      const prorationDate = preview.isUpgrade
+        ? this.usableProrationDate(options?.prorationDate, sub)
+        : undefined;
       try {
         await adapter.changePlan(
           sub.id,
           newPlanCode,
           preview.isUpgrade ? 'up' : 'down',
-          ...endCancellationIfAny(sub),
+          ...endCancellationIfAny(sub, prorationDate),
         );
       } catch (err) {
         if (pendingDowngrade) {
@@ -1043,15 +1095,164 @@ export class PlanChangeService {
       },
     };
   }
+
+  /**
+   * The preview's `prorationDate`, if it is a moment that preview could have
+   * priced at: not in the future (beyond a minute of clock drift between
+   * instances), not older than an hour (a confirm dialog left open, not a
+   * replayed request), and not before the current period (Stripe rejects
+   * those). Anything else is ignored and the upgrade prorates at now, as it
+   * did before quotes existed: a few cents off the quote, never a failed
+   * charge. An earlier moment can only ever charge more, never less.
+   */
+  private usableProrationDate(
+    moment: number | undefined,
+    sub: Pick<typeof subscriptions.$inferSelect, 'id' | 'currentPeriodStart'>,
+  ): number | undefined {
+    if (moment === undefined) return undefined;
+    const nowS = Math.floor(Date.now() / 1000);
+    const periodStartS = sub.currentPeriodStart
+      ? Math.floor(new Date(sub.currentPeriodStart).getTime() / 1000)
+      : null;
+    const usable =
+      Number.isInteger(moment) &&
+      moment <= nowS + PRORATION_DATE_SKEW_S &&
+      moment >= nowS - PRORATION_DATE_MAX_AGE_S &&
+      (periodStartS === null || moment >= periodStartS);
+    if (!usable) {
+      this.logger.warn(
+        `Subscription ${sub.id}: ignoring proration moment ${moment} (now ${nowS}); prorating at now.`,
+      );
+      return undefined;
+    }
+    return moment;
+  }
+
+  /**
+   * What an upgrade to `newPlanCode` charges today, from the provider's own
+   * proration preview. Null when the provider cannot quote or the quote fails:
+   * the preview still answers, just without a figure.
+   */
+  private async quoteUpgrade(
+    sub: typeof subscriptions.$inferSelect,
+    newPlanCode: string,
+  ): Promise<{ amountCents: number; prorationDate: number } | null> {
+    try {
+      const adapter = await this.providers.adapterForSubscription(sub.id);
+      if (!adapter.quotePlanChange) return null;
+      const quote = await adapter.quotePlanChange(sub.id, newPlanCode);
+      return {
+        amountCents: Math.max(0, await this.chargedNow(sub, quote)),
+        prorationDate: quote.prorationDate,
+      };
+    } catch (err) {
+      this.logger.warn(
+        `Subscription ${sub.id}: no upgrade quote for ${newPlanCode}: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      return null;
+    }
+  }
+
+  /**
+   * The sum `changePlan` will collect. With a paid downgrade scheduled, Stripe
+   * already holds the lower prices; `changePlan` restores the paid prices
+   * first, so the real credit is the paid price's share of the unused time.
+   *
+   * Whether the preview needs correcting depends on the billing mode:
+   * - `last_billed` (flexible, every subscription we create): Stripe credits
+   *   the amount the item was last billed, the paid price, already. The lower
+   *   price billed nothing, so the preview is the charge as it stands.
+   * - `current_price` (classic): Stripe credits the lower price the item holds
+   *   now, so each credit is scaled by paid/lower.
+   * - unknown: no figure, rather than a guess off by the whole difference.
+   *
+   * Throws for unknown or for a credited line with no price to scale by, which
+   * `quoteUpgrade` turns into "no figure".
+   */
+  private async chargedNow(
+    sub: typeof subscriptions.$inferSelect,
+    quote: ProrationQuote,
+  ): Promise<number> {
+    const scheduled = sub.scheduledPlanCode;
+    const restoresPaidPrice = !!scheduled && scheduled !== 'FREE';
+    if (restoresPaidPrice && !quote.creditBasis) {
+      throw new Error(
+        'the provider did not say which price it credited the unused time at',
+      );
+    }
+    const factor =
+      restoresPaidPrice && quote.creditBasis === 'current_price'
+        ? await this.paidOverScheduled(sub.planCode, scheduled)
+        : null;
+
+    let total = 0;
+    for (const line of quote.lines) {
+      if (!factor || line.amountCents >= 0) {
+        total += line.amountCents;
+        continue;
+      }
+      const f = line.itemType ? factor.get(line.itemType) : undefined;
+      if (f === undefined) {
+        throw new Error(
+          `no ${line.itemType ?? 'unnamed'} price to scale a credit by`,
+        );
+      }
+      total += Math.round(line.amountCents * f);
+    }
+    return total;
+  }
+
+  /** Per item type, the paid plan's price over the scheduled plan's. */
+  private async paidOverScheduled(
+    paidCode: string,
+    scheduledCode: string,
+  ): Promise<Map<string, number>> {
+    const codes = [paidCode, scheduledCode];
+    const basePrices = await db
+      .select({ code: plans.code, basePriceCents: plans.basePriceCents })
+      .from(plans)
+      .where(inArray(plans.code, codes));
+    const addonPrices = await db
+      .select({
+        planCode: addonPricing.planCode,
+        addonType: addonPricing.addonType,
+        pricePerUnitCents: addonPricing.pricePerUnitCents,
+      })
+      .from(addonPricing)
+      .where(inArray(addonPricing.planCode, codes));
+
+    const priceOf = new Map<string, number>();
+    for (const p of basePrices)
+      priceOf.set(`${p.code}:BASE_PLAN`, p.basePriceCents);
+    for (const a of addonPrices) {
+      priceOf.set(`${a.planCode}:${a.addonType}`, a.pricePerUnitCents);
+    }
+
+    const factor = new Map<string, number>();
+    const types = new Set([...priceOf.keys()].map((k) => k.split(':')[1]));
+    for (const type of types) {
+      const paid = priceOf.get(`${paidCode}:${type}`);
+      const lower = priceOf.get(`${scheduledCode}:${type}`);
+      if (paid && lower) factor.set(type, paid / lower);
+    }
+    return factor;
+  }
 }
 
 /**
  * The extra `changePlan` argument for an account that cancelled at period end
- * and is now picking a plan: none at all otherwise, so the provider call is
- * the same as it always was.
+ * and is now picking a plan, and for an upgrade the owner was quoted for: none
+ * at all otherwise, so the provider call is the same as it always was.
  */
 function endCancellationIfAny(
   sub: Pick<typeof subscriptions.$inferSelect, 'cancelAtPeriodEnd'>,
+  prorationDate?: number,
 ): [] | [PlanChangeOptions] {
-  return sub.cancelAtPeriodEnd ? [{ endCancellation: true }] : [];
+  const opts: PlanChangeOptions = {
+    ...(sub.cancelAtPeriodEnd ? { endCancellation: true } : {}),
+    ...(prorationDate !== undefined ? { prorationDate } : {}),
+  };
+  return Object.keys(opts).length > 0 ? [opts] : [];
 }
