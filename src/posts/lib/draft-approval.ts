@@ -235,6 +235,22 @@ export function clearRejection(approval: DraftApproval): DraftApproval {
 /** 403 code: the workspace approval policy forbids this action. */
 export const APPROVAL_REQUIRED_BY_POLICY = 'APPROVAL_REQUIRED_BY_POLICY';
 
+/** 403 code: the workspace approval policy is `none`, so approvals do not exist. */
+export const APPROVALS_OFF = 'APPROVALS_OFF';
+
+/**
+ * The 403 for asking, approving or sending back while the workspace policy
+ * is `none`, in the `{ statusCode, error, code, message }` shape.
+ */
+export function approvalsOffRefusal(): ForbiddenException {
+  return new ForbiddenException({
+    statusCode: 403,
+    error: 'Forbidden',
+    code: APPROVALS_OFF,
+    message: 'Approvals are off in this workspace.',
+  });
+}
+
 /**
  * Why a campaign, evergreen or drip activation is refused under the policy.
  * Under `everyone` an ADMIN is covered too, so only the owner can launch.

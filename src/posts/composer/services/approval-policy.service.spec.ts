@@ -163,3 +163,29 @@ describe('assertPolicyAllowsDirectSend', () => {
     expect(codeOf(() => assertPolicyAllowsDirectSend(false, null))).toBeNull();
   });
 });
+
+describe('ApprovalPolicyService.isOff', () => {
+  function build(policy: ApprovalPolicy | null) {
+    const db = {
+      select: () => ({
+        from: () => ({
+          where: () => ({
+            limit: async () => (policy ? [{ approvalPolicy: policy }] : []),
+          }),
+        }),
+      }),
+    };
+    return new ApprovalPolicyService(db as any, {} as any);
+  }
+
+  it.each<[ApprovalPolicy | null, boolean]>([
+    ['none', true],
+    ['members', false],
+    ['everyone', false],
+    // Gone: the route guard has refused every caller before this is asked,
+    // so it is not read as a switch.
+    [null, false],
+  ])('policy %s reads as off: %s', async (policy, off) => {
+    await expect(build(policy).isOff('ws-1')).resolves.toBe(off);
+  });
+});
