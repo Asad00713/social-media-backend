@@ -600,7 +600,7 @@ export class WorkspaceService {
     };
     // The row, then (approvals off) the clear, on one executor.
     const writeSettings = async (
-      db: Pick<DbType, 'update' | 'insert'>,
+      db: Pick<DbType, 'select' | 'update' | 'insert'>,
     ): Promise<void> => {
       saved.row = await writeRow(db);
       // No row: the workspace went in between, and there is nothing to clear.

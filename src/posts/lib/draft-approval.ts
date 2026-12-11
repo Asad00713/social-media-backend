@@ -382,6 +382,47 @@ export function approvalState(
     : 'pending';
 }
 
+/** The approvals board's three buckets. */
+export type ApprovalBucket = 'awaiting' | 'rejected' | 'approved';
+
+/** Where one request sits on the board, and the facts that put it there. */
+export interface ApprovalPlacement {
+  approval: DraftApproval;
+  state: ApprovalState;
+  bucket: ApprovalBucket;
+  showRejection: boolean;
+  stale: boolean;
+}
+
+/**
+ * The one rule for which bucket a draft's request belongs in. The board,
+ * the "Approvals off" dialog's pending count and the count the switch
+ * reports all read it, so the three can never disagree. Null when the row's
+ * `approval` is not a usable request.
+ */
+export function placeApproval(
+  row: ApprovableContent,
+): ApprovalPlacement | null {
+  const approval = readApproval(row.metadata);
+  if (!approval) return null;
+  const state = approvalState(approval, contentFingerprint(row));
+  // An approval that was granted and then edited reads as `pending`,
+  // because the fingerprint no longer matches. Keeping the grant's own
+  // stamp is what separates "never approved" from "approved, then
+  // edited" - the board says so, and both need an approver.
+  const stale = state === 'pending' && !!approval.approvedAt;
+  // A grant and a rejection never show together: approving clears the
+  // rejection, and a rejection withdraws the grant. The state decides
+  // which one is live, the same way the per-draft view does.
+  const showRejection = !!approval.rejectedAt && state !== 'approved';
+  const bucket: ApprovalBucket = showRejection
+    ? 'rejected'
+    : state === 'approved'
+      ? 'approved'
+      : 'awaiting';
+  return { approval, state, bucket, showRejection, stale };
+}
+
 /**
  * Refuses to let a post that needs approval go out without one that covers
  * exactly this content. Call before any write, job or publisher call.

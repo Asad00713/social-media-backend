@@ -11,11 +11,9 @@ import { assertRoleCan } from '../../../workspace-members/workspace-role.guard';
 import {
   ALLOW_SELF_APPROVAL,
   APPROVE_CAPABILITY,
-  approvalState,
-  contentFingerprint,
+  placeApproval,
   readApproval,
   type ApprovalState,
-  type DraftApproval,
 } from '../../lib/draft-approval';
 import { readyPreview } from '../../services/post-drafts.service';
 import { livePosts } from '../../soft-delete/soft-delete';
@@ -101,41 +99,6 @@ type RequestRow = Pick<
   | 'scheduledAt'
 >;
 
-/** Where one request sits on the board, and the facts that put it there. */
-interface Placement {
-  approval: DraftApproval;
-  state: ApprovalState;
-  bucket: keyof Pick<ApprovalsList, 'awaiting' | 'rejected' | 'approved'>;
-  showRejection: boolean;
-  stale: boolean;
-}
-
-/**
- * The one rule for which bucket a request belongs in, shared by the board
- * and the confirm dialog's count so the two can never disagree. Null when
- * the row's `approval` is not a usable request.
- */
-function place(row: RequestRow): Placement | null {
-  const approval = readApproval(row.metadata);
-  if (!approval) return null;
-  const state = approvalState(approval, contentFingerprint(row));
-  // An approval that was granted and then edited reads as `pending`,
-  // because the fingerprint no longer matches. Keeping the grant's own
-  // stamp is what separates "never approved" from "approved, then
-  // edited" — the board says so, and both need an approver.
-  const stale = state === 'pending' && !!approval.approvedAt;
-  // A grant and a rejection never show together: approving clears the
-  // rejection, and a rejection withdraws the grant. The state decides
-  // which one is live, the same way the per-draft view does.
-  const showRejection = !!approval.rejectedAt && state !== 'approved';
-  const bucket = showRejection
-    ? 'rejected'
-    : state === 'approved'
-      ? 'approved'
-      : 'awaiting';
-  return { approval, state, bucket, showRejection, stale };
-}
-
 const canApproveAs = (role: CallerRole): boolean =>
   role === 'SUPER_ADMIN' ||
   (role !== undefined && roleCan(role, APPROVE_CAPABILITY));
@@ -209,7 +172,7 @@ export class ApprovalsListService {
     );
 
     for (const row of rows) {
-      const placement = place(row);
+      const placement = placeApproval(row);
       if (!placement) continue;
       const { approval, state, bucket, showRejection, stale } = placement;
 
@@ -270,7 +233,7 @@ export class ApprovalsListService {
     const rows = await this.requestRows(workspaceId, null);
     let pending = 0;
     for (const row of rows) {
-      const placement = place(row);
+      const placement = placeApproval(row);
       if (placement && placement.bucket !== 'approved') pending += 1;
     }
     return { pending };

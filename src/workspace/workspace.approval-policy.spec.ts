@@ -3,6 +3,7 @@ import { ConflictException, Logger, NotFoundException } from '@nestjs/common';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import type { SQL } from 'drizzle-orm';
 import { posts, postHistory, workspace } from '../drizzle/schema';
+import { newApprovalRequest } from '../posts/lib/draft-approval';
 import type { CloudflareR2Service } from '../media/cloudflare-r2.service';
 import { WorkspaceService } from './workspace.service';
 import type { WorkspaceTimezoneMoveService } from './workspace-timezone-move.service';
@@ -52,24 +53,43 @@ function makeService(
       if (opts.emitThrows) throw new Error('socket gone');
     }),
   };
+  // Drafts waiting on an approver: what the clear reads (locked) and counts.
   const cleared = Array.from({ length: opts.cleared ?? 0 }, (_, i) => ({
     id: `p-${i}`,
-    status: i % 2 ? 'scheduled' : 'draft',
+    content: 'caption',
+    mediaItems: [],
+    platformContent: {},
+    targets: [],
+    metadata: { approval: newApprovalRequest('author') },
   }));
   // One executor shape for the root db and both transactions, tagged so a
   // test can tell which one ran each write.
   const executor = (on: string) => ({
+    // Locked reads: the drafts the clear counts.
+    select: () => ({
+      from: (table: unknown) => ({
+        where: () => ({
+          for: async () => (table === posts ? cleared : []),
+        }),
+      }),
+    }),
     update: (table: unknown) => ({
       set: (set: Record<string, unknown>) => ({
-        where: (where: SQL) => ({
-          returning: async () => {
-            writes.push({ on, table, set, where });
-            if (table === workspace) {
+        where: (where: SQL) => {
+          const record = () => writes.push({ on, table, set, where });
+          return {
+            // The workspace row is written with RETURNING ...
+            returning: async () => {
+              record();
               return opts.rowGone ? [] : [{ ...EXISTING, ...set }];
-            }
-            return table === posts ? cleared : [];
-          },
-        }),
+            },
+            // ... the clear without.
+            then: (ok: (v: unknown) => unknown) => {
+              record();
+              return Promise.resolve(undefined).then(ok);
+            },
+          };
+        },
       }),
     }),
     insert: (table: unknown) => ({
@@ -187,8 +207,8 @@ describe('WorkspaceService.update approval policy', () => {
       expect.objectContaining({
         postId: 'p-1',
         action: 'approval_cleared',
-        previousStatus: 'scheduled',
-        newStatus: 'scheduled',
+        previousStatus: 'draft',
+        newStatus: 'draft',
         performedById: 'u-admin',
       }),
     ]);
