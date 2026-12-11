@@ -48,6 +48,7 @@ import {
   type TimezoneMoveResult,
 } from './workspace-timezone-move.service';
 import { QUEUES } from '../queue/queue.module';
+import { clearWorkspaceApprovals } from '../posts/lib/clear-approvals';
 
 export type { TimezoneMoveResult };
 import { livePosts, liveWorkspaces } from '../posts/soft-delete/soft-delete';
@@ -485,13 +486,23 @@ export class WorkspaceService {
   /**
    * Who may call this is decided by the route (`workspace:manage`), not here:
    * an ADMIN edits General as readily as the owner, so there is no owner check.
+   *
+   * Saving `approvalPolicy: 'none'` ("None" in Planable: approvals do not
+   * exist) also clears every live post's approval request, in the same
+   * transaction as the policy write, and records each as `approval_cleared`
+   * by `actorId`. `clearedApprovals` says how many; it is 0 for any other
+   * save, a switch between `members` and `everyone` included.
    */
   async update(
     workspaceId: string,
     updateWorkspaceDto: UpdateWorkspaceDto,
+    // Optional for the specs that predate it; the controller always passes
+    // the caller. Only a clear's history rows read it (null = no actor).
+    actorId: string | null = null,
   ): Promise<{
     workspace: Workspace;
     timezoneMove: TimezoneMoveResult | null;
+    clearedApprovals: number;
   }> {
     // Not a column: the time-zone move reads it, the row never stores it.
     const { applyTimezoneToChannels, ...columns } = updateWorkspaceDto;
@@ -572,21 +583,44 @@ export class WorkspaceService {
     // onto it. A save without the flag takes no lock.
     const moveToZone =
       applyTimezoneToChannels === true ? columns.timezone : undefined;
+
+    // Approvals off: every request goes with the switch, or none does. Run
+    // on every save that names 'none', not only on a change, so a request a
+    // save wrote back just as the policy changed is cleared by saving again.
+    const clearsApprovals = columns.approvalPolicy === 'none';
+
     // Filled by whichever path writes the row.
-    const saved: { row?: Workspace } = {};
+    const saved: { row?: Workspace; clearedApprovals: number } = {
+      clearedApprovals: 0,
+    };
+    // The row, then (approvals off) the clear, on one executor.
+    const writeSettings = async (
+      db: Pick<DbType, 'update' | 'insert'>,
+    ): Promise<void> => {
+      saved.row = await writeRow(db);
+      // No row: the workspace went in between, and there is nothing to clear.
+      if (clearsApprovals && saved.row) {
+        saved.clearedApprovals = await clearWorkspaceApprovals(
+          db,
+          workspaceId,
+          actorId,
+        );
+      }
+    };
     let timezoneMove: TimezoneMoveResult | null = null;
     if (moveToZone === undefined) {
-      saved.row = await writeRow(this.db);
+      if (clearsApprovals) {
+        await this.db.transaction((tx) => writeSettings(tx));
+      } else {
+        // A plain save is one statement: no transaction to open.
+        saved.row = await writeRow(this.db);
+      }
     } else {
       timezoneMove = await this.timezoneMove.moveExisting(
         workspaceId,
         existingWorkspace.timezone,
         moveToZone,
-        {
-          writeFirst: async (tx) => {
-            saved.row = await writeRow(tx);
-          },
-        },
+        { writeFirst: writeSettings },
       );
     }
     // Deleted between the read above and the write.
@@ -604,7 +638,11 @@ export class WorkspaceService {
       await this.rescheduleReports(workspaceId, columns.timezone);
     }
 
-    return { workspace: saved.row, timezoneMove };
+    return {
+      workspace: saved.row,
+      timezoneMove,
+      clearedApprovals: saved.clearedApprovals,
+    };
   }
 
   /**

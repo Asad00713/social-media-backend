@@ -82,8 +82,12 @@ export interface TimezoneMoveJob {
 }
 
 export interface MoveExistingOptions {
-  /** A write that must commit with the move, or not at all. */
-  writeFirst?: (tx: Executor) => Promise<void>;
+  /**
+   * A write that must commit with the move, or not at all. It may insert as
+   * well: the settings save clears approval requests and records each one
+   * when the same save switches approvals off.
+   */
+  writeFirst?: (tx: Executor & Pick<DbType, 'insert'>) => Promise<void>;
 }
 
 export interface MovablePost {

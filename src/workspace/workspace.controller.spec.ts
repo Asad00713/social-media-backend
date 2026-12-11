@@ -95,6 +95,7 @@ describe('WorkspaceController behaviour', () => {
           inviteLinkCode: 'x',
         },
         timezoneMove: null,
+        clearedApprovals: 0,
       }),
       deletionPreview: jest.fn().mockResolvedValue({ channels: 2 }),
       remove: jest
@@ -121,18 +122,44 @@ describe('WorkspaceController behaviour', () => {
     expect(service.findDetail).toHaveBeenCalledWith('ws-1');
   });
 
-  it('update answers the detail, never the raw row, plus timezoneMove', async () => {
+  it('update answers the detail, never the raw row, plus timezoneMove and clearedApprovals', async () => {
     const { controller, service, detail } = make();
-    const res = await controller.update('ws-1', { name: 'Acme' });
-    expect(service.update).toHaveBeenCalledWith('ws-1', { name: 'Acme' });
+    const res = await controller.update('ws-1', { name: 'Acme' }, user);
+    expect(service.update).toHaveBeenCalledWith(
+      'ws-1',
+      { name: 'Acme' },
+      'user-1',
+    );
     expect(res).toEqual({
       success: true,
       message: 'Workspace updated successfully',
       data: detail,
       timezoneMove: null,
+      clearedApprovals: 0,
     });
     expect(JSON.stringify(res)).not.toContain('maestroAnthropicKey');
     expect(JSON.stringify(res)).not.toContain('inviteLinkCode');
+  });
+
+  it('update hands the caller to the service and answers how many approvals it cleared', async () => {
+    const { controller, service } = make();
+    service.update.mockResolvedValueOnce({
+      workspace: { id: 'ws-1' },
+      timezoneMove: null,
+      clearedApprovals: 7,
+    });
+    const res = await controller.update(
+      'ws-1',
+      { approvalPolicy: 'none' },
+      user,
+    );
+    // The caller is who the history rows name for each cleared request.
+    expect(service.update).toHaveBeenCalledWith(
+      'ws-1',
+      { approvalPolicy: 'none' },
+      'user-1',
+    );
+    expect(res.clearedApprovals).toBe(7);
   });
 
   it('publishingDefaults answers the three switches', async () => {

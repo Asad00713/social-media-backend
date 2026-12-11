@@ -114,11 +114,15 @@ export class WorkspaceController {
   async update(
     @Param('workspaceId') workspaceId: string,
     @Body() updateWorkspaceDto: UpdateWorkspaceDto,
+    @CurrentUser() user: { userId: string; email: string },
   ) {
-    const { timezoneMove } = await this.workspaceService.update(
-      workspaceId,
-      updateWorkspaceDto,
-    );
+    const { timezoneMove, clearedApprovals } =
+      await this.workspaceService.update(
+        workspaceId,
+        updateWorkspaceDto,
+        // Named on each approval request a switch to 'none' clears.
+        user.userId,
+      );
 
     return {
       success: true,
@@ -127,6 +131,9 @@ export class WorkspaceController {
       // key and the join-link code, and an ADMIN now receives this response.
       data: await this.workspaceService.findDetail(workspaceId),
       timezoneMove,
+      // Posts whose approval request a switch to 'none' removed; 0 otherwise.
+      // Nothing is announced per post: the settings page refetches.
+      clearedApprovals,
     };
   }
 
