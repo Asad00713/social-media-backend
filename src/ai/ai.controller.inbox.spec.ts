@@ -3,6 +3,8 @@ import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import type { App } from 'supertest/types';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { PlanFeatureGuard } from '../billing/plan/plan-feature.guard';
+import { SubscriptionLookupService } from '../billing/services/subscription-lookup.service';
 import { REQUIRE_CAPABILITY } from '../workspace-members/require-capability.decorator';
 import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
 import { WorkspaceRoleService } from '../workspace-members/workspace-role.service';
@@ -25,6 +27,11 @@ describe('AiController inbox routes over HTTP', () => {
   let app: INestApplication<App>;
   const roles = { getRole: jest.fn(), isPlatformSuperAdmin: jest.fn() };
   const inboxAi = { suggestReply: jest.fn(), quickReplies: jest.fn() };
+  // Free on purpose: the controller carries PlanFeatureGuard for the
+  // transcribe route only, and these routes must not feel it.
+  const lookup = {
+    findByWorkspaceId: jest.fn(() => Promise.resolve({ planCode: 'FREE' })),
+  };
   const suggestUrl = `/ai/workspaces/${WS}/inbox/suggest-reply`;
   const quickUrl = `/ai/workspaces/${WS}/inbox/quick-replies`;
 
@@ -34,6 +41,8 @@ describe('AiController inbox routes over HTTP', () => {
       providers: [
         WorkspaceRoleGuard,
         { provide: WorkspaceRoleService, useValue: roles },
+        PlanFeatureGuard,
+        { provide: SubscriptionLookupService, useValue: lookup },
         { provide: GroqService, useValue: {} },
         { provide: AiTokenService, useValue: {} },
         { provide: ElevenLabsSttService, useValue: {} },
@@ -168,6 +177,22 @@ describe('AiController inbox routes over HTTP', () => {
       conversationId: CONV,
       commentId: COMMENT,
     });
+  });
+
+  it('the video editor gate stays on transcribe: a Free plan drafts replies without a plan lookup', async () => {
+    // PlanFeatureGuard sits on the whole controller. Only a route carrying
+    // @RequiresFeature may consult the plan; anything else would put a query
+    // on every AI call and, worse, a wrong decorator on the class would lock
+    // Free out of every AI action at once.
+    await request(app.getHttpServer())
+      .post(suggestUrl)
+      .send({ conversationId: CONV })
+      .expect(200);
+    await request(app.getHttpServer())
+      .post(quickUrl)
+      .send({ conversationId: CONV, commentId: COMMENT })
+      .expect(200);
+    expect(lookup.findByWorkspaceId).not.toHaveBeenCalled();
   });
 
   it('quick-replies: a non-uuid workspace is a 400', async () => {

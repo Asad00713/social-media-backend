@@ -49,6 +49,8 @@ import {
 } from './dto/ai.dto';
 import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
 import { RequireCapability } from '../workspace-members/require-capability.decorator';
+import { PlanFeatureGuard } from '../billing/plan/plan-feature.guard';
+import { RequiresFeature } from '../billing/plan/requires-feature.decorator';
 import { BrandVoiceService } from '../brand-voice/brand-voice.service';
 import {
   brandVoicePrompt,
@@ -69,7 +71,10 @@ export interface TranscribeResponse {
 }
 
 @Controller('ai')
-@UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
+// PlanFeatureGuard does nothing on a route without @RequiresFeature (no plan
+// lookup either), so it costs the other AI routes nothing. It runs after the
+// membership guard, so a stranger hears "not your workspace", never "upgrade".
+@UseGuards(JwtAuthGuard, WorkspaceRoleGuard, PlanFeatureGuard)
 export class AiController {
   constructor(
     private readonly groqService: GroqService,
@@ -629,12 +634,24 @@ export class AiController {
   }
 
   /**
-   * Transcribe audio to text (voice input for AI prompts)
+   * Transcribe audio to text, with per-word timings.
    * Max duration: 3 minutes
    * Supported formats: MP3, WAV, WebM, OGG, M4A
+   *
+   * Basic and up (`media:video-edit`): this is the one server-side step of
+   * the video editor (auto-captions); the rest of the editor renders in the
+   * browser. Metered in AI credits on top of the gate, as before.
+   *
+   * The route is shared. Inbox voice replies (`inbox:use`, Basic) and
+   * Maestro's voice input (`maestro:use`, Pro) post here too and already sit
+   * at or above Basic, so the gate changes nothing for them. Composer
+   * dictation (the mic in the composer's Maestro panel) also posts here; it
+   * waits on Maestro's launch, and once live it is Basic and up through this
+   * gate. Splitting a captions-only route would be the way to change that.
    */
   @Post('workspaces/:workspaceId/transcribe')
   @RequireCapability('posts:draft')
+  @RequiresFeature('media:video-edit')
   @HttpCode(HttpStatus.OK)
   @UseInterceptors(
     FileInterceptor('audio', {

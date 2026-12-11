@@ -53,10 +53,22 @@ describe('plan feature gating', () => {
       'campaigns:drip',
       'campaigns:multi-channel',
       'library:canva-import',
+      'media:video-edit',
     ] as PlanFeature[]) {
       expect(planAllows('FREE', feature)).toBe(false);
       expect(planAllows('BASIC', feature)).toBe(true);
     }
+  });
+
+  it('gates the video editor and leaves the photo editor on every plan', () => {
+    // Owner decision 2026-12-11, matching the market: the photo editor is on
+    // every plan, the video editor (trim, reframe, captions, text, audio,
+    // cover, watermark) starts at Basic. So `media:` holds exactly one entry,
+    // and a photo-editing gate added here later is a pricing change, not a
+    // refactor.
+    const media = ALL_FEATURES.filter((f) => f.startsWith('media:'));
+    expect(media).toEqual(['media:video-edit']);
+    expect(FEATURE_MIN_PLAN['media:video-edit']).toBe('BASIC');
   });
 
   it('gates the features the agreed matrix puts behind Pro', () => {
