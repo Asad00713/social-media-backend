@@ -6,6 +6,8 @@ import {
   carryApproval,
   clearRejection,
   contentFingerprint,
+  effectiveApproval,
+  effectiveMetadata,
   newApprovalRequest,
   newRejection,
   readApproval,
@@ -391,5 +393,47 @@ describe('rejection', () => {
       new Date('2026-11-28T10:00:00Z'),
     );
     expect(readApproval({ approval: r })).toEqual(r);
+  });
+});
+
+describe('effectiveMetadata and effectiveApproval (policy none makes approval data inert)', () => {
+  const stored = { title: 'T', approval: newApprovalRequest('u-1') };
+
+  it('drops the approval key under none, without touching the stored object', () => {
+    expect(effectiveMetadata('none', stored)).toEqual({ title: 'T' });
+    expect(stored).toHaveProperty('approval');
+    expect(effectiveApproval('none', stored)).toBeNull();
+  });
+
+  it.each(['members', 'everyone', null, undefined] as const)(
+    'leaves it alone under %s',
+    (policy) => {
+      expect(effectiveMetadata(policy, stored)).toBe(stored);
+      expect(effectiveApproval(policy, stored)).toMatchObject({
+        requestedById: 'u-1',
+      });
+    },
+  );
+
+  it('passes non-object metadata through', () => {
+    expect(effectiveMetadata('none', null)).toBeNull();
+    expect(effectiveMetadata('none', undefined)).toBeUndefined();
+  });
+
+  it('turns every send-time guard off under none', () => {
+    const content = {
+      content: 'x',
+      mediaItems: [],
+      platformContent: {},
+      targets: [],
+      metadata: {},
+    };
+    expect(() => assertApprovedFor(stored, content)).toThrow();
+    expect(() =>
+      assertApprovedFor(effectiveMetadata('none', stored), content),
+    ).not.toThrow();
+    expect(carryApproval(effectiveMetadata('none', stored), content)).toEqual(
+      {},
+    );
   });
 });

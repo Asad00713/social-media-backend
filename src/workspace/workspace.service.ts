@@ -48,6 +48,10 @@ import {
   type TimezoneMoveResult,
 } from './workspace-timezone-move.service';
 import { QUEUES } from '../queue/queue.module';
+import { clearWorkspaceApprovals } from '../posts/lib/clear-approvals';
+import { AnalyticsEventEmitter } from '../realtime/analytics-event-emitter.service';
+import type { CallerRole } from '../workspace-members/caller-role';
+import { roleCan } from '../workspace-members/role-capabilities';
 
 export type { TimezoneMoveResult };
 import { livePosts, liveWorkspaces } from '../posts/soft-delete/soft-delete';
@@ -108,6 +112,17 @@ export interface DeletionPreview {
 /** Subscription states that mean the owner is on their plan (Task 10). */
 const LIVE_SUBSCRIPTION_STATUSES = ['active', 'trialing', 'past_due'];
 
+/** 403 code: only the owner changes the approval policy (review I3). */
+export const APPROVAL_POLICY_OWNER_ONLY = 'APPROVAL_POLICY_OWNER_ONLY';
+
+/** May this caller change the workspace approval policy? */
+function mayManageApprovals(role: CallerRole): boolean {
+  return (
+    role === 'SUPER_ADMIN' ||
+    (role !== undefined && roleCan(role, 'approvals:manage'))
+  );
+}
+
 /** A 400 with a machine-readable `code` the frontend reads. */
 function badRequest(code: string, message: string): BadRequestException {
   return new BadRequestException({
@@ -138,6 +153,10 @@ export class WorkspaceService {
     // Deleting a workspace cancels its scheduled posts' publish jobs.
     @InjectQueue(QUEUES.POST_PUBLISHING)
     private publishingQueue: Queue,
+    // The workspace's live channel: a policy change reaches every open tab.
+    // RealtimeModule is global, so the module provides it; optional in the
+    // type only so the positional specs above can leave it out.
+    private realtime?: AnalyticsEventEmitter,
   ) {}
 
   async create(
@@ -483,15 +502,32 @@ export class WorkspaceService {
   }
 
   /**
-   * Who may call this is decided by the route (`workspace:manage`), not here:
-   * an ADMIN edits General as readily as the owner, so there is no owner check.
+   * The route lets `workspace:manage` (ADMIN and up) edit General, but
+   * changing `approvalPolicy` is owner-only (`approvals:manage`), judged
+   * here against the stored policy read under a lock: a save that sends the
+   * policy back unchanged still saves the rest.
+   *
+   * Saving `approvalPolicy: 'none'` ("None" in Planable: approvals do not
+   * exist) also clears every live post's approval request, in the same
+   * transaction as the policy write, and records each waiting draft as
+   * `approval_cleared` by `actorId`. Turning approvals back on from `none`
+   * clears leftovers the same way, so they start clean instead of coming
+   * back to life. `clearedApprovals` says how many drafts; it is 0 for any
+   * other save, a switch between `members` and `everyone` included.
    */
   async update(
     workspaceId: string,
     updateWorkspaceDto: UpdateWorkspaceDto,
+    // Optional for the specs that predate it; the controller always passes
+    // the caller. Only a clear's history rows read it (null = no actor).
+    actorId: string | null = null,
+    // The caller's role. Changing `approvalPolicy` needs approvals:manage
+    // (the owner); without a role (an internal call) it is refused.
+    role?: CallerRole,
   ): Promise<{
     workspace: Workspace;
     timezoneMove: TimezoneMoveResult | null;
+    clearedApprovals: number;
   }> {
     // Not a column: the time-zone move reads it, the row never stores it.
     const { applyTimezoneToChannels, ...columns } = updateWorkspaceDto;
@@ -572,27 +608,111 @@ export class WorkspaceService {
     // onto it. A save without the flag takes no lock.
     const moveToZone =
       applyTimezoneToChannels === true ? columns.timezone : undefined;
+
+    // Approvals off: every request goes with the switch, or none does. Run
+    // on every save that names 'none', not only on a change, so a request a
+    // save wrote back just as the policy changed is cleared by saving again.
+    const clearsApprovals = columns.approvalPolicy === 'none';
+
+    // A save that names the policy reads the stored one under a row lock in
+    // its own transaction: whether the policy changed is decided against
+    // what is committed, not against the read above, which a concurrent
+    // save can overtake.
+    const touchesPolicy = columns.approvalPolicy !== undefined;
+
     // Filled by whichever path writes the row.
-    const saved: { row?: Workspace } = {};
+    const saved: {
+      row?: Workspace;
+      clearedApprovals: number;
+      /** The policy as stored, read under the lock; set when touchesPolicy. */
+      storedPolicy?: ApprovalPolicy | null;
+    } = { clearedApprovals: 0 };
+    // The lock, the row, then (approvals off) the clear, on one executor.
+    const writeSettings = async (
+      db: Pick<DbType, 'select' | 'update' | 'insert'>,
+    ): Promise<void> => {
+      if (touchesPolicy) {
+        const [locked] = await db
+          .select({ approvalPolicy: workspace.approvalPolicy })
+          .from(workspace)
+          .where(eq(workspace.id, workspaceId))
+          // NO KEY UPDATE, not UPDATE: it still serialises policy saves, but
+          // does not conflict with the KEY SHARE lock every foreign-key
+          // insert takes, so new posts, notifications and inbox rows for
+          // this workspace keep flowing while the clear runs.
+          .for('no key update');
+        saved.storedPolicy = locked?.approvalPolicy ?? null;
+        // Only the owner changes it, judged against the committed value: a
+        // form that sends the policy back unchanged saves the rest. Thrown
+        // before the first write, so the transaction saves nothing at all
+        // (no other field of the request either).
+        if (
+          saved.storedPolicy !== null &&
+          columns.approvalPolicy !== saved.storedPolicy &&
+          !mayManageApprovals(role)
+        ) {
+          throw new ForbiddenException({
+            statusCode: 403,
+            error: 'Forbidden',
+            code: APPROVAL_POLICY_OWNER_ONLY,
+            message: 'Only the workspace owner can change approvals.',
+          });
+        }
+      }
+      saved.row = await writeRow(db);
+      // Back on from none: requests left from before (inert while off) go
+      // too, so approvals start clean rather than reviving stale ones.
+      const turnsOn =
+        saved.storedPolicy === 'none' &&
+        columns.approvalPolicy !== undefined &&
+        columns.approvalPolicy !== 'none';
+      // No row: the workspace went in between, and there is nothing to clear.
+      if ((clearsApprovals || turnsOn) && saved.row) {
+        saved.clearedApprovals = await clearWorkspaceApprovals(
+          db,
+          workspaceId,
+          actorId,
+          turnsOn ? 'approvals_turned_on' : 'approvals_turned_off',
+        );
+      }
+    };
     let timezoneMove: TimezoneMoveResult | null = null;
     if (moveToZone === undefined) {
-      saved.row = await writeRow(this.db);
+      if (touchesPolicy) {
+        await this.db.transaction((tx) => writeSettings(tx));
+      } else {
+        // A plain save is one statement: no transaction to open.
+        saved.row = await writeRow(this.db);
+      }
     } else {
       timezoneMove = await this.timezoneMove.moveExisting(
         workspaceId,
         existingWorkspace.timezone,
         moveToZone,
-        {
-          writeFirst: async (tx) => {
-            saved.row = await writeRow(tx);
-          },
-        },
+        { writeFirst: writeSettings },
       );
     }
     // Deleted between the read above and the write.
     if (!saved.row) {
       throw new NotFoundException(
         `Workspace with id "${workspaceId}" not found`,
+      );
+    }
+
+    // Committed by now, so a tab that refetches on it reads the new state.
+    // Only a real move against what was stored: a save that keeps the
+    // policy tells nobody anything. Before the reports tail, so nothing
+    // after the commit can skip it.
+    if (
+      columns.approvalPolicy !== undefined &&
+      saved.storedPolicy !== undefined &&
+      columns.approvalPolicy !== saved.storedPolicy
+    ) {
+      this.announcePolicyChange(
+        workspaceId,
+        columns.approvalPolicy,
+        saved.clearedApprovals,
+        actorId,
       );
     }
 
@@ -604,7 +724,37 @@ export class WorkspaceService {
       await this.rescheduleReports(workspaceId, columns.timezone);
     }
 
-    return { workspace: saved.row, timezoneMove };
+    return {
+      workspace: saved.row,
+      timezoneMove,
+      clearedApprovals: saved.clearedApprovals,
+    };
+  }
+
+  /**
+   * `approval.policy_changed` to the workspace's open tabs. Never throws: the
+   * save has committed, and a dead socket must not turn it into an error for
+   * the person who made it.
+   */
+  private announcePolicyChange(
+    workspaceId: string,
+    policy: ApprovalPolicy,
+    clearedApprovals: number,
+    actorId: string | null,
+  ): void {
+    try {
+      this.realtime?.emit(workspaceId, 'approval.policy_changed', {
+        workspaceId,
+        policy,
+        clearedApprovals,
+        actorId,
+        at: new Date().toISOString(),
+      });
+    } catch (error) {
+      this.logger.warn(
+        `Could not announce the approval policy change on workspace ${workspaceId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
 
   /**

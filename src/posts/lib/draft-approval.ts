@@ -1,5 +1,6 @@
 import { ForbiddenException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
+import type { ApprovalPolicy } from '../../drizzle/schema/workspace.schema';
 import { isComposerRow } from './publish-metadata';
 import { parseRule } from './recurrence';
 import { refusal } from './refusal';
@@ -181,6 +182,41 @@ export function readApproval(metadata: unknown): DraftApproval | null {
   };
 }
 
+/**
+ * The metadata as the approval rules read it. Under policy `none` approvals
+ * do not exist, so a request or grant still on the row - written before the
+ * switch, by the old frontend while `none` was the default, or by a save
+ * racing the switch - is inert: the `approval` key is dropped. Any other
+ * policy (or none known) leaves the metadata as it is.
+ *
+ * Every send-time guard (`assertApprovedFor`, `approvalForPart`,
+ * `assertPolicyAllowsDirectSend`), the send-back decision, every
+ * carry-forward (`carryApproval`) and every copy reads through this, so a
+ * leftover never blocks a send and is not written forward: the next save
+ * drops it.
+ */
+export function effectiveMetadata<T>(
+  policy: ApprovalPolicy | null | undefined,
+  metadata: T,
+): T {
+  if (policy !== 'none') return metadata;
+  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) {
+    return metadata;
+  }
+  if (!('approval' in metadata)) return metadata;
+  const rest: Record<string, unknown> = { ...metadata };
+  delete rest.approval;
+  return rest as T;
+}
+
+/** The approval a post carries, as the rules read it: none under `none`. */
+export function effectiveApproval(
+  policy: ApprovalPolicy | null | undefined,
+  metadata: unknown,
+): DraftApproval | null {
+  return readApproval(effectiveMetadata(policy, metadata));
+}
+
 export function newApprovalRequest(
   userId: string,
   now: Date = new Date(),
@@ -234,6 +270,22 @@ export function clearRejection(approval: DraftApproval): DraftApproval {
 
 /** 403 code: the workspace approval policy forbids this action. */
 export const APPROVAL_REQUIRED_BY_POLICY = 'APPROVAL_REQUIRED_BY_POLICY';
+
+/** 403 code: the workspace approval policy is `none`, so approvals do not exist. */
+export const APPROVALS_OFF = 'APPROVALS_OFF';
+
+/**
+ * The 403 for asking, approving or sending back while the workspace policy
+ * is `none`, in the `{ statusCode, error, code, message }` shape.
+ */
+export function approvalsOffRefusal(): ForbiddenException {
+  return new ForbiddenException({
+    statusCode: 403,
+    error: 'Forbidden',
+    code: APPROVALS_OFF,
+    message: 'Approvals are off in this workspace.',
+  });
+}
 
 /**
  * Why a campaign, evergreen or drip activation is refused under the policy.
@@ -328,6 +380,47 @@ export function approvalState(
   return approval.approvedAt && approval.approvedFingerprint === fingerprint
     ? 'approved'
     : 'pending';
+}
+
+/** The approvals board's three buckets. */
+export type ApprovalBucket = 'awaiting' | 'rejected' | 'approved';
+
+/** Where one request sits on the board, and the facts that put it there. */
+export interface ApprovalPlacement {
+  approval: DraftApproval;
+  state: ApprovalState;
+  bucket: ApprovalBucket;
+  showRejection: boolean;
+  stale: boolean;
+}
+
+/**
+ * The one rule for which bucket a draft's request belongs in. The board,
+ * the "Approvals off" dialog's pending count and the count the switch
+ * reports all read it, so the three can never disagree. Null when the row's
+ * `approval` is not a usable request.
+ */
+export function placeApproval(
+  row: ApprovableContent,
+): ApprovalPlacement | null {
+  const approval = readApproval(row.metadata);
+  if (!approval) return null;
+  const state = approvalState(approval, contentFingerprint(row));
+  // An approval that was granted and then edited reads as `pending`,
+  // because the fingerprint no longer matches. Keeping the grant's own
+  // stamp is what separates "never approved" from "approved, then
+  // edited" - the board says so, and both need an approver.
+  const stale = state === 'pending' && !!approval.approvedAt;
+  // A grant and a rejection never show together: approving clears the
+  // rejection, and a rejection withdraws the grant. The state decides
+  // which one is live, the same way the per-draft view does.
+  const showRejection = !!approval.rejectedAt && state !== 'approved';
+  const bucket: ApprovalBucket = showRejection
+    ? 'rejected'
+    : state === 'approved'
+      ? 'approved'
+      : 'awaiting';
+  return { approval, state, bucket, showRejection, stale };
 }
 
 /**

@@ -21,6 +21,8 @@ import { JwtAuthGuard } from 'src/auth/guards/jwt-auth.guard';
 import { SkipLaunchGate } from 'src/auth/decorators/skip-launch-gate.decorator';
 import { RequireCapability } from 'src/workspace-members/require-capability.decorator';
 import { WorkspaceRoleGuard } from 'src/workspace-members/workspace-role.guard';
+import { CurrentWorkspaceRole } from 'src/workspace-members/current-workspace-role.decorator';
+import type { CallerRole } from 'src/workspace-members/caller-role';
 import { CloudflareR2Service } from 'src/media/cloudflare-r2.service';
 import { PresignLogoDto } from './dto/presign-logo.dto';
 import { DeleteWorkspaceDto } from './dto/delete-workspace.dto';
@@ -114,11 +116,19 @@ export class WorkspaceController {
   async update(
     @Param('workspaceId') workspaceId: string,
     @Body() updateWorkspaceDto: UpdateWorkspaceDto,
+    @CurrentUser() user: { userId: string; email: string },
+    @CurrentWorkspaceRole() role: CallerRole,
   ) {
-    const { timezoneMove } = await this.workspaceService.update(
-      workspaceId,
-      updateWorkspaceDto,
-    );
+    const { timezoneMove, clearedApprovals } =
+      await this.workspaceService.update(
+        workspaceId,
+        updateWorkspaceDto,
+        // Named on each approval request a switch to 'none' clears.
+        user.userId,
+        // Changing approvalPolicy is the owner's alone (approvals:manage);
+        // the service judges it against the stored policy, under a lock.
+        role,
+      );
 
     return {
       success: true,
@@ -127,6 +137,9 @@ export class WorkspaceController {
       // key and the join-link code, and an ADMIN now receives this response.
       data: await this.workspaceService.findDetail(workspaceId),
       timezoneMove,
+      // Posts whose approval request a switch to 'none' removed; 0 otherwise.
+      // Nothing is announced per post: the settings page refetches.
+      clearedApprovals,
     };
   }
 

@@ -1,4 +1,5 @@
 import type { PublishErrorCode } from '../../posts/composer/types/draft.types';
+import type { ApprovalPolicy } from '../../drizzle/schema/workspace.schema';
 import type {
   PlatformState,
   PlatformStatusReason,
@@ -23,6 +24,7 @@ export type AnalyticsEventName =
   | 'composer.draft.status.changed'
   | 'post.status.changed'
   | 'approval.changed'
+  | 'approval.policy_changed'
   | 'inbox.item.created'
   | 'inbox.item.updated'
   | 'inbox.counts.changed'
@@ -116,6 +118,23 @@ export interface ApprovalChangedPayload {
   /** True when approving also put the draft in the queue. */
   scheduled: boolean;
   actorId: string;
+  at: string;
+}
+
+/**
+ * The workspace approval policy was changed in Settings. Sent once, after
+ * the save commits, and only when the policy actually moved, so every open
+ * tab can switch its approval surfaces on or off and refetch (a switch to
+ * `none` has just cleared every request; nothing is sent per post).
+ */
+export interface ApprovalPolicyChangedPayload {
+  workspaceId: string;
+  /** The policy now in force. */
+  policy: ApprovalPolicy;
+  /** Posts whose approval request the switch removed; 0 unless `none`. */
+  clearedApprovals: number;
+  /** Who saved it; null only for a save made without a caller. */
+  actorId: string | null;
   at: string;
 }
 
@@ -324,6 +343,7 @@ export type AnalyticsEventPayloadMap = {
   'composer.draft.status.changed': ComposerDraftStatusChangedPayload;
   'post.status.changed': PostStatusChangedPayload;
   'approval.changed': ApprovalChangedPayload;
+  'approval.policy_changed': ApprovalPolicyChangedPayload;
   'inbox.item.created': InboxItemCreatedPayload;
   'inbox.item.updated': InboxItemUpdatedPayload;
   'inbox.counts.changed': InboxCountsChangedPayload;

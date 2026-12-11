@@ -174,8 +174,13 @@ export class ComposerController {
     return this.approvals.reject(wsId, draftId, user.userId, role, dto.reason);
   }
 
-  /** Every draft waiting on an approver, bucketed for the approvals board. */
-  @RequireCapability('posts:approve')
+  /**
+   * The approvals board, for anyone who drafts. An approver gets every
+   * request (`scope: 'all'`); anyone else the drafts they asked about or
+   * wrote (`scope: 'mine'`). Under policy `none`, `approvalsOff: true` and
+   * three empty buckets.
+   */
+  @RequireCapability('posts:draft')
   @Get('approvals')
   async listApprovals(
     @Param('wsId', ParseUUIDPipe) wsId: string,
@@ -183,6 +188,20 @@ export class ComposerController {
     @CurrentWorkspaceRole() role: CallerRole,
   ) {
     return this.approvalsList.list(wsId, user.userId, role);
+  }
+
+  /**
+   * `{ pending }`: drafts awaiting approval or sent back, for the confirm
+   * dialog before the policy is switched to `none`. The owner alone, who
+   * alone can change the policy (`approvals:manage`).
+   */
+  @RequireCapability('approvals:manage')
+  @Get('approvals/pending-count')
+  async countPendingApprovals(
+    @Param('wsId', ParseUUIDPipe) wsId: string,
+    @CurrentWorkspaceRole() role: CallerRole,
+  ) {
+    return this.approvalsList.pendingCount(wsId, role);
   }
 
   @RequireCapability('posts:draft')

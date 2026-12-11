@@ -38,6 +38,7 @@ import {
   ALLOW_SELF_APPROVAL,
   APPROVE_CAPABILITY,
   approvalRequiredByPolicy,
+  approvalsOffRefusal,
   approvalState,
   clearRejection,
   contentFingerprint,
@@ -193,6 +194,28 @@ const may = (role: CallerRole, cap: typeof APPROVE_CAPABILITY): boolean =>
   role === 'SUPER_ADMIN' || (role !== undefined && roleCan(role, cap));
 
 /**
+ * The view under policy `none`: approvals do not exist in the workspace, so
+ * every draft reads as not required and nobody is offered anything, whatever
+ * the row still carries.
+ */
+const offView = (): DraftApprovalView => ({
+  required: false,
+  state: 'none',
+  requestedBy: null,
+  requestedAt: null,
+  approvedBy: null,
+  approvedAt: null,
+  rejectedBy: null,
+  rejectedAt: null,
+  rejectionReason: null,
+  canApprove: false,
+  canReject: false,
+  canTurnOff: false,
+  canRequest: false,
+  scheduled: false,
+});
+
+/**
  * "Needs approval" on a draft. The request and the grant live in
  * `posts.metadata.approval`; the guard that refuses to schedule or publish
  * without a matching grant is `assertApprovedFor` (lib/draft-approval.ts),
@@ -239,6 +262,8 @@ export class DraftApprovalService {
    */
   async notifySentBack(workspaceId: string, postId: string): Promise<void> {
     try {
+      // Policy `none`: approvals do not exist, so there is nobody to tell.
+      if (await this.approvalsAreOff(workspaceId)) return;
       const row = await this.findRow(workspaceId, postId);
       const request = row ? readApproval(row.metadata) : null;
       if (!row || row.status !== 'draft' || !request || request.approvedAt) {
@@ -278,6 +303,12 @@ export class DraftApprovalService {
     role: CallerRole,
     required: boolean,
   ): Promise<DraftApprovalView> {
+    // Policy `none`: nobody asks. Switching it OFF is still let through
+    // below, so an approver can clear a request a save wrote back just as
+    // the policy changed, and nothing stays blocked.
+    if (required && (await this.approvalsAreOff(workspaceId))) {
+      throw approvalsOffRefusal();
+    }
     const row = await this.findRow(workspaceId, postId);
     if (!row) {
       throw new NotFoundException('Save the draft before asking for approval');
@@ -428,6 +459,7 @@ export class DraftApprovalService {
     role: CallerRole,
   ): Promise<DraftApprovalView> {
     assertRoleCan(role, APPROVE_CAPABILITY);
+    if (await this.approvalsAreOff(workspaceId)) throw approvalsOffRefusal();
     const row = await this.findRow(workspaceId, postId);
     if (!row) throw new NotFoundException('Post not found');
     if (row.status !== 'draft') {
@@ -466,6 +498,11 @@ export class DraftApprovalService {
             eq(posts.workspaceId, workspaceId),
             eq(posts.status, 'draft'),
             sql`(extract(epoch from ${posts.updatedAt}) * 1000000)::bigint = ${row.versionMicros}::bigint`,
+            // Still carrying the request. Switching the policy to `none`
+            // clears it without touching updated_at, so the edit stamp
+            // alone would let an answer read before the switch write the
+            // key back.
+            sql`${posts.metadata} ? 'approval'`,
           ),
         )
         .returning({ id: posts.id });
@@ -544,6 +581,7 @@ export class DraftApprovalService {
     reason: string,
   ): Promise<DraftApprovalView> {
     assertRoleCan(role, APPROVE_CAPABILITY);
+    if (await this.approvalsAreOff(workspaceId)) throw approvalsOffRefusal();
     const row = await this.findRow(workspaceId, postId);
     if (!row) throw new NotFoundException('Post not found');
     if (row.status !== 'draft') {
@@ -575,6 +613,11 @@ export class DraftApprovalService {
             eq(posts.workspaceId, workspaceId),
             eq(posts.status, 'draft'),
             sql`(extract(epoch from ${posts.updatedAt}) * 1000000)::bigint = ${row.versionMicros}::bigint`,
+            // Still carrying the request. Switching the policy to `none`
+            // clears it without touching updated_at, so the edit stamp
+            // alone would let an answer read before the switch write the
+            // key back.
+            sql`${posts.metadata} ? 'approval'`,
           ),
         )
         .returning({ id: posts.id });
@@ -762,6 +805,14 @@ export class DraftApprovalService {
   }
 
   /**
+   * Policy `none`: approvals do not exist in the workspace. False when the
+   * policy service is not wired (a unit test that never touches it).
+   */
+  private async approvalsAreOff(workspaceId: string): Promise<boolean> {
+    return (await this.approvalPolicy?.isOff(workspaceId)) ?? false;
+  }
+
+  /**
    * A request the approval policy wrote stays on while the policy still
    * covers its author: an approver could otherwise switch it off and the
    * author schedule straight away.
@@ -829,6 +880,7 @@ export class DraftApprovalService {
     /** Only approve() passes true, and only when it scheduled the draft. */
     scheduled = false,
   ): Promise<DraftApprovalView> {
+    if (await this.approvalsAreOff(workspaceId)) return offView();
     const approval = row ? readApproval(row.metadata) : null;
     const canTurnOff =
       may(role, APPROVE_CAPABILITY) &&

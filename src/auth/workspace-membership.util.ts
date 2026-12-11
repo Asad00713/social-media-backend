@@ -20,7 +20,9 @@ export type PublicWorkspace = Omit<
   | 'weeklyPostGoal'
   // Workspace settings (0093), served by the workspace settings endpoints.
   // inviteLinkCode is a join secret and never belongs in /auth/me.
-  | 'approvalPolicy'
+  // approvalPolicy is NOT left out: the app shell reads it on every page to
+  // show or hide the approval surfaces (policy `none` = no approvals at all),
+  // so it rides on the same reads instead of a settings fetch per workspace.
   | 'shortenLinksDefault'
   | 'utmDefault'
   | 'inviteLinkCode'

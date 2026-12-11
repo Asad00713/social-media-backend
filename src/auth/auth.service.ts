@@ -68,6 +68,9 @@ const PUBLIC_WORKSPACE_COLUMNS = {
   suspendedAt: true,
   createdAt: true,
   updatedAt: true,
+  // Selected here, in the same reads, so /auth/me costs no extra query per
+  // workspace for it. See PublicWorkspace.
+  approvalPolicy: true,
 } as const;
 
 // OTP expires in 10 minutes — short-lived because the code space is small (1M).

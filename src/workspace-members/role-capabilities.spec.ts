@@ -38,10 +38,11 @@ describe('roleCan', () => {
   });
 
   /** Mirrored by the frontend's `capabilities.ts`; this list pins the shared keys. */
-  it('the map has exactly these 19 keys', () => {
+  it('the map has exactly these 20 keys', () => {
     expect(Object.keys(CAPABILITY_MIN_ROLE).sort()).toEqual(
       [
         'analytics:view',
+        'approvals:manage',
         'billing:manage',
         'brand:manage',
         'channels:connect',
@@ -77,6 +78,19 @@ describe('roleCan', () => {
     expect(roleCan('ADMIN', 'channels:connect')).toBe(true);
     expect(roleCan('OWNER', 'channels:connect')).toBe(true);
     expect(roleCan('MEMBER', 'channels:manage')).toBe(true);
+  });
+
+  /**
+   * Owner decision (review I3): only the owner changes the approval policy.
+   * Under `everyone` an admin is covered too, and could otherwise switch
+   * approvals off to wipe their own sent-back request.
+   */
+  it('approvals:manage is the owner alone', () => {
+    expect(CAPABILITY_MIN_ROLE['approvals:manage']).toBe('OWNER');
+    expect(roleCan('ADMIN', 'approvals:manage')).toBe(false);
+    expect(roleCan('MEMBER', 'approvals:manage')).toBe(false);
+    expect(roleCan('GUEST', 'approvals:manage')).toBe(false);
+    expect(roleCan('OWNER', 'approvals:manage')).toBe(true);
   });
 
   it('ADMIN cannot manage billing', () => {

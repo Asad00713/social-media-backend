@@ -113,7 +113,11 @@ describe('PublishOrchestratorService - per-item results', () => {
         { provide: PostLabelsService, useValue: { setForPost: jest.fn() } },
         {
           provide: ApprovalPolicyService,
-          useValue: { coversAuthor: jest.fn(async () => false) },
+          useValue: {
+            forAuthor: jest.fn(() =>
+              Promise.resolve({ policy: 'members', covers: false }),
+            ),
+          },
         },
       ],
     }).compile();
