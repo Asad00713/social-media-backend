@@ -269,8 +269,17 @@ describe('ApprovalsListService', () => {
     // Approved over an old rejection: the grant wins, so the rejection - and
     // who made it - is not shown, exactly as rejectedAt is not.
     const regranted = approvedRow({ id: 'p-regranted' });
-    regranted.metadata.approval.rejectedById = 'u-approver';
-    regranted.metadata.approval.rejectedAt = '2026-11-28T09:30:00.000Z';
+    // `approval` never counts toward the fingerprint, so the grant holds.
+    const { approval } = regranted.metadata as {
+      approval: Record<string, unknown>;
+    };
+    regranted.metadata = {
+      approval: {
+        ...approval,
+        rejectedById: APPROVER,
+        rejectedAt: '2026-11-28T09:30:00.000Z',
+      },
+    };
     const { svc } = service([
       approvedRow({ id: 'p-approved' }),
       regranted,
