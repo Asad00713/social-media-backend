@@ -49,6 +49,7 @@ import {
 } from './workspace-timezone-move.service';
 import { QUEUES } from '../queue/queue.module';
 import { clearWorkspaceApprovals } from '../posts/lib/clear-approvals';
+import { AnalyticsEventEmitter } from '../realtime/analytics-event-emitter.service';
 
 export type { TimezoneMoveResult };
 import { livePosts, liveWorkspaces } from '../posts/soft-delete/soft-delete';
@@ -139,6 +140,10 @@ export class WorkspaceService {
     // Deleting a workspace cancels its scheduled posts' publish jobs.
     @InjectQueue(QUEUES.POST_PUBLISHING)
     private publishingQueue: Queue,
+    // The workspace's live channel: a policy change reaches every open tab.
+    // RealtimeModule is global, so the module provides it; optional in the
+    // type only so the positional specs above can leave it out.
+    private realtime?: AnalyticsEventEmitter,
   ) {}
 
   async create(
@@ -638,11 +643,51 @@ export class WorkspaceService {
       await this.rescheduleReports(workspaceId, columns.timezone);
     }
 
+    // Committed by now, so a tab that refetches on it reads the new state.
+    // Only a real move: a save that keeps the policy tells nobody anything.
+    if (
+      columns.approvalPolicy !== undefined &&
+      columns.approvalPolicy !== existingWorkspace.approvalPolicy
+    ) {
+      this.announcePolicyChange(
+        workspaceId,
+        columns.approvalPolicy,
+        saved.clearedApprovals,
+        actorId,
+      );
+    }
+
     return {
       workspace: saved.row,
       timezoneMove,
       clearedApprovals: saved.clearedApprovals,
     };
+  }
+
+  /**
+   * `approval.policy_changed` to the workspace's open tabs. Never throws: the
+   * save has committed, and a dead socket must not turn it into an error for
+   * the person who made it.
+   */
+  private announcePolicyChange(
+    workspaceId: string,
+    policy: ApprovalPolicy,
+    clearedApprovals: number,
+    actorId: string | null,
+  ): void {
+    try {
+      this.realtime?.emit(workspaceId, 'approval.policy_changed', {
+        workspaceId,
+        policy,
+        clearedApprovals,
+        actorId,
+        at: new Date().toISOString(),
+      });
+    } catch (error) {
+      this.logger.warn(
+        `Could not announce the approval policy change on workspace ${workspaceId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
 
   /**

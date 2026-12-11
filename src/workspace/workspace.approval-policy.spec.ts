@@ -1,5 +1,5 @@
-/* eslint-disable @typescript-eslint/require-await -- test doubles are loosely typed */
-import { NotFoundException } from '@nestjs/common';
+/* eslint-disable @typescript-eslint/require-await, @typescript-eslint/no-unsafe-assignment -- test doubles are loosely typed; jest's asymmetric matchers are typed any */
+import { ConflictException, Logger, NotFoundException } from '@nestjs/common';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import type { SQL } from 'drizzle-orm';
 import { posts, postHistory, workspace } from '../drizzle/schema';
@@ -33,9 +33,25 @@ interface Write {
 }
 
 function makeService(
-  opts: { cleared?: number; rowGone?: boolean; policy?: string } = {},
+  opts: {
+    cleared?: number;
+    rowGone?: boolean;
+    policy?: string;
+    /** The time-zone move refuses (409) before it writes anything. */
+    moveRefuses?: boolean;
+    /** The live channel throws on emit. */
+    emitThrows?: boolean;
+  } = {},
 ) {
   const writes: Write[] = [];
+  /** Commits and emits, in the order they happened. */
+  const timeline: string[] = [];
+  const realtime = {
+    emit: jest.fn(() => {
+      timeline.push('emit');
+      if (opts.emitThrows) throw new Error('socket gone');
+    }),
+  };
   const cleared = Array.from({ length: opts.cleared ?? 0 }, (_, i) => ({
     id: `p-${i}`,
     status: i % 2 ? 'scheduled' : 'draft',
@@ -69,9 +85,11 @@ function makeService(
       approvalPolicy: opts.policy ?? EXISTING.approvalPolicy,
     })
     .mockResolvedValue(undefined);
-  const transaction = jest.fn(async (fn: (tx: unknown) => unknown) =>
-    fn(executor('tx')),
-  );
+  const transaction = jest.fn(async (fn: (tx: unknown) => unknown) => {
+    const result = await fn(executor('tx'));
+    timeline.push('commit');
+    return result;
+  });
   const db = {
     ...executor('root'),
     query: { workspace: { findFirst } },
@@ -86,7 +104,11 @@ function makeService(
         _to: string,
         options?: { writeFirst?: (tx: unknown) => Promise<void> },
       ) => {
+        if (opts.moveRefuses) {
+          throw new ConflictException({ code: 'TIMEZONE_MOVE_IN_PROGRESS' });
+        }
         await options?.writeFirst?.(executor('moveTx'));
+        timeline.push('commit');
         return {
           movedChannels: 0,
           rescheduledPosts: 0,
@@ -107,8 +129,9 @@ function makeService(
     { isOwnPublicUrl: () => false } as unknown as CloudflareR2Service,
     timezoneMove as unknown as WorkspaceTimezoneMoveService,
     {} as never,
+    realtime as never,
   );
-  return { service, writes, transaction, timezoneMove };
+  return { service, writes, transaction, timezoneMove, realtime, timeline };
 }
 
 const postClears = (writes: Write[]) => writes.filter((w) => w.table === posts);
@@ -238,5 +261,127 @@ describe('WorkspaceService.update approval policy', () => {
       service.update('ws-1', { approvalPolicy: 'none' }, 'u-admin'),
     ).rejects.toBeInstanceOf(NotFoundException);
     expect(postClears(writes)).toEqual([]);
+  });
+});
+
+describe('WorkspaceService.update tells open tabs the policy changed', () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  it('switching to none emits once, after the commit, with how many it cleared', async () => {
+    const { service, realtime, timeline } = makeService({ cleared: 3 });
+
+    await service.update('ws-1', { approvalPolicy: 'none' }, 'u-admin');
+
+    expect(realtime.emit).toHaveBeenCalledTimes(1);
+    expect(realtime.emit).toHaveBeenCalledWith(
+      'ws-1',
+      'approval.policy_changed',
+      {
+        workspaceId: 'ws-1',
+        policy: 'none',
+        clearedApprovals: 3,
+        actorId: 'u-admin',
+        at: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
+      },
+    );
+    // A tab that refetches on the event must read what was committed.
+    expect(timeline).toEqual(['commit', 'emit']);
+  });
+
+  it.each([
+    ['none', 'members'],
+    ['none', 'everyone'],
+    ['members', 'everyone'],
+    ['everyone', 'members'],
+  ] as const)('%s to %s emits once, clearing nothing', async (from, to) => {
+    const { service, realtime } = makeService({ cleared: 4, policy: from });
+
+    await service.update('ws-1', { approvalPolicy: to }, 'u-admin');
+
+    expect(realtime.emit).toHaveBeenCalledTimes(1);
+    expect(realtime.emit).toHaveBeenCalledWith(
+      'ws-1',
+      'approval.policy_changed',
+      expect.objectContaining({ policy: to, clearedApprovals: 0 }),
+    );
+  });
+
+  it('with a time-zone move too, emits after the move commits', async () => {
+    const { service, realtime, timeline } = makeService({ cleared: 2 });
+
+    await service.update(
+      'ws-1',
+      {
+        approvalPolicy: 'none',
+        timezone: 'Asia/Karachi',
+        applyTimezoneToChannels: true,
+      },
+      'u-admin',
+    );
+
+    expect(realtime.emit).toHaveBeenCalledWith(
+      'ws-1',
+      'approval.policy_changed',
+      expect.objectContaining({ policy: 'none', clearedApprovals: 2 }),
+    );
+    expect(timeline).toEqual(['commit', 'emit']);
+  });
+
+  it.each(['none', 'members', 'everyone'] as const)(
+    'a save that keeps %s emits nothing',
+    async (policy) => {
+      // Under none a save can still clear a request left behind; the policy
+      // itself did not move, so no tab needs telling.
+      const { service, realtime } = makeService({ cleared: 1, policy });
+
+      await service.update('ws-1', { approvalPolicy: policy }, 'u-admin');
+
+      expect(realtime.emit).not.toHaveBeenCalled();
+    },
+  );
+
+  it('a save that does not name the policy emits nothing', async () => {
+    const { service, realtime } = makeService();
+
+    await service.update('ws-1', { name: 'Renamed' }, 'u-admin');
+
+    expect(realtime.emit).not.toHaveBeenCalled();
+  });
+
+  it('emits nothing when the save fails', async () => {
+    const gone = makeService({ rowGone: true });
+    await expect(
+      gone.service.update('ws-1', { approvalPolicy: 'none' }, 'u-admin'),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(gone.realtime.emit).not.toHaveBeenCalled();
+
+    const refused = makeService({ moveRefuses: true });
+    await expect(
+      refused.service.update(
+        'ws-1',
+        {
+          approvalPolicy: 'none',
+          timezone: 'Asia/Karachi',
+          applyTimezoneToChannels: true,
+        },
+        'u-admin',
+      ),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(refused.realtime.emit).not.toHaveBeenCalled();
+  });
+
+  it('a live channel that throws never fails the save, and is logged', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    const { service, writes } = makeService({ cleared: 2, emitThrows: true });
+
+    const res = await service.update(
+      'ws-1',
+      { approvalPolicy: 'none' },
+      'u-admin',
+    );
+
+    expect(res.clearedApprovals).toBe(2);
+    expect(postClears(writes)).toHaveLength(1);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('socket gone'));
   });
 });
