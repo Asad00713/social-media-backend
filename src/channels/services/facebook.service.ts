@@ -128,6 +128,55 @@ const MAX_CAPTIONS_BYTES = 200_000;
 /** A Facebook locale as the caption file name needs it, e.g. `en_US`. */
 const CAPTION_LOCALE = /^[a-z]{2}_[A-Z]{2}$/;
 
+/** What every Page read asks for, on `/me/accounts` and on `/{page-id}`. */
+const PAGE_FIELDS =
+  'id,name,access_token,category,picture.type(large),username,followers_count,fan_count,instagram_business_account{id,username,name,profile_picture_url,followers_count,media_count,biography}';
+
+/**
+ * The most `/me/accounts` requests one listing makes. Graph returns 25 Pages
+ * a request, so this lists up to 250, and a `paging.next` that never ends
+ * cannot hold the connect dialog open.
+ */
+const MAX_ACCOUNTS_REQUESTS = 10;
+
+/**
+ * Anything shaped like a Facebook access token: user and Page tokens both
+ * start with `EAA`.
+ */
+const FACEBOOK_TOKEN = /EAA[A-Za-z0-9_-]{10,}/g;
+
+/** Cuts anything token-shaped out of text that is about to be logged. */
+function redactTokens(text: string): string {
+  return text.replace(FACEBOOK_TOKEN, '[redacted token]');
+}
+
+/**
+ * A Graph error reply as one line that is safe to log: only the fields Graph
+ * documents for an error, with any token cut out of the message. The body is
+ * never logged whole, because Graph can echo a malformed token back inside
+ * `message`.
+ */
+function describeGraphError(body: unknown): string {
+  const error = (body as { error?: Record<string, unknown> } | null)?.error;
+  if (!error || typeof error !== 'object') return 'no Graph error in reply';
+  const parts: string[] = [];
+  for (const key of ['code', 'error_subcode', 'type', 'fbtrace_id']) {
+    const value = error[key];
+    if (typeof value === 'string' || typeof value === 'number') {
+      parts.push(`${key}=${value}`);
+    }
+  }
+  if (typeof error.message === 'string') {
+    parts.push(`message="${redactTokens(error.message)}"`);
+  }
+  return parts.join(' ');
+}
+
+/** An unknown thrown value's message, with any token cut out. */
+function describeThrown(err: unknown): string {
+  return redactTokens(err instanceof Error ? err.message : String(err));
+}
+
 @Injectable()
 export class FacebookService {
   private readonly logger = new Logger(FacebookService.name);
@@ -152,8 +201,10 @@ export class FacebookService {
     const response = await fetch(url.toString());
 
     if (!response.ok) {
-      const error = await response.json();
-      this.logger.error('Failed to exchange for long-lived token:', error);
+      const error = await response.json().catch(() => ({}));
+      this.logger.error(
+        `Failed to exchange for long-lived token: ${describeGraphError(error)}`,
+      );
       throw new BadRequestException(
         error.error?.message || 'Failed to exchange token',
       );
@@ -178,8 +229,10 @@ export class FacebookService {
     const response = await fetch(url.toString());
 
     if (!response.ok) {
-      const error = await response.json();
-      this.logger.error('Failed to fetch user info:', error);
+      const error = await response.json().catch(() => ({}));
+      this.logger.error(
+        `Failed to fetch user info: ${describeGraphError(error)}`,
+      );
       throw new BadRequestException(
         error.error?.message || 'Failed to fetch user info',
       );
@@ -196,85 +249,163 @@ export class FacebookService {
   }
 
   /**
-   * Get all Facebook Pages the user manages with their Page Access Tokens.
+   * Every Facebook Page the user let the app reach, with its Page Access
+   * Token: what the "Choose the Pages to connect" dialog lists.
    *
-   * Two-stage lookup to support both classic Facebook Login (returns Pages
-   * via `/me/accounts` based on user-Page admin relationship) AND Facebook
-   * Login for Business (FLB) which uses granular per-Page permissions —
-   * with FLB, `/me/accounts` often returns empty even though Pages were
-   * granted in the consent screen. In that case the granted Page IDs are
-   * embedded in the token's `granular_scopes.target_ids`, so we read those
-   * via `/debug_token` and fetch each Page individually.
+   * The union of two sources, because neither is complete on its own:
+   *
+   * - `/me/accounts`, every page of it (`paging.next`, at most
+   *   MAX_ACCOUNTS_REQUESTS requests). It misses Pages the user reaches
+   *   through a Business Portfolio unless the app holds
+   *   `business_management`, which the publishing-only app cannot ask for at
+   *   base connect (see `PLATFORM_CONFIG.facebook.oauthScopes`). With
+   *   Facebook Login for Business it can come back empty altogether.
+   * - The Pages the user ticked on the consent screen, which the token
+   *   carries as `granular_scopes[].target_ids` (read via `/debug_token`).
+   *   Each one `/me/accounts` did not return is read with `getPage` - the
+   *   same call connect makes - so a Page found here can be connected too.
+   *
+   * `/me/accounts` order comes first, then the granted extras, each Page
+   * once. A granted Page that cannot be read is left out with a warning: one
+   * bad Page must not cost the user the whole list.
+   *
+   * Never logs a token: the diagnostic line carries only counts and ids.
    */
   async getUserPages(userAccessToken: string): Promise<FacebookPage[]> {
-    const url = new URL(`${this.graphApiUrl}/me/accounts`);
-    url.searchParams.set('access_token', userAccessToken);
-    url.searchParams.set(
-      'fields',
-      'id,name,access_token,category,picture.type(large),username,followers_count,fan_count,instagram_business_account{id,username,name,profile_picture_url,followers_count,media_count,biography}',
-    );
+    const listed = await this.listAccountPages(userAccessToken);
+    const pages = new Map(listed.map((page) => [page.id, page]));
 
-    this.logger.log(`Fetching pages from: ${this.graphApiUrl}/me/accounts`);
-    this.logger.log(
-      `Token (first 20 chars): ${userAccessToken.substring(0, 20)}...`,
-    );
-
-    const response = await fetch(url.toString());
-    const responseText = await response.text();
-
-    this.logger.log(`Facebook API response status: ${response.status}`);
-    this.logger.log(`Facebook API response: ${responseText}`);
-
-    if (!response.ok) {
-      const error = JSON.parse(responseText);
-      this.logger.error('Failed to fetch pages:', error);
-      throw new BadRequestException(
-        error.error?.message || 'Failed to fetch Facebook pages',
-      );
-    }
-
-    const data = JSON.parse(responseText);
-    const pages: FacebookPage[] = [];
-
-    for (const page of data.data || []) {
-      pages.push(this.mapPage(page));
-    }
-
-    // FLB fallback — `/me/accounts` came back empty but the user may have
-    // granted access to specific Pages via the new granular permissions
-    // flow. The page IDs live inside the token's `granular_scopes`.
-    if (pages.length === 0) {
-      this.logger.log(
-        'me/accounts returned empty — trying granular_scopes fallback (FLB)',
-      );
-      const grantedPageIds =
-        await this.getGrantedPageIdsFromToken(userAccessToken);
-      this.logger.log(
-        `Granted page IDs from token: ${JSON.stringify(grantedPageIds)}`,
-      );
-
-      for (const pageId of grantedPageIds) {
-        try {
-          const page = await this.getPage(pageId, userAccessToken);
-          if (page) pages.push(page);
-        } catch (err) {
-          this.logger.error(
-            `Failed to fetch granted page ${pageId}:`,
-            err instanceof Error ? err.message : err,
+    const grantedIds = await this.getGrantedPageIdsFromToken(userAccessToken);
+    const added: string[] = [];
+    const unreadable: string[] = [];
+    for (const pageId of grantedIds) {
+      if (pages.has(pageId)) continue;
+      try {
+        const page = await this.getPage(pageId, userAccessToken);
+        if (!page) {
+          unreadable.push(pageId);
+          this.logger.warn(
+            `Granted Facebook Page ${pageId} could not be read with the user token; left out of the list`,
           );
+        } else if (!pages.has(page.id)) {
+          pages.set(page.id, page);
+          added.push(page.id);
         }
+      } catch (err) {
+        unreadable.push(pageId);
+        this.logger.warn(
+          `Granted Facebook Page ${pageId} could not be read; left out of the list: ${describeThrown(err)}`,
+        );
       }
     }
 
-    this.logger.log(`Found ${pages.length} Facebook pages for user`);
-    return pages;
+    const result = Array.from(pages.values());
+    const ids = (list: string[]) => `[${list.join(',')}]`;
+    const withoutPageToken = result
+      .filter((page) => !page.accessToken)
+      .map((page) => page.id);
+    this.logger.log(
+      `Facebook Pages for user: /me/accounts returned ${listed.length} ${ids(listed.map((page) => page.id))}; ` +
+        `grant lists ${grantedIds.length} ${ids(grantedIds)}; ` +
+        `added from grant ${ids(added)}` +
+        (unreadable.length ? `; unreadable ${ids(unreadable)}` : '') +
+        (withoutPageToken.length
+          ? `; no Page token ${ids(withoutPageToken)}`
+          : '') +
+        `; listing ${result.length}`,
+    );
+    return result;
+  }
+
+  /**
+   * Every Page `/me/accounts` returns, following `paging.next` for at most
+   * MAX_ACCOUNTS_REQUESTS requests, each Page once. A refused FIRST request
+   * throws, as it always has; a later one ends the paging and keeps what was
+   * read, rather than losing the Pages already in hand.
+   */
+  private async listAccountPages(
+    userAccessToken: string,
+  ): Promise<FacebookPage[]> {
+    const first = new URL(`${this.graphApiUrl}/me/accounts`);
+    first.searchParams.set('access_token', userAccessToken);
+    first.searchParams.set('fields', PAGE_FIELDS);
+
+    const pages = new Map<string, FacebookPage>();
+    let next: string | null = first.toString();
+    for (let request = 1; next; request++) {
+      if (request > MAX_ACCOUNTS_REQUESTS) {
+        this.logger.warn(
+          `/me/accounts still had more Pages after ${MAX_ACCOUNTS_REQUESTS} requests; listing the first ${pages.size}`,
+        );
+        break;
+      }
+
+      let response: Response;
+      try {
+        response = await fetch(next);
+      } catch (err) {
+        if (request === 1) throw err;
+        this.logger.warn(
+          `/me/accounts request ${request} threw; listing the ${pages.size} Pages read so far: ${describeThrown(err)}`,
+        );
+        break;
+      }
+
+      if (!response.ok) {
+        const error = (await response.json().catch(() => ({}))) as {
+          error?: { message?: string };
+        };
+        if (request === 1) {
+          this.logger.error(
+            `Failed to fetch pages: ${describeGraphError(error)}`,
+          );
+          throw new BadRequestException(
+            error.error?.message || 'Failed to fetch Facebook pages',
+          );
+        }
+        this.logger.warn(
+          `/me/accounts request ${request} failed; listing the ${pages.size} Pages read so far: ${describeGraphError(error)}`,
+        );
+        break;
+      }
+
+      const data = (await response.json()) as {
+        data?: Array<Record<string, unknown> & { id: string }>;
+        paging?: { next?: unknown };
+      };
+      for (const raw of data.data ?? []) {
+        if (!pages.has(raw.id)) pages.set(raw.id, this.mapPage(raw));
+      }
+      next = this.graphNextLink(data.paging?.next);
+    }
+
+    return Array.from(pages.values());
+  }
+
+  /**
+   * A `paging.next` link, only when it points back at Graph: the link
+   * carries the user token, so it is never followed anywhere else.
+   */
+  private graphNextLink(next: unknown): string | null {
+    if (typeof next !== 'string' || !next) return null;
+    try {
+      if (new URL(next).origin === new URL(this.graphApiUrl).origin) {
+        return next;
+      }
+    } catch {
+      // Not a URL: fall through and stop paging.
+    }
+    this.logger.warn(
+      'Ignored a /me/accounts paging.next link that does not point at Graph',
+    );
+    return null;
   }
 
   /**
    * Inspects a user access token via `/debug_token` and pulls every Page ID
-   * granted to it through Facebook Login for Business' granular scopes.
-   * Returns an empty array if the token has no granular_scopes (i.e. a
-   * classic-Login token) — caller decides what to do then.
+   * granted to it through granular scopes (the Pages ticked on the consent
+   * screen). Returns an empty array if the token has no granular_scopes
+   * (i.e. a classic-Login token) or cannot be inspected.
    */
   private async getGrantedPageIdsFromToken(
     userAccessToken: string,
@@ -287,8 +418,15 @@ export class FacebookService {
       const response = await fetch(url.toString());
       const data = await response.json();
       if (!response.ok || !data.data) {
-        this.logger.error('debug_token call failed:', JSON.stringify(data));
+        this.logger.error(
+          `debug_token call failed: ${describeGraphError(data)}`,
+        );
         return [];
+      }
+      if (data.data.error) {
+        this.logger.warn(
+          `debug_token could not inspect the token: ${describeGraphError({ error: data.data.error })}`,
+        );
       }
 
       // Page-related scopes whose target_ids identify granted Pages.
@@ -303,21 +441,20 @@ export class FacebookService {
 
       const granularScopes: Array<{
         scope: string;
-        target_ids?: string[];
+        target_ids?: Array<string | number>;
       }> = data.data.granular_scopes || [];
 
+      // The reference types target_ids as int[]; Page ids are strings
+      // everywhere else, so they are compared as strings.
       const ids = new Set<string>();
       for (const scope of granularScopes) {
         if (!pageScopes.has(scope.scope)) continue;
-        for (const id of scope.target_ids || []) ids.add(id);
+        for (const id of scope.target_ids || []) ids.add(String(id));
       }
 
       return Array.from(ids);
     } catch (err) {
-      this.logger.error(
-        'debug_token request threw:',
-        err instanceof Error ? err.message : err,
-      );
+      this.logger.error(`debug_token request threw: ${describeThrown(err)}`);
       return [];
     }
   }
@@ -364,20 +501,19 @@ export class FacebookService {
   ): Promise<FacebookPage | null> {
     const url = new URL(`${this.graphApiUrl}/${pageId}`);
     url.searchParams.set('access_token', userAccessToken);
-    url.searchParams.set(
-      'fields',
-      'id,name,access_token,category,picture.type(large),username,followers_count,fan_count,instagram_business_account{id,username,name,profile_picture_url,followers_count,media_count,biography}',
-    );
+    url.searchParams.set('fields', PAGE_FIELDS);
 
     const response = await fetch(url.toString());
 
     if (!response.ok) {
-      const error = await response.json();
+      const error = await response.json().catch(() => ({}));
       if (error.error?.code === 190) {
         // Token expired or invalid
         return null;
       }
-      this.logger.error(`Failed to fetch page ${pageId}:`, error);
+      this.logger.error(
+        `Failed to fetch page ${pageId}: ${describeGraphError(error)}`,
+      );
       throw new BadRequestException(
         error.error?.message || 'Failed to fetch page',
       );
