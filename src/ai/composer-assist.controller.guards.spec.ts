@@ -12,6 +12,7 @@ type Cap = 'posts:draft';
 // global net in every-workspace-route-guarded.spec.ts only checks that SOME
 // capability is declared; this pins which one.)
 const EXPECTED: Record<string, Cap> = {
+  write: 'posts:draft',
   finish: 'posts:draft',
   fitChannels: 'posts:draft',
   fromLink: 'posts:draft',

@@ -1,3 +1,4 @@
+import { PLAIN_TEXT_RULE } from './prompts';
 import { UnprocessableEntityException } from '@nestjs/common';
 
 jest.mock('../media-library/lib/link-meta', () => ({
@@ -16,6 +17,8 @@ import {
 } from '../brand-voice/brand-voice.service';
 import { DEFAULT_BRAND_VOICE_FIELDS } from '../brand-voice/brand-voice.types';
 import { finishPrompt, fitPrompt, linkPrompt } from './lib/composer-assist';
+import { renderSkill } from './skills/render-skill';
+import { perChannelCost } from './services/ai-token.service';
 
 const WS = 'ws-1';
 const USER = 'user-1';
@@ -51,11 +54,21 @@ function build(
   } = {},
 ) {
   // Both model clients are mocks: no test here reaches a live model.
+  const complete = jest
+    .fn<Promise<string>, [system: string, user: string, opts?: unknown]>()
+    .mockResolvedValue('reply');
   const claude = {
     isReady: jest.fn().mockReturnValue(opts.claudeReady ?? true),
-    complete: jest
-      .fn<Promise<string>, [system: string, user: string]>()
-      .mockResolvedValue('reply'),
+    // Tests set replies on `complete`; the service calls `generate`.
+    complete,
+    generate: jest.fn(
+      async (system: string, user: string, o?: { model?: string }) => ({
+        text: await complete(system, user, o),
+        inputTokens: 100,
+        outputTokens: 20,
+        model: o?.model ?? 'claude-haiku-5-5',
+      }),
+    ),
   };
   const aiText = { complete: jest.fn().mockResolvedValue('fallback reply') };
   type Meter = (
@@ -64,7 +77,8 @@ function build(
     op: string,
     p: unknown,
     s: string,
-    fn: () => Promise<{ result: unknown }>,
+    fn: () => Promise<{ result: unknown; tokensUsed?: number }>,
+    options?: { tokensRequired?: number },
   ) => Promise<{ result: unknown; usage: unknown }>;
   const aiTokens = {
     executeWithTokens: jest.fn<ReturnType<Meter>, Parameters<Meter>>(
@@ -109,6 +123,19 @@ describe('ComposerAssistService', () => {
       expect(claude.complete.mock.calls[0][1]).toContain('Our stall opens');
     });
 
+    it('strips Markdown from the continuation, never touching the draft (QA #1)', async () => {
+      const { svc, claude } = build();
+      claude.complete.mockResolvedValue('with **bold** news.');
+      const out = await svc.finishDraft(WS, USER, {
+        caption: 'Our *draft* stays',
+        platform: 'linkedin',
+      });
+      expect(out.content).toBe('Our *draft* stays with bold news.');
+      expect(claude.complete.mock.calls[0][0]).toContain(
+        renderSkill('linkedin'),
+      );
+    });
+
     it('falls back to the shared text service when Claude is not configured', async () => {
       const { svc, claude, aiText } = build({ claudeReady: false });
       aiText.complete.mockResolvedValue('today.');
@@ -119,10 +146,10 @@ describe('ComposerAssistService', () => {
   });
 
   describe('fitChannels', () => {
-    it('writes one caption per channel as ONE metered unit, flagging overruns', async () => {
+    it('writes one caption per channel as ONE metered unit, keeping its old fields', async () => {
       const { svc, claude, aiTokens } = build();
       claude.complete.mockImplementation(async (system: string) =>
-        system.includes('X (Twitter)') ? 'x'.repeat(300) : 'Short LinkedIn.',
+        system.includes('X (Twitter)') ? 'Short X.' : 'Short LinkedIn.',
       );
       const out = await svc.fitChannels(WS, USER, {
         caption: 'A long shared caption',
@@ -132,13 +159,173 @@ describe('ComposerAssistService', () => {
         ],
       });
       expect(out.variations).toEqual([
-        { platform: 'twitter', text: 'x'.repeat(300), isOverLimit: true },
-        { platform: 'linkedin', text: 'Short LinkedIn.', isOverLimit: false },
+        {
+          platform: 'twitter',
+          text: 'Short X.',
+          isOverLimit: false,
+          issues: [],
+        },
+        {
+          platform: 'linkedin',
+          text: 'Short LinkedIn.',
+          isOverLimit: false,
+          issues: [],
+        },
       ]);
       expect(aiTokens.executeWithTokens).toHaveBeenCalledTimes(1);
       expect(aiTokens.executeWithTokens.mock.calls[0][2]).toBe('fit_channels');
       // The platform log column is 30 chars; a joined list would overflow it.
       expect(aiTokens.executeWithTokens.mock.calls[0][3]).toBeUndefined();
+      expect(claude.complete).toHaveBeenCalledTimes(2);
+    });
+
+    it('adapts through the platform skill and post-check: Markdown and extra hashtags go (QA #1, #9)', async () => {
+      const { svc, claude } = build();
+      claude.complete.mockResolvedValue(
+        'Meet **Schedura**. #a #b #c #d #e #f #g',
+      );
+      const out = await svc.fitChannels(WS, USER, {
+        caption: 'Meet Schedura, the scheduler.',
+        channels: [{ platform: 'instagram', maxChars: 2200 }],
+      });
+      expect(out.variations[0]).toEqual({
+        platform: 'instagram',
+        text: 'Meet Schedura. #a #b #c #d #e',
+        isOverLimit: false,
+        issues: [
+          { code: 'markdown_removed' },
+          { code: 'hashtags_removed', count: 2, limit: 5 },
+        ],
+      });
+      const system = claude.complete.mock.calls[0][0];
+      expect(system).toContain(
+        renderSkill('instagram', undefined, undefined, { maxChars: 2200 }),
+      );
+      expect(system).toContain(PLAIN_TEXT_RULE);
+    });
+
+    it('charges base + per channel, and checks for all of them first', async () => {
+      const { svc, aiTokens } = build();
+      await svc.fitChannels(WS, USER, {
+        caption: 'A caption to adapt',
+        channels: [
+          { platform: 'twitter', maxChars: 280 },
+          { platform: 'threads', maxChars: 500 },
+        ],
+      });
+      const call = aiTokens.executeWithTokens.mock.calls[0];
+      expect(call[6]).toEqual({
+        tokensRequired: perChannelCost('fit_channels', 2),
+      });
+      const report = await call[5]();
+      expect(report.tokensUsed).toBe(perChannelCost('fit_channels', 2));
+    });
+
+    it('repairs, then trims, a channel that came back over its limit', async () => {
+      const { svc, claude } = build();
+      claude.complete.mockResolvedValue('This sentence goes on. '.repeat(20));
+      const out = await svc.fitChannels(WS, USER, {
+        caption: 'A caption to adapt',
+        channels: [{ platform: 'twitter', maxChars: 280 }],
+      });
+      const v = out.variations[0];
+      expect(v.isOverLimit).toBe(false);
+      expect(v.issues).toEqual([{ code: 'trimmed', limit: 280 }]);
+      // The fit call, then one repair.
+      expect(claude.complete).toHaveBeenCalledTimes(2);
+    });
+
+    it('still adapts for Google Business (no skill there), within its limit', async () => {
+      const { svc, claude } = build();
+      claude.complete.mockResolvedValue('Brunch this Saturday.');
+      const out = await svc.fitChannels(WS, USER, {
+        caption: 'Brunch starts this Saturday',
+        channels: [{ platform: 'google_business', maxChars: 1500 }],
+      });
+      expect(out.variations[0]).toMatchObject({
+        platform: 'google_business',
+        text: 'Brunch this Saturday.',
+        isOverLimit: false,
+      });
+      expect(claude.complete.mock.calls[0][0]).toContain(
+        'Google Business Profile',
+      );
+    });
+
+    it("keeps the caption's own hashtags when the model drops them", async () => {
+      const { svc, claude } = build();
+      claude.complete.mockResolvedValue('Short and sharp.');
+      const out = await svc.fitChannels(WS, USER, {
+        caption: 'Our new roast is out today. #coffee #roast',
+        channels: [{ platform: 'twitter', maxChars: 280 }],
+      });
+      expect(out.variations[0].text).toBe('Short and sharp.\n\n#coffee #roast');
+    });
+
+    it('never deletes a hashtag inside a sentence of the adapted caption', async () => {
+      const { svc, claude } = build();
+      const text =
+        'We love #coffee and #tea and #cake and #bread and #jam and #milk today';
+      claude.complete.mockResolvedValue(text);
+      const out = await svc.fitChannels(WS, USER, {
+        caption: text,
+        channels: [{ platform: 'instagram', maxChars: 2200 }],
+      });
+      expect(out.variations[0].text).toBe(text);
+    });
+
+    it('fails clearly when the trim leaves only hashtags', async () => {
+      const { svc, claude } = build();
+      claude.complete.mockResolvedValue(
+        `https://example.com/${'p'.repeat(400)}\n\n#a #b`,
+      );
+      await expect(
+        svc.fitChannels(WS, USER, {
+          caption: 'A caption to adapt',
+          channels: [{ platform: 'bluesky', maxChars: 300 }],
+        }),
+      ).rejects.toThrow('returned nothing');
+    });
+
+    it('starts no repair for a run another channel has already failed', async () => {
+      const { svc, claude } = build();
+      claude.complete.mockImplementation(async (system: string) => {
+        if (system.includes('## Threads')) return '   ';
+        // The other channel answers later, over its limit.
+        await new Promise((r) => setTimeout(r, 20));
+        return 'This sentence goes on. '.repeat(20);
+      });
+      await expect(
+        svc.fitChannels(WS, USER, {
+          caption: 'A caption to adapt',
+          channels: [
+            { platform: 'threads', maxChars: 500 },
+            { platform: 'twitter', maxChars: 280 },
+          ],
+        }),
+      ).rejects.toThrow('returned nothing');
+      await new Promise((r) => setTimeout(r, 60));
+      // Two fit calls; no repair after the run failed.
+      expect(claude.complete).toHaveBeenCalledTimes(2);
+    });
+
+    it('an error in one channel also stops the others before any repair', async () => {
+      const { svc, claude } = build();
+      claude.complete.mockImplementation(async (system: string) => {
+        if (system.includes('## Threads')) throw new Error('overloaded');
+        await new Promise((r) => setTimeout(r, 20));
+        return 'This sentence goes on. '.repeat(20);
+      });
+      await expect(
+        svc.fitChannels(WS, USER, {
+          caption: 'A caption to adapt',
+          channels: [
+            { platform: 'threads', maxChars: 500 },
+            { platform: 'twitter', maxChars: 280 },
+          ],
+        }),
+      ).rejects.toThrow('overloaded');
+      await new Promise((r) => setTimeout(r, 60));
       expect(claude.complete).toHaveBeenCalledTimes(2);
     });
 
@@ -181,6 +368,31 @@ describe('ComposerAssistService', () => {
       expect(aiTokens.executeWithTokens.mock.calls[0][2]).toBe('link_to_post');
       expect(claude.complete.mock.calls[0][1]).toContain(
         '<title>Lavender candle</title>',
+      );
+    });
+
+    it('writes plain text through the platform skill', async () => {
+      const { svc, claude } = build();
+      (fetchPublicHtml as jest.Mock).mockResolvedValue({
+        html: '<html>',
+        finalUrl: 'https://shop.example/p',
+      });
+      (extractPageMeta as jest.Mock).mockReturnValue({
+        title: 'Lavender candle',
+        faviconUrl: '',
+      });
+      claude.complete.mockResolvedValue(
+        'Meet our [lavender candle](https://shop.example/p).',
+      );
+      const out = await svc.postFromLink(WS, USER, {
+        url: 'https://shop.example/p',
+        platform: 'threads',
+      });
+      expect(out.content).toBe(
+        'Meet our lavender candle https://shop.example/p.',
+      );
+      expect(claude.complete.mock.calls[0][0]).toContain(
+        renderSkill('threads'),
       );
     });
 

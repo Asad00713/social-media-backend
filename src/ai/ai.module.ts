@@ -12,6 +12,7 @@ import { InboxAiService } from './inbox-ai.service';
 import { ClaudeTextService } from './claude-text.service';
 import { ComposerAssistService } from './composer-assist.service';
 import { ComposerAssistController } from './composer-assist.controller';
+import { AiCostsController } from './ai-costs.controller';
 import { DrizzleModule } from '../drizzle/drizzle.module';
 import { GeminiChatProvider } from '../chatbot/llm/gemini.provider';
 import { WorkspaceRoleModule } from '../workspace-members/workspace-role.module';
@@ -35,7 +36,7 @@ import { BillingModule } from '../billing/billing.module';
     // BillingModule imports, directly or through its chain, imports AiModule.
     BillingModule,
   ],
-  controllers: [AiController, ComposerAssistController],
+  controllers: [AiController, ComposerAssistController, AiCostsController],
   providers: [
     ClaudeTextService,
     ComposerAssistService,
