@@ -170,6 +170,8 @@ export interface NotAnImageError {
 export interface AiTokensExhaustedError {
   code: 'AI_TOKENS_EXHAUSTED';
   message: string;
+  /** Which allowance ran out: the month's, or only today's (the daily cap). */
+  limitedBy: 'monthly' | 'daily';
 }
 
 export interface BinRow {
