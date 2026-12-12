@@ -20,7 +20,8 @@ async function backfill() {
   }
 
   const stripe = new Stripe(apiKey, { apiVersion: '2025-12-15.clover' });
-  const mode = apiKey.startsWith('sk_live') ? 'LIVE' : 'TEST';
+  // sk_live_ = full secret key, rk_live_ = restricted live key.
+  const mode = /^(sk|rk)_live_/.test(apiKey) ? 'LIVE' : 'TEST';
 
   console.log('==========================================');
   console.log(`Invoice backfill — mode: ${mode}`);
