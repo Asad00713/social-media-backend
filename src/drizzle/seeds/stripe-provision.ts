@@ -19,7 +19,8 @@ async function provision() {
   const stripe = new Stripe(apiKey, { apiVersion: '2025-12-15.clover' });
 
   // Guard: echo which account/mode we are about to write into.
-  const mode = apiKey.startsWith('sk_live') ? 'LIVE' : 'TEST';
+  // sk_live_ = full secret key, rk_live_ = restricted live key.
+  const mode = /^(sk|rk)_live_/.test(apiKey) ? 'LIVE' : 'TEST';
   const account = await stripe.accounts.retrieve();
   console.log('==========================================');
   console.log(`Stripe provisioning — mode: ${mode}`);
