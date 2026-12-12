@@ -6,6 +6,7 @@ import {
   USER_PROMPTS,
   PLATFORM_OPTIONS,
   TONE_OPTIONS,
+  clampHashtagCount,
 } from './prompts';
 import { withBrandVoice } from '../brand-voice/lib/with-brand-voice';
 
@@ -94,6 +95,8 @@ export interface TranslateContentOptions {
   content: string;
   targetLanguage: string;
   platform?: Platform;
+  /** Names to keep untranslated, e.g. the brand name. */
+  keep?: string[];
 }
 
 export interface ContentIdea {
@@ -372,14 +375,26 @@ export class GroqService {
 
     const result = await this.generateCompletion(system, user);
 
-    // Parse hashtags from the response
-    const hashtags = result
-      .split('\n')
-      .map((line) => line.trim())
-      .filter((line) => line.startsWith('#'))
-      .map((tag) => (tag.includes(' ') ? tag.split(' ')[0] : tag));
+    return this.parseHashtags(
+      result,
+      clampHashtagCount(options.platform, options.count),
+    );
+  }
 
-    return hashtags;
+  /**
+   * Every `#tag` in a reply, in order, each once (case-insensitive), at most
+   * `max`. Reads tags anywhere, so "#a #b" on one line counts as two.
+   */
+  parseHashtags(raw: string, max: number): string[] {
+    const seen = new Set<string>();
+    const tags: string[] = [];
+    for (const [tag] of raw.matchAll(/#[\p{L}\p{N}_]+/gu)) {
+      const key = tag.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      tags.push(tag);
+    }
+    return tags.slice(0, Math.max(0, max));
   }
 
   /**
@@ -490,18 +505,24 @@ export class GroqService {
    * Repurpose content from one platform to another
    */
   async repurposeContent(options: RepurposeContentOptions): Promise<string> {
+    const { system, user } = this.buildRepurposePrompt(options);
+    return this.generateCompletion(system, user);
+  }
+
+  /** The system+user pair for repurposeContent. See buildCaptionPrompt. */
+  buildRepurposePrompt(options: RepurposeContentOptions): {
+    system: string;
+    user: string;
+  } {
     const { originalContent, sourcePlatform, targetPlatform, voice } = options;
-
-    const userPrompt = USER_PROMPTS.repurposeContent(
-      originalContent,
-      sourcePlatform,
-      targetPlatform,
-    );
-
-    return this.generateCompletion(
-      withBrandVoice(SYSTEM_PROMPTS.repurposer, voice ?? ''),
-      userPrompt,
-    );
+    return {
+      system: withBrandVoice(SYSTEM_PROMPTS.repurposer, voice ?? ''),
+      user: USER_PROMPTS.repurposeContent(
+        originalContent,
+        sourcePlatform,
+        targetPlatform,
+      ),
+    };
   }
 
   /**
@@ -521,7 +542,7 @@ export class GroqService {
     );
 
     return {
-      system: withBrandVoice(SYSTEM_PROMPTS.contentGenerator, voice ?? ''),
+      system: withBrandVoice(SYSTEM_PROMPTS.rewriter, voice ?? ''),
       user,
     };
   }
@@ -604,15 +625,25 @@ export class GroqService {
    * Translate content to another language
    */
   async translateContent(options: TranslateContentOptions): Promise<string> {
-    const { content, targetLanguage, platform } = options;
+    const { system, user } = this.buildTranslatePrompt(options);
+    return this.generateCompletion(system, user);
+  }
 
-    const userPrompt = USER_PROMPTS.translateContent(
-      content,
-      targetLanguage,
-      platform,
-    );
-
-    return this.generateCompletion(SYSTEM_PROMPTS.contentGenerator, userPrompt);
+  /** The system+user pair for translateContent. See buildCaptionPrompt. */
+  buildTranslatePrompt(options: TranslateContentOptions): {
+    system: string;
+    user: string;
+  } {
+    const { content, targetLanguage, platform, keep } = options;
+    return {
+      system: SYSTEM_PROMPTS.translator,
+      user: USER_PROMPTS.translateContent(
+        content,
+        targetLanguage,
+        platform,
+        keep,
+      ),
+    };
   }
 
   /**

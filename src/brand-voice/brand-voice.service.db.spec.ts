@@ -540,17 +540,32 @@ describeDb('BrandVoiceService (database)', () => {
     });
   });
 
-  it('promptFor is empty for a workspace with no row', async () => {
+  it('a workspace with no row reads the default voice and its name, and stores nothing', async () => {
     await withRollbackDb(MIGRATIONS, async (db, client) => {
+      // seedWorkspace names it "Inbox WS".
       const { workspaceId: ws } = await seedWorkspace(client);
       const svc = new BrandVoiceService(db);
 
-      expect(await svc.promptFor(ws)).toBe('');
       expect(await svc.loadPromptSource(ws)).toEqual({
         voice: DEFAULT_BRAND_VOICE_FIELDS,
         savedHashtags: [],
+        brandName: 'Inbox WS',
       });
+      const prompt = await svc.promptFor(ws);
+      expect(prompt).toContain('- Brand name: "Inbox WS".');
+      expect(prompt).not.toContain('Brand voice');
       expect(await storedRow(client, ws)).toBeNull();
+    });
+  });
+
+  it('promptFor is empty for a workspace with no row and a generic name', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const { workspaceId: ws } = await seedWorkspace(client);
+      await client.query(
+        `UPDATE workspace SET name = 'My workspace' WHERE id = $1`,
+        [ws],
+      );
+      expect(await new BrandVoiceService(db).promptFor(ws)).toBe('');
     });
   });
 });

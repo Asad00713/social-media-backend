@@ -9,6 +9,7 @@ import { SubscriptionLookupService } from '../billing/services/subscription-look
 import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
 import { WorkspaceRoleService } from '../workspace-members/workspace-role.service';
 import { AiController, type TranscribeResponse } from './ai.controller';
+import { ClaudeTextService } from './claude-text.service';
 import { GroqService } from './groq.service';
 import { AiTokenService } from './services/ai-token.service';
 import { ElevenLabsSttService } from './services/elevenlabs-stt.service';
@@ -110,6 +111,7 @@ describe('AiController transcribe over HTTP', () => {
         ElevenLabsSttService,
         { provide: ConfigService, useValue: { get: () => 'test-key' } },
         { provide: ComposerAiService, useValue: {} },
+        { provide: ClaudeTextService, useValue: { isReady: () => false } },
         { provide: InboxAiService, useValue: {} },
         {
           provide: BrandVoiceService,

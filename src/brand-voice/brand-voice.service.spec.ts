@@ -26,6 +26,8 @@ function query(rows: unknown[]): unknown {
   const q: Record<string, unknown> = {};
   for (const m of [
     'from',
+    'leftJoin',
+    'orderBy',
     'where',
     'for',
     'limit',
@@ -189,5 +191,69 @@ describe('BrandVoiceService', () => {
     source.savedHashtags.push('#x');
     expect(EMPTY_PROMPT_SOURCE.voice.tone).toEqual([]);
     expect(DEFAULT_BRAND_VOICE_FIELDS.tone).toEqual([]);
+  });
+
+  describe('loadPromptSource brand name', () => {
+    /** A db whose first select answers `found` (the workspace + voice join). */
+    function dbAnswering(found: unknown[], snippets: unknown[] = []): DbType {
+      let call = 0;
+      return {
+        select: () => query(call++ === 0 ? found : snippets),
+      } as unknown as DbType;
+    }
+
+    it('carries the workspace name when the workspace has no voice row', async () => {
+      const db = dbAnswering([{ name: '  Bean   There ', row: null }]);
+      await expect(
+        new BrandVoiceService(db).loadPromptSource(WS),
+      ).resolves.toEqual({
+        voice: DEFAULT_BRAND_VOICE_FIELDS,
+        savedHashtags: [],
+        brandName: 'Bean There',
+      });
+    });
+
+    it('carries it beside a stored voice', async () => {
+      const row = storedRow({ description: 'We roast coffee.' });
+      const source = await new BrandVoiceService(
+        dbAnswering([{ name: 'Bean There', row }]),
+      ).loadPromptSource(WS);
+      expect(source.brandName).toBe('Bean There');
+      expect(source.voice.tone).toEqual(['Warm']);
+    });
+
+    it('carries it beside saved hashtag groups', async () => {
+      const row = storedRow({ hashtagsMode: 'saved_groups' });
+      const source = await new BrandVoiceService(
+        dbAnswering(
+          [{ name: 'Bean There', row }],
+          [{ content: '#coffee #karachi' }],
+        ),
+      ).loadPromptSource(WS);
+      expect(source.brandName).toBe('Bean There');
+      expect(source.savedHashtags).toEqual(['#coffee', '#karachi']);
+    });
+
+    it('leaves a generic name out, so the prompt says nothing about it', async () => {
+      const svc = new BrandVoiceService(
+        dbAnswering([{ name: 'My Workspace', row: null }]),
+      );
+      const source = await svc.loadPromptSource(WS);
+      expect(source).not.toHaveProperty('brandName');
+      await expect(svc.promptFor(WS)).resolves.toBe('');
+    });
+
+    it('promptFor uses the name with no voice at all', async () => {
+      const out = await new BrandVoiceService(
+        dbAnswering([{ name: 'Bean There', row: null }]),
+      ).promptFor(WS, { platform: 'instagram' });
+      expect(out).toContain('- Brand name: "Bean There".');
+    });
+
+    it('a workspace that is not found reads as the empty source', async () => {
+      await expect(
+        new BrandVoiceService(dbAnswering([])).loadPromptSource(WS),
+      ).resolves.toEqual(EMPTY_PROMPT_SOURCE);
+    });
   });
 });
