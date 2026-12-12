@@ -18,17 +18,35 @@ import {
   ComposerFinishDto,
   ComposerFitChannelsDto,
   ComposerLinkDto,
+  ComposerWriteDto,
 } from './dto/composer-assist.dto';
 
 /**
- * The composer's Maestro actions: Finish my draft, Fit every channel, Turn a
- * link into a post, Fill the blanks. Same guards and capability as the other
- * drafting routes in AiController; metered per action.
+ * The composer's Maestro actions: Write for N channels, Finish my draft, Fit
+ * every channel, Turn a link into a post, Fill the blanks. Same guards and
+ * capability as the other drafting routes in AiController; metered per
+ * action.
  */
 @Controller('ai/workspaces/:workspaceId/composer')
 @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
 export class ComposerAssistController {
   constructor(private readonly assist: ComposerAssistService) {}
+
+  /**
+   * Writes the instruction for each channel with that platform's skill.
+   * 200 with `failed` channels on partial success; 502 AI_WRITE_FAILED when
+   * none came back. Google Business is refused (400) by the DTO.
+   */
+  @Post('write')
+  @RequireCapability('posts:draft')
+  @HttpCode(HttpStatus.OK)
+  write(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @CurrentUser() user: { userId: string },
+    @Body() dto: ComposerWriteDto,
+  ) {
+    return this.assist.writeChannels(workspaceId, user.userId, dto);
+  }
 
   @Post('finish')
   @RequireCapability('posts:draft')

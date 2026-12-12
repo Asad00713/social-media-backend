@@ -40,6 +40,37 @@ import {
 // What every credit is worth, measured 2026-11-20: a text operation runs on
 // Haiku 5.5 ($0.10/$0.50 per MTok) and costs us about $0.000054 per credit.
 // Keep new operations near that figure, or they are priced wrong.
+
+/**
+ * Operations that write for several channels at once cost a base plus a
+ * per-channel amount, charged only for the channels that came back
+ * (`perChannelCost`). PROVISIONAL (2026-12-12): a Haiku-vs-Sonnet A/B on the
+ * writer is running and the final prices follow it. Each is a one-line
+ * change here; `GET /ai/costs` serves whatever these say.
+ *
+ * ⚠ The writer runs on Sonnet 5.5 (CAPTION_WRITER_MODEL), 20x Haiku's
+ * price, so at these numbers a channel costs us far more than 3 credits are
+ * worth. Re-price with the A/B's measured tokens before launch.
+ */
+export const WRITE_CHANNELS_COST = { base: 5, perChannel: 3 } as const;
+/** Fit adapts an existing caption per channel, on Haiku. Provisional too. */
+export const FIT_CHANNELS_COST = { base: 3, perChannel: 3 } as const;
+
+export const PER_CHANNEL_COSTS = {
+  write_channels: WRITE_CHANNELS_COST,
+  fit_channels: FIT_CHANNELS_COST,
+} as const;
+export type PerChannelOperation = keyof typeof PER_CHANNEL_COSTS;
+
+/** What a multi-channel run costs when `channels` of them succeed. */
+export function perChannelCost(
+  operation: PerChannelOperation,
+  channels: number,
+): number {
+  const { base, perChannel } = PER_CHANNEL_COSTS[operation];
+  return base + perChannel * channels;
+}
+
 export const AI_OPERATION_COSTS: Record<string, number> = {
   // Tier 1 - Basic (2 tokens)
   generate_hashtags: 2,
@@ -62,7 +93,9 @@ export const AI_OPERATION_COSTS: Record<string, number> = {
   generate_caption_variants: 8, // 1–4 captions from one idea, billed as one unit
   analyze_post: 8,
   generate_per_channel: 8,
-  fit_channels: 8, // composer Maestro: one caption adapted per channel, one unit
+  // Multi-channel: the BASE of base + perChannel x channels (PER_CHANNEL_COSTS).
+  fit_channels: FIT_CHANNELS_COST.base, // composer: one caption adapted per channel
+  write_channels: WRITE_CHANNELS_COST.base, // composer: written fresh per channel
   brand_learn: 8, // read a brand's posts into a one-line profile (Home first week)
   // Tier 4 - Complex (10 tokens)
   generate_thread: 10,
@@ -149,6 +182,28 @@ export interface TokenDeductResult {
   resetsAt: Date | null;
 }
 
+/** What a metered operation returns. */
+export interface MeteredResult<T> {
+  result: T;
+  outputLength?: number;
+  /**
+   * The credits to charge, when the price depends on the outcome (base +
+   * per successful channel). Left out: the operation's flat price.
+   */
+  tokensUsed?: number;
+  /** The provider's own token counts, recorded on `ai_usage_log`. */
+  apiInputTokens?: number;
+  apiOutputTokens?: number;
+}
+
+export interface MeterOptions {
+  /**
+   * What the pre-call check asks the balance to cover, when it is not the
+   * flat price: a multi-channel run's cost if every channel succeeds.
+   */
+  tokensRequired?: number;
+}
+
 export interface LogUsageParams {
   workspaceId: string;
   userId: string;
@@ -197,8 +252,10 @@ export class AiTokenService {
   async checkTokens(
     workspaceId: string,
     operation: string,
+    /** Overrides the flat price: a multi-channel run's most it can cost. */
+    required?: number,
   ): Promise<TokenCheckResult> {
-    const tokensRequired = this.getOperationCost(operation);
+    const tokensRequired = required ?? this.getOperationCost(operation);
 
     // Subscriptions are account-scoped: the plan covering this workspace is
     // its owner's. Resolve the owner first, then read their one subscription.
@@ -543,10 +600,15 @@ export class AiTokenService {
     operation: string,
     platform: string | undefined,
     inputSummary: string,
-    executeOperation: () => Promise<{ result: T; outputLength?: number }>,
+    executeOperation: () => Promise<MeteredResult<T>>,
+    options: MeterOptions = {},
   ): Promise<{ result: T; usage: TokenDeductResult }> {
     // Check tokens first
-    const tokenCheck = await this.checkTokens(workspaceId, operation);
+    const tokenCheck = await this.checkTokens(
+      workspaceId,
+      operation,
+      options.tokensRequired,
+    );
 
     if (!tokenCheck.hasAccess) {
       // Log failed attempt
@@ -583,13 +645,23 @@ export class AiTokenService {
 
     try {
       // Execute the AI operation
-      const { result, outputLength } = await executeOperation();
+      const {
+        result,
+        outputLength,
+        tokensUsed,
+        apiInputTokens,
+        apiOutputTokens,
+      } = await executeOperation();
+      // The operation says what it cost when that depends on its outcome
+      // (the channels that succeeded); otherwise the flat price.
+      const charged = tokensUsed ?? this.getOperationCost(operation);
 
       // Deduct tokens
       const deductResult = await this.deductTokens(
         workspaceId,
         userId,
         operation,
+        charged,
       );
 
       // Log successful usage
@@ -597,11 +669,13 @@ export class AiTokenService {
         workspaceId,
         userId,
         operation,
-        tokensUsed: this.getOperationCost(operation),
+        tokensUsed: charged,
         platform,
         inputSummary,
         outputLength,
         success: true,
+        apiInputTokens,
+        apiOutputTokens,
       });
 
       return { result, usage: deductResult };

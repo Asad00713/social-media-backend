@@ -12,6 +12,21 @@ export const CLAUDE_FAST_MODEL = 'claude-haiku-5-5';
 /** Where quality matters more than cost: describing a photo. */
 export const CLAUDE_VISION_MODEL = 'claude-sonnet-5-5';
 
+/**
+ * The model that writes the multi-channel captions. PROVISIONAL: a Haiku 5.5
+ * vs Sonnet 5.5 A/B is running, and this is the one line that switches it
+ * (to CLAUDE_FAST_MODEL, with CAPTION_WRITER_FALLBACKS emptied: Haiku has no
+ * server-side fallback). Re-price write_channels when it changes.
+ */
+export const CAPTION_WRITER_MODEL = 'claude-sonnet-5-5';
+/**
+ * Where a policy refusal is retried, server-side, in the same call. The
+ * array form of `fallbacks` may name only Claude Sonnet 5 for Sonnet 5.5.
+ */
+export const CAPTION_WRITER_FALLBACKS: string[] = ['claude-sonnet-5'];
+/** Short creative writing: low effort keeps thinking (billed as output) small. */
+export const CAPTION_WRITER_EFFORT = 'low' as const;
+
 /** The image formats the Messages API accepts as an image block. */
 export const CLAUDE_IMAGE_TYPES = [
   'image/jpeg',
@@ -29,6 +44,34 @@ interface CompleteOptions {
   model?: string;
   maxTokens?: number;
 }
+
+export type ClaudeEffort = 'low' | 'medium' | 'high';
+
+export interface GenerateOptions extends CompleteOptions {
+  /** Defaults to `low`, as every composer action has always run. */
+  effort?: ClaudeEffort;
+  /**
+   * Models the API retries a policy refusal on, server-side, in the same
+   * call (beta). Only Sonnet and Opus have this; Haiku has no fallback.
+   */
+  fallbackModels?: string[];
+  /** A hard per-call deadline; a timed call is not retried. */
+  timeoutMs?: number;
+  /** Structured outputs: the reply is JSON matching this schema. */
+  jsonSchema?: Record<string, unknown>;
+}
+
+/** A reply with what it cost, for `ai_usage_log`. */
+export interface ClaudeReply {
+  text: string;
+  inputTokens: number;
+  outputTokens: number;
+  /** The model that answered (a fallback, if one ran). */
+  model: string;
+}
+
+/** The server-side fallback beta that takes the `fallbacks` array. */
+const FALLBACK_BETA = 'server-side-fallback-2026-07-01';
 
 /**
  * Single-shot Claude completions through the Messages API (never the Agent
@@ -59,26 +102,48 @@ export class ClaudeTextService {
     return this.client !== null;
   }
 
-  complete(
+  async complete(
     system: string,
     user: string,
     opts: CompleteOptions = {},
   ): Promise<string> {
-    return this.send({
-      model: opts.model ?? CLAUDE_FAST_MODEL,
-      max_tokens: opts.maxTokens ?? 4096,
-      system,
-      messages: [{ role: 'user', content: user }],
-    });
+    return (await this.generate(system, user, opts)).text;
   }
 
-  describeImage(
+  /**
+   * `complete` with the knobs the multi-channel writer needs, returning the
+   * API token usage too. With no options it sends exactly what `complete`
+   * always sent.
+   */
+  async generate(
+    system: string,
+    user: string,
+    opts: GenerateOptions = {},
+  ): Promise<ClaudeReply> {
+    const response = await this.send(
+      {
+        model: opts.model ?? CLAUDE_FAST_MODEL,
+        max_tokens: opts.maxTokens ?? 4096,
+        system,
+        messages: [{ role: 'user', content: user }],
+      },
+      opts,
+    );
+    return {
+      text: textOf(response.content),
+      inputTokens: response.usage?.input_tokens ?? 0,
+      outputTokens: response.usage?.output_tokens ?? 0,
+      model: response.model,
+    };
+  }
+
+  async describeImage(
     system: string,
     user: string,
     image: { mimeType: ClaudeImageType; data: string },
     opts: CompleteOptions = {},
   ): Promise<string> {
-    return this.send({
+    const response = await this.send({
       model: opts.model ?? CLAUDE_VISION_MODEL,
       max_tokens: opts.maxTokens ?? 2048,
       system,
@@ -99,24 +164,60 @@ export class ClaudeTextService {
         },
       ],
     });
+    return textOf(response.content);
   }
 
   private async send(
     params: Omit<Anthropic.MessageCreateParamsNonStreaming, 'output_config'>,
-  ): Promise<string> {
+    opts: GenerateOptions = {},
+  ): Promise<SentMessage> {
     if (!this.client) {
       throw new ServiceUnavailableException('AI is not configured');
     }
-    const response = await this.client.messages.create({
-      ...params,
-      output_config: { effort: 'low' },
-    });
+    const output_config = {
+      effort: opts.effort ?? 'low',
+      ...(opts.jsonSchema
+        ? { format: { type: 'json_schema' as const, schema: opts.jsonSchema } }
+        : {}),
+    };
+    const requestOptions =
+      opts.timeoutMs !== undefined
+        ? { timeout: opts.timeoutMs, maxRetries: 0 }
+        : undefined;
+
+    const response: SentMessage = opts.fallbackModels?.length
+      ? await this.client.beta.messages.create(
+          {
+            ...(params as Anthropic.Beta.MessageCreateParamsNonStreaming),
+            output_config,
+            betas: [FALLBACK_BETA],
+            fallbacks: opts.fallbackModels.map((model) => ({ model })),
+          },
+          requestOptions,
+        )
+      : await this.client.messages.create(
+          { ...params, output_config },
+          requestOptions,
+        );
+    // With fallbacks, a refusal here means every model in the chain refused.
     if (response.stop_reason === 'refusal') {
       throw new BadGatewayException('Maestro could not help with this one.');
     }
-    return response.content
-      .map((block) => (block.type === 'text' ? block.text : ''))
-      .join('')
-      .trim();
+    return response;
   }
+}
+
+/** What both endpoints return that we read. */
+interface SentMessage {
+  stop_reason: string | null;
+  model: string;
+  usage?: { input_tokens: number; output_tokens: number } | null;
+  content: ReadonlyArray<{ type: string; text?: string }>;
+}
+
+function textOf(content: SentMessage['content']): string {
+  return content
+    .map((block) => (block.type === 'text' ? (block.text ?? '') : ''))
+    .join('')
+    .trim();
 }
