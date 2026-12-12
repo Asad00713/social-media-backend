@@ -1,3 +1,4 @@
+import { PLAIN_TEXT_RULE } from './prompts';
 import { UnprocessableEntityException } from '@nestjs/common';
 
 jest.mock('../media-library/lib/link-meta', () => ({
@@ -200,7 +201,7 @@ describe('ComposerAssistService', () => {
       expect(system).toContain(
         renderSkill('instagram', undefined, undefined, { maxChars: 2200 }),
       );
-      expect(system).toMatch(/plain text only/i);
+      expect(system).toContain(PLAIN_TEXT_RULE);
     });
 
     it('charges base + per channel, and checks for all of them first', async () => {

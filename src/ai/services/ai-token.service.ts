@@ -182,6 +182,23 @@ export interface TokenDeductResult {
   resetsAt: Date | null;
 }
 
+/** `ai_usage_log.platform` is varchar(30). */
+export const AI_LOG_PLATFORM_MAX = 30;
+
+/**
+ * The platform as the log column can hold it. The row is written after the
+ * credits are taken, so an overflow there charged the person and then
+ * returned a 500: a list (`platforms.join(',')`, first week) is logged as
+ * `multi`, and anything else longer than the column (an unbounded DTO field)
+ * is cut to it, counted in characters as Postgres counts.
+ */
+export function logPlatform(platform: string | undefined): string | undefined {
+  const value = platform?.trim();
+  if (!value) return undefined;
+  if (value.includes(',')) return 'multi';
+  return [...value].slice(0, AI_LOG_PLATFORM_MAX).join('');
+}
+
 /** What a metered operation returns. */
 export interface MeteredResult<T> {
   result: T;
@@ -450,7 +467,7 @@ export class AiTokenService {
       userId: params.userId,
       operation: params.operation,
       tokensUsed: params.tokensUsed,
-      platform: params.platform,
+      platform: logPlatform(params.platform),
       inputSummary: params.inputSummary,
       outputLength: params.outputLength,
       success: params.success,

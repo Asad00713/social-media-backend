@@ -1,4 +1,5 @@
 /* eslint-disable @typescript-eslint/require-await -- mocks are async to match the real signatures */
+import { PLAIN_TEXT_RULE } from './prompts';
 import { BadGatewayException, HttpException } from '@nestjs/common';
 import { ComposerAssistService } from './composer-assist.service';
 import {
@@ -160,7 +161,7 @@ describe('ComposerAssistService.writeChannels', () => {
     expect(linkedin).toContain(
       renderSkill('linkedin', undefined, 'organization'),
     );
-    expect(linkedin).toMatch(/plain text only/i);
+    expect(linkedin).toContain(PLAIN_TEXT_RULE);
   });
 
   it('meters ONE write_channels unit: checks for every channel, logs no platform list', async () => {

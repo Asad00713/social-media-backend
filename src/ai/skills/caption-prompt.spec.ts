@@ -1,3 +1,4 @@
+import { PLAIN_TEXT_RULE } from '../prompts';
 import {
   captionPrompt,
   parseCaptionReply,
@@ -25,9 +26,9 @@ describe('captionPrompt', () => {
       accountKind: 'organization',
       instruction: 'post about our spring menu',
     });
-    expect(system).toMatch(/plain text only/i);
-    expect(system).toMatch(/no markdown/i);
-    expect(system).toMatch(/never write a statistic, percentage/i);
+    expect(system).toContain(PLAIN_TEXT_RULE);
+
+    expect(system).toMatch(/no statistics, percentages/i);
     expect(system).toMatch(/use that name/i);
     expect(system).toMatch(/hard limits/i);
     expect(system).toContain(
@@ -115,7 +116,7 @@ describe('repairPrompt', () => {
     });
     expect(system).toContain('270');
     expect(system).toMatch(/keep every url, @mention and hashtag/i);
-    expect(system).toMatch(/plain text only/i);
+    expect(system).toContain(PLAIN_TEXT_RULE);
     expect(user).toBe('<post>\ntoo long\n</post>');
   });
 });

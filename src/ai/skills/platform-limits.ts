@@ -7,10 +7,13 @@
  * composer's counter and every publisher's validate() use: X weighs a URL as
  * 23, Threads counts an emoji by its UTF-8 bytes, Bluesky counts graphemes.
  *
- * Sources: the per-platform brief (2026-12), platform docs where they exist.
+ * The hashtag caps are the legacy routes' `HASHTAG_CAPS` (prompts/index.ts),
+ * so both writing paths cap the same. Sources: the per-platform brief
+ * (2026-12), platform docs where they exist.
  */
 
 import { textLength } from '../../posts/publishers/text-length';
+import { HASHTAG_CAPS } from '../prompts';
 import {
   AI_WRITE_PLATFORMS,
   type AiPlatform,
@@ -37,28 +40,38 @@ export interface PlatformLimits {
 
 export const AI_PLATFORM_LIMITS: Record<AiPlatform, PlatformLimits> = {
   // 280 on a free account; Premium takes 25,000, which only the client knows.
-  twitter: { body: 280, bodyMax: 25_000, hashtags: 2 },
-  linkedin: { body: 3000, bodyMax: 3000, hashtags: 3 },
-  facebook: { body: 63_206, bodyMax: 63_206, hashtags: 2 },
+  twitter: { body: 280, bodyMax: 25_000, hashtags: HASHTAG_CAPS.twitter },
+  linkedin: { body: 3000, bodyMax: 3000, hashtags: HASHTAG_CAPS.linkedin },
+  facebook: { body: 63_206, bodyMax: 63_206, hashtags: HASHTAG_CAPS.facebook },
   // The app shows 5 hashtags since Dec 2025, whatever the API accepts.
-  instagram: { body: 2200, bodyMax: 2200, hashtags: 5 },
+  instagram: { body: 2200, bodyMax: 2200, hashtags: HASHTAG_CAPS.instagram },
   // More than 5 links fails (Dec 2025); one topic tag counts.
-  threads: { body: 500, bodyMax: 500, hashtags: 1, links: 5 },
+  threads: {
+    body: 500,
+    bodyMax: 500,
+    hashtags: HASHTAG_CAPS.threads,
+    links: 5,
+  },
   // Pinterest's UI cuts the description at 500 (the API takes 800): the AI
   // writes to 500 whatever the client says.
-  pinterest: { body: 500, bodyMax: 500, title: 100, hashtags: 0 },
+  pinterest: {
+    body: 500,
+    bodyMax: 500,
+    title: 100,
+    hashtags: HASHTAG_CAPS.pinterest,
+  },
   // Both fields refuse `<` and `>`; up to 3 hashtags show above the title.
   youtube: {
     body: 5000,
     bodyMax: 5000,
     title: 100,
-    hashtags: 3,
+    hashtags: HASHTAG_CAPS.youtube,
     forbiddenChars: ['<', '>'],
   },
-  tiktok: { body: 2200, bodyMax: 2200, hashtags: 5 },
-  bluesky: { body: 300, bodyMax: 300, hashtags: 2 },
+  tiktok: { body: 2200, bodyMax: 2200, hashtags: HASHTAG_CAPS.tiktok },
+  bluesky: { body: 300, bodyMax: 300, hashtags: HASHTAG_CAPS.bluesky },
   // Set per instance (default 500); the client sends the instance's own.
-  mastodon: { body: 500, bodyMax: 100_000, hashtags: 5 },
+  mastodon: { body: 500, bodyMax: 100_000, hashtags: HASHTAG_CAPS.mastodon },
 };
 
 /** Surfaces whose limits differ from the platform's. */

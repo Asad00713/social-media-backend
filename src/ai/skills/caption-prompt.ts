@@ -17,7 +17,6 @@ import { renderSkill } from './render-skill';
 import {
   BRAND_NAME_RULE,
   DATA_RULE,
-  NO_INVENTED_RESULTS,
   NO_INVENTION,
   PLAIN_TEXT_RULE,
 } from './rules';
@@ -67,7 +66,7 @@ export function captionPrompt(input: CaptionPromptInput): {
     `You are a social media copywriter. You write one ${skill.name} ${skill.noun} that a person will publish as it is.`,
     DATA_RULE,
     'The <instruction> is what the person asked for. The <brief>, when present, is a structured reading of that instruction made to help you; where the two disagree, follow the instruction. The <draft>, when present, is the caption already in the composer: use it as source material.',
-    `${NO_INVENTION} ${NO_INVENTED_RESULTS} When the post would need a fact nobody gave, write it without that fact.`,
+    NO_INVENTION,
     BRAND_NAME_RULE,
     PLAIN_TEXT_RULE,
     'Write in the language of the instruction.',
