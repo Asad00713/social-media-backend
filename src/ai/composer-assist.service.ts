@@ -132,7 +132,7 @@ const REPAIR_MAX_TOKENS = 4096;
  * worth one): a stuck channel becomes `failed`, uncharged, in about 80s
  * rather than the SDK's 10 minutes x 3.
  */
-const WRITER_TIMEOUT_MS = 40_000;
+export const WRITER_TIMEOUT_MS = 40_000;
 const WRITER_MAX_RETRIES = 1;
 /** The repair is a nicety: one short attempt, then the trim. */
 const REPAIR_TIMEOUT_MS = 20_000;

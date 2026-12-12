@@ -13,17 +13,17 @@ export const CLAUDE_FAST_MODEL = 'claude-haiku-5-5';
 export const CLAUDE_VISION_MODEL = 'claude-sonnet-5-5';
 
 /**
- * The model that writes the multi-channel captions. PROVISIONAL: a Haiku 5.5
- * vs Sonnet 5.5 A/B is running, and this is the one line that switches it
- * (to CLAUDE_FAST_MODEL, with CAPTION_WRITER_FALLBACKS emptied: Haiku has no
- * server-side fallback). Re-price write_channels when it changes.
+ * The model that writes the multi-channel captions. The owner chose Haiku 5.5
+ * for launch (2026-12-12): write_channels is priced for it. Switching to
+ * Sonnet 5.5 means re-pricing write_channels and setting the fallbacks below
+ * to ['claude-sonnet-5'] (the only array target Sonnet 5.5 accepts).
  */
-export const CAPTION_WRITER_MODEL = 'claude-sonnet-5-5';
+export const CAPTION_WRITER_MODEL = CLAUDE_FAST_MODEL;
 /**
- * Where a policy refusal is retried, server-side, in the same call. The
- * array form of `fallbacks` may name only Claude Sonnet 5 for Sonnet 5.5.
+ * Where a policy refusal is retried, server-side, in the same call. Empty on
+ * Haiku 5.5: it has no server-side fallback, so the plain endpoint is used.
  */
-export const CAPTION_WRITER_FALLBACKS: string[] = ['claude-sonnet-5'];
+export const CAPTION_WRITER_FALLBACKS: string[] = [];
 /** Short creative writing: low effort keeps thinking (billed as output) small. */
 export const CAPTION_WRITER_EFFORT = 'low' as const;
 

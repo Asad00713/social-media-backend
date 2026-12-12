@@ -44,16 +44,14 @@ import {
 /**
  * Operations that write for several channels at once cost a base plus a
  * per-channel amount, charged only for the channels that came back
- * (`perChannelCost`). PROVISIONAL (2026-12-12): a Haiku-vs-Sonnet A/B on the
- * writer is running and the final prices follow it. Each is a one-line
- * change here; `GET /ai/costs` serves whatever these say.
- *
- * ⚠ The writer runs on Sonnet 5.5 (CAPTION_WRITER_MODEL), 20x Haiku's
- * price, so at these numbers a channel costs us far more than 3 credits are
- * worth. Re-price with the A/B's measured tokens before launch.
+ * (`perChannelCost`). Priced for Haiku 5.5, the launch writer (owner,
+ * 2026-12-12). The prompt improver and limit repairs are covered by the base.
+ * Each is a one-line change here; `GET /ai/costs` serves whatever these say.
+ * Moving CAPTION_WRITER_MODEL to Sonnet 5.5 (~20x Haiku per token) needs a
+ * re-price first: `ai_usage_log` now records the API tokens to price from.
  */
 export const WRITE_CHANNELS_COST = { base: 5, perChannel: 3 } as const;
-/** Fit adapts an existing caption per channel, on Haiku. Provisional too. */
+/** Fit adapts an existing caption per channel, on Haiku. */
 export const FIT_CHANNELS_COST = { base: 3, perChannel: 3 } as const;
 
 export const PER_CHANNEL_COSTS = {

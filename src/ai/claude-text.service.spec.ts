@@ -17,6 +17,8 @@ jest.mock('@anthropic-ai/sdk', () => ({
 
 import Anthropic from '@anthropic-ai/sdk';
 import {
+  CAPTION_WRITER_FALLBACKS,
+  CAPTION_WRITER_MODEL,
   CLAUDE_FAST_MODEL,
   CLAUDE_VISION_MODEL,
   ClaudeTextService,
@@ -170,5 +172,15 @@ describe('ClaudeTextService', () => {
       expect(body.max_tokens).toBe(4096);
       expect(options).toBeUndefined();
     });
+  });
+});
+
+describe('caption writer model (launch choice: Haiku 5.5)', () => {
+  it('writes captions on Haiku 5.5, which write_channels is priced for', () => {
+    expect(CAPTION_WRITER_MODEL).toBe('claude-haiku-5-5');
+  });
+
+  it('sends no server-side fallbacks on Haiku, which has none (the request would 400)', () => {
+    expect(CAPTION_WRITER_FALLBACKS).toEqual([]);
   });
 });

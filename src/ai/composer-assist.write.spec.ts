@@ -1,7 +1,10 @@
 /* eslint-disable @typescript-eslint/require-await -- mocks are async to match the real signatures */
 import { PLAIN_TEXT_RULE } from './prompts';
 import { BadGatewayException, HttpException } from '@nestjs/common';
-import { ComposerAssistService } from './composer-assist.service';
+import {
+  ComposerAssistService,
+  WRITER_TIMEOUT_MS,
+} from './composer-assist.service';
 import {
   EMPTY_PROMPT_SOURCE,
   type BrandVoicePromptSource,
@@ -14,6 +17,10 @@ import {
 } from './claude-text.service';
 import { BRIEF_SCHEMA } from './skills/improver';
 import { renderSkill } from './skills/render-skill';
+
+/** Writer calls carry the writer's deadline; improver and repair calls don't. */
+const isWriter = (o: { timeoutMs?: number }) =>
+  o.timeoutMs === WRITER_TIMEOUT_MS;
 import { perChannelCost } from './services/ai-token.service';
 
 const WS = 'ws-1';
@@ -87,9 +94,11 @@ function build(
       }
     ).out;
   const writerCalls = () =>
-    reply.mock.calls.filter(([, , o]) => o.model === CAPTION_WRITER_MODEL);
+    reply.mock.calls.filter(([, , o]) => isWriter(o));
   const fastCalls = () =>
-    reply.mock.calls.filter(([, , o]) => o.model === CLAUDE_FAST_MODEL);
+    reply.mock.calls.filter(
+      ([, , o]) => o.model === CLAUDE_FAST_MODEL && !isWriter(o),
+    );
   return {
     svc,
     claude,
@@ -156,6 +165,7 @@ describe('ComposerAssistService.writeChannels', () => {
     expect(calls).toHaveLength(3);
     for (const [, , o] of calls) {
       expect(o.fallbackModels).toEqual(CAPTION_WRITER_FALLBACKS);
+      expect(o.model).toBe(CAPTION_WRITER_MODEL);
     }
     const linkedin = calls.find(([s]) => s.includes('## LinkedIn'))![0];
     expect(linkedin).toContain(
@@ -287,7 +297,7 @@ describe('ComposerAssistService.writeChannels', () => {
     const long = 'This sentence goes on. '.repeat(20).trim();
     const t = build({
       reply: async (_s, _u, o) =>
-        o.model === CAPTION_WRITER_MODEL ? long : 'Shorter now.',
+        isWriter(o) ? long : 'Shorter now.',
     });
     const out = await t.svc.writeChannels(WS, USER, {
       instruction: 'x',
@@ -325,7 +335,7 @@ describe('ComposerAssistService.writeChannels', () => {
     const long = `${'Read about it. '.repeat(20)}${url}`;
     const t = build({
       reply: async (_s, _u, o) =>
-        o.model === CAPTION_WRITER_MODEL ? long : 'Short, but no link.',
+        isWriter(o) ? long : 'Short, but no link.',
     });
     const out = await t.svc.writeChannels(WS, USER, {
       instruction: `x ${url}`,
@@ -365,7 +375,7 @@ describe('ComposerAssistService.writeChannels', () => {
     const long = 'This sentence goes on. '.repeat(20).trim();
     const t = build({
       reply: async (_s, _u, o) =>
-        o.model === CAPTION_WRITER_MODEL ? long : 'Short.',
+        isWriter(o) ? long : 'Short.',
     });
     await t.svc.writeChannels(WS, USER, {
       instruction: 'x',
