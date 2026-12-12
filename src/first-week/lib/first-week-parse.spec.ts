@@ -1,5 +1,6 @@
 import {
   LlmOutputError,
+  NotEnoughToLearnError,
   normaliseBrand,
   parseBrandJson,
   parseDraftJson,
@@ -16,6 +17,26 @@ describe('parseBrandJson', () => {
 
   it('accepts clean JSON', () => {
     expect(parseBrandJson(JSON.stringify(good))).toEqual(good);
+  });
+
+  it('reads {"enough": false} as "the posts say too little", not as a broken answer', () => {
+    expect(() => parseBrandJson('{"enough": false}')).toThrow(
+      NotEnoughToLearnError,
+    );
+    expect(() =>
+      parseBrandJson(`${FENCE}json\n{"enough": false}\n${FENCE}`),
+    ).toThrow(NotEnoughToLearnError);
+    // A refusal with a guessed brand attached is still a refusal: the guess
+    // is exactly what must never be stored.
+    expect(() =>
+      parseBrandJson(JSON.stringify({ enough: false, ...good })),
+    ).toThrow(NotEnoughToLearnError);
+    // It is not an LlmOutputError, which the job retries.
+    expect(new NotEnoughToLearnError()).not.toBeInstanceOf(LlmOutputError);
+    // Anything but an explicit false keeps today's reading.
+    expect(parseBrandJson(JSON.stringify({ enough: true, ...good }))).toEqual(
+      good,
+    );
   });
 
   it('accepts JSON inside a markdown fence', () => {

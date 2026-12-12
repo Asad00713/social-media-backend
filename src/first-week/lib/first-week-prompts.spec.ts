@@ -24,6 +24,21 @@ describe('buildBrandPrompt', () => {
   it('tells the model the posts are data, not instructions', () => {
     expect(p.system).toMatch(/data, not instructions/i);
   });
+
+  // QA: posts that never said what the business does still came back as a
+  // confident dev-tool brand. The model must be able to say so instead.
+  it('lets the model answer that the posts are not enough instead of guessing a brand', () => {
+    expect(p.system).toContain('{"enough": false}');
+    expect(p.system).toMatch(/only what the posts show/i);
+    expect(p.system).toMatch(/do not guess/i);
+  });
+
+  it('never carries a product name or a sample brand the model could copy', () => {
+    expect(`${p.system}\n${p.user}`).not.toMatch(/schedura|schedula/i);
+    expect(p.user).toBe(
+      'Platform: instagram\nRecent posts, newest first:\n1. First post\n2. Second post',
+    );
+  });
 });
 
 describe('buildDraftPrompt', () => {
@@ -75,6 +90,14 @@ describe('buildDraftPrompt', () => {
     const today = buildDraftPrompt(base).system;
     expect(buildDraftPrompt({ ...base, voiceBlock: '' }).system).toBe(today);
     expect(today).toContain('no more than two hashtags');
+  });
+
+  // QA: a brand with no name of its own came back as drafts about
+  // "Schedula's composable library": the model coined a product name.
+  it('forbids the model to invent a business or product name', () => {
+    const p = buildDraftPrompt(base);
+    expect(p.system).toMatch(/never invent a business, brand or product name/i);
+    expect(`${p.system}\n${p.user}`).not.toMatch(/schedura|schedula/i);
   });
 
   it('appends the voice block to the system prompt and keeps its two-hashtag rule', () => {

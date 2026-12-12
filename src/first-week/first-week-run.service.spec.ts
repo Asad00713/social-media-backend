@@ -330,6 +330,53 @@ describe('FirstWeekRunService', () => {
       );
     });
 
+    // QA: three posts that never said what the business does were still
+    // turned into a made-up brand, "learned from 3 Instagram posts", and five
+    // drafts about it. When the model says the posts are not enough, nothing
+    // is stored, seeded, claimed or charged: the person is asked to describe.
+    it('stops at needs_description when the model says the posts are not enough: nothing saved, seeded or charged', async () => {
+      const h = harness({ complete: ['{"enough": false}'] });
+      expect(await h.svc.execute({ workspaceId: WS, mode: 'posts' }, NOW)).toBe(
+        'needs_description',
+      );
+      expect(h.repo.log).toEqual(['reading', 'needs_description']);
+      expect(h.ai.complete).toHaveBeenCalledTimes(1);
+      expect(h.repo.saveLearnedBrand).not.toHaveBeenCalled();
+      expect(h.brandVoice.seedFromBrand).not.toHaveBeenCalled();
+      expect(h.repo.profile.sells).toBeNull();
+      expect(h.repo.profile.postsRead).toBe(0);
+      expect(h.deducted).toEqual([]);
+      expect(h.repo.drafts).toHaveLength(0);
+    });
+
+    it('shows the drafts only the usable captions of a stored source as examples', async () => {
+      const h = harness({ complete: [1, 2, 3, 4, 5].map(draftJson) });
+      h.repo.profile = {
+        ...h.repo.profile,
+        sells: 'Coffee',
+        voice: ['Warm'],
+        audience: 'Everyone',
+        status: 'drafting',
+        source: 'posts',
+        sourceChannelId: 7,
+      };
+      const real = 'We roast a new single origin every Tuesday morning';
+      h.repo.getCaptionsForChannel.mockResolvedValue([
+        'test',
+        'Photo by Jane Doe on Unsplash',
+        real,
+      ]);
+      await h.svc.execute({ workspaceId: WS, mode: 'posts' }, NOW);
+      const firstUserPrompt = (
+        h.ai.complete.mock.calls[0] as unknown as string[]
+      )[1];
+      expect(firstUserPrompt).toContain(
+        `Examples of how they write:\n1. ${real}`,
+      );
+      expect(firstUserPrompt).not.toContain('Unsplash');
+      expect(firstUserPrompt).not.toMatch(/^\d+\. test$/m);
+    });
+
     it('stops at no_tokens before learning when the pool cannot cover the brand', async () => {
       const h = harness({ tokenOk: () => false });
       expect(await h.svc.execute({ workspaceId: WS, mode: 'posts' }, NOW)).toBe(
