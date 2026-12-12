@@ -13,7 +13,7 @@ import { skillFor } from './platforms';
 import type { AiPlatform, CaptionSurface } from './skill-types';
 
 export const PRECEDENCE_RULE =
-  "When rules conflict, follow this order: 1. the platform's hard limits (length, hashtag count, links, forbidden characters), which nothing overrides; 2. what the instruction explicitly asks for; 3. the brand voice; 4. the platform's usual norms.";
+  "When rules conflict, follow this order: 1. the platform's hard limits (length, the hashtag caps marked as hard limits, links, forbidden characters), which nothing overrides; 2. what the instruction explicitly asks for; 3. the brand voice; 4. the platform's usual norms.";
 
 function range(min: number, max: number): string {
   return min === max ? `${max}` : `${min} to ${max}`;
@@ -28,19 +28,26 @@ export function hashtagRule(
   surface?: CaptionSurface,
   voiceMode?: HashtagsMode | null,
 ): string {
-  const cap = limitsFor(platform, surface).hashtags;
+  const limits = limitsFor(platform, surface);
+  const cap = limits.hashtags;
+  const hard = limits.hardHashtags;
   if (cap === 0) {
-    return 'Hashtags: no hashtags at all. This is a hard limit, whatever the instruction or the brand voice says.';
+    return 'Hashtags: no hashtags; they do nothing here. Add them only if the instruction asks for them.';
   }
   const norm = skillFor(platform, surface).hashtags;
   const where = norm.placement === 'end' ? 'at the end' : 'where they fit';
   const camel = norm.camelCase ? ', written in CamelCase (#SmallBusiness)' : '';
-  const ceiling = `Never more than ${cap}: that is a hard limit, even if the instruction or the brand voice asks for more.`;
+  // Only a cap the platform enforces is a hard limit; the rest are norms
+  // the instruction may go past.
+  const ceiling =
+    hard !== undefined
+      ? `Never more than ${hard}: that is a hard limit, even if the instruction or the brand voice asks for more.`
+      : `Keep to ${cap} at most unless the instruction asks for more.`;
   switch (voiceMode) {
     case 'none':
-      return `Hashtags: none, because the brand voice uses none, unless the instruction asks for them; then at most ${cap}${camel}.`;
+      return `Hashtags: none, because the brand voice uses none, unless the instruction asks for them; then at most ${hard ?? cap}${camel}.`;
     case 'many':
-      return `Hashtags: up to ${cap}, ${where}${camel}. ${ceiling}`;
+      return `Hashtags: up to ${hard ?? cap}, ${where}${camel}. ${ceiling}`;
     default:
       return `Hashtags: ${range(norm.min, Math.min(norm.max, cap))}, ${where}${camel}. ${ceiling}`;
   }

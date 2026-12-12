@@ -175,7 +175,7 @@ export function fitPrompt(input: {
       [
         `You adapt one caption into ${platformLine(input.platform)}.`,
         DATA_RULE,
-        "Keep its meaning, its facts, its language, and every link and mention it depends on. Rewrite its length, structure, hook, hashtags and style to suit this platform's norms below: a caption that works elsewhere is a starting point, not the answer.",
+        "Keep its meaning, its facts, its language, and every link, mention and hashtag it has. Rewrite its length, structure, hook and style to suit this platform's norms below: a caption that works elsewhere is a starting point, not the answer. Add hashtags only within the platform's norm.",
         `Hard limit: ${input.maxChars} characters, spaces included. Shorten by tightening the wording, never by dropping a fact the post depends on.`,
         NO_INVENTION,
         ...WRITING_RULES,

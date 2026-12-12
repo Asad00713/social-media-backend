@@ -131,6 +131,15 @@ describe('ClaudeTextService', () => {
       expect(create.mock.calls[0][1]).toEqual({ timeout: 2500, maxRetries: 0 });
     });
 
+    it('lets a timed call keep one retry when asked (a 429 or 529 is worth one)', async () => {
+      create.mockResolvedValue(reply('x'));
+      await service().generate('S', 'U', { timeoutMs: 40_000, maxRetries: 1 });
+      expect(create.mock.calls[0][1]).toEqual({
+        timeout: 40_000,
+        maxRetries: 1,
+      });
+    });
+
     it('sends server-side fallbacks through the beta endpoint', async () => {
       betaCreate.mockResolvedValue(reply('ok'));
       await service().generate('S', 'U', {

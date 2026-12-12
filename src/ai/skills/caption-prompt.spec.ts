@@ -100,6 +100,27 @@ describe('parseCaptionReply', () => {
     });
   });
 
+  it('reads a JSON reply whose strings carry raw line breaks (a fallback model)', () => {
+    expect(
+      parseCaptionReply(
+        '```json\n{"title": "Cold Brew", "description": "Line one.\nLine two."}\n```',
+        'title+description',
+      ),
+    ).toEqual({ title: 'Cold Brew', text: 'Line one.\nLine two.' });
+  });
+
+  it('refuses broken JSON rather than publishing its braces as the description', () => {
+    expect(
+      parseCaptionReply(
+        '{"title": "Cold Brew", "description": ',
+        'title+description',
+      ),
+    ).toBeNull();
+    expect(
+      parseCaptionReply('{"title": "Only a title"}', 'title+description'),
+    ).toBeNull();
+  });
+
   it('takes a caption as it is, trimmed', () => {
     expect(parseCaptionReply('  Hello  ', 'caption')).toEqual({
       text: 'Hello',

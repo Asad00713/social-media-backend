@@ -41,8 +41,12 @@ export function renderSkill(
     .filter(Boolean)
     .join(' ');
 
+  const lengthLine =
+    limits.unit === 'bytes'
+      ? `- ${field}: at most ${stated} bytes of UTF-8; the platform's limit is ${cap} bytes. A Latin letter is 1 byte, an Arabic, Urdu or Cyrillic letter 2, a Chinese or Japanese character 3, an emoji 4: in Urdu or Arabic that is about ${Math.floor(stated / 2)} characters, in Chinese or Japanese about ${Math.floor(stated / 3)}.`
+      : `- ${field}: at most ${stated} characters. The platform's limit is ${cap}, counted the way ${skill.name} counts; leave room.`;
   const hard = [
-    `- ${field}: at most ${stated} characters. The platform's limit is ${cap}, counted the way ${skill.name} counts; leave room.`,
+    lengthLine,
     limits.title ? `- Title: at most ${limits.title} characters.` : '',
     `- ${hashtagRule(platform, surface, options.voiceHashtags)}`,
     limits.links !== undefined ? `- Links: at most ${limits.links}.` : '',

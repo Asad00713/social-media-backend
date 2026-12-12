@@ -82,3 +82,23 @@ describe('AI platform limits', () => {
     expect(countLength('linkedin', url)).toBe(url.length);
   });
 });
+
+describe('hard vs soft hashtag caps', () => {
+  it('only Instagram, TikTok and Threads have a cap the platform enforces', () => {
+    const hard = Object.fromEntries(
+      Object.entries(AI_PLATFORM_LIMITS)
+        .filter(([, l]) => l.hardHashtags !== undefined)
+        .map(([p, l]) => [p, l.hardHashtags]),
+    );
+    expect(hard).toEqual({ instagram: 5, tiktok: 5, threads: 1 });
+  });
+});
+
+describe('YouTube counts bytes', () => {
+  it('a YouTube description is measured in UTF-8 bytes, as the publisher does', () => {
+    expect(countLength('youtube', 'abc')).toBe(3);
+    expect(countLength('youtube', 'یہ')).toBe(4);
+    expect(countLength('youtube', '😀')).toBe(4);
+    expect(AI_PLATFORM_LIMITS.youtube.unit).toBe('bytes');
+  });
+});

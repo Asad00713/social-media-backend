@@ -252,6 +252,83 @@ describe('ComposerAssistService', () => {
       );
     });
 
+    it("keeps the caption's own hashtags when the model drops them", async () => {
+      const { svc, claude } = build();
+      claude.complete.mockResolvedValue('Short and sharp.');
+      const out = await svc.fitChannels(WS, USER, {
+        caption: 'Our new roast is out today. #coffee #roast',
+        channels: [{ platform: 'twitter', maxChars: 280 }],
+      });
+      expect(out.variations[0].text).toBe('Short and sharp.\n\n#coffee #roast');
+    });
+
+    it('never deletes a hashtag inside a sentence of the adapted caption', async () => {
+      const { svc, claude } = build();
+      const text =
+        'We love #coffee and #tea and #cake and #bread and #jam and #milk today';
+      claude.complete.mockResolvedValue(text);
+      const out = await svc.fitChannels(WS, USER, {
+        caption: text,
+        channels: [{ platform: 'instagram', maxChars: 2200 }],
+      });
+      expect(out.variations[0].text).toBe(text);
+    });
+
+    it('fails clearly when the trim leaves only hashtags', async () => {
+      const { svc, claude } = build();
+      claude.complete.mockResolvedValue(
+        `https://example.com/${'p'.repeat(400)}\n\n#a #b`,
+      );
+      await expect(
+        svc.fitChannels(WS, USER, {
+          caption: 'A caption to adapt',
+          channels: [{ platform: 'bluesky', maxChars: 300 }],
+        }),
+      ).rejects.toThrow('returned nothing');
+    });
+
+    it('starts no repair for a run another channel has already failed', async () => {
+      const { svc, claude } = build();
+      claude.complete.mockImplementation(async (system: string) => {
+        if (system.includes('## Threads')) return '   ';
+        // The other channel answers later, over its limit.
+        await new Promise((r) => setTimeout(r, 20));
+        return 'This sentence goes on. '.repeat(20);
+      });
+      await expect(
+        svc.fitChannels(WS, USER, {
+          caption: 'A caption to adapt',
+          channels: [
+            { platform: 'threads', maxChars: 500 },
+            { platform: 'twitter', maxChars: 280 },
+          ],
+        }),
+      ).rejects.toThrow('returned nothing');
+      await new Promise((r) => setTimeout(r, 60));
+      // Two fit calls; no repair after the run failed.
+      expect(claude.complete).toHaveBeenCalledTimes(2);
+    });
+
+    it('an error in one channel also stops the others before any repair', async () => {
+      const { svc, claude } = build();
+      claude.complete.mockImplementation(async (system: string) => {
+        if (system.includes('## Threads')) throw new Error('overloaded');
+        await new Promise((r) => setTimeout(r, 20));
+        return 'This sentence goes on. '.repeat(20);
+      });
+      await expect(
+        svc.fitChannels(WS, USER, {
+          caption: 'A caption to adapt',
+          channels: [
+            { platform: 'threads', maxChars: 500 },
+            { platform: 'twitter', maxChars: 280 },
+          ],
+        }),
+      ).rejects.toThrow('overloaded');
+      await new Promise((r) => setTimeout(r, 60));
+      expect(claude.complete).toHaveBeenCalledTimes(2);
+    });
+
     it('fails the whole run (so nothing is charged) when one channel comes back empty', async () => {
       const { svc, claude } = build();
       claude.complete.mockResolvedValue('   ');

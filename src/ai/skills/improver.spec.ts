@@ -103,6 +103,51 @@ describe('groundBrief', () => {
     expect(out.cta).toBe('Book a table');
   });
 
+  it('drops a key point or offer that names things nobody mentioned', () => {
+    const out = groundBrief(
+      {
+        ...BRIEF,
+        keyPoints: [
+          'Fresh strawberries in every dish',
+          'The spring menu starts Friday',
+          'Three new dishes',
+        ],
+        mustInclude: {
+          ...BRIEF.mustInclude,
+          offer: 'Free dessert with every order',
+        },
+      },
+      ['post about our spring menu, it starts friday'],
+    )!;
+    expect(out.keyPoints).toEqual(['The spring menu starts Friday']);
+    expect(out.mustInclude.offer).toBe('');
+  });
+
+  it('matches word forms and other scripts (menus ~ menu, 春のメニュー)', () => {
+    const out = groundBrief(
+      {
+        ...BRIEF,
+        keyPoints: ['New menus for spring', '春のメニュー'],
+        mustInclude: { ...BRIEF.mustInclude, offer: '' },
+      },
+      ['our spring menu', '春のメニューが登場'],
+    )!;
+    expect(out.keyPoints).toEqual(['New menus for spring', '春のメニュー']);
+  });
+
+  it('lets structure fields (angle, cta, tone) stay without overlap', () => {
+    const out = groundBrief(
+      {
+        ...BRIEF,
+        angle: 'Playful and seasonal',
+        cta: 'Ask which dish they want first',
+      },
+      ['post about our spring menu'],
+    )!;
+    expect(out.angle).toBe('Playful and seasonal');
+    expect(out.cta).toBe('Ask which dish they want first');
+  });
+
   it('returns null for something that is not a brief', () => {
     expect(groundBrief({ nope: true }, sources)).toBeNull();
     expect(groundBrief(null, sources)).toBeNull();

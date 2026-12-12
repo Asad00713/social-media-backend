@@ -9,7 +9,12 @@
  */
 
 import { toPlainText } from '../lib/plain-text';
-import { countLength, isAiPlatform, limitsFor } from './platform-limits';
+import {
+  countLength,
+  isAiPlatform,
+  limitsFor,
+  titleLength,
+} from './platform-limits';
 import type { CaptionSurface } from './skill-types';
 
 export const WRITE_ISSUE_CODES = [
@@ -56,8 +61,25 @@ const HASHTAG = /(?<![\p{L}\p{N}_&#/])#[\p{L}\p{N}_]*\p{L}[\p{L}\p{N}_]*/gu;
 const URL = /https?:\/\/[^\s<>]+/g;
 /** A line made only of hashtags: the tag block at the end of a post. */
 const TAG_LINE = /^[ \t]*(?:#[\p{L}\p{N}_]+[ \t]*)+$/u;
-/** Where a sentence ends: its punctuation, then a space or the end. */
-const SENTENCE_END = /[.!?…]+["'”’)\]]*(?=\s|$)|\n/g;
+/**
+ * Where a sentence ends: Latin punctuation followed by a space or the end;
+ * the CJK, Arabic and Urdu full stops (which take no space after them); a
+ * line break.
+ */
+const SENTENCE_END = /[.!?…]+["'”’)\]]*(?=\s|$)|[。！？۔؟]+["'”’」』)\]]*|\n/g;
+/**
+ * The hashtag run that ends a post: hashtags (each after a space or at the
+ * start) with only whitespace between them and after them. Only these are
+ * ever deleted; a hashtag inside a sentence is part of the sentence.
+ */
+const TRAILING_TAGS = /(?:\s*(?<!\S)#[\p{L}\p{N}_]*\p{L}[\p{L}\p{N}_]*)+\s*$/u;
+const URL_START = /^https?:\/\//;
+const URL_AT_END = /https?:\/\/\S+$/;
+const URL_SPLIT = /(https?:\/\/[^\s<>]+)/;
+/** What a word-boundary cut may shed before its ellipsis. */
+const CUT_TAIL = /[\s,;:–—-]+$/;
+const WORDS = new Intl.Segmenter(undefined, { granularity: 'word' });
+const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 /**
  * A sentence cut that keeps less than this share of the room loses too much;
  * the cut then falls back to the last whole word.
@@ -89,6 +111,28 @@ function keepFirst(
   return { text: tidy(out), removed: matches.length - keep };
 }
 
+/**
+ * Over a hard cap, hashtags are removed from the END of the trailing tag run,
+ * as many as the cap needs and no more. A hashtag inside a sentence is never
+ * touched, even when that leaves the post over the cap.
+ */
+function capTrailingHashtags(
+  text: string,
+  cap: number,
+): { text: string; removed: number } {
+  const total = [...text.matchAll(HASHTAG)].length;
+  if (total <= cap) return { text, removed: 0 };
+  const run = TRAILING_TAGS.exec(text);
+  if (!run) return { text, removed: 0 };
+  const head = text.slice(0, run.index);
+  const tags = [...run[0].matchAll(HASHTAG)];
+  const remove = Math.min(total - cap, tags.length);
+  const kept = keepFirst(run[0], HASHTAG, tags.length - remove).text;
+  // Keep the run's own separator (a blank line before a tag block).
+  const lead = /^\s*/.exec(run[0])?.[0] ?? '';
+  return { text: tidy(kept ? `${head}${lead}${kept}` : head), removed: remove };
+}
+
 function stripChars(
   text: string,
   chars: readonly string[],
@@ -108,14 +152,16 @@ function capTitle(
   title: string,
   cap: number,
 ): { title: string; trimmed: boolean } {
+  // Titles count code points on every platform that has one (YouTube's
+  // publisher; Pinterest's own count is code points too).
+  void platform;
   const line = title.replace(/\s+/g, ' ').trim();
-  if (countLength(platform, line) <= cap)
-    return { title: line, trimmed: false };
+  if (titleLength(line) <= cap) return { title: line, trimmed: false };
   const words = line.split(' ');
   let out = '';
   for (const word of words) {
     const next = out ? `${out} ${word}` : word;
-    if (countLength(platform, next) > cap) break;
+    if (titleLength(next) > cap) break;
     out = next;
   }
   return { title: out || [...line].slice(0, cap).join(''), trimmed: true };
@@ -148,13 +194,18 @@ export function checkChannel(input: ChannelCheckInput): ChannelCheck {
   }
 
   if (limits) {
-    const tags = keepFirst(text, HASHTAG, limits.hashtags);
+    // Only a cap the platform enforces deletes anything; the other caps are
+    // style norms the prompt carries.
+    const tags =
+      limits.hardHashtags === undefined
+        ? { text, removed: 0 }
+        : capTrailingHashtags(text, limits.hardHashtags);
     if (tags.removed > 0) {
       text = tags.text;
       issues.push({
         code: 'hashtags_removed',
         count: tags.removed,
-        limit: limits.hashtags,
+        limit: limits.hardHashtags,
       });
     }
     if (limits.links !== undefined) {
@@ -224,20 +275,120 @@ export function trimToFit(platform: string, text: string, cap: number): string {
     return join(bestSentence);
   }
 
-  const words = body.split(/(\s+)/);
-  let kept = '';
-  for (let i = 0; i < words.length; i += 2) {
-    const next = kept + (i > 0 ? words[i - 1] : '') + words[i];
-    const cut = `${next.replace(/[\s,;:–—-]+$/, '')}…`;
-    if (!fits(cut)) break;
-    kept = next;
-  }
-  const byWord = kept ? `${kept.replace(/[\s,;:–—-]+$/, '')}…` : '';
+  const byWord = cutAtWord(body, fits);
   const best =
     countLength(platform, byWord) > countLength(platform, bestSentence)
       ? byWord
       : bestSentence;
   return join(best);
+}
+
+interface Unit {
+  text: string;
+  isUrl: boolean;
+  isSpace: boolean;
+}
+
+/**
+ * The body as cuttable units: whitespace, whole URLs, and words as
+ * `Intl.Segmenter` finds them, so a language written without spaces
+ * (Japanese, Chinese, Thai) still has places to cut.
+ */
+function unitsOf(body: string): Unit[] {
+  const units: Unit[] = [];
+  for (const part of body.split(/(\s+)/)) {
+    if (!part) continue;
+    if (/^\s+$/.test(part)) {
+      units.push({ text: part, isUrl: false, isSpace: true });
+      continue;
+    }
+    for (const piece of part.split(URL_SPLIT)) {
+      if (!piece) continue;
+      if (URL_START.test(piece)) {
+        units.push({ text: piece, isUrl: true, isSpace: false });
+        continue;
+      }
+      for (const { segment } of WORDS.segment(piece)) {
+        units.push({ text: segment, isUrl: false, isSpace: false });
+      }
+    }
+  }
+  return units;
+}
+
+/**
+ * The kept text with its ellipsis. The tail a cut leaves (a comma, a dash)
+ * goes first, but never a URL's own last character; after a URL the
+ * ellipsis is spaced off so it does not become part of the link.
+ */
+function withEllipsis(kept: Unit[]): string {
+  const units = [...kept];
+  while (units.length && units[units.length - 1].isSpace) units.pop();
+  if (!units.length) return '';
+  const last = units[units.length - 1];
+  const text = units.map((u) => u.text).join('');
+  if (last.isUrl) return `${text} …`;
+  const shed = text.replace(CUT_TAIL, '');
+  return URL_AT_END.test(shed) ? `${shed} …` : `${shed}…`;
+}
+
+/**
+ * The longest run of whole units that fits with its ellipsis. When not even
+ * the first word fits (one giant token), that word is cut by graphemes
+ * instead of returning nothing. A URL is never cut.
+ */
+function cutAtWord(body: string, fits: (b: string) => boolean): string {
+  const kept: Unit[] = [];
+  for (const unit of unitsOf(body)) {
+    if (fits(withEllipsis([...kept, unit]))) {
+      kept.push(unit);
+      continue;
+    }
+    const hasContent = kept.some((u) => !u.isSpace);
+    if (!hasContent && !unit.isUrl && !unit.isSpace) {
+      let part = '';
+      for (const { segment } of GRAPHEMES.segment(unit.text)) {
+        const next = part + segment;
+        if (!fits(withEllipsis([{ text: next, isUrl: false, isSpace: false }])))
+          break;
+        part = next;
+      }
+      if (part) kept.push({ text: part, isUrl: false, isSpace: false });
+    }
+    break;
+  }
+  return withEllipsis(kept);
+}
+
+/**
+ * `adapted` with every hashtag of `original` that it lost put back, at the
+ * end: a rewrite for another platform must not drop the person's own tags.
+ * Real caps then apply as usual (from the end of the trailing run).
+ */
+export function restoreHashtags(original: string, adapted: string): string {
+  const have = new Set(
+    [...adapted.matchAll(HASHTAG)].map((m) => m[0].toLowerCase()),
+  );
+  const lost: string[] = [];
+  for (const [tag] of original.matchAll(HASHTAG)) {
+    const key = tag.toLowerCase();
+    if (!have.has(key)) {
+      have.add(key);
+      lost.push(tag);
+    }
+  }
+  if (!lost.length) return adapted;
+  const text = adapted.trimEnd();
+  const sep = TRAILING_TAGS.test(text) ? ' ' : '\n\n';
+  return `${text}${sep}${lost.join(' ')}`;
+}
+
+/**
+ * Nothing worth publishing: empty, or only hashtags and punctuation (a trim
+ * that kept the tag block and lost the body). Such a channel has failed.
+ */
+export function isEmptyBody(text: string): boolean {
+  return !/[\p{L}\p{N}]/u.test(text.replace(HASHTAG, ''));
 }
 
 /** Two lists of issues as one: the same code is counted once, summed. */

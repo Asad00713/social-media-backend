@@ -71,6 +71,7 @@ const ROWS: Row[] = [
   [AiController, 'analyzePost', 'posts:draft'],
   [AiController, 'transcribeAudio', 'posts:draft'],
   // ai/composer-assist.controller.ts
+  [ComposerAssistController, 'write', 'posts:draft'],
   [ComposerAssistController, 'finish', 'posts:draft'],
   [ComposerAssistController, 'fitChannels', 'posts:draft'],
   [ComposerAssistController, 'fromLink', 'posts:draft'],
@@ -249,8 +250,8 @@ function capOf(controller: Controller, method: string): string | undefined {
 }
 
 describe('posts capabilities on every formerly posts:draft route', () => {
-  it('covers all 145 routes without duplicates', () => {
-    expect(ROWS).toHaveLength(145);
+  it('covers all 146 routes without duplicates', () => {
+    expect(ROWS).toHaveLength(146);
     const keys = ROWS.map(([c, m]) => `${c.name}.${m}`);
     expect(new Set(keys).size).toBe(keys.length);
   });

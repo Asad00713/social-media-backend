@@ -339,6 +339,100 @@ describe('ComposerAssistService.writeChannels', () => {
     });
   });
 
+  it('a channel left with only hashtags after the trim has failed and is not charged', async () => {
+    // One giant URL that can never fit, then a tag block: the trim keeps tags only.
+    const url = `https://example.com/${'p'.repeat(400)}`;
+    const t = build({
+      reply: async (system) =>
+        system.includes('## Bluesky') ? `${url}\n\n#a #b` : 'Fine.',
+    });
+    const out = await t.svc.writeChannels(WS, USER, {
+      instruction: 'x',
+      channels: [
+        { key: 'b', platform: 'bluesky' },
+        { key: 'l', platform: 'linkedin' },
+      ],
+      improve: 'off',
+    });
+    expect(out.variations[0]).toMatchObject({ key: 'b', status: 'failed' });
+    expect(out.variations[0].text).toBeUndefined();
+    expect((await t.metered()).tokensUsed).toBe(
+      perChannelCost('write_channels', 1),
+    );
+  });
+
+  it('gives each writer call a deadline with one retry, and the repair its own deadline', async () => {
+    const long = 'This sentence goes on. '.repeat(20).trim();
+    const t = build({
+      reply: async (_s, _u, o) =>
+        o.model === CAPTION_WRITER_MODEL ? long : 'Short.',
+    });
+    await t.svc.writeChannels(WS, USER, {
+      instruction: 'x',
+      channels: [{ key: 'c', platform: 'twitter' }],
+      improve: 'off',
+    });
+    const writer = t.writerCalls()[0][2] as CallOpts & { maxRetries?: number };
+    expect(writer.timeoutMs).toBe(40_000);
+    expect(writer.maxRetries).toBe(1);
+    const repair = t.fastCalls()[0][2] as CallOpts & { maxRetries?: number };
+    expect(repair.timeoutMs).toBe(20_000);
+    expect(repair.maxRetries).toBe(0);
+  });
+
+  it('a writer call that times out is a failed channel, the rest still charge', async () => {
+    const t = build({
+      reply: async (system) => {
+        if (system.includes('## Threads')) {
+          throw new Error('Request timed out.');
+        }
+        return 'Fine.';
+      },
+    });
+    const out = await t.svc.writeChannels(WS, USER, {
+      instruction: 'x',
+      channels: [
+        { key: 't', platform: 'threads' },
+        { key: 'l', platform: 'linkedin' },
+      ],
+      improve: 'off',
+    });
+    expect(out.variations.map((v) => v.status)).toEqual(['failed', 'ok']);
+  });
+
+  describe('the Gemini/Groq fallback (no Anthropic key)', () => {
+    it('refuses broken JSON for YouTube rather than publishing its braces', async () => {
+      const t = build({ claudeReady: false });
+      t.aiText.complete.mockImplementation(async (system: string) =>
+        system.includes('## YouTube')
+          ? '{"title": "Brew", "description": '
+          : 'A post.',
+      );
+      const out = await t.svc.writeChannels(WS, USER, {
+        instruction: 'x',
+        channels: [
+          { key: 'y', platform: 'youtube' },
+          { key: 'l', platform: 'linkedin' },
+        ],
+      });
+      expect(out.variations[0].status).toBe('failed');
+      expect(out.variations[1].status).toBe('ok');
+    });
+
+    it('takes plain prose as the description', async () => {
+      const t = build({ claudeReady: false });
+      t.aiText.complete.mockResolvedValue('How we roast our beans.');
+      const out = await t.svc.writeChannels(WS, USER, {
+        instruction: 'x',
+        channels: [{ key: 'p', platform: 'pinterest' }],
+      });
+      expect(out.variations[0]).toMatchObject({
+        status: 'ok',
+        text: 'How we roast our beans.',
+      });
+    });
+  });
+
   describe('the prompt improver', () => {
     it('runs once for a multi-channel write and every channel reads the brief', async () => {
       const t = build({

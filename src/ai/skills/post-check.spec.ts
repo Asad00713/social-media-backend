@@ -1,5 +1,10 @@
 import { countLength } from './platform-limits';
-import { checkChannel, trimToFit } from './post-check';
+import {
+  checkChannel,
+  isEmptyBody,
+  restoreHashtags,
+  trimToFit,
+} from './post-check';
 
 const codes = (issues: { code: string }[]) => issues.map((i) => i.code);
 
@@ -39,16 +44,70 @@ describe('checkChannel', () => {
     ]);
   });
 
-  it('removes every hashtag on Pinterest', () => {
+  it('never deletes a hashtag inside a sentence, even past a real cap', () => {
+    const text =
+      'We love #coffee and #tea and #cake and #bread and #jam and #milk today';
+    const out = checkChannel({ platform: 'instagram', cap: 2200, text });
+    expect(out.text).toBe(text);
+    expect(out.issues).toEqual([]);
+  });
+
+  it('removes only from the trailing tag run, as far as the real cap needs', () => {
     const out = checkChannel({
-      platform: 'pinterest',
-      cap: 500,
-      text: 'Easy weeknight pasta. #vegan #pasta',
+      platform: 'instagram',
+      cap: 2200,
+      text: 'We love #coffee and #tea. #a #b #c #d #e',
     });
-    expect(out.text).toBe('Easy weeknight pasta.');
+    // 7 in all, cap 5: two go, from the end of the trailing run.
+    expect(out.text).toBe('We love #coffee and #tea. #a #b #c');
     expect(out.issues).toEqual([
-      { code: 'hashtags_removed', count: 2, limit: 0 },
+      { code: 'hashtags_removed', count: 2, limit: 5 },
     ]);
+  });
+
+  it.each([
+    ['pinterest', 'Easy weeknight pasta. #vegan #pasta'],
+    ['twitter', 'Ship it. #a #b #c #d'],
+    ['linkedin', 'Lessons. #a #b #c #d #e'],
+    ['facebook', 'Hi. #a #b #c'],
+    ['bluesky', 'Hi. #a #b #c'],
+    ['youtube', 'Watch. #a #b #c #d'],
+    ['mastodon', 'Hi. #A #B #C #D #E #F'],
+  ])(
+    '%s: the hashtag norm is a style rule, so nothing is deleted',
+    (platform, text) => {
+      const out = checkChannel({ platform, cap: 5000, text });
+      expect(out.text).toBe(text);
+      expect(codes(out.issues)).not.toContain('hashtags_removed');
+    },
+  );
+
+  it('Threads keeps one topic tag (a real cap)', () => {
+    const out = checkChannel({
+      platform: 'threads',
+      cap: 500,
+      text: 'Honest question for you? #design #ux',
+    });
+    expect(out.text).toBe('Honest question for you? #design');
+  });
+
+  it('measures a YouTube description in UTF-8 bytes, as the publisher does', () => {
+    const urdu = 'یہ ہمارا نیا مینو ہے '.repeat(230).trim();
+    expect(urdu.length).toBeLessThanOrEqual(5000);
+    const out = checkChannel({ platform: 'youtube', cap: 5000, text: urdu });
+    expect(out.length).toBe(Buffer.byteLength(urdu, 'utf8'));
+    expect(out.isOverCap).toBe(true);
+  });
+
+  it('caps a YouTube title by characters (the publisher counts code points)', () => {
+    const out = checkChannel({
+      platform: 'youtube',
+      cap: 5000,
+      text: 'ok',
+      title: 'نیا مینو '.repeat(20).trim(),
+    });
+    expect([...out.title!].length).toBeLessThanOrEqual(100);
+    expect([...out.title!].length).toBeGreaterThan(80);
   });
 
   it('keeps a Threads post to 5 links', () => {
@@ -148,5 +207,73 @@ describe('trimToFit', () => {
     const out = trimToFit('bluesky', 'word '.repeat(100).trim(), 50);
     expect(countLength('bluesky', out)).toBeLessThanOrEqual(50);
     expect(out).toMatch(/^word( word)*…$/);
+  });
+
+  it('cuts Japanese with no spaces at its own full stop (。), never to nothing', () => {
+    const ja = '新しい春のメニューが登場しました。'.repeat(12);
+    const out = trimToFit('twitter', ja, 280);
+    expect(out.length).toBeGreaterThan(0);
+    expect(countLength('twitter', out)).toBeLessThanOrEqual(280);
+    expect(out.endsWith('。')).toBe(true);
+  });
+
+  it('keeps the Japanese body in front of its tag block', () => {
+    const ja = '新しい春のメニューが登場しました。'.repeat(12);
+    const out = trimToFit('twitter', `${ja}\n\n#春 #メニュー`, 280);
+    expect(out.endsWith('#春 #メニュー')).toBe(true);
+    expect(out.startsWith('新しい')).toBe(true);
+    expect(countLength('twitter', out)).toBeLessThanOrEqual(280);
+  });
+
+  it('cuts Chinese with no sentence end at a word, never to nothing', () => {
+    const zh = '我们的新菜单今天上线了，欢迎大家来尝试'.repeat(20);
+    const out = trimToFit('bluesky', zh, 300);
+    expect(out.length).toBeGreaterThan(100);
+    expect(countLength('bluesky', out)).toBeLessThanOrEqual(300);
+  });
+
+  it('cuts at an Urdu full stop (۔)', () => {
+    const ur = 'یہ ہمارا نیا مینو ہے۔ '.repeat(40).trim();
+    const out = trimToFit('bluesky', ur, 100);
+    expect(out.endsWith('۔')).toBe(true);
+  });
+
+  it('cuts one giant token by graphemes rather than returning nothing', () => {
+    const out = trimToFit('bluesky', 'x'.repeat(400), 300);
+    expect(countLength('bluesky', out)).toBeLessThanOrEqual(300);
+    expect(countLength('bluesky', out)).toBeGreaterThan(250);
+  });
+
+  it('never glues the ellipsis onto a URL, and keeps a URL’s trailing "-"', () => {
+    const url = 'https://acme.com/spring-menu-';
+    const text = `Big news: ${'lorem ipsum dolor sit amet '.repeat(4)}${url} ${'more words here '.repeat(20)}`;
+    const out = trimToFit('twitter', text, 180);
+    expect(out).not.toMatch(/https:\/\/\S*…/);
+    if (out.includes('https://')) expect(out).toContain(url);
+  });
+});
+
+describe('isEmptyBody', () => {
+  it('is true for nothing, or only hashtags and punctuation', () => {
+    expect(isEmptyBody('')).toBe(true);
+    expect(isEmptyBody('  #春 #メニュー ')).toBe(true);
+    expect(isEmptyBody('… #a')).toBe(true);
+  });
+
+  it('is false when words remain', () => {
+    expect(isEmptyBody('新しい #春')).toBe(false);
+    expect(isEmptyBody('Hello')).toBe(false);
+  });
+});
+
+describe('restoreHashtags', () => {
+  it('puts back the tags a rewrite lost, once, at the end', () => {
+    expect(restoreHashtags('Hi #Coffee #roast', 'Hello.')).toBe(
+      'Hello.\n\n#Coffee #roast',
+    );
+    expect(restoreHashtags('Hi #coffee #roast', 'Hello. #COFFEE')).toBe(
+      'Hello. #COFFEE #roast',
+    );
+    expect(restoreHashtags('No tags', 'Hello.')).toBe('Hello.');
   });
 });

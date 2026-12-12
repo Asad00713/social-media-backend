@@ -133,3 +133,16 @@ describe('precedence', () => {
     ).toMatch(/never more than 5/i);
   });
 });
+
+describe('limits the prompt states', () => {
+  it('YouTube says bytes and gives a safe character target for other scripts', () => {
+    const block = renderSkill('youtube');
+    expect(block).toMatch(/bytes/i);
+    expect(block).toMatch(/Arabic|Urdu/);
+  });
+
+  it('a soft hashtag norm is not called a hard limit', () => {
+    expect(hashtagRule('twitter')).not.toMatch(/hard limit/i);
+    expect(hashtagRule('instagram')).toMatch(/hard limit/i);
+  });
+});

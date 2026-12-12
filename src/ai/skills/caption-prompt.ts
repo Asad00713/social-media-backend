@@ -91,22 +91,52 @@ export function captionPrompt(input: CaptionPromptInput): {
   return { system: withBrandVoice(system, input.voice ?? ''), user, fields };
 }
 
+/** A reply that was meant to be the JSON object, however broken. */
+const LOOKS_LIKE_JSON = /^\s*(?:```|\{)|"(?:title|description)"\s*:/;
+const JSON_STRING_FIELD = /"(title|description)"\s*:\s*"((?:[^"\\]|\\.)*)"/gs;
+
 /**
- * The fields of a reply. A title-and-description reply that is not the JSON
- * asked for is taken whole as the description, so the writing is not lost.
+ * The string fields of an object a fallback model wrote nearly right: raw
+ * line breaks inside the strings (which JSON.parse refuses), a code fence
+ * around it. Only fields that decode cleanly are taken.
+ */
+function lenientFields(reply: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [, key, raw] of reply.matchAll(JSON_STRING_FIELD)) {
+    try {
+      const escaped = raw
+        .replace(/\r/g, '\\r')
+        .replace(/\n/g, '\\n')
+        .replace(/\t/g, '\\t');
+      out[key] = JSON.parse(`"${escaped}"`) as string;
+    } catch {
+      // A field that does not decode is left out.
+    }
+  }
+  return out;
+}
+
+/**
+ * The fields of a reply; `null` when a title-and-description reply is not
+ * usable. A reply that is plain prose is taken whole as the description, so
+ * the writing is not lost; one that was meant to be JSON but cannot be read
+ * is refused, so braces and quotes never reach a caption.
  */
 export function parseCaptionReply(
   reply: string,
   fields: CaptionFields,
-): { text: string; title?: string } {
+): { text: string; title?: string } | null {
   if (fields === 'caption') return { text: reply.trim() };
-  const parsed = firstJsonObject(reply);
-  const description = parsed?.description;
-  if (typeof description !== 'string') return { text: reply.trim() };
-  const title = parsed?.title;
-  return typeof title === 'string' && title.trim()
-    ? { title: title.trim(), text: description.trim() }
-    : { text: description.trim() };
+  const parsed: Record<string, unknown> =
+    firstJsonObject(reply) ?? lenientFields(reply);
+  const description = parsed.description;
+  if (typeof description === 'string' && description.trim()) {
+    const title = parsed.title;
+    return typeof title === 'string' && title.trim()
+      ? { title: title.trim(), text: description.trim() }
+      : { text: description.trim() };
+  }
+  return LOOKS_LIKE_JSON.test(reply) ? null : { text: reply.trim() };
 }
 
 /** One shortening pass for a channel over its limit. Never charged. */

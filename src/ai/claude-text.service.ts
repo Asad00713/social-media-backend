@@ -55,8 +55,10 @@ export interface GenerateOptions extends CompleteOptions {
    * call (beta). Only Sonnet and Opus have this; Haiku has no fallback.
    */
   fallbackModels?: string[];
-  /** A hard per-call deadline; a timed call is not retried. */
+  /** A per-attempt deadline. A timed call is not retried unless asked. */
   timeoutMs?: number;
+  /** SDK retries (429, 529, timeouts). Default: the SDK's 2; 0 with a timeout. */
+  maxRetries?: number;
   /** Structured outputs: the reply is JSON matching this schema. */
   jsonSchema?: Record<string, unknown>;
 }
@@ -182,8 +184,10 @@ export class ClaudeTextService {
     };
     const requestOptions =
       opts.timeoutMs !== undefined
-        ? { timeout: opts.timeoutMs, maxRetries: 0 }
-        : undefined;
+        ? { timeout: opts.timeoutMs, maxRetries: opts.maxRetries ?? 0 }
+        : opts.maxRetries !== undefined
+          ? { maxRetries: opts.maxRetries }
+          : undefined;
 
     const response: SentMessage = opts.fallbackModels?.length
       ? await this.client.beta.messages.create(

@@ -55,7 +55,9 @@ import {
 } from './skills/platform-limits';
 import {
   checkChannel,
+  isEmptyBody,
   mergeIssues,
+  restoreHashtags,
   trimToFit,
   type WriteIssue,
 } from './skills/post-check';
@@ -125,6 +127,15 @@ export const AI_WRITE_FAILED_CODE = 'AI_WRITE_FAILED';
 /** Room for a 5,000-character description plus low-effort thinking. */
 const WRITER_MAX_TOKENS = 8192;
 const REPAIR_MAX_TOKENS = 4096;
+/**
+ * A writer call's deadline per attempt, with one retry (a 429 or 529 is
+ * worth one): a stuck channel becomes `failed`, uncharged, in about 80s
+ * rather than the SDK's 10 minutes x 3.
+ */
+const WRITER_TIMEOUT_MS = 40_000;
+const WRITER_MAX_RETRIES = 1;
+/** The repair is a nicety: one short attempt, then the trim. */
+const REPAIR_TIMEOUT_MS = 20_000;
 /** The Gemini/Groq fallback's reply cap, as the composer always used. */
 const FALLBACK_MAX_TOKENS = 2048;
 
@@ -216,30 +227,53 @@ export class ComposerAssistService {
       undefined,
       `Fit ${input.channels.length} channel(s): ${input.caption.substring(0, 60)}`,
       async () => {
+        // Set when one channel fails: the run is lost, so the others stop
+        // before their (uncharged, but paid-for) repair calls.
+        const run = { failed: false };
+        const lose = (): never => {
+          run.failed = true;
+          throw emptyChannel();
+        };
+        const fitOne = async ({ platform, maxChars }: FitChannel) => {
+          const { system, user } = fitPrompt({
+            caption: input.caption,
+            platform,
+            maxChars,
+            ...voiceFor(source, platform),
+          });
+          const reply = await this.model(system, user);
+          if (run.failed) throw emptyChannel();
+          const raw = restoreEscapes(reply.text, input.caption).trim();
+          if (!raw) lose();
+          const cap = isAiPlatform(platform)
+            ? effectiveCap(platform, undefined, maxChars)
+            : maxChars;
+          const fitted = await this.enforce(
+            {
+              platform,
+              cap,
+              // The caption's own hashtags survive the rewrite.
+              text: restoreHashtags(input.caption, raw),
+            },
+            run,
+          );
+          if (isEmptyBody(fitted.text)) lose();
+          const variation: FitVariation = {
+            platform,
+            text: fitted.text,
+            isOverLimit: countLength(platform, fitted.text) > maxChars,
+            issues: fitted.issues,
+          };
+          return { variation, tokens: sumTokens([reply, fitted]) };
+        };
         const results = await Promise.all(
-          input.channels.map(async ({ platform, maxChars }) => {
-            const { system, user } = fitPrompt({
-              caption: input.caption,
-              platform,
-              maxChars,
-              ...voiceFor(source, platform),
-            });
-            const reply = await this.model(system, user);
-            const raw = restoreEscapes(reply.text, input.caption).trim();
-            if (!raw) throw emptyChannel();
-            const cap = isAiPlatform(platform)
-              ? effectiveCap(platform, undefined, maxChars)
-              : maxChars;
-            const fitted = await this.enforce({ platform, cap, text: raw });
-            if (!fitted.text) throw emptyChannel();
-            const variation: FitVariation = {
-              platform,
-              text: fitted.text,
-              isOverLimit: countLength(platform, fitted.text) > maxChars,
-              issues: fitted.issues,
-            };
-            return { variation, tokens: sumTokens([reply, fitted]) };
-          }),
+          input.channels.map((channel) =>
+            fitOne(channel).catch((err: unknown) => {
+              // Any failure (an error, not just an empty reply) loses the run.
+              run.failed = true;
+              throw err;
+            }),
+          ),
         );
         const tokens = sumTokens(results.map((r) => r.tokens));
         const variations = results.map((r) => r.variation);
@@ -372,6 +406,8 @@ export class ComposerAssistService {
       model: CAPTION_WRITER_MODEL,
       effort: CAPTION_WRITER_EFFORT,
       maxTokens: WRITER_MAX_TOKENS,
+      timeoutMs: WRITER_TIMEOUT_MS,
+      maxRetries: WRITER_MAX_RETRIES,
       fallbackModels: CAPTION_WRITER_FALLBACKS,
       jsonSchema:
         fields === 'title+description' ? TITLE_DESCRIPTION_SCHEMA : undefined,
@@ -381,6 +417,14 @@ export class ComposerAssistService {
       restoreEscapes(reply.text, sources),
       fields,
     );
+    // A title-and-description reply that cannot be read has failed: its
+    // braces must never become the description.
+    if (!parsed) {
+      return {
+        variation: failedVariation(channel),
+        tokens: sumTokens([reply]),
+      };
+    }
     const fitted = await this.enforce({
       platform,
       surface,
@@ -389,7 +433,10 @@ export class ComposerAssistService {
       title: parsed.title,
     });
     const tokens = sumTokens([reply, fitted]);
-    if (!fitted.text) return { variation: failedVariation(channel), tokens };
+    // Nothing left, or only the tag block: failed, and so not charged.
+    if (isEmptyBody(fitted.text)) {
+      return { variation: failedVariation(channel), tokens };
+    }
     return {
       variation: {
         key: channel.key,
@@ -408,13 +455,17 @@ export class ComposerAssistService {
    * shortening call on the fast model, then a trim at a sentence boundary.
    * A repair that loses a URL the text had is not used.
    */
-  private async enforce(input: {
-    platform: string;
-    surface?: CaptionSurface;
-    cap: number;
-    text: string;
-    title?: string;
-  }): Promise<{
+  private async enforce(
+    input: {
+      platform: string;
+      surface?: CaptionSurface;
+      cap: number;
+      text: string;
+      title?: string;
+    },
+    /** A run already lost starts no repair. */
+    run: { failed: boolean } = { failed: false },
+  ): Promise<{
     text: string;
     title?: string;
     issues: WriteIssue[];
@@ -426,13 +477,15 @@ export class ComposerAssistService {
     let { text, issues } = first;
     let tokens: ApiTokens = { inputTokens: 0, outputTokens: 0 };
 
-    if (first.isOverCap && isAiPlatform(platform)) {
+    if (first.isOverCap && isAiPlatform(platform) && !run.failed) {
       try {
         const prompt = repairPrompt({ platform, cap, text });
         const reply = await this.model(prompt.system, prompt.user, {
           model: CLAUDE_FAST_MODEL,
           effort: 'low',
           maxTokens: REPAIR_MAX_TOKENS,
+          timeoutMs: REPAIR_TIMEOUT_MS,
+          maxRetries: 0,
         });
         tokens = {
           inputTokens: reply.inputTokens,

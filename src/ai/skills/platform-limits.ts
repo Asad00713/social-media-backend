@@ -12,7 +12,7 @@
  * (2026-12), platform docs where they exist.
  */
 
-import { textLength } from '../../posts/publishers/text-length';
+import { textLength, utf8Bytes } from '../../posts/publishers/text-length';
 import { HASHTAG_CAPS } from '../prompts';
 import {
   AI_WRITE_PLATFORMS,
@@ -30,8 +30,17 @@ export interface PlatformLimits {
   bodyMax: number;
   /** The title's cap, for the platforms that have one. */
   title?: number;
-  /** The most hashtags a post may carry. */
+  /** The most hashtags the prompt asks for: a style norm (HASHTAG_CAPS). */
   hashtags: number;
+  /**
+   * A cap the platform itself enforces (Instagram and TikTok show 5,
+   * Threads keeps one topic tag). Only this one is enforced by deleting tags,
+   * and only from the trailing tag run; everywhere else the norm is a prompt
+   * rule and the person's hashtags are never deleted.
+   */
+  hardHashtags?: number;
+  /** What the body cap counts. YouTube's description limit is UTF-8 bytes. */
+  unit?: 'chars' | 'bytes';
   /** The most links a post may carry; unset is no cap. */
   links?: number;
   /** Characters the platform refuses. */
@@ -44,12 +53,18 @@ export const AI_PLATFORM_LIMITS: Record<AiPlatform, PlatformLimits> = {
   linkedin: { body: 3000, bodyMax: 3000, hashtags: HASHTAG_CAPS.linkedin },
   facebook: { body: 63_206, bodyMax: 63_206, hashtags: HASHTAG_CAPS.facebook },
   // The app shows 5 hashtags since Dec 2025, whatever the API accepts.
-  instagram: { body: 2200, bodyMax: 2200, hashtags: HASHTAG_CAPS.instagram },
+  instagram: {
+    body: 2200,
+    bodyMax: 2200,
+    hashtags: HASHTAG_CAPS.instagram,
+    hardHashtags: 5,
+  },
   // More than 5 links fails (Dec 2025); one topic tag counts.
   threads: {
     body: 500,
     bodyMax: 500,
     hashtags: HASHTAG_CAPS.threads,
+    hardHashtags: 1,
     links: 5,
   },
   // Pinterest's UI cuts the description at 500 (the API takes 800): the AI
@@ -61,14 +76,22 @@ export const AI_PLATFORM_LIMITS: Record<AiPlatform, PlatformLimits> = {
     hashtags: HASHTAG_CAPS.pinterest,
   },
   // Both fields refuse `<` and `>`; up to 3 hashtags show above the title.
+  // The description's 5000 is BYTES (youtube.publisher.ts); the title's 100
+  // is characters.
   youtube: {
     body: 5000,
     bodyMax: 5000,
+    unit: 'bytes',
     title: 100,
     hashtags: HASHTAG_CAPS.youtube,
     forbiddenChars: ['<', '>'],
   },
-  tiktok: { body: 2200, bodyMax: 2200, hashtags: HASHTAG_CAPS.tiktok },
+  tiktok: {
+    body: 2200,
+    bodyMax: 2200,
+    hashtags: HASHTAG_CAPS.tiktok,
+    hardHashtags: 5,
+  },
   bluesky: { body: 300, bodyMax: 300, hashtags: HASHTAG_CAPS.bluesky },
   // Set per instance (default 500); the client sends the instance's own.
   mastodon: { body: 500, bodyMax: 100_000, hashtags: HASHTAG_CAPS.mastodon },
@@ -109,7 +132,16 @@ export function effectiveCap(
   return Math.min(maxChars ?? limits.body, limits.bodyMax);
 }
 
-/** How the platform counts `text`. */
+/**
+ * How the platform counts a body. The publishers' `textLength`, except a
+ * YouTube description, which its publisher checks in UTF-8 bytes (an Urdu
+ * letter is 2, an emoji 4).
+ */
 export function countLength(platform: string, text: string): number {
-  return textLength(platform, text);
+  return platform === 'youtube' ? utf8Bytes(text) : textLength(platform, text);
+}
+
+/** A title's length: code points, as the YouTube publisher counts it. */
+export function titleLength(text: string): number {
+  return Array.from(text).length;
 }

@@ -160,6 +160,57 @@ const MENTIONS = /(?<![\p{L}\p{N}_])@[\p{L}\p{N}_.]+/gu;
 const TAGS = /(?<![\p{L}\p{N}_&#/])#[\p{L}\p{N}_]+/gu;
 const NUMBERS = /\d+(?:[.,:]\d+)*/g;
 
+/**
+ * Words that carry no fact: function words and the verbs every brief uses
+ * ("announce", "introduce"). A key point may add these; every OTHER word in
+ * it must come from what the person wrote.
+ */
+const NON_FACT_WORDS = new Set(
+  (
+    'a an the and or but of to in on at for from with by about as is are be was were ' +
+    'it its this that these those our your their my we you they i us them all every ' +
+    'each some any more most so up out off into over than then now just very can will ' +
+    'get has have had not no new here there what how why who which when where ' +
+    'announce announces announcing announcement introduce introduces introducing ' +
+    'launch launches launching meet discover try check see join learn share ' +
+    'celebrate available coming soon post posts'
+  ).split(' '),
+);
+/** Below this length a shared prefix is not the same word ("cat" ~ "catalog"). */
+const MIN_STEM = 4;
+const WORD_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'word' });
+const LATIN_WORD = /^[\p{Script=Latin}']+$/u;
+
+function wordsOf(text: string): string[] {
+  return [...WORD_SEGMENTER.segment(text.toLowerCase())]
+    .filter((s) => s.isWordLike)
+    .map((s) => s.segment);
+}
+
+/** `menus` ~ `menu`, `dishes` ~ `dish`: one is the other plus an ending. */
+function sameWord(a: string, b: string): boolean {
+  if (a === b) return true;
+  const [short, long] = a.length <= b.length ? [a, b] : [b, a];
+  return short.length >= MIN_STEM && long.startsWith(short);
+}
+
+/**
+ * Every word of `value` that could carry a fact (a name, a product, a place:
+ * "fresh strawberries" for "post about our spring menu") appears in the
+ * sources. Latin words match by form; other scripts by substring, since
+ * Japanese and Chinese words run together.
+ */
+function contentGrounded(value: string, corpus: Corpus): boolean {
+  for (const word of wordsOf(value)) {
+    if (NON_FACT_WORDS.has(word) || /^\d/.test(word)) continue;
+    const found = LATIN_WORD.test(word)
+      ? corpus.words.some((w) => sameWord(w, word))
+      : corpus.text.includes(word);
+    if (!found) return false;
+  }
+  return true;
+}
+
 function clean(token: string): string {
   return token.replace(/[.,;:!?)\]]+$/, '').toLowerCase();
 }
@@ -167,11 +218,16 @@ function clean(token: string): string {
 interface Corpus {
   text: string;
   numbers: Set<string>;
+  words: string[];
 }
 
 function corpusOf(sources: string[]): Corpus {
   const text = sources.join('\n').toLowerCase();
-  return { text, numbers: new Set(text.match(NUMBERS) ?? []) };
+  return {
+    text,
+    numbers: new Set(text.match(NUMBERS) ?? []),
+    words: [...new Set(wordsOf(text))],
+  };
 }
 
 /** Every URL, @mention, #tag and number in `value` appears in the sources. */
@@ -220,6 +276,14 @@ export function groundBrief(
     return isGrounded(s, corpus) ? s : '';
   };
   const many = (v: unknown) => strs(v).filter((s) => isGrounded(s, corpus));
+  // Key points and the offer are facts: every content word must be the
+  // person's own. Goal, angle, cta and tone are structure and may be new.
+  const fact = (v: unknown) => {
+    const s = one(v);
+    return s && contentGrounded(s, corpus) ? s : '';
+  };
+  const facts = (v: unknown) =>
+    many(v).filter((s) => contentGrounded(s, corpus));
   const must =
     r.mustInclude && typeof r.mustInclude === 'object'
       ? (r.mustInclude as Record<string, unknown>)
@@ -229,12 +293,12 @@ export function groundBrief(
     goal: one(r.goal),
     audience: one(r.audience),
     angle: one(r.angle),
-    keyPoints: many(r.keyPoints),
+    keyPoints: facts(r.keyPoints),
     mustInclude: {
       urls: many(must.urls),
       mentions: many(must.mentions),
       hashtags: many(must.hashtags),
-      offer: one(must.offer),
+      offer: fact(must.offer),
     },
     cta: one(r.cta),
     tone: one(r.tone),
