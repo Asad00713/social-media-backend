@@ -99,7 +99,16 @@ describe('toDraftView', () => {
       scheduledAt: null,
       caption: 'Fresh beans today',
       mediaUrl: 'https://img/1.jpg',
-      targets: [{ platform: 'facebook', channelId: '7' }],
+      targets: [
+        {
+          platform: 'facebook',
+          channelId: '7',
+          status: 'draft',
+          platformPostUrl: null,
+        },
+      ],
+      publishedAt: null,
+      permalink: null,
       schedulable: true,
       blockedReason: null,
     });
@@ -118,14 +127,129 @@ describe('toDraftView', () => {
     expect(v?.blockedReason).toBe('needs_image');
   });
 
-  it('reports a non-draft row as scheduled, carrying its scheduledAt', () => {
+  it('reports each post status as it is, carrying its scheduledAt', () => {
     const when = new Date('2026-10-16T04:00:00Z');
     for (const status of ['scheduled', 'publishing', 'published', 'failed']) {
       const v = toDraftView(row({ status, scheduledAt: when }), NOW);
-      expect(v?.status).toBe('scheduled');
+      expect(v?.status).toBe(status);
       expect(v?.scheduledAt).toBe(when.toISOString());
+      // Anything that has left 'draft' still cannot be scheduled again.
+      expect(v?.schedulable).toBe(false);
       expect(v?.blockedReason).toBe('already_scheduled');
     }
+  });
+
+  it('a published post carries its permalink and publishedAt', () => {
+    const at = new Date('2026-10-16T04:01:00Z');
+    const v = toDraftView(
+      row({
+        status: 'published',
+        publishedAt: at,
+        targets: [
+          {
+            channelId: '7',
+            platform: 'facebook',
+            status: 'published',
+            platformPostUrl: 'https://facebook.com/p/1',
+          },
+        ],
+      }),
+      NOW,
+    );
+    expect(v?.status).toBe('published');
+    expect(v?.publishedAt).toBe(at.toISOString());
+    expect(v?.permalink).toBe('https://facebook.com/p/1');
+    expect(v?.targets).toEqual([
+      {
+        platform: 'facebook',
+        channelId: '7',
+        status: 'published',
+        platformPostUrl: 'https://facebook.com/p/1',
+      },
+    ]);
+  });
+
+  it('reads a target published through the composer publishStatus', () => {
+    const v = toDraftView(
+      row({
+        status: 'published',
+        targets: [
+          {
+            channelId: '7',
+            platform: 'instagram',
+            status: 'draft',
+            publishStatus: 'published',
+            platformPostUrl: 'https://instagram.com/p/x',
+          },
+        ],
+      }),
+      NOW,
+    );
+    expect(v?.targets[0].status).toBe('published');
+    expect(v?.permalink).toBe('https://instagram.com/p/x');
+  });
+
+  it('a failed post has no permalink', () => {
+    const v = toDraftView(
+      row({
+        status: 'failed',
+        targets: [{ channelId: '7', platform: 'facebook', status: 'failed' }],
+      }),
+      NOW,
+    );
+    expect(v?.status).toBe('failed');
+    expect(v?.permalink).toBeNull();
+    expect(v?.targets[0].status).toBe('failed');
+  });
+
+  it('a post live on one channel and failed on another is partially_published', () => {
+    for (const status of ['published', 'failed', 'partially_published']) {
+      const v = toDraftView(
+        row({
+          status,
+          targets: [
+            {
+              channelId: '7',
+              platform: 'facebook',
+              status: 'failed',
+            },
+            {
+              channelId: '8',
+              platform: 'instagram',
+              status: 'published',
+              platformPostUrl: 'https://instagram.com/p/y',
+            },
+          ],
+        }),
+        NOW,
+      );
+      expect(v?.status).toBe('partially_published');
+      // The live half still links out.
+      expect(v?.permalink).toBe('https://instagram.com/p/y');
+    }
+  });
+
+  it('ignores a permalink on a target that is not published', () => {
+    const v = toDraftView(
+      row({
+        status: 'scheduled',
+        targets: [
+          {
+            channelId: '7',
+            platform: 'facebook',
+            platformPostUrl: 'https://stale',
+          },
+        ],
+      }),
+      NOW,
+    );
+    expect(v?.permalink).toBeNull();
+    expect(v?.targets[0]).toEqual({
+      platform: 'facebook',
+      channelId: '7',
+      status: 'scheduled',
+      platformPostUrl: null,
+    });
   });
 
   it('survives garbage columns without throwing', () => {

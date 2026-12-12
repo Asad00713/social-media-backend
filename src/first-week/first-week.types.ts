@@ -1,3 +1,4 @@
+import type { PostStatus } from '../drizzle/schema/posts.schema';
 import type { FirstWeekStatus } from '../drizzle/schema/workspace-brand-profile.schema';
 
 /** 'posts' reads published posts first; 'described' skips straight to drafting. */
@@ -45,21 +46,35 @@ export type SkipReason =
   | 'not_found'
   | 'error';
 
+/**
+ * A first-week post's real state: the Planner's `displayStatus`
+ * (posts/lib/post-status `derivePostStatus`). `partially_published` = live on
+ * at least one channel and failed on another.
+ */
+export type FirstWeekDraftStatus = PostStatus;
+
 export interface FirstWeekDraftTarget {
   platform: string;
   channelId: string;
+  /** This channel's own state (`targetStatusOf`). */
+  status: PostStatus;
+  /** The live post on the platform; only while `status` is 'published'. */
+  platformPostUrl: string | null;
 }
 
 export interface FirstWeekDraft {
+  /** The post id (opens it in the composer). */
   id: string;
-  /** Anything that has left 'draft' is reported as 'scheduled' (it was committed). */
-  status: 'draft' | 'scheduled';
+  status: FirstWeekDraftStatus;
   slot: number;
   suggestedAt: string;
   scheduledAt: string | null;
+  publishedAt: string | null;
   caption: string;
   mediaUrl: string | null;
   targets: FirstWeekDraftTarget[];
+  /** The first live target's url, for "View"; null until one is published. */
+  permalink: string | null;
   schedulable: boolean;
   /** Why it cannot be scheduled right now; null when it can. */
   blockedReason: SkipReason | null;

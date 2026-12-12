@@ -1,4 +1,13 @@
 import type { BrandProfileRow } from '../../drizzle/schema/workspace-brand-profile.schema';
+import {
+  POST_STATUSES,
+  type PostStatus,
+} from '../../drizzle/schema/posts.schema';
+import {
+  derivePostStatus,
+  targetStatusOf,
+  type TargetLike,
+} from '../../posts/lib/post-status';
 import type {
   FirstWeekDraft,
   FirstWeekProfileView,
@@ -14,8 +23,16 @@ export interface FirstWeekPostLike {
   mediaItems: unknown;
   targets: unknown;
   scheduledAt: Date | null;
+  /** Optional so callers that only list drafts need not select it. */
+  publishedAt?: Date | null;
   metadata: unknown;
 }
+
+/** A stored status we do not know reads as the post's own column would: a draft. */
+const asPostStatus = (v: string): PostStatus =>
+  (POST_STATUSES as readonly string[]).includes(v)
+    ? (v as PostStatus)
+    : 'draft';
 
 const meta = (row: FirstWeekPostLike): Record<string, unknown> =>
   row.metadata && typeof row.metadata === 'object'
@@ -66,11 +83,34 @@ export function toDraftView(
 
   const rawTargets: unknown[] = Array.isArray(row.targets) ? row.targets : [];
   const asText = (v: unknown): string => (typeof v === 'string' ? v : '');
-  const targets = rawTargets.map((t) => {
-    const target = (t ?? {}) as { platform?: unknown; channelId?: unknown };
+  const postStatus = asPostStatus(row.status);
+  const stored = rawTargets.map((t) => {
+    const target = (t ?? {}) as {
+      platform?: unknown;
+      channelId?: unknown;
+      status?: unknown;
+      publishStatus?: unknown;
+      platformPostUrl?: unknown;
+    };
+    // Same reading of the two status fields as the Planner (present-post.ts).
+    const like: TargetLike = {
+      status: typeof target.status === 'string' ? target.status : undefined,
+      publishStatus:
+        typeof target.publishStatus === 'string'
+          ? target.publishStatus
+          : undefined,
+    };
+    return { target, like };
+  });
+  const targets = stored.map(({ target, like }) => {
+    const status = targetStatusOf(like, postStatus);
+    const url = asText(target.platformPostUrl);
     return {
       platform: asText(target.platform),
       channelId: asText(target.channelId),
+      status,
+      // A link only to a post that is live: a stale url never rides a retry.
+      platformPostUrl: status === 'published' && url !== '' ? url : null,
     };
   });
   const media: unknown[] = Array.isArray(row.mediaItems) ? row.mediaItems : [];
@@ -90,13 +130,20 @@ export function toDraftView(
 
   return {
     id: row.id,
-    status: row.status === 'draft' ? 'draft' : 'scheduled',
+    // The post's real state, partly-published included (derivePostStatus is
+    // what the Planner shows), so a failed post never reads "Scheduled".
+    status: derivePostStatus(
+      postStatus,
+      stored.map((s) => s.like),
+    ),
     slot,
     suggestedAt: suggestedAt.toISOString(),
     scheduledAt: row.scheduledAt ? row.scheduledAt.toISOString() : null,
+    publishedAt: row.publishedAt ? row.publishedAt.toISOString() : null,
     caption: row.content ?? '',
     mediaUrl,
     targets,
+    permalink: targets.find((t) => t.platformPostUrl)?.platformPostUrl ?? null,
     schedulable: blockedReason === null,
     blockedReason,
   };
