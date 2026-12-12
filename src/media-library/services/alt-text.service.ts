@@ -8,7 +8,10 @@ import {
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { AiTextService } from '../../ai/ai-text.service';
-import { AiTokenService } from '../../ai/services/ai-token.service';
+import {
+  AI_DAILY_CAP_CODE,
+  AiTokenService,
+} from '../../ai/services/ai-token.service';
 import {
   CLAUDE_IMAGE_TYPES,
   ClaudeTextService,
@@ -51,12 +54,34 @@ function tooLarge() {
   return notAnImage('This image is too large to describe.');
 }
 
-function tokensExhausted() {
+/**
+ * The 402 for a refused description. `limitedBy` tells the month apart from
+ * the daily cap, which the client words differently ("come back tomorrow" is
+ * not "upgrade"); the day's own message says when it starts over.
+ */
+function tokensExhausted(
+  limitedBy: 'monthly' | 'daily' = 'monthly',
+  dailyMessage?: string,
+) {
   const body: AiTokensExhaustedError = {
     code: 'AI_TOKENS_EXHAUSTED',
-    message: 'Your workspace is out of AI tokens.',
+    message:
+      limitedBy === 'daily' && dailyMessage
+        ? dailyMessage
+        : 'Your workspace is out of AI tokens.',
+    limitedBy,
   };
   return new HttpException(body, 402);
+}
+
+/** The limit a pre-run refusal from `executeWithTokens` names, by its code. */
+function limitOfRefusal(err: HttpException): 'monthly' | 'daily' {
+  const body = err.getResponse();
+  return typeof body === 'object' &&
+    body !== null &&
+    (body as { code?: unknown }).code === AI_DAILY_CAP_CODE
+    ? 'daily'
+    : 'monthly';
 }
 
 @Injectable()
@@ -170,7 +195,12 @@ export class AltTextService {
     describe: () => Promise<string>,
   ): Promise<{ altText: string }> {
     const check = await this.aiTokens.checkTokens(workspaceId, OPERATION);
-    if (!check.hasAccess) throw tokensExhausted();
+    if (!check.hasAccess) {
+      throw tokensExhausted(
+        check.limitedBy === 'daily' ? 'daily' : 'monthly',
+        check.message,
+      );
+    }
 
     // The balance can change between the pre-check and executeWithTokens' own
     // re-check, which then throws 403/400. Only those pre-run throws map to 402.
@@ -201,7 +231,7 @@ export class AltTextService {
         (err instanceof ForbiddenException ||
           err instanceof BadRequestException)
       ) {
-        throw tokensExhausted();
+        throw tokensExhausted(limitOfRefusal(err), err.message);
       }
       throw err;
     }

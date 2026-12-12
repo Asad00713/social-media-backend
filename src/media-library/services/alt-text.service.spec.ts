@@ -69,7 +69,14 @@ async function failure(p: Promise<unknown>) {
     await p;
   } catch (e) {
     const ex = e as HttpException;
-    return { status: ex.getStatus(), body: ex.getResponse() as any };
+    return {
+      status: ex.getStatus(),
+      body: ex.getResponse() as {
+        code?: string;
+        message?: string;
+        limitedBy?: string;
+      },
+    };
   }
   throw new Error('expected rejection');
 }
@@ -104,6 +111,40 @@ describe('AltTextService', () => {
     expect(r.body.code).toBe('AI_TOKENS_EXHAUSTED');
     expect(aiText.describeImage).not.toHaveBeenCalled();
     expect(aiTokens.executeWithTokens).not.toHaveBeenCalled();
+  });
+
+  it('says on the 402 that it is TODAY that ran out, with the day message', async () => {
+    const { svc, aiTokens } = build({});
+    aiTokens.checkTokens.mockResolvedValue({
+      hasAccess: false,
+      limitedBy: 'daily',
+      message: "You've used today's 1,000 AI credits.",
+    });
+    const r = await failure(svc.generate(WS, USER, ITEM));
+    expect(r.status).toBe(402);
+    expect(r.body.code).toBe('AI_TOKENS_EXHAUSTED');
+    expect(r.body.limitedBy).toBe('daily');
+    expect(r.body.message).toContain("today's");
+  });
+
+  it('names the month on a 402 when the month ran out', async () => {
+    const { svc, aiTokens } = build({});
+    aiTokens.checkTokens.mockResolvedValue({
+      hasAccess: false,
+      limitedBy: 'monthly',
+    });
+    const r = await failure(svc.generate(WS, USER, ITEM));
+    expect(r.body.limitedBy).toBe('monthly');
+  });
+
+  it('keeps the daily cap through the raced re-check in executeWithTokens', async () => {
+    const { svc, aiTokens } = build({});
+    aiTokens.executeWithTokens.mockRejectedValue(
+      new BadRequestException({ code: 'AI_DAILY_CAP', message: 'today' }),
+    );
+    const r = await failure(svc.generate(WS, USER, ITEM));
+    expect(r.status).toBe(402);
+    expect(r.body.limitedBy).toBe('daily');
   });
 
   it.each([

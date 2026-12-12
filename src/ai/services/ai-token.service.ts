@@ -111,6 +111,20 @@ export const AI_OPERATION_COSTS: Record<string, number> = {
   speech_to_text: 200,
 };
 
+/**
+ * The `code` on a refused AI call, so a client can tell the limits apart
+ * without reading the message. The status and message of each refusal are
+ * unchanged; the code is added beside them.
+ *
+ * - `AI_DAILY_CAP` (400): today's allowance is spent; the month still has
+ *   credits, and it starts over at midnight UTC.
+ * - `AI_CREDITS_EXHAUSTED` (400): the month's credits are spent.
+ * - `AI_NOT_IN_PLAN` (403): no active subscription, or a plan with no AI.
+ */
+export const AI_DAILY_CAP_CODE = 'AI_DAILY_CAP';
+export const AI_CREDITS_EXHAUSTED_CODE = 'AI_CREDITS_EXHAUSTED';
+export const AI_NOT_IN_PLAN_CODE = 'AI_NOT_IN_PLAN';
+
 export interface TokenCheckResult {
   hasAccess: boolean;
   tokensAvailable: number;
@@ -547,10 +561,24 @@ export class AiTokenService {
         errorMessage: tokenCheck.message,
       });
 
+      // Same statuses and messages as always; the `code` says which limit.
       if (tokenCheck.monthlyLimit === 0) {
-        throw new ForbiddenException(tokenCheck.message);
+        throw new ForbiddenException({
+          statusCode: 403,
+          error: 'Forbidden',
+          code: AI_NOT_IN_PLAN_CODE,
+          message: tokenCheck.message,
+        });
       }
-      throw new BadRequestException(tokenCheck.message);
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code:
+          tokenCheck.limitedBy === 'daily'
+            ? AI_DAILY_CAP_CODE
+            : AI_CREDITS_EXHAUSTED_CODE,
+        message: tokenCheck.message,
+      });
     }
 
     try {
