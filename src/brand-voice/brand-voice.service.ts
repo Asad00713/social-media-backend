@@ -3,6 +3,7 @@ import { and, desc, eq, sql } from 'drizzle-orm';
 import type { DbType } from '../drizzle/db';
 import { DRIZZLE } from '../drizzle/drizzle.module';
 import { textSnippets } from '../drizzle/schema/media-library.schema';
+import { workspace } from '../drizzle/schema/workspace.schema';
 import {
   DEFAULT_BRAND_VOICE_FIELDS,
   fieldsOf,
@@ -19,7 +20,7 @@ import {
   versionConflict,
 } from './brand-voice.errors';
 import { normalisePatch } from './lib/brand-voice-normalise';
-import { brandVoicePrompt } from './lib/brand-voice-prompt';
+import { brandVoicePrompt, usableBrandName } from './lib/brand-voice-prompt';
 import { descriptionFromBrand, toneFromVoice } from './lib/brand-voice-seed';
 import { savedHashtagsFrom } from './lib/saved-hashtags';
 
@@ -27,6 +28,11 @@ import { savedHashtagsFrom } from './lib/saved-hashtags';
 export interface BrandVoicePromptSource {
   voice: BrandVoiceFields;
   savedHashtags: string[];
+  /**
+   * The workspace name when it names the brand (onboarding asks for it as
+   * "Brand name"); absent when it is generic or could not be read.
+   */
+  brandName?: string;
 }
 
 /**
@@ -267,15 +273,23 @@ export class BrandVoiceService {
    */
   async loadPromptSource(workspaceId: string): Promise<BrandVoicePromptSource> {
     try {
-      const [row] = await this.db
-        .select()
-        .from(workspaceBrandVoice)
-        .where(eq(workspaceBrandVoice.workspaceId, workspaceId))
+      // One read for both: the workspace's name and its voice row, if any.
+      const [found] = await this.db
+        .select({ name: workspace.name, row: workspaceBrandVoice })
+        .from(workspace)
+        .leftJoin(
+          workspaceBrandVoice,
+          eq(workspaceBrandVoice.workspaceId, workspace.id),
+        )
+        .where(eq(workspace.id, workspaceId))
         .limit(1);
-      if (!row) return emptyPromptSource();
+      const brandName = usableBrandName(found?.name);
+      const named = brandName ? { brandName } : {};
+      const row = found?.row ?? null;
+      if (!row) return { ...emptyPromptSource(), ...named };
       const voice = fieldsOf(row);
       if (!hasVoice(voice) || voice.hashtagsMode !== 'saved_groups') {
-        return { voice, savedHashtags: [] };
+        return { voice, savedHashtags: [], ...named };
       }
 
       const snippets = await this.db
@@ -298,6 +312,7 @@ export class BrandVoiceService {
       return {
         voice,
         savedHashtags: savedHashtagsFrom(snippets.map((s) => s.content)),
+        ...named,
       };
     } catch (err) {
       this.logger.warn(

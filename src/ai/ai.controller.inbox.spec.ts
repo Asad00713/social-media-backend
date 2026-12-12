@@ -9,6 +9,7 @@ import { REQUIRE_CAPABILITY } from '../workspace-members/require-capability.deco
 import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
 import { WorkspaceRoleService } from '../workspace-members/workspace-role.service';
 import { AiController } from './ai.controller';
+import { ClaudeTextService } from './claude-text.service';
 import { GroqService } from './groq.service';
 import { AiTokenService } from './services/ai-token.service';
 import { ElevenLabsSttService } from './services/elevenlabs-stt.service';
@@ -47,6 +48,7 @@ describe('AiController inbox routes over HTTP', () => {
         { provide: AiTokenService, useValue: {} },
         { provide: ElevenLabsSttService, useValue: {} },
         { provide: ComposerAiService, useValue: {} },
+        { provide: ClaudeTextService, useValue: { isReady: () => false } },
         { provide: InboxAiService, useValue: inboxAi },
         {
           provide: BrandVoiceService,

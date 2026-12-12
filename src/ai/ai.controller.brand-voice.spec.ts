@@ -10,6 +10,7 @@ import type { BrandVoiceFields } from '../brand-voice/brand-voice.types';
 import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
 import { WorkspaceRoleService } from '../workspace-members/workspace-role.service';
 import { AiController } from './ai.controller';
+import { ClaudeTextService } from './claude-text.service';
 import { ComposerAiService } from './composer-ai.service';
 import type {
   GenerateCaptionDto,
@@ -23,6 +24,7 @@ import {
   type GenerateCaptionOptions,
   type ImprovePostOptions,
   type RepurposeContentOptions,
+  type TranslateContentOptions,
 } from './groq.service';
 import { InboxAiService } from './inbox-ai.service';
 import { AiTokenService } from './services/ai-token.service';
@@ -41,18 +43,29 @@ const WARM_VOICE: BrandVoiceFields = {
 
 describe('AiController brand voice', () => {
   let controller: AiController;
+  const prompt = () => ({ system: 's', user: 'u' });
+  // The routes build their prompt here and run it through write(): Groq
+  // when Claude is not configured, as in this spec.
   const groq = {
-    generateCaption: jest.fn<Promise<string>, [GenerateCaptionOptions]>(() =>
-      Promise.resolve('caption'),
-    ),
-    improvePost: jest.fn<Promise<string>, [ImprovePostOptions]>(() =>
-      Promise.resolve('improved'),
-    ),
-    repurposeContent: jest.fn<Promise<string>, [RepurposeContentOptions]>(() =>
-      Promise.resolve('repurposed'),
-    ),
-    translateContent: jest.fn(() => Promise.resolve('translated')),
-    generateHashtags: jest.fn(() => Promise.resolve(['#a'])),
+    buildCaptionPrompt: jest.fn<
+      { system: string; user: string },
+      [GenerateCaptionOptions]
+    >(prompt),
+    buildImprovePrompt: jest.fn<
+      { system: string; user: string },
+      [ImprovePostOptions]
+    >(prompt),
+    buildRepurposePrompt: jest.fn<
+      { system: string; user: string },
+      [RepurposeContentOptions]
+    >(prompt),
+    buildTranslatePrompt: jest.fn<
+      { system: string; user: string },
+      [TranslateContentOptions]
+    >(prompt),
+    buildHashtagsPrompt: jest.fn(prompt),
+    parseHashtags: jest.fn(() => ['#a']),
+    completeRaw: jest.fn(() => Promise.resolve('text')),
   };
   // Runs the operation the way the real metering wrapper does.
   const executeWithTokens = jest.fn(
@@ -67,17 +80,18 @@ describe('AiController brand voice', () => {
   );
   const loadPromptSource = jest.fn();
 
-  function voiceIs(voice: BrandVoiceFields | null) {
+  function voiceIs(voice: BrandVoiceFields | null, brandName?: string) {
     loadPromptSource.mockImplementation(() =>
       Promise.resolve({
         voice: voice ?? { ...EMPTY_PROMPT_SOURCE.voice },
         savedHashtags: [],
+        ...(brandName ? { brandName } : {}),
       }),
     );
   }
 
   function captionOptions(): GenerateCaptionOptions {
-    return groq.generateCaption.mock.calls[0][0];
+    return groq.buildCaptionPrompt.mock.calls[0][0];
   }
 
   const captionDto = (extra: Partial<GenerateCaptionDto> = {}) =>
@@ -105,6 +119,10 @@ describe('AiController brand voice', () => {
         { provide: ComposerAiService, useValue: {} },
         { provide: InboxAiService, useValue: {} },
         { provide: BrandVoiceService, useValue: { loadPromptSource } },
+        {
+          provide: ClaudeTextService,
+          useValue: { isReady: () => false, complete: jest.fn() },
+        },
       ],
     })
       .overrideGuard(JwtAuthGuard)
@@ -173,7 +191,7 @@ describe('AiController brand voice', () => {
       originalPost: 'post',
       platform: 'linkedin',
     } as ImprovePostDto);
-    const improve = groq.improvePost.mock.calls[0][0];
+    const improve = groq.buildImprovePrompt.mock.calls[0][0];
     expect(improve.voice).toContain('Add a takeaway.');
     expect(improve.voice).not.toContain('Keep it short.');
 
@@ -182,24 +200,51 @@ describe('AiController brand voice', () => {
       sourcePlatform: 'linkedin',
       targetPlatform: 'twitter',
     } as RepurposeContentDto);
-    const repurpose = groq.repurposeContent.mock.calls[0][0];
+    const repurpose = groq.buildRepurposePrompt.mock.calls[0][0];
     expect(repurpose.voice).toContain('Keep it short.');
     expect(repurpose.voice).not.toContain('Add a takeaway.');
     expect(loadPromptSource).toHaveBeenCalledTimes(2);
   });
 
-  it('translateContent and generateHashtags never read the brand voice', async () => {
+  it('generateCaption tells the model the brand name when the workspace has one', async () => {
+    voiceIs(null, 'Schedura');
+    await controller.generateCaption(WS, USER, captionDto());
+    expect(captionOptions().voice).toContain('"Schedura"');
+    expect(captionOptions().voice).toContain('instead of "our product"');
+  });
+
+  it('translateContent keeps the brand name, and takes no other part of the voice', async () => {
+    voiceIs(WARM_VOICE, 'Schedura');
     await controller.translateContent(WS, USER, {
       content: 'hello',
       targetLanguage: 'French',
       platform: 'twitter',
     } as TranslateContentDto);
+    expect(loadPromptSource).toHaveBeenCalledTimes(1);
+    // Read before metering: a voice read is never charged.
+    expect(loadPromptSource.mock.invocationCallOrder[0]).toBeLessThan(
+      executeWithTokens.mock.invocationCallOrder[0],
+    );
+    const options = groq.buildTranslatePrompt.mock.calls[0][0];
+    expect(options.keep).toEqual(['Schedura']);
+    expect(JSON.stringify(options)).not.toContain('Warm');
+  });
+
+  it('translateContent keeps nothing when the workspace has no brand name', async () => {
+    voiceIs(WARM_VOICE);
+    await controller.translateContent(WS, USER, {
+      content: 'hello',
+      targetLanguage: 'French',
+    } as TranslateContentDto);
+    expect(groq.buildTranslatePrompt.mock.calls[0][0].keep).toEqual([]);
+  });
+
+  it('generateHashtags never reads the brand voice', async () => {
     await controller.generateHashtags(WS, USER, {
       topic: 'tea',
       platform: 'twitter',
     } as GenerateHashtagsDto);
     expect(loadPromptSource).not.toHaveBeenCalled();
-    expect(groq.translateContent).toHaveBeenCalledTimes(1);
-    expect(groq.generateHashtags).toHaveBeenCalledTimes(1);
+    expect(groq.buildHashtagsPrompt).toHaveBeenCalledTimes(1);
   });
 });

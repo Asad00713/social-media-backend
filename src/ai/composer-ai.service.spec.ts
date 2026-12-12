@@ -4,7 +4,12 @@ import {
 } from '../brand-voice/brand-voice.service';
 import type { BrandVoiceFields } from '../brand-voice/brand-voice.types';
 import { AiTextService } from './ai-text.service';
-import { ComposerAiService } from './composer-ai.service';
+import { ClaudeTextService } from './claude-text.service';
+import {
+  ComposerAiService,
+  REWRITE_MODEL,
+  usageLogPlatform,
+} from './composer-ai.service';
 import {
   GroqService,
   type GenerateCaptionOptions,
@@ -51,10 +56,22 @@ function stubVoice(voice: BrandVoiceFields | null) {
   };
 }
 
+/** Claude off by default, so the existing cases exercise the fallback. */
+function claudeStub(reply?: (system: string) => Promise<string>) {
+  return {
+    isReady: jest.fn(() => reply !== undefined),
+    complete: jest.fn<
+      Promise<string>,
+      [system: string, user: string, opts?: { model?: string }]
+    >(reply ?? (() => Promise.resolve('claude'))),
+  };
+}
+
 function perChannelService(opts: {
   voice: BrandVoiceFields | null;
   aiText?: (system: string) => Promise<string>;
   buildSystem?: (o: GenerateCaptionOptions) => string;
+  claude?: (system: string) => Promise<string>;
 }) {
   const buildSystem = opts.buildSystem ?? (() => 's');
   const groq = {
@@ -68,13 +85,15 @@ function perChannelService(opts: {
   };
   const aiTokens = meteredTokens();
   const brandVoice = stubVoice(opts.voice);
+  const claude = claudeStub(opts.claude);
   const service = new ComposerAiService(
     groq as unknown as GroqService,
     aiText as unknown as AiTextService,
     aiTokens as unknown as AiTokenService,
     brandVoice as unknown as BrandVoiceService,
+    claude as unknown as ClaudeTextService,
   );
-  return { service, groq, aiText, aiTokens, brandVoice };
+  return { service, groq, aiText, aiTokens, brandVoice, claude };
 }
 
 describe('ComposerAiService', () => {
@@ -148,6 +167,77 @@ describe('ComposerAiService', () => {
       expect(instagram).not.toContain('Add a takeaway.');
     });
 
+    it('logs a platform value that fits ai_usage_log.platform (varchar 30) with five platforms', async () => {
+      const { service, aiTokens } = perChannelService({ voice: null });
+      await service.generatePerChannel('ws-1', 'user-1', {
+        description: 'Launch',
+        platforms: ['twitter', 'linkedin', 'instagram', 'facebook', 'threads'],
+      });
+      const logged = aiTokens.executeWithTokens.mock.calls[0][3];
+      expect(logged).toBe('multi');
+      expect((logged ?? '').length).toBeLessThanOrEqual(30);
+    });
+
+    it('logs the platform itself for a single platform', async () => {
+      const { service, aiTokens } = perChannelService({ voice: null });
+      await service.generatePerChannel('ws-1', 'user-1', {
+        description: 'Launch',
+        platforms: ['pinterest'],
+      });
+      expect(aiTokens.executeWithTokens.mock.calls[0][3]).toBe('pinterest');
+    });
+
+    it('usageLogPlatform never exceeds 30 characters for any platform list', () => {
+      const all = [
+        'twitter',
+        'linkedin',
+        'facebook',
+        'instagram',
+        'threads',
+        'pinterest',
+        'youtube',
+      ];
+      for (let n = 1; n <= all.length; n++) {
+        expect(usageLogPlatform(all.slice(0, n)).length).toBeLessThanOrEqual(
+          30,
+        );
+      }
+    });
+
+    it('runs on Claude with REWRITE_MODEL when it is ready, never the fallback', async () => {
+      const { service, aiText, claude } = perChannelService({
+        voice: null,
+        claude: () => Promise.resolve('Meet **Schedura** today'),
+      });
+      const output = await service.generatePerChannel('ws-1', 'user-1', {
+        description: 'Launch',
+        platforms: ['twitter', 'linkedin'],
+      });
+      expect(claude.complete).toHaveBeenCalledTimes(2);
+      for (const call of claude.complete.mock.calls) {
+        expect(call[2]).toEqual({ model: REWRITE_MODEL });
+      }
+      expect(aiText.complete).not.toHaveBeenCalled();
+      // Plain text: the asterisks would publish as they are.
+      expect(output.variations.map((v) => v.text)).toEqual([
+        'Meet Schedura today',
+        'Meet Schedura today',
+      ]);
+    });
+
+    it('strips Markdown from the fallback too', async () => {
+      const { service, claude } = perChannelService({
+        voice: null,
+        aiText: () => Promise.resolve('# Big day\n* one\n**X**'),
+      });
+      const output = await service.generatePerChannel('ws-1', 'user-1', {
+        description: 'Launch',
+        platforms: ['facebook'],
+      });
+      expect(claude.complete).not.toHaveBeenCalled();
+      expect(output.variations[0].text).toBe('Big day\n• one\nX');
+    });
+
     describe('hashtags', () => {
       const run = async (
         voice: BrandVoiceFields | null,
@@ -193,24 +283,37 @@ describe('ComposerAiService', () => {
   });
 
   describe('generateCaptionVariants', () => {
-    function variantsService(voice: BrandVoiceFields | null) {
+    function variantsService(
+      voice: BrandVoiceFields | null,
+      claudeReply?: () => Promise<string>,
+    ) {
       const groq = {
         buildCaptionVariantsPrompt: jest.fn<
           Prompt,
           [GenerateCaptionVariantsOptions]
         >(() => ({ system: 's', user: 'u' })),
-        parseNumberedList: jest.fn(() => ['a']),
+        // The real parser, so the Markdown path is the real one.
+        parseNumberedList: jest.fn(
+          (raw: string, max: number): string[] =>
+            GroqService.prototype.parseNumberedList.call(
+              null,
+              raw,
+              max,
+            ) as string[],
+        ),
       };
       const aiText = { complete: jest.fn(() => Promise.resolve('1. a')) };
       const aiTokens = meteredTokens();
       const brandVoice = stubVoice(voice);
+      const claude = claudeStub(claudeReply);
       const service = new ComposerAiService(
         groq as unknown as GroqService,
         aiText as unknown as AiTextService,
         aiTokens as unknown as AiTokenService,
         brandVoice as unknown as BrandVoiceService,
+        claude as unknown as ClaudeTextService,
       );
-      return { groq, aiTokens, brandVoice, service };
+      return { groq, aiText, aiTokens, brandVoice, claude, service };
     }
     const input = {
       description: 'Launch',
@@ -239,6 +342,32 @@ describe('ComposerAiService', () => {
       const { groq, service } = variantsService(null);
       await service.generateCaptionVariants('ws-1', 'user-1', input);
       expect(groq.buildCaptionVariantsPrompt.mock.calls[0][0].voice).toBe('');
+    });
+
+    it('runs on Claude when ready and returns every variant as plain text', async () => {
+      const { aiText, claude, service } = variantsService(null, () =>
+        Promise.resolve('**1.** Meet **Schedura**\n2. A *second* take'),
+      );
+      const out = await service.generateCaptionVariants('ws-1', 'user-1', {
+        ...input,
+        count: 2,
+      });
+      expect(claude.complete).toHaveBeenCalledWith('s', 'u', {
+        model: REWRITE_MODEL,
+      });
+      expect(aiText.complete).not.toHaveBeenCalled();
+      expect(out.variants).toEqual(['Meet Schedura', 'A second take']);
+    });
+
+    it('keeps the fallback token budget for AiTextService only', async () => {
+      const { aiText, service } = variantsService(null);
+      await service.generateCaptionVariants('ws-1', 'user-1', {
+        ...input,
+        count: 2,
+      });
+      expect(aiText.complete).toHaveBeenCalledWith('s', 'u', {
+        maxTokens: 1312,
+      });
     });
   });
 });

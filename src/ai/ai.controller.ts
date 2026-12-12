@@ -25,7 +25,10 @@ import {
   ElevenLabsSttService,
   type TranscribedWord,
 } from './services/elevenlabs-stt.service';
-import { ComposerAiService } from './composer-ai.service';
+import { ComposerAiService, REWRITE_MODEL } from './composer-ai.service';
+import { ClaudeTextService } from './claude-text.service';
+import { toPlainText } from './lib/plain-text';
+import { clampHashtagCount } from './prompts';
 import { InboxAiService, assertSuggestReplyInput } from './inbox-ai.service';
 import {
   GeneratePostDto,
@@ -55,6 +58,7 @@ import { BrandVoiceService } from '../brand-voice/brand-voice.service';
 import {
   brandVoicePrompt,
   hashtagsWanted,
+  usableBrandName,
 } from '../brand-voice/lib/brand-voice-prompt';
 
 /** What `POST /ai/workspaces/:workspaceId/transcribe` replies with. */
@@ -83,7 +87,21 @@ export class AiController {
     private readonly composerAiService: ComposerAiService,
     private readonly inboxAiService: InboxAiService,
     private readonly brandVoice: BrandVoiceService,
+    private readonly claude: ClaudeTextService,
   ) {}
+
+  /**
+   * The writing routes' one model call: Claude when ANTHROPIC_API_KEY is set,
+   * Groq only when it is not. A Claude failure is not retried on Groq: it
+   * fails the call, which is then not charged. The reply is always plain
+   * text: networks publish Markdown literally.
+   */
+  private async write(system: string, user: string): Promise<string> {
+    const raw = this.claude.isReady()
+      ? await this.claude.complete(system, user, { model: REWRITE_MODEL })
+      : await this.groqService.completeRaw(system, user);
+    return toPlainText(raw).trim();
+  }
 
   // ==========================================================================
   // Public endpoints (no workspace required)
@@ -95,13 +113,15 @@ export class AiController {
   @Get('status')
   @HttpCode(HttpStatus.OK)
   getStatus() {
+    const onClaude = this.claude.isReady();
+    const configured = onClaude || this.groqService.isReady();
     return {
-      configured: this.groqService.isReady(),
+      configured,
       sttConfigured: this.sttService.isReady(),
-      message: this.groqService.isReady()
+      message: configured
         ? 'AI service is configured and ready'
-        : 'AI service is not configured - check GROQ_API_KEY environment variable',
-      model: 'openai/gpt-oss-120b',
+        : 'AI service is not configured - check ANTHROPIC_API_KEY or GROQ_API_KEY',
+      model: onClaude ? REWRITE_MODEL : 'openai/gpt-oss-120b',
       sttProvider: 'ElevenLabs Scribe',
     };
   }
@@ -201,7 +221,7 @@ export class AiController {
       dto.platform,
       `Caption for: ${dto.description.substring(0, 100)}`,
       async () => {
-        const content = await this.groqService.generateCaption({
+        const { system, user: prompt } = this.groqService.buildCaptionPrompt({
           description: dto.description,
           platform: dto.platform,
           tone: dto.tone,
@@ -211,6 +231,7 @@ export class AiController {
           includeCta: dto.includeCta,
           voice,
         });
+        const content = await this.write(system, prompt);
         return { result: content, outputLength: content.length };
       },
     );
@@ -229,6 +250,12 @@ export class AiController {
     @CurrentUser() user: { userId: string },
     @Body() dto: GenerateHashtagsDto,
   ) {
+    // The platform's cap wins over the request (QA: 8 asked, Instagram shows 5).
+    const count = clampHashtagCount(dto.platform, dto.count);
+    if (count === 0) {
+      // Pinterest takes none: no model call, nothing charged.
+      return { hashtags: [], usage: await this.unchargedUsage(workspaceId) };
+    }
     const { result, usage } = await this.aiTokenService.executeWithTokens(
       workspaceId,
       user.userId,
@@ -236,16 +263,34 @@ export class AiController {
       dto.platform,
       `Hashtags for: ${dto.topic.substring(0, 100)}`,
       async () => {
-        const hashtags = await this.groqService.generateHashtags({
+        const { system, user: prompt } = this.groqService.buildHashtagsPrompt({
           topic: dto.topic,
           platform: dto.platform,
-          count: dto.count,
+          count,
         });
+        const hashtags = this.groqService.parseHashtags(
+          await this.write(system, prompt),
+          count,
+        );
         return { result: hashtags, outputLength: hashtags.join(' ').length };
       },
     );
 
     return { hashtags: result, usage };
+  }
+
+  /** The usage block of a call that charged nothing, in the metered shape. */
+  private async unchargedUsage(
+    workspaceId: string,
+  ): Promise<TokenDeductResult> {
+    const now = await this.aiTokenService.getWorkspaceAiUsage(workspaceId);
+    return {
+      success: true,
+      tokensDeducted: 0,
+      tokensRemaining: now.remaining,
+      monthlyLimit: now.limit,
+      resetsAt: now.resetsAt ?? null,
+    };
   }
 
   /**
@@ -331,12 +376,13 @@ export class AiController {
       dto.targetPlatform,
       `Repurpose from ${dto.sourcePlatform} to ${dto.targetPlatform}`,
       async () => {
-        const content = await this.groqService.repurposeContent({
+        const { system, user: prompt } = this.groqService.buildRepurposePrompt({
           originalContent: dto.originalContent,
           sourcePlatform: dto.sourcePlatform,
           targetPlatform: dto.targetPlatform,
           voice,
         });
+        const content = await this.write(system, prompt);
         return { result: content, outputLength: content.length };
       },
     );
@@ -364,12 +410,13 @@ export class AiController {
       dto.platform,
       `Improve post: ${dto.originalPost.substring(0, 100)}`,
       async () => {
-        const content = await this.groqService.improvePost({
+        const { system, user: prompt } = this.groqService.buildImprovePrompt({
           originalPost: dto.originalPost,
           platform: dto.platform,
           improvementFocus: dto.improvementFocus,
           voice,
         });
+        const content = await this.write(system, prompt);
         return { result: content, outputLength: content.length };
       },
     );
@@ -448,6 +495,10 @@ export class AiController {
     @CurrentUser() user: { userId: string },
     @Body() dto: TranslateContentDto,
   ) {
+    // Not the voice block (a translation keeps the post's own tone), only the
+    // brand's name, which must come back untranslated. Read before metering.
+    const source = await this.brandVoice.loadPromptSource(workspaceId);
+    const brandName = usableBrandName(source.brandName);
     const { result, usage } = await this.aiTokenService.executeWithTokens(
       workspaceId,
       user.userId,
@@ -455,11 +506,13 @@ export class AiController {
       dto.platform,
       `Translate to ${dto.targetLanguage}`,
       async () => {
-        const content = await this.groqService.translateContent({
+        const { system, user: prompt } = this.groqService.buildTranslatePrompt({
           content: dto.content,
           targetLanguage: dto.targetLanguage,
           platform: dto.platform,
+          keep: brandName ? [brandName] : [],
         });
+        const content = await this.write(system, prompt);
         return { result: content, outputLength: content.length };
       },
     );

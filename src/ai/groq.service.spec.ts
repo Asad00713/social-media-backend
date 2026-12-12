@@ -84,7 +84,8 @@ describe('GroqService brand voice in the system prompt', () => {
   const builders = [
     ['buildCaptionPrompt', SYSTEM_PROMPTS.captionWriter],
     ['buildCaptionVariantsPrompt', SYSTEM_PROMPTS.captionWriter],
-    ['buildImprovePrompt', SYSTEM_PROMPTS.contentGenerator],
+    // Its own rewriter prompt now, not the "viral" content generator.
+    ['buildImprovePrompt', SYSTEM_PROMPTS.rewriter],
   ] as const;
 
   function build(name: (typeof builders)[number][0], voice?: string) {
@@ -149,5 +150,68 @@ describe('GroqService brand voice in the system prompt', () => {
       targetPlatform: 'twitter',
     });
     expect(spy.mock.calls[1][0]).toBe(SYSTEM_PROMPTS.repurposer);
+  });
+});
+
+describe('GroqService.parseHashtags', () => {
+  const service = makeService('');
+
+  it('reads every tag, one per line or several on one line', () => {
+    expect(
+      service.parseHashtags('#coffee\n#LocalCafe #morning\nHere you go', 10),
+    ).toEqual(['#coffee', '#LocalCafe', '#morning']);
+  });
+
+  it('keeps each tag once, case-insensitively, in order', () => {
+    expect(service.parseHashtags('#Tea #tea #TEA #chai', 10)).toEqual([
+      '#Tea',
+      '#chai',
+    ]);
+  });
+
+  it('never returns more than the cap', () => {
+    const eight = '#a1 #a2 #a3 #a4 #a5 #a6 #a7 #a8';
+    expect(service.parseHashtags(eight, 5)).toHaveLength(5);
+    expect(service.parseHashtags(eight, 0)).toEqual([]);
+  });
+
+  it('reads letters in any script and stops at punctuation', () => {
+    expect(service.parseHashtags('1. #چائے, 2. #café!', 5)).toEqual([
+      '#چائے',
+      '#café',
+    ]);
+  });
+
+  it('generateHashtags caps the model reply at the platform limit', async () => {
+    const svc = makeService('#a\n#b\n#c\n#d\n#e\n#f\n#g\n#h');
+    await expect(
+      svc.generateHashtags({ topic: 'x', platform: 'instagram', count: 8 }),
+    ).resolves.toHaveLength(5);
+  });
+});
+
+describe('GroqService repurpose and translate builders', () => {
+  const service = makeService('');
+
+  it('buildRepurposePrompt fences the original and appends the voice', () => {
+    const { system, user } = service.buildRepurposePrompt({
+      originalContent: 'Our launch',
+      sourcePlatform: 'linkedin',
+      targetPlatform: 'twitter',
+      voice: 'VOICE',
+    });
+    expect(system).toBe(`${SYSTEM_PROMPTS.repurposer}\n\nVOICE`);
+    expect(user).toContain('<original>\nOur launch\n</original>');
+  });
+
+  it('buildTranslatePrompt uses the translator and keeps the names', () => {
+    const { system, user } = service.buildTranslatePrompt({
+      content: 'Meet Schedura',
+      targetLanguage: 'Urdu',
+      keep: ['Schedura'],
+    });
+    expect(system).toBe(SYSTEM_PROMPTS.translator);
+    expect(user).toContain('<content>\nMeet Schedura\n</content>');
+    expect(user).toContain('<keep>\nSchedura\n</keep>');
   });
 });
