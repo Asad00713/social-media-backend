@@ -24,6 +24,8 @@ export const AUDIT_ACTIONS = [
   // Support turned off a person's two-step sign-in at their request
   // (POST /admin/users/:userId/2fa/reset); every session is signed out.
   'user.2fa_reset',
+  // POST /admin/marketing-sync/run: a manual Sender push diff.
+  'marketing_sync.run',
 ] as const;
 export type AuditAction = (typeof AUDIT_ACTIONS)[number];
 
@@ -33,6 +35,8 @@ export const AUDIT_TARGET_TYPES = [
   'channel',
   'member',
   'invitation',
+  // A platform job rather than a row (target_id names the job).
+  'system',
 ] as const;
 export type AuditTargetType = (typeof AUDIT_TARGET_TYPES)[number];
 
