@@ -53,6 +53,8 @@ export interface FakeRequest {
 export class FakeAgentApi {
   readonly agents = new Map<string, FakeAgent>();
   readonly requests: FakeRequest[] = [];
+  /** Held polls ended by a newer poll for the same agent (409s served). */
+  replaced = 0;
   private readonly scripted: Record<
     Route,
     Array<{ status: number; code?: number; details?: string }>
@@ -211,6 +213,7 @@ export class FakeAgentApi {
   private updates(agent: FakeAgent, url: URL, res: ServerResponse) {
     // A newer poll replaces the held one (§5: 409 code 1752041).
     for (const h of agent.held.splice(0)) {
+      this.replaced += 1;
       h.end(409, err(1752041, 'A newer poll for this agent replaced this one'));
     }
     const head = agent.firstOffset + BigInt(agent.entries.length);

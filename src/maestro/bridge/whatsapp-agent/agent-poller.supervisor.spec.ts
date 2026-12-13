@@ -365,6 +365,7 @@ describe('AgentPollerSupervisor (against the fake Agent API)', () => {
     // A second concurrent poller would have replaced a held poll (409) and
     // recorded failures; neither happened.
     expect(repo.failures).toEqual([]);
+    expect(fake.replaced).toBe(0);
   });
 
   it('a loop whose lease is taken over stops; an expired lease is taken over', async () => {
