@@ -12,7 +12,7 @@ import {
   type MarketingSyncRunKind,
   type MarketingSyncRunStatus,
 } from '../../drizzle/schema';
-import type { ContactSyncRow } from './marketing-payload';
+import { RETRY_SLOW_INTERVAL, type ContactSyncRow } from './marketing-payload';
 
 interface RawRow {
   user_id: string;
@@ -35,6 +35,8 @@ interface RawRow {
   contact_status: MarketingContactStatus | null;
   contact_hash: string | null;
   contact_attempts: number | string;
+  contact_subscriber_id: string | null;
+  recently_attempted: boolean;
   resubscribe_requested: boolean;
 }
 
@@ -95,6 +97,8 @@ export class MarketingContactsRepository {
         c.status AS contact_status,
         c.payload_hash AS contact_hash,
         COALESCE(c.attempts, 0) AS contact_attempts,
+        c.sender_subscriber_id AS contact_subscriber_id,
+        COALESCE(c.last_attempt_at > now() - ${RETRY_SLOW_INTERVAL}::interval, false) AS recently_attempted,
         (c.resubscribe_requested_at IS NOT NULL) AS resubscribe_requested
       FROM users u
       FULL OUTER JOIN marketing_contacts c ON c.user_id = u.id
@@ -117,10 +121,14 @@ export class MarketingContactsRepository {
   ): Promise<void> {
     const set: Record<string, unknown> = {
       email: input.email,
-      senderSubscriberId: sql`COALESCE(excluded.sender_subscriber_id, ${marketingContacts.senderSubscriberId})`,
+      // A new address is a new subscriber: its id replaces the old one even
+      // when the reply carried none, so a deleted subscriber's id is never
+      // PATCHed. Same address: keep the stored id unless a new one came back.
+      senderSubscriberId: sql`CASE WHEN excluded.email IS DISTINCT FROM ${marketingContacts.email} THEN excluded.sender_subscriber_id ELSE COALESCE(excluded.sender_subscriber_id, ${marketingContacts.senderSubscriberId}) END`,
       payloadHash: input.hash,
       status: 'synced',
       lastSyncedAt: sql`now()`,
+      lastAttemptAt: sql`now()`,
       lastError: null,
       attempts: 0,
       updatedAt: sql`now()`,
@@ -135,20 +143,28 @@ export class MarketingContactsRepository {
         payloadHash: input.hash,
         status: 'synced',
         lastSyncedAt: sql`now()`,
+        lastAttemptAt: sql`now()`,
         attempts: 0,
       })
       .onConflictDoUpdate({ target: marketingContacts.userId, set });
   }
 
-  /** The subscriber is gone from Sender. The stored email is kept. */
-  async markRemoved(userId: string): Promise<void> {
+  /**
+   * The subscriber is gone from Sender, the account is not (a suppressed
+   * address, or an opted-out user's old address after an email change). The
+   * row stays `removed` and holds the account's CURRENT email, so an old
+   * address survives nowhere.
+   */
+  async markRemoved(userId: string, currentEmail: string): Promise<void> {
     await this.db
       .update(marketingContacts)
       .set({
+        email: currentEmail,
         status: 'removed',
         payloadHash: null,
         senderSubscriberId: null,
         lastSyncedAt: sql`now()`,
+        lastAttemptAt: sql`now()`,
         lastError: null,
         attempts: 0,
         updatedAt: sql`now()`,
@@ -157,34 +173,79 @@ export class MarketingContactsRepository {
   }
 
   /**
-   * Records a failed push. An existing row keeps its email (after a failed
-   * email change the old subscriber may still exist and must stay deletable).
-   * `attempts` restarts at 1 when the payload changed, else counts up.
+   * The account is gone and Sender confirmed the delete: the row goes too.
+   * account-deletion.service.ts: "The address must not survive next to the
+   * user id anywhere". With no row left, the payload query no longer returns
+   * a hard-deleted user at all, and returns an anonymised one as ineligible
+   * with no contact, which decides `none`: nothing is re-created.
+   */
+  async deleteContact(userId: string): Promise<void> {
+    await this.db
+      .delete(marketingContacts)
+      .where(eq(marketingContacts.userId, userId));
+  }
+
+  /**
+   * Records a failed attempt. NEVER advances `payload_hash`: only a confirmed
+   * success writes it, so the unsent change stays visible as a difference to
+   * every later run, however many attempts fail. An existing row keeps its
+   * email (after a failed email change the old subscriber may still exist and
+   * must stay deletable). `attempts` counts consecutive failures.
    */
   async markFailed(
     userId: string,
-    input: { email: string; hash: string | null; error: string },
+    input: { email: string; error: string },
   ): Promise<void> {
     await this.db
       .insert(marketingContacts)
       .values({
         userId,
         email: input.email,
-        payloadHash: input.hash,
         status: 'failed',
         lastError: input.error,
         attempts: 1,
+        lastAttemptAt: sql`now()`,
       })
       .onConflictDoUpdate({
         target: marketingContacts.userId,
         set: {
           status: 'failed',
           lastError: input.error,
-          payloadHash: sql`COALESCE(excluded.payload_hash, ${marketingContacts.payloadHash})`,
-          attempts: sql`CASE WHEN excluded.payload_hash IS DISTINCT FROM ${marketingContacts.payloadHash} AND excluded.payload_hash IS NOT NULL THEN 1 ELSE ${marketingContacts.attempts} + 1 END`,
+          attempts: sql`${marketingContacts.attempts} + 1`,
+          lastAttemptAt: sql`now()`,
           updatedAt: sql`now()`,
         },
       });
+  }
+
+  /**
+   * The admin run's recovery after an outage: every failed contact goes back
+   * to the fast (every-run) retry cadence. Returns how many were reset.
+   */
+  async resetFailedAttempts(): Promise<number> {
+    const rows = await this.db
+      .update(marketingContacts)
+      .set({ attempts: 0, updatedAt: sql`now()` })
+      .where(eq(marketingContacts.status, 'failed'))
+      .returning({ userId: marketingContacts.userId });
+    return rows.length;
+  }
+
+  /**
+   * Sender says this user's (old) address is unsubscribed, bounced or
+   * spam-reported: record the opt-out, source `sender`. Sets only, never
+   * clears or overwrites an existing opt-out.
+   */
+  async optOutFromSender(userId: string): Promise<boolean> {
+    const rows = await this.db
+      .update(users)
+      .set({
+        marketingOptOutAt: sql`now()`,
+        marketingOptOutSource: 'sender',
+      })
+      .where(and(eq(users.id, userId), isNull(users.marketingOptOutAt)))
+      .returning({ id: users.id });
+    return rows.length > 0;
   }
 
   // ---- runs ----------------------------------------------------------------
@@ -383,6 +444,8 @@ function toRow(r: RawRow): ContactSyncRow {
     contactStatus: r.contact_status,
     contactHash: r.contact_hash,
     contactAttempts: Number(r.contact_attempts) || 0,
+    contactSubscriberId: r.contact_subscriber_id,
+    recentlyAttempted: r.recently_attempted,
     resubscribeRequested: r.resubscribe_requested,
   };
 }

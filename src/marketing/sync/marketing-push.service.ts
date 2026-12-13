@@ -1,7 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { SenderClient, redact } from '../sender/sender.client';
 import { MarketingContactsRepository } from './marketing-contacts.repository';
-import { decideSync } from './marketing-payload';
+import { decideSync, isBackedOff } from './marketing-payload';
 import { MarketingSyncQueue } from './marketing-sync.queue';
 import { captureSyncError } from './marketing-sync.service';
 
@@ -34,7 +34,9 @@ export class MarketingPushService {
     try {
       const rows = await this.repo.loadRows();
       const due = rows
-        .filter((row) => decideSync(row).kind !== 'none')
+        // A contact past the failure threshold waits for the slow cadence
+        // (isBackedOff); it is never dropped.
+        .filter((row) => !isBackedOff(row) && decideSync(row).kind !== 'none')
         .map((row) => row.userId);
       const { queued, failed } =
         due.length > 0

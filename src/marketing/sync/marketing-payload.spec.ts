@@ -1,5 +1,6 @@
 import {
   MAX_FAILED_ATTEMPTS,
+  isBackedOff,
   buildPayload,
   decideSync,
   hashPayload,
@@ -32,6 +33,8 @@ function row(over: Partial<ContactSyncRow> = {}): ContactSyncRow {
     contactStatus: null,
     contactHash: null,
     contactAttempts: 0,
+    contactSubscriberId: null,
+    recentlyAttempted: false,
     resubscribeRequested: false,
     ...over,
   };
@@ -46,6 +49,7 @@ function synced(over: Partial<ContactSyncRow> = {}): ContactSyncRow {
     contactEmail: base.email,
     contactStatus: 'synced',
     contactHash: hashPayload(buildPayload(base)),
+    contactSubscriberId: 'S1',
     ...over,
   };
 }
@@ -219,6 +223,7 @@ describe('decideSync', () => {
     expect(a).toEqual({
       kind: 'unsubscribe',
       email: 'ada@example.com',
+      subscriberId: 'S1',
       hash: optOutHash('ada@example.com'),
     });
     // Once that hash is stored, nothing more is sent, whatever else changes.
@@ -236,9 +241,13 @@ describe('decideSync', () => {
       email: 'deleted+11111111-1111-4111-8111-111111111111@deleted.invalid',
       isDeleted: true,
     };
+    // A deleted account is FORGOTTEN: the contact row goes with the subscriber.
     expect(decideSync(r)).toEqual({
       kind: 'remove',
       email: 'ada@example.com',
+      subscriberId: 'S1',
+      forget: true,
+      currentEmail: null,
     });
   });
 
@@ -247,7 +256,11 @@ describe('decideSync', () => {
       ...synced(),
       email: 'deleted+x@deleted.invalid',
     };
-    expect(decideSync(r)).toEqual({ kind: 'remove', email: 'ada@example.com' });
+    expect(decideSync(r)).toMatchObject({
+      kind: 'remove',
+      email: 'ada@example.com',
+      forget: true,
+    });
   });
 
   it('a hard-deleted user (contact only) is removed by the stored email', () => {
@@ -257,13 +270,21 @@ describe('decideSync', () => {
       email: null,
       name: null,
     };
-    expect(decideSync(r)).toEqual({ kind: 'remove', email: 'ada@example.com' });
+    expect(decideSync(r)).toMatchObject({
+      kind: 'remove',
+      email: 'ada@example.com',
+      forget: true,
+    });
   });
 
   it('a suppressed email is removed', () => {
+    // A live account is not forgotten: the row stays, marked removed.
     expect(decideSync({ ...synced(), suppressed: true })).toEqual({
       kind: 'remove',
       email: 'ada@example.com',
+      subscriberId: 'S1',
+      forget: false,
+      currentEmail: 'ada@example.com',
     });
   });
 
@@ -294,7 +315,14 @@ describe('decideSync', () => {
       contactHash: optOutHash('ada@example.com'),
       email: 'ada.new@example.com',
     };
-    expect(decideSync(r)).toEqual({ kind: 'remove', email: 'ada@example.com' });
+    // The row keeps the NEW address, so the old one survives nowhere.
+    expect(decideSync(r)).toEqual({
+      kind: 'remove',
+      email: 'ada@example.com',
+      subscriberId: 'S1',
+      forget: false,
+      currentEmail: 'ada.new@example.com',
+    });
   });
 
   it('a pending re-opt-in reactivates, and only then', () => {
@@ -304,14 +332,43 @@ describe('decideSync', () => {
     expect(a.reactivate).toBe(true);
   });
 
-  it('a failed contact is retried until the attempt cap', () => {
-    const failed = { ...synced(), contactStatus: 'failed' as const };
+  it('a failed contact is never capped: the action stays due at any attempt count', () => {
+    // On failure the hash is NOT advanced (only a success writes it), so the
+    // work is still visible as a difference however often it failed.
+    const failed = {
+      ...synced(),
+      contactStatus: 'failed' as const,
+      contactHash: 'old-payload-hash',
+    };
+    for (const attempts of [1, MAX_FAILED_ATTEMPTS, MAX_FAILED_ATTEMPTS + 50]) {
+      expect(decideSync({ ...failed, contactAttempts: attempts }).kind).toBe(
+        'upsert',
+      );
+      expect(
+        decideSync({ ...failed, optedOut: true, contactAttempts: attempts })
+          .kind,
+      ).toBe('unsubscribe');
+      expect(
+        decideSync({ ...failed, isDeleted: true, contactAttempts: attempts })
+          .kind,
+      ).toBe('remove');
+      const re = decideSync({
+        ...failed,
+        resubscribeRequested: true,
+        contactAttempts: attempts,
+      });
+      expect(re.kind === 'upsert' && re.reactivate).toBe(true);
+    }
+  });
+
+  it('the unsubscribe and upsert actions carry the stored Sender id', () => {
+    expect(decideSync({ ...synced(), optedOut: true })).toMatchObject({
+      kind: 'unsubscribe',
+      subscriberId: 'S1',
+    });
     expect(
-      decideSync({ ...failed, contactAttempts: MAX_FAILED_ATTEMPTS - 1 }).kind,
-    ).toBe('upsert');
-    expect(
-      decideSync({ ...failed, contactAttempts: MAX_FAILED_ATTEMPTS }),
-    ).toEqual({ kind: 'none' });
+      decideSync({ ...synced(), resubscribeRequested: true }),
+    ).toMatchObject({ kind: 'upsert', subscriberId: 'S1' });
   });
 
   it('a pending contact is pushed even with a matching hash', () => {
@@ -323,6 +380,33 @@ describe('decideSync', () => {
   it('a removed contact of a now-eligible, subscribed user is re-created', () => {
     expect(decideSync({ ...synced(), contactStatus: 'removed' }).kind).toBe(
       'upsert',
+    );
+  });
+});
+
+describe('isBackedOff (push cron cadence)', () => {
+  const failed = (attempts: number, recentlyAttempted: boolean) =>
+    ({
+      ...row(),
+      contactExists: true,
+      contactStatus: 'failed' as const,
+      contactAttempts: attempts,
+      recentlyAttempted,
+    }) satisfies ContactSyncRow;
+
+  it('below the threshold a failed contact is retried every run', () => {
+    expect(isBackedOff(failed(MAX_FAILED_ATTEMPTS - 1, true))).toBe(false);
+  });
+
+  it('past the threshold it waits for the slow cadence, then retries', () => {
+    expect(isBackedOff(failed(MAX_FAILED_ATTEMPTS, true))).toBe(true);
+    expect(isBackedOff(failed(MAX_FAILED_ATTEMPTS + 40, true))).toBe(true);
+    expect(isBackedOff(failed(MAX_FAILED_ATTEMPTS + 40, false))).toBe(false);
+  });
+
+  it('only failed contacts back off', () => {
+    expect(isBackedOff({ ...failed(99, true), contactStatus: 'synced' })).toBe(
+      false,
     );
   });
 });

@@ -81,6 +81,7 @@ We do not wire events into a dozen modules. A periodic job computes every user's
   - For `status.email` in (`unsubscribed`, `bounced`, `spam_reported`) whose user has `marketing_opt_out_at IS NULL`: set it to now(), source `sender`.
   - Write a run row.
 - **Disabled mode:** when `SENDER_API_TOKEN` is unset, crons and processor no-op, status reports `enabled:false`, and the user toggle still writes the DB. Add the variable to `.env.example`.
+  - *Amended after review:* the sync also needs an explicit `MARKETING_SYNC_ENABLED=true`. Either one missing means disabled mode. The local `.env` files hold the production token, and a local `start:dev` must never push the stale local database into the production audience. Only production sets the flag.
 - Errors: log and Sentry-capture with the user id only, never the email body or token. Record `last_error` on the contact.
 
 ## API contract (frontend agents build against exactly this)
@@ -143,7 +144,18 @@ All against throwaway `sender-spike-*@schedura.ai` subscribers and `spike_*` fie
   - A job's data can be lost or deduplicated, and the reverse sync would then read Sender's stale `unsubscribed` and opt the user back out. The column prevents both.
   - The reverse sync skips a contact that has the flag set. It also skips a contact synced after the run started.
   - `PUT {subscribed:false}` clears the flag.
-- **Opted-out user whose email changes.** The old subscriber is deleted and the new address is **not** created; the contact becomes `removed`. "Never create for an opted-out user" wins over "the new one inherits opted-out status". Re-opting in later creates the new address.
+- **Opted-out user whose email changes.** The old subscriber is deleted and the new address is **not** created. The contact becomes `removed`, holding the NEW email. "Never create for an opted-out user" wins over "the new one inherits opted-out status". Re-opting in later creates the new address.
+- **Email change, Sender-side unsubscribe.** Before deleting the old subscriber, the processor GETs its status, by id when it has one. If the status is unsubscribed, bounced or spam_reported:
+  - the opt-out is recorded (source `sender`; it sets only, never overwrites);
+  - the old subscriber is deleted;
+  - the new address is not created, and the contact becomes `removed`.
+
+  The check is skipped when the user's own re-opt-in is pending, because that explicit choice wins.
+- **Removal.**
+  - **Deleted account** (`deleted_at` set, an anonymised email, or the user row gone): once Sender confirms the delete (202, or 404 meaning already gone), the `marketing_contacts` row is **deleted**. The address then survives nowhere next to the user id, per account-deletion.service.ts. With no row left, the FULL OUTER JOIN returns nothing for a hard-deleted user, and returns an ineligible user with no contact for an anonymised one, which decides `none`. Nothing is re-created.
+  - **Live account** (suppressed, or the old address of an opted-out user): the row stays `removed` and holds the current email.
+- **Sender ids.** The subscriber id from each create response is stored in `sender_subscriber_id`, and replaced on an email change. PATCH (UNSUBSCRIBED / ACTIVE) and the status GET use that id whenever we have it, so no email sits in a URL. The email is only a fallback. Verified live: POST returns `data.id`, and GET and PATCH by id work for both statuses.
+- **Sentry breadcrumbs.** `src/instrument.ts` gained `beforeBreadcrumb`. Every breadcrumb URL and message goes through the existing scrubbing, and any `api.sender.net` URL, in breadcrumbs, spans and events alike, is cut to its origin.
 - **Hashes.**
   - An opted-out contact is hashed to `sha256({unsubscribed, email})`, which ignores every field. UNSUBSCRIBED is therefore sent once, and field changes after an opt-out push nothing.
   - The reverse sync writes that hash for every user it flips, so a bounced subscriber is never PATCHed to `unsubscribed`.
@@ -162,10 +174,16 @@ All against throwaway `sender-spike-*@schedura.ai` subscribers and `spike_*` fie
   - 3 attempts, exponential backoff from 30 s.
 - **Priority.** Cron jobs carry priority 10 and the user's toggle carries none. BullMQ runs jobs without a priority first, so a toggle never waits behind the backfill. The toggle also removes a waiting job of the same user before adding its own.
 - **429 handling.** The client sleeps `Retry-After` (default 60 s when absent, capped at 120 s) and retries up to 3 times. The worker runs at concurrency 1, so a wait holds the whole queue, which suits an account-wide limit.
-- **Error handling.**
-  - A 4xx other than 404/429 is an `UnrecoverableError`. A 5xx or a network error is retried.
-  - The push cron retries a `failed` contact until `attempts` reaches 5. A changed payload resets the count.
+- **Error handling and retries** (amended after review).
+  - A 4xx other than 404/429 is an `UnrecoverableError`. A 5xx or a network error is retried by BullMQ.
+  - **A failure never advances `payload_hash`.** Only a confirmed success writes it, so an unsent change (above all an UNSUBSCRIBED) stays visible as a difference to every later run.
+  - `attempts` counts consecutive failures and `last_attempt_at` records the last try. This new column is used instead of `updated_at`, which the toggle also moves.
+  - **Nothing is ever dropped.** The push cron retries a failed contact on every run until it has failed 5 times in a row. After that it retries **at most once an hour** (`isBackedOff`: `last_attempt_at` within 1 h), indefinitely, for every action: upsert, unsubscribe, remove and reactivate.
+  - A job from the user's own toggle is never backed off, because the processor always tries.
+  - `POST /admin/marketing-sync/run` first resets `attempts` on every failed contact, so an operator can recover at once after an outage. The audit metadata records `{queued, resetFailed}`.
   - Every timeout is 15 s.
+- **Sentry volume.** A contact's failure goes to Sentry only twice: on its first failure, and on the failure that crosses the 5-attempt threshold. A token outage during the backfill is therefore about 2 events per user, not one per retry. Logs still get every failure. Redaction is unchanged.
+- **The processor reads current state.** The job carries only `userId`. `MarketingSyncService.syncUser` re-reads the user's current opt-out and contact state from the database when it runs (`src/marketing/sync/marketing-sync.service.ts:50`, `this.repo.loadRows(userId)`). A toggle made while that user's job is in flight is therefore healed by the next push run.
 - **Redaction.** Errors carry the operation and the HTTP status. Sender's message is redacted (emails become `[email]`, the token becomes `[token]`) before `last_error`, the logs and Sentry, which also gets `setUser({id})` only.
 - **Run rows.**
   - For push, `pushed` is the number of jobs enqueued and `failed` the number that could not be enqueued.
@@ -174,8 +192,9 @@ All against throwaway `sender-spike-*@schedura.ai` subscribers and `spike_*` fie
 - **Counts.** `counts.pending` is `pending` contacts plus eligible, subscribed users with no contact yet, so it shows backfill progress. `counts.eligible` and `optedOut` count users; `synced`, `failed` and `removed` count contacts.
 - **Idempotent toggle.** `PUT` with the current state changes nothing and enqueues nothing. A first opt-out keeps its timestamp and source.
 - **Throttle.** `PUT /users/me/marketing-emails` allows 10 a minute per user (ThrottlerGuard with a per-user tracker). `GET` is not throttled, like `GET /users/me/preferences`.
-- **Audit.** The new action `marketing_sync.run` is written with the new target type `system` (target id `marketing-sync`, metadata `{queued}`). Both columns are varchar, so no migration was needed.
+- **Audit.** The new action `marketing_sync.run` is written with the new target type `system` (target id `marketing-sync`, metadata `{queued, resetFailed}`). Both columns are varchar, so no migration was needed.
 - **Crons.**
   - The push runs every 5 minutes (`*/5 * * * *`, named `marketingSyncPush`) and the reverse hourly at minute 23 (`marketingSyncReverse`).
   - Both are covered by the existing CronLockBootstrap (Redis single-run lock) and CronRoleGate. QueueRoleGate pauses the worker on `ROLE=web`.
+- **Unverified emails stay eligible.** The owner wants a "not verified yet" segment (`email_verified=no`).
 - **Field bootstrap** runs lazily on the first upsert, not at boot, and is cached for 1 h per process. A field that already exists with another type is reused, with a warning.

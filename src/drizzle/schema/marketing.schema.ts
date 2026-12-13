@@ -66,6 +66,12 @@ export const marketingContacts = pgTable(
       withTimezone: true,
     }),
     lastSyncedAt: timestamp('last_synced_at', { withTimezone: true }),
+    /**
+     * The last attempt, failed or not. The push cron's slow retry cadence
+     * reads it once `attempts` passes the threshold. Its own column on
+     * purpose: updated_at moves for other reasons (the user's toggle).
+     */
+    lastAttemptAt: timestamp('last_attempt_at', { withTimezone: true }),
     lastError: text('last_error'),
     attempts: integer('attempts').notNull().default(0),
     createdAt: timestamp('created_at', { withTimezone: true })

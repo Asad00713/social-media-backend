@@ -6,7 +6,12 @@ import {
   WORKER_METADATA,
 } from '@nestjs/bullmq/dist/bull.constants';
 import { fakeRepo, fakeSender, syncRow } from '../testing/fake-sender';
-import { buildPayload, hashPayload, optOutHash } from './marketing-payload';
+import {
+  MAX_FAILED_ATTEMPTS,
+  buildPayload,
+  hashPayload,
+  optOutHash,
+} from './marketing-payload';
 import {
   BACKFILL_PRIORITY,
   MARKETING_JOB,
@@ -179,6 +184,35 @@ describe('MarketingPushService', () => {
       1,
       expect.objectContaining({ status: 'failed', failed: 1 }),
     );
+  });
+});
+
+describe('MarketingPushService retry cadence', () => {
+  const failedOptOut = (userId: string, attempts: number, recent: boolean) => ({
+    ...syncedRow(userId, `${userId.slice(0, 4)}@example.com`),
+    optedOut: true,
+    contactStatus: 'failed' as const,
+    contactAttempts: attempts,
+    recentlyAttempted: recent,
+  });
+
+  it('retries a failed opt-out every run below the threshold, hourly above it, and never drops it', async () => {
+    const repo = fakeRepo([
+      failedOptOut(A, MAX_FAILED_ATTEMPTS - 1, true), // fast cadence
+      failedOptOut(B, MAX_FAILED_ATTEMPTS + 9, true), // tried within the hour
+      failedOptOut(C, MAX_FAILED_ATTEMPTS + 9, false), // an hour has passed
+    ]);
+    const q = fakeQueue();
+    const svc = new MarketingPushService(
+      fakeSender().client,
+      repo,
+      new MarketingSyncQueue(q as never),
+    );
+    await expect(svc.runPush()).resolves.toEqual({ queued: 2 });
+    const ids = (
+      q.addBulk.mock.calls[0][0] as Array<{ opts: { jobId: string } }>
+    ).map((j) => j.opts.jobId);
+    expect(ids).toEqual([marketingJobId(A), marketingJobId(C)]);
   });
 });
 

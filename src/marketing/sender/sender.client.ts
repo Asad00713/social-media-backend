@@ -148,9 +148,16 @@ export class SenderClient {
     return { id: typeof data?.id === 'string' ? data.id : null };
   }
 
-  /** PATCH UNSUBSCRIBED. Sticky in Sender: later upserts keep it. */
-  unsubscribe(email: string): Promise<'ok' | 'not_found'> {
-    return this.patchStatus('unsubscribe', email, 'UNSUBSCRIBED');
+  /**
+   * PATCH UNSUBSCRIBED. Sticky in Sender: later upserts keep it.
+   *
+   * `ref` is the subscriber's Sender id whenever we have one, the email only
+   * as a fallback: Sentry records outgoing fetch URLs as breadcrumbs, and an
+   * id in the path carries no personal data (instrument.ts strips Sender
+   * paths as well, belt and braces).
+   */
+  unsubscribe(ref: string): Promise<'ok' | 'not_found'> {
+    return this.patchStatus('unsubscribe', ref, 'UNSUBSCRIBED');
   }
 
   /**
@@ -159,16 +166,43 @@ export class SenderClient {
    * reached only from the user's own PUT /users/me/marketing-emails
    * (pinned by marketing-active-invariant.spec.ts).
    */
-  reactivate(email: string): Promise<'ok' | 'not_found'> {
-    return this.patchStatus('reactivate', email, 'ACTIVE');
+  reactivate(ref: string): Promise<'ok' | 'not_found'> {
+    return this.patchStatus('reactivate', ref, 'ACTIVE');
   }
 
-  /** DELETE /subscribers: 202, also for an address Sender does not hold. */
+  /**
+   * GET /subscribers/{id|email}: `status.email` (active, unsubscribed,
+   * bounced, spam_reported, ...), or null when Sender does not hold them.
+   */
+  async getSubscriberStatus(ref: string): Promise<string | null> {
+    const res = await this.request(
+      'getSubscriber',
+      'GET',
+      `/subscribers/${encodeURIComponent(ref)}`,
+      undefined,
+      { allow404: true },
+    );
+    if (res.status === 404) return null;
+    const status = (
+      res.json as { data?: { status?: { email?: unknown } } } | null
+    )?.data?.status?.email;
+    return typeof status === 'string' ? status.toLowerCase() : '';
+  }
+
+  /**
+   * DELETE /subscribers: 202, also for an address Sender does not hold. A 404
+   * is accepted too: either way the subscriber is gone. The emails travel in
+   * the body, never in the URL.
+   */
   async deleteSubscribers(emails: string[]): Promise<void> {
     if (emails.length === 0) return;
-    await this.request('deleteSubscribers', 'DELETE', '/subscribers', {
-      subscribers: emails,
-    });
+    await this.request(
+      'deleteSubscribers',
+      'DELETE',
+      '/subscribers',
+      { subscribers: emails },
+      { allow404: true },
+    );
   }
 
   /** GET /subscribers, `limit` is the page size (verified; max 1000). */
@@ -269,13 +303,13 @@ export class SenderClient {
 
   private async patchStatus(
     op: string,
-    email: string,
+    ref: string,
     status: 'UNSUBSCRIBED' | 'ACTIVE',
   ): Promise<'ok' | 'not_found'> {
     const res = await this.request(
       op,
       'PATCH',
-      `/subscribers/${encodeURIComponent(email)}`,
+      `/subscribers/${encodeURIComponent(ref)}`,
       { subscriber_status: status, trigger_automation: false },
       { allow404: true },
     );

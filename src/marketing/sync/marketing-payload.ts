@@ -37,8 +37,14 @@ export type MarketingFieldTitle = (typeof MARKETING_FIELDS)[number]['title'];
 /** The one group every synced subscriber is added to. */
 export const MARKETING_GROUP_TITLE = 'Schedura users';
 
-/** A failed contact is retried by the push cron this many times, then left. */
+/**
+ * A failed contact is retried by every push run (5 minutes) this many times;
+ * after that at most once per RETRY_SLOW_INTERVAL (the SQL computes
+ * `recentlyAttempted` against it). Never dropped: an unsubscribe or a removal
+ * that stops retrying would be a promise broken for good.
+ */
 export const MAX_FAILED_ATTEMPTS = 5;
+export const RETRY_SLOW_INTERVAL = '1 hour';
 
 /** The suffix account deletion gives an anonymised address. */
 const ANONYMISED_SUFFIX = '@deleted.invalid';
@@ -73,7 +79,12 @@ export interface ContactSyncRow {
   contactEmail: string | null;
   contactStatus: MarketingContactStatus | null;
   contactHash: string | null;
+  /** Consecutive failures; 0 after any success. */
   contactAttempts: number;
+  /** Sender's id for the subscriber, from a create response. */
+  contactSubscriberId: string | null;
+  /** last_attempt_at is within RETRY_SLOW_INTERVAL (computed in SQL). */
+  recentlyAttempted: boolean;
   /** Set only by the user's own re-opt-in (PUT /users/me/marketing-emails). */
   resubscribeRequested: boolean;
 }
@@ -99,10 +110,26 @@ export interface SenderPayload {
 
 export type SyncAction =
   | { kind: 'none' }
-  /** DELETE the subscriber named by the stored email, then mark removed. */
-  | { kind: 'remove'; email: string }
+  /**
+   * DELETE the subscriber named by the stored email. `forget`: the account
+   * is gone (deleted, anonymised or hard-deleted), so the contact ROW is
+   * deleted too and the address survives nowhere next to the user id.
+   * Otherwise the row stays `removed`, holding `currentEmail`.
+   */
+  | {
+      kind: 'remove';
+      email: string;
+      subscriberId: string | null;
+      forget: boolean;
+      currentEmail: string | null;
+    }
   /** PATCH UNSUBSCRIBED, once. Never creates a subscriber. */
-  | { kind: 'unsubscribe'; email: string; hash: string }
+  | {
+      kind: 'unsubscribe';
+      email: string;
+      subscriberId: string | null;
+      hash: string;
+    }
   /**
    * POST (an upsert). `replaceEmail`: delete that old subscriber first.
    * `reactivate`: follow with PATCH ACTIVE. True only for a user's own
@@ -113,6 +140,8 @@ export type SyncAction =
       payload: SenderPayload;
       hash: string;
       replaceEmail: string | null;
+      /** The stored Sender id of the current (or replaced) subscriber. */
+      subscriberId: string | null;
       reactivate: boolean;
     };
 
@@ -209,12 +238,26 @@ export function isEligible(row: ContactSyncRow): boolean {
   );
 }
 
-/** A failed contact still worth a retry. */
+/**
+ * A contact whose last attempt did not land. Never capped here: the push
+ * cron spaces the retries out (isBackedOff), and the processor always tries.
+ */
 function retryable(row: ContactSyncRow): boolean {
+  return row.contactStatus === 'pending' || row.contactStatus === 'failed';
+}
+
+/**
+ * The push cron skips this contact on this run: it failed MAX_FAILED_ATTEMPTS
+ * times in a row and was tried within RETRY_SLOW_INTERVAL. It is retried once
+ * that interval has passed, forever, until it lands (or an admin run resets
+ * the count). A Sender outage therefore costs one call per contact per hour,
+ * not one every five minutes, and strands nobody.
+ */
+export function isBackedOff(row: ContactSyncRow): boolean {
   return (
-    row.contactStatus === 'pending' ||
-    (row.contactStatus === 'failed' &&
-      row.contactAttempts < MAX_FAILED_ATTEMPTS)
+    row.contactStatus === 'failed' &&
+    row.contactAttempts >= MAX_FAILED_ATTEMPTS &&
+    row.recentlyAttempted
   );
 }
 
@@ -223,9 +266,19 @@ export function decideSync(row: ContactSyncRow): SyncAction {
   const live = row.contactExists && row.contactStatus !== 'removed';
 
   if (!isEligible(row)) {
-    return live && row.contactEmail
-      ? { kind: 'remove', email: row.contactEmail }
-      : { kind: 'none' };
+    if (!live || !row.contactEmail) return { kind: 'none' };
+    const forget =
+      !row.userExists ||
+      row.isDeleted ||
+      !row.email ||
+      row.email.endsWith(ANONYMISED_SUFFIX);
+    return {
+      kind: 'remove',
+      email: row.contactEmail,
+      subscriberId: row.contactSubscriberId,
+      forget,
+      currentEmail: forget ? null : row.email,
+    };
   }
   const email = row.email!;
 
@@ -234,11 +287,22 @@ export function decideSync(row: ContactSyncRow): SyncAction {
     if (!live || !row.contactEmail) return { kind: 'none' };
     // The old address goes; the new one is not created.
     if (row.contactEmail !== email) {
-      return { kind: 'remove', email: row.contactEmail };
+      return {
+        kind: 'remove',
+        email: row.contactEmail,
+        subscriberId: row.contactSubscriberId,
+        forget: false,
+        currentEmail: email,
+      };
     }
     const hash = optOutHash(email);
     if (row.contactHash === hash && !retryable(row)) return { kind: 'none' };
-    return { kind: 'unsubscribe', email, hash };
+    return {
+      kind: 'unsubscribe',
+      email,
+      subscriberId: row.contactSubscriberId,
+      hash,
+    };
   }
 
   const payload = buildPayload(row);
@@ -256,5 +320,12 @@ export function decideSync(row: ContactSyncRow): SyncAction {
     row.contactHash !== hash ||
     retryable(row);
   if (!needed) return { kind: 'none' };
-  return { kind: 'upsert', payload, hash, replaceEmail, reactivate };
+  return {
+    kind: 'upsert',
+    payload,
+    hash,
+    replaceEmail,
+    subscriberId: live ? row.contactSubscriberId : null,
+    reactivate,
+  };
 }

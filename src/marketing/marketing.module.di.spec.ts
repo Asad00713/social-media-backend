@@ -24,7 +24,7 @@ import { SenderClient } from './sender/sender.client';
  * specs that `new` the classes by hand never see.
  */
 describe('MarketingModule DI', () => {
-  async function compile(token: string | undefined) {
+  async function compile(env: Record<string, string | undefined>) {
     const providers = Reflect.getMetadata(
       'providers',
       MarketingModule,
@@ -43,7 +43,10 @@ describe('MarketingModule DI', () => {
         { provide: DRIZZLE, useValue: {} },
         { provide: getQueueToken(QUEUES.MARKETING_SYNC), useValue: {} },
         { provide: AdminAuditService, useValue: { record: jest.fn() } },
-        { provide: ConfigService, useValue: { get: () => token } },
+        {
+          provide: ConfigService,
+          useValue: { get: (key: string) => env[key] },
+        },
       ],
     })
       .overrideGuard(JwtAuthGuard)
@@ -53,8 +56,10 @@ describe('MarketingModule DI', () => {
       .compile();
   }
 
-  it('resolves everything; the token turns the client on', async () => {
-    const mod = await compile('tok');
+  const ON = { SENDER_API_TOKEN: 'tok', MARKETING_SYNC_ENABLED: 'true' };
+
+  it('resolves everything; token + MARKETING_SYNC_ENABLED=true turn the client on', async () => {
+    const mod = await compile(ON);
     for (const cls of [
       MarketingEmailsController,
       AdminMarketingSyncController,
@@ -67,7 +72,27 @@ describe('MarketingModule DI', () => {
   });
 
   it('no token (or a blank one) = disabled mode', async () => {
-    expect((await compile(undefined)).get(SenderClient).enabled).toBe(false);
-    expect((await compile('   ')).get(SenderClient).enabled).toBe(false);
+    const off = async (env: Record<string, string | undefined>) =>
+      (await compile(env)).get(SenderClient).enabled;
+    expect(await off({ ...ON, SENDER_API_TOKEN: undefined })).toBe(false);
+    expect(await off({ ...ON, SENDER_API_TOKEN: '   ' })).toBe(false);
+  });
+
+  /**
+   * The local .env files hold the production token. The token alone must
+   * not switch the sync on, or a local `start:dev` would push the stale local
+   * database into the production audience. Only production sets the flag.
+   */
+  it.each([[undefined], [''], ['false'], ['1'], ['yes']])(
+    'the token without MARKETING_SYNC_ENABLED=true (got %p) = disabled mode',
+    async (flag) => {
+      const mod = await compile({ ...ON, MARKETING_SYNC_ENABLED: flag });
+      expect(mod.get(SenderClient).enabled).toBe(false);
+    },
+  );
+
+  it('the flag is read case- and space-insensitively', async () => {
+    const mod = await compile({ ...ON, MARKETING_SYNC_ENABLED: ' TRUE ' });
+    expect(mod.get(SenderClient).enabled).toBe(true);
   });
 });

@@ -222,4 +222,24 @@ describe('SenderClient', () => {
     );
     expect(http.fetch).not.toHaveBeenCalled();
   });
+
+  it('getSubscriberStatus reads status.email by id; a 404 is null', async () => {
+    const { client, calls } = harness([
+      reply(200, { data: { id: 'S1', status: { email: 'Unsubscribed' } } }),
+      reply(404, { message: 'subscriber not found' }),
+    ]);
+    await expect(client.getSubscriberStatus('S1')).resolves.toBe(
+      'unsubscribed',
+    );
+    await expect(client.getSubscriberStatus('S2')).resolves.toBeNull();
+    expect(calls[0].url).toBe(`${SENDER_BASE_URL}/subscribers/S1`);
+    expect(calls[0].init.method).toBe('GET');
+  });
+
+  it('deleteSubscribers accepts a 404 as already gone', async () => {
+    const { client } = harness([reply(404, { message: 'nope' })]);
+    await expect(
+      client.deleteSubscribers(['gone@example.com']),
+    ).resolves.toBeUndefined();
+  });
 });

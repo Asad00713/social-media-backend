@@ -1,7 +1,16 @@
 import type { PoolClient } from 'pg';
 import { describeDb, withRollbackDb } from '../../planner/testing/rollback-db';
 import { MarketingContactsRepository } from './marketing-contacts.repository';
-import { buildPayload, decideSync, hashPayload } from './marketing-payload';
+import {
+  MAX_FAILED_ATTEMPTS,
+  buildPayload,
+  decideSync,
+  hashPayload,
+  isBackedOff,
+  optOutHash,
+} from './marketing-payload';
+import { MarketingSyncService } from './marketing-sync.service';
+import { fakeSender } from '../testing/fake-sender';
 
 /**
  * The payload query and the reverse-sync update against a real Postgres,
@@ -16,6 +25,8 @@ const MIGRATIONS = [
   '0092_user_account_settings.sql',
   '0106_marketing_sender_sync.sql',
 ];
+/** payload_hash is char(64): a real-width value, not a padded one. */
+const OLD_HASH = 'a'.repeat(64);
 const rand = () => Math.random().toString(36).slice(2, 10);
 
 async function seedUser(
@@ -100,9 +111,10 @@ describeDb('MarketingContactsRepository (db)', () => {
       );
       const [row] = await repo.loadRows(ghost);
       expect(row.userExists).toBe(false);
-      expect(decideSync(row)).toEqual({
+      expect(decideSync(row)).toMatchObject({
         kind: 'remove',
         email: 'gone@example.com',
+        forget: true,
       });
     });
   });
@@ -214,6 +226,143 @@ describeDb('MarketingContactsRepository (db)', () => {
       expect(after.eligible - before.eligible).toBe(2);
       expect(after.optedOut - before.optedOut).toBe(1);
       expect(after.pending - before.pending).toBe(1);
+    });
+  });
+
+  async function syncedContact(
+    client: PoolClient,
+    u: { id: string; email: string },
+    hash: string,
+  ): Promise<void> {
+    await client.query(
+      `INSERT INTO marketing_contacts (user_id, email, status, payload_hash, sender_subscriber_id, last_synced_at)
+       VALUES ($1, $2, 'synced', $3, 'S1', now() - interval '1 day')`,
+      [u.id, u.email, hash],
+    );
+  }
+
+  async function contact(client: PoolClient, userId: string) {
+    const r = await client.query<{
+      payload_hash: string | null;
+      attempts: number;
+      status: string;
+      email: string;
+    }>(
+      `SELECT payload_hash, attempts, status, email FROM marketing_contacts WHERE user_id = $1`,
+      [userId],
+    );
+    return r.rows[0];
+  }
+
+  it('a failed opt-out keeps its old hash, backs off hourly, and lands once Sender is back', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const repo = new MarketingContactsRepository(db);
+      const u = await seedUser(client);
+      await syncedContact(client, u, OLD_HASH);
+      await repo.optOut(u.id);
+
+      let senderUp = false;
+      const sender = fakeSender({
+        respond: () => (senderUp ? undefined : { status: 503, body: {} }),
+      });
+      const svc = new MarketingSyncService(sender.client, sender.setup, repo);
+
+      for (let i = 0; i < MAX_FAILED_ATTEMPTS + 2; i += 1) {
+        await svc.syncUser(u.id).catch(() => undefined);
+      }
+      const failed = await contact(client, u.id);
+      expect(failed.status).toBe('failed');
+      expect(failed.attempts).toBe(MAX_FAILED_ATTEMPTS + 2);
+      // Never advanced to the opt-out hash: the PATCH is still owed.
+      expect(failed.payload_hash).toBe(OLD_HASH);
+
+      let [row] = await repo.loadRows(u.id);
+      expect(decideSync(row).kind).toBe('unsubscribe');
+      expect(isBackedOff(row)).toBe(true); // tried within the hour
+
+      await client.query(
+        `UPDATE marketing_contacts SET last_attempt_at = now() - interval '61 minutes' WHERE user_id = $1`,
+        [u.id],
+      );
+      [row] = await repo.loadRows(u.id);
+      expect(isBackedOff(row)).toBe(false); // the slow cadence is due
+
+      // The admin run's reset puts it back on the fast cadence at once.
+      await client.query(
+        `UPDATE marketing_contacts SET last_attempt_at = now() WHERE user_id = $1`,
+        [u.id],
+      );
+      expect(await repo.resetFailedAttempts()).toBeGreaterThanOrEqual(1);
+      [row] = await repo.loadRows(u.id);
+      expect(row.contactAttempts).toBe(0);
+      expect(isBackedOff(row)).toBe(false);
+
+      senderUp = true;
+      await expect(svc.syncUser(u.id)).resolves.toBe('unsubscribed');
+      const done = await contact(client, u.id);
+      expect(done.status).toBe('synced');
+      expect(done.payload_hash).toBe(optOutHash(u.email));
+      expect(done.attempts).toBe(0);
+      expect(sender.calls.at(-1)?.path).toBe('/subscribers/S1');
+    });
+  });
+
+  it('a deleted account loses its contact row: the address survives nowhere, nothing is re-created', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const repo = new MarketingContactsRepository(db);
+      const u = await seedUser(client);
+      await syncedContact(client, u, OLD_HASH);
+      await client.query(
+        `UPDATE users SET email = $2, deleted_at = now() WHERE id = $1`,
+        [u.id, `deleted+${u.id}@deleted.invalid`],
+      );
+      const sender = fakeSender();
+      const svc = new MarketingSyncService(sender.client, sender.setup, repo);
+
+      await expect(svc.syncUser(u.id)).resolves.toBe('removed');
+      const left = await client.query(
+        `SELECT 1 FROM marketing_contacts WHERE email = $1 OR user_id = $2`,
+        [u.email, u.id],
+      );
+      expect(left.rowCount).toBe(0);
+
+      const [row] = await repo.loadRows(u.id);
+      expect(decideSync(row)).toEqual({ kind: 'none' });
+      const before = sender.calls.length;
+      await expect(svc.syncUser(u.id)).resolves.toBe('none');
+      expect(sender.calls.length).toBe(before);
+    });
+  });
+
+  it('a suppressed live account keeps a removed row with its current email', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const repo = new MarketingContactsRepository(db);
+      const u = await seedUser(client);
+      await syncedContact(client, u, OLD_HASH);
+      await client.query(
+        `INSERT INTO email_suppressions (email, reason) VALUES ($1, 'bounced')`,
+        [u.email],
+      );
+      const sender = fakeSender();
+      const svc = new MarketingSyncService(sender.client, sender.setup, repo);
+      await expect(svc.syncUser(u.id)).resolves.toBe('removed');
+      expect(await contact(client, u.id)).toMatchObject({
+        status: 'removed',
+        email: u.email,
+      });
+    });
+  });
+
+  it('optOutFromSender sets source sender and never overwrites an opt-out', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const repo = new MarketingContactsRepository(db);
+      const a = await seedUser(client);
+      const b = await seedUser(client);
+      await repo.optOut(b.id);
+      expect(await repo.optOutFromSender(a.id)).toBe(true);
+      expect(await repo.optOutFromSender(b.id)).toBe(false);
+      expect((await repo.getMarketingEmails(a.id))?.source).toBe('sender');
+      expect((await repo.getMarketingEmails(b.id))?.source).toBe('user');
     });
   });
 });

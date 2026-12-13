@@ -75,14 +75,18 @@ export class AdminMarketingSyncController {
   }
 
   /**
-   * Runs the push diff now (the same code as the 5-minute cron) and returns
-   * how many users were queued. 0 in disabled mode. Audited after success.
+   * Resets the attempt count of every failed contact, then runs the push
+   * diff now (the same code as the 5-minute cron) and returns how many users
+   * were queued. 0 in disabled mode. Audited after success.
    */
   @Post('run')
   @HttpCode(HttpStatus.ACCEPTED)
   async run(
     @CurrentUser() admin: { userId: string },
   ): Promise<{ queued: number }> {
+    // The operator's recovery after an outage: failed contacts go back to
+    // the fast retry cadence, then the diff queues them now.
+    const resetFailed = await this.repo.resetFailedAttempts();
     const result = await this.push.runPush();
     await this.audit.record({
       action: 'marketing_sync.run',
@@ -90,7 +94,7 @@ export class AdminMarketingSyncController {
       targetType: 'system',
       targetId: 'marketing-sync',
       targetLabel: 'Sender marketing sync',
-      metadata: { queued: result.queued },
+      metadata: { queued: result.queued, resetFailed },
     });
     return result;
   }

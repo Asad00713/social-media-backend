@@ -8,6 +8,7 @@ type Hooks = {
   beforeSend: (event: Record<string, any>) => Record<string, any>;
   beforeSendTransaction: (event: Record<string, any>) => Record<string, any>;
   beforeSendSpan: (span: Record<string, any>) => Record<string, any>;
+  beforeBreadcrumb: (crumb: Record<string, any>) => Record<string, any> | null;
   enabled: boolean;
   release: string;
   sendDefaultPii: boolean;
@@ -128,7 +129,6 @@ describe('Sentry initialisation', () => {
       expect(JSON.stringify(span)).not.toContain(TOKEN);
     });
 
-
     /**
      * The transaction hook must drop the same things the error hook does.
      * A rule applied in only one of them is a rule that leaks through the
@@ -195,6 +195,73 @@ describe('Sentry initialisation', () => {
     it('tolerates an event with no request at all', () => {
       const { beforeSend } = load();
       expect(() => beforeSend({})).not.toThrow();
+    });
+  });
+
+  /**
+   * The marketing sync calls Sender.net with a subscriber in the URL
+   * (`/v2/subscribers/<email-or-id>`), and Sentry records every outgoing
+   * fetch as a breadcrumb with its full URL. Every Sender URL is cut to its
+   * origin, wherever it appears.
+   */
+  describe('Sender.net URLs', () => {
+    const EMAIL = 'ada.lovelace@example.com';
+    const URL_ = `https://api.sender.net/v2/subscribers/${encodeURIComponent(EMAIL)}?x=${EMAIL}`;
+
+    it('strips path and query from a fetch breadcrumb', () => {
+      const { beforeBreadcrumb } = load();
+      const crumb = beforeBreadcrumb({
+        category: 'fetch',
+        type: 'http',
+        message: `PATCH ${URL_}`,
+        data: { method: 'PATCH', url: URL_, status_code: 404 },
+      });
+      expect(JSON.stringify(crumb)).not.toContain('ada.lovelace');
+      expect(crumb).toMatchObject({
+        data: {
+          url: 'https://api.sender.net',
+          method: 'PATCH',
+          status_code: 404,
+        },
+      });
+    });
+
+    it('applies the existing token scrubbing to every breadcrumb URL', () => {
+      const { beforeBreadcrumb } = load();
+      const crumb = beforeBreadcrumb({
+        category: 'http',
+        data: { url: `https://api.example.com/email/unsubscribe/${TOKEN}` },
+      });
+      expect(JSON.stringify(crumb)).not.toContain(TOKEN);
+    });
+
+    it('leaves a breadcrumb without a URL alone', () => {
+      const { beforeBreadcrumb } = load();
+      const crumb = { category: 'console', message: 'hello' };
+      expect(beforeBreadcrumb({ ...crumb })).toEqual(crumb);
+    });
+
+    it('strips Sender URLs on spans and events too', () => {
+      const { beforeSendSpan, beforeSend } = load();
+      const span = beforeSendSpan({
+        description: `PATCH ${URL_}`,
+        data: { 'url.full': URL_, 'http.url': URL_ },
+      });
+      expect(JSON.stringify(span)).not.toContain('ada.lovelace');
+      const event = beforeSend({ request: { url: URL_ } });
+      expect(event).toMatchObject({
+        request: { url: 'https://api.sender.net' },
+      });
+    });
+
+    it('leaves an ordinary URL alone', () => {
+      const { beforeBreadcrumb } = load();
+      const crumb = beforeBreadcrumb({
+        data: { url: 'https://api.example.com/posts/123' },
+      });
+      expect(crumb).toMatchObject({
+        data: { url: 'https://api.example.com/posts/123' },
+      });
     });
   });
 });

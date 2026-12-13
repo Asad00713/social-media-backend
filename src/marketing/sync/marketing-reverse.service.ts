@@ -3,13 +3,7 @@ import { SenderClient, redact } from '../sender/sender.client';
 import { MarketingContactsRepository } from './marketing-contacts.repository';
 import { optOutHash } from './marketing-payload';
 import { captureSyncError } from './marketing-sync.service';
-
-/** Sender statuses that mean "do not market to this address". */
-export const SENDER_OPTED_OUT_STATUSES = new Set([
-  'unsubscribed',
-  'bounced',
-  'spam_reported',
-]);
+import { SENDER_OPTED_OUT_STATUSES } from './sender-statuses';
 
 /** Sender's largest page (`limit`, verified 2026-12-13). */
 export const REVERSE_PAGE_SIZE = 1000;

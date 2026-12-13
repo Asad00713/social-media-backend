@@ -8,15 +8,20 @@ import {
 } from '../sender/sender-setup.service';
 import { MarketingContactsRepository } from './marketing-contacts.repository';
 import {
+  MAX_FAILED_ATTEMPTS,
   decideSync,
+  type ContactSyncRow,
   type SenderPayload,
   type SyncAction,
 } from './marketing-payload';
+import { SENDER_OPTED_OUT_STATUSES } from './sender-statuses';
 
 export type SyncOutcome =
   | 'disabled'
   | 'none'
   | 'removed'
+  /** An email change found the old address unsubscribed in Sender. */
+  | 'opted_out'
   | 'unsubscribed'
   | 'upserted'
   | 'reactivated';
@@ -55,7 +60,12 @@ export class MarketingSyncService {
       this.logger.warn(
         `Marketing sync ${action.kind} failed for user ${userId}: ${message}`,
       );
-      captureSyncError(error, userId, action.kind, message);
+      // Sentry hears about a contact twice at most: its first failure, and
+      // the one that pushes it onto the slow retry cadence. A token outage
+      // during the backfill is then ~2 events per user, not one per retry.
+      if (shouldReport(row)) {
+        captureSyncError(error, userId, action.kind, message);
+      }
       if (error instanceof SenderApiError && !error.retryable) {
         throw new UnrecoverableError(message);
       }
@@ -69,14 +79,17 @@ export class MarketingSyncService {
   ): Promise<SyncOutcome> {
     switch (action.kind) {
       case 'remove':
+        // 202, or 404 meaning already gone: either way Sender no longer
+        // holds the address, and only then is our copy dropped.
         await this.client.deleteSubscribers([action.email]);
-        await this.repo.markRemoved(userId);
+        if (action.forget) await this.repo.deleteContact(userId);
+        else await this.repo.markRemoved(userId, action.currentEmail!);
         return 'removed';
 
       case 'unsubscribe':
         // A 404 means Sender no longer holds them: nothing to unsubscribe,
         // and nothing is created.
-        await this.client.unsubscribe(action.email);
+        await this.client.unsubscribe(action.subscriberId ?? action.email);
         await this.repo.markSynced(userId, {
           email: action.email,
           hash: action.hash,
@@ -88,6 +101,20 @@ export class MarketingSyncService {
       case 'upsert': {
         const setup = await this.setup.ensure();
         if (action.replaceEmail) {
+          // An unsubscribe made in Sender (its email link) lives only on the
+          // OLD subscriber; deleting it unread would lose it. The user's own
+          // re-opt-in overrides it, so it is not read then.
+          if (!action.reactivate) {
+            const oldStatus = await this.client.getSubscriberStatus(
+              action.subscriberId ?? action.replaceEmail,
+            );
+            if (oldStatus && SENDER_OPTED_OUT_STATUSES.has(oldStatus)) {
+              await this.repo.optOutFromSender(userId);
+              await this.client.deleteSubscribers([action.replaceEmail]);
+              await this.repo.markRemoved(userId, action.payload.email);
+              return 'opted_out';
+            }
+          }
           // Sender cannot change a subscriber's email (PATCH ignores it,
           // verified 2026-12-13): delete the old one, create the new one.
           await this.client.deleteSubscribers([action.replaceEmail]);
@@ -98,7 +125,11 @@ export class MarketingSyncService {
         // The user's own re-opt-in, and nothing else: unsubscribe is sticky
         // in Sender, so only an explicit ACTIVE brings them back.
         if (action.reactivate) {
-          await this.client.reactivate(action.payload.email);
+          await this.client.reactivate(
+            id ??
+              (action.replaceEmail ? null : action.subscriberId) ??
+              action.payload.email,
+          );
         }
         await this.repo.markSynced(userId, {
           email: action.payload.email,
@@ -118,15 +149,21 @@ export class MarketingSyncService {
   ): Promise<void> {
     const email =
       action.kind === 'upsert' ? action.payload.email : action.email;
-    const hash = action.kind === 'remove' ? null : action.hash;
     try {
-      await this.repo.markFailed(userId, { email, hash, error: message });
+      // No hash: a failure never advances what counts as "pushed".
+      await this.repo.markFailed(userId, { email, error: message });
     } catch (error) {
       this.logger.error(
         `Could not record the marketing sync failure for user ${userId}: ${errorMessage(error)}`,
       );
     }
   }
+}
+
+/** First failure of this contact, or the one that crosses the threshold. */
+function shouldReport(row: ContactSyncRow): boolean {
+  const before = row.contactStatus === 'failed' ? row.contactAttempts : 0;
+  return before === 0 || before + 1 === MAX_FAILED_ATTEMPTS;
 }
 
 /** The payload with field TITLES swapped for Sender field NAMES. */

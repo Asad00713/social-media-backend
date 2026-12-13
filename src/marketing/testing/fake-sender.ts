@@ -62,6 +62,14 @@ export function fakeSender(
       if (call.method === 'DELETE') {
         return new Response(JSON.stringify({ success: true }), { status: 202 });
       }
+      if (call.method === 'GET' && /^\/subscribers\/[^?]+$/.test(call.path)) {
+        return new Response(
+          JSON.stringify({
+            data: { id: 'S-old', status: { email: 'active' } },
+          }),
+          { status: 200 },
+        );
+      }
       if (call.method === 'GET' && call.path.startsWith('/subscribers')) {
         return new Response(
           JSON.stringify({ data: [], meta: { last_page: 1 } }),
@@ -106,6 +114,9 @@ export function fakeRepo(rows: ContactSyncRow[]) {
     ),
     markSynced: jest.fn(async () => undefined),
     markRemoved: jest.fn(async () => undefined),
+    deleteContact: jest.fn(async () => undefined),
+    optOutFromSender: jest.fn(async () => true),
+    resetFailedAttempts: jest.fn(async () => 0),
     markFailed: jest.fn(async () => undefined),
     startRun: jest.fn(async () => 1),
     finishRun: jest.fn(async () => undefined),
@@ -139,6 +150,8 @@ export function syncRow(over: Partial<ContactSyncRow> = {}): ContactSyncRow {
     contactStatus: null,
     contactHash: null,
     contactAttempts: 0,
+    contactSubscriberId: null,
+    recentlyAttempted: false,
     resubscribeRequested: false,
     ...over,
   };

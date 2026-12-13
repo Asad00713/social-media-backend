@@ -183,6 +183,7 @@ describe('/admin/marketing-sync', () => {
     };
     const push = { runPush: jest.fn(async () => ({ queued: 4 })), enabled };
     const audit = { record: jest.fn(async () => undefined) };
+    Object.assign(repo, { resetFailedAttempts: jest.fn(async () => 3) });
     const ctl = new AdminMarketingSyncController(
       repo as never,
       push as never,
@@ -230,7 +231,7 @@ describe('/admin/marketing-sync', () => {
       targetType: 'system',
       targetId: 'marketing-sync',
       targetLabel: 'Sender marketing sync',
-      metadata: { queued: 4 },
+      metadata: { queued: 4, resetFailed: 3 },
     });
     expect(
       Reflect.getMetadata(
@@ -238,6 +239,23 @@ describe('/admin/marketing-sync', () => {
         Reflect.get(AdminMarketingSyncController.prototype, 'run') as object,
       ),
     ).toBe(202);
+  });
+
+  it('run resets failed contacts to the fast retry cadence BEFORE the diff', async () => {
+    const { ctl, repo, push } = adminHarness();
+    const order: string[] = [];
+    (
+      repo as unknown as { resetFailedAttempts: jest.Mock }
+    ).resetFailedAttempts.mockImplementation(async () => {
+      order.push('reset');
+      return 3;
+    });
+    push.runPush.mockImplementation(async () => {
+      order.push('push');
+      return { queued: 4 };
+    });
+    await ctl.run({ userId: 'admin-1' });
+    expect(order).toEqual(['reset', 'push']);
   });
 
   it('a failed run writes no audit row', async () => {

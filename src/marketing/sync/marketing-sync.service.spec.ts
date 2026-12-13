@@ -1,4 +1,12 @@
 /* eslint-disable @typescript-eslint/no-unsafe-assignment -- test doubles are loosely typed */
+const sentryCapture = jest.fn();
+jest.mock('@sentry/nestjs', () => ({
+  withScope: (fn: (scope: unknown) => void) =>
+    fn({ setUser: jest.fn(), setTag: jest.fn() }),
+  captureException: (e: unknown) => {
+    sentryCapture(e);
+  },
+}));
 import { UnrecoverableError } from 'bullmq';
 import {
   activeCalls,
@@ -6,7 +14,12 @@ import {
   fakeSender,
   syncRow,
 } from '../testing/fake-sender';
-import { buildPayload, hashPayload, optOutHash } from './marketing-payload';
+import {
+  MAX_FAILED_ATTEMPTS,
+  buildPayload,
+  hashPayload,
+  optOutHash,
+} from './marketing-payload';
 import { MarketingSyncService } from './marketing-sync.service';
 
 const UID = '11111111-1111-4111-8111-111111111111';
@@ -113,7 +126,72 @@ describe('MarketingSyncService.syncUser', () => {
         body: { subscribers: ['ada@example.com'] },
       },
     ]);
-    expect(repo.markRemoved).toHaveBeenCalledWith(UID);
+    // The account is gone: the contact row (and the address in it) goes too.
+    expect(repo.deleteContact).toHaveBeenCalledWith(UID);
+    expect(repo.markRemoved).not.toHaveBeenCalled();
+  });
+
+  it('a suppressed (live) user keeps a removed row with the current email', async () => {
+    const { svc, repo } = setup([
+      syncRow({
+        suppressed: true,
+        contactExists: true,
+        contactEmail: 'ada@example.com',
+        contactStatus: 'synced',
+        contactHash: 'h',
+      }),
+    ]);
+    await expect(svc.syncUser(UID)).resolves.toBe('removed');
+    expect(repo.markRemoved).toHaveBeenCalledWith(UID, 'ada@example.com');
+    expect(repo.deleteContact).not.toHaveBeenCalled();
+  });
+
+  it('PATCHes by the stored Sender id, so no email is in the URL', async () => {
+    const { svc, calls } = setup([
+      syncRow({
+        optedOut: true,
+        contactExists: true,
+        contactEmail: 'ada@example.com',
+        contactStatus: 'synced',
+        contactHash: 'h',
+        contactSubscriberId: 'S1',
+      }),
+    ]);
+    await svc.syncUser(UID);
+    expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual([
+      'PATCH /subscribers/S1',
+    ]);
+  });
+
+  it('an email change keeps a Sender-side unsubscribe: opts out, deletes the old, creates nothing', async () => {
+    const { svc, calls, repo } = setup(
+      [
+        syncRow({
+          email: 'ada.new@example.com',
+          contactExists: true,
+          contactEmail: 'ada@example.com',
+          contactStatus: 'synced',
+          contactHash: 'h',
+          contactSubscriberId: 'S1',
+        }),
+      ],
+      {
+        respond: (c) =>
+          c.method === 'GET' && c.path === '/subscribers/S1'
+            ? {
+                status: 200,
+                body: { data: { id: 'S1', status: { email: 'unsubscribed' } } },
+              }
+            : undefined,
+      },
+    );
+    await expect(svc.syncUser(UID)).resolves.toBe('opted_out');
+    expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual([
+      'GET /subscribers/S1',
+      'DELETE /subscribers',
+    ]);
+    expect(repo.optOutFromSender).toHaveBeenCalledWith(UID);
+    expect(repo.markRemoved).toHaveBeenCalledWith(UID, 'ada.new@example.com');
   });
 
   it('an email change deletes the old subscriber, then creates the new one', async () => {
@@ -128,11 +206,12 @@ describe('MarketingSyncService.syncUser', () => {
     ]);
     await svc.syncUser(UID);
     expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual([
+      'GET /subscribers/ada@example.com',
       'DELETE /subscribers',
       'POST /subscribers',
     ]);
-    expect(calls[0].body).toEqual({ subscribers: ['ada@example.com'] });
-    expect(calls[1].body).toMatchObject({ email: 'ada.new@example.com' });
+    expect(calls[1].body).toEqual({ subscribers: ['ada@example.com'] });
+    expect(calls[2].body).toMatchObject({ email: 'ada.new@example.com' });
     expect(repo.markSynced).toHaveBeenCalledWith(
       UID,
       expect.objectContaining({ email: 'ada.new@example.com' }),
@@ -155,12 +234,60 @@ describe('MarketingSyncService.syncUser', () => {
     });
     const err = await svc.syncUser(UID).catch((e: unknown) => e);
     expect(err).not.toBeInstanceOf(UnrecoverableError);
+    // The hash is NOT advanced on failure: only a confirmed success writes
+    // it, so the work stays visible as a difference to every later run.
     expect(repo.markFailed).toHaveBeenCalledWith(UID, {
       email: 'ada@example.com',
-      hash: hashPayload(buildPayload(syncRow())),
       error: expect.stringContaining('503'),
     });
   });
+
+  it('a failed opt-out never records the opt-out hash', async () => {
+    const { svc, repo } = setup(
+      [
+        syncRow({
+          optedOut: true,
+          contactExists: true,
+          contactEmail: 'ada@example.com',
+          contactStatus: 'failed',
+          contactAttempts: MAX_FAILED_ATTEMPTS + 3,
+          contactHash: 'old',
+        }),
+      ],
+      { respond: () => ({ status: 503, body: {} }) },
+    );
+    await svc.syncUser(UID).catch(() => undefined);
+    const input = (repo.markFailed.mock.calls[0] as unknown[])[1] as object;
+    expect(input).not.toHaveProperty('hash');
+    expect(repo.markSynced).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [0, true],
+    [1, false],
+    [MAX_FAILED_ATTEMPTS - 2, false],
+    [MAX_FAILED_ATTEMPTS - 1, true],
+    [MAX_FAILED_ATTEMPTS, false],
+    [MAX_FAILED_ATTEMPTS + 20, false],
+  ])(
+    'Sentry: a failure with %i earlier attempts is captured=%s (first failure, and crossing the threshold)',
+    async (attempts, captured) => {
+      sentryCapture.mockClear();
+      const { svc } = setup(
+        [
+          syncRow({
+            contactExists: attempts > 0,
+            contactEmail: attempts > 0 ? 'ada@example.com' : null,
+            contactStatus: attempts > 0 ? 'failed' : null,
+            contactAttempts: attempts,
+          }),
+        ],
+        { respond: () => ({ status: 503, body: {} }) },
+      );
+      await svc.syncUser(UID).catch(() => undefined);
+      expect(sentryCapture).toHaveBeenCalledTimes(captured ? 1 : 0);
+    },
+  );
 
   it('a permanent failure (4xx) is unrecoverable, and the error holds no email', async () => {
     const { svc, repo } = setup([syncRow()], {
@@ -238,9 +365,10 @@ describe('INVARIANT: ACTIVE only from the user re-opt-in path', () => {
     await expect(svc.syncUser(UID)).resolves.toBe('reactivated');
     const active = activeCalls(calls);
     expect(active).toHaveLength(1);
+    // By the id from the create response, not the email.
     expect(active[0]).toEqual({
       method: 'PATCH',
-      path: '/subscribers/ada@example.com',
+      path: '/subscribers/sub-1',
       body: { subscriber_status: 'ACTIVE', trigger_automation: false },
     });
     expect(calls.map((c) => c.method)).toEqual(['POST', 'PATCH']);
@@ -262,7 +390,7 @@ describe('INVARIANT: ACTIVE only from the user re-opt-in path', () => {
     await svc.syncUser(UID);
     expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual([
       'POST /subscribers',
-      'PATCH /subscribers/ada@example.com',
+      'PATCH /subscribers/sub-1',
     ]);
     expect(activeCalls(calls)).toHaveLength(1);
   });

@@ -12,8 +12,11 @@
 --                 what was last pushed per user: the email AS PUSHED (account
 --                 deletion anonymises users.email, so this copy is what
 --                 deletes the right subscriber), a payload hash for the diff,
---                 a status, and resubscribe_requested_at, written only by the
---                 user's re-opt-in. user_id is deliberately NOT a foreign
+--                 a status, the Sender subscriber id, the consecutive failed
+--                 attempts and when the last one ran (the slow retry
+--                 cadence), and resubscribe_requested_at, written only by the
+--                 user's re-opt-in. A deleted account's row is DELETED once
+--                 Sender confirms the delete. user_id is deliberately NOT a foreign
 --                 key: the row must outlive a hard delete of the user.
 --   marketing_sync_runs
 --                 one row per push / reverse run, for the admin status card.
@@ -82,6 +85,7 @@ CREATE TABLE IF NOT EXISTS "marketing_contacts" (
   "status" varchar(16) DEFAULT 'pending' NOT NULL,
   "resubscribe_requested_at" timestamp with time zone,
   "last_synced_at" timestamp with time zone,
+  "last_attempt_at" timestamp with time zone,
   "last_error" text,
   "attempts" integer DEFAULT 0 NOT NULL,
   "created_at" timestamp with time zone DEFAULT now() NOT NULL,
