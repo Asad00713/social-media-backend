@@ -1,5 +1,5 @@
 import { Processor, WorkerHost } from '@nestjs/bullmq';
-import { Logger } from '@nestjs/common';
+import { Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Job } from 'bullmq';
 import { QUEUES } from '../../../queue/queue.module';
@@ -22,9 +22,18 @@ import {
   MAESTRO_BRIDGE_COMING_SOON_TEXT,
   MaestroLaunch,
 } from '../../maestro-launch';
+import {
+  WA_AGENT_TEXT_ONLY_REPLY,
+  WhatsAppAgentTransport,
+} from '../whatsapp-agent/whatsapp-agent.transport';
+import type { WhatsAppAgentJobData } from '../whatsapp-agent/agent-poller.supervisor';
 
 /** Idle gap after which the next bridge message starts a fresh session/thread. */
 const SESSION_GAP_MS = 12 * 60 * 60 * 1000;
+
+/** The first reply on a freshly connected channel (every transport). */
+export const BRIDGE_WELCOME_TEXT =
+  '✅ Connected to Schedura. Send me anything — I can check your inbox, draft and publish posts, and more.\n\nTips: /switch to change workspace · /new for a fresh chat.';
 
 interface TelegramFrom {
   id: number;
@@ -76,30 +85,44 @@ export class MaestroBridgeProcessor extends WorkerHost {
     // After `launch` for the same reason. Only read to resolve a sender's
     // email for the tester list while Maestro is OFF globally.
     private readonly users: UsersService,
+    // After `users` for the same reason. @Optional so the older positional
+    // specs still build; MaestroModule always provides it (pinned by
+    // maestro-bridge-wiring.spec.ts).
+    @Optional() private readonly waAgent?: WhatsAppAgentTransport,
   ) {
     super();
   }
 
   async process(
-    job: Job<{
-      channel?: 'telegram' | 'whatsapp';
-      update?: Record<string, unknown>;
-      payload?: Record<string, unknown>;
-    }>,
+    job: Job<
+      | {
+          channel?: 'telegram' | 'whatsapp';
+          update?: Record<string, unknown>;
+          payload?: Record<string, unknown>;
+        }
+      | WhatsAppAgentJobData
+    >,
   ): Promise<void> {
-    const channel = job.data.channel ?? 'telegram';
+    if (job.data.channel === 'whatsapp-agent') {
+      // Its own launch gate, per user, once the connection is resolved: the
+      // job carries no sender a token or a phone id could name.
+      await this.handleWhatsAppAgent(job.data);
+      return;
+    }
+    const data = job.data;
+    const channel = data.channel ?? 'telegram';
     if (
       !this.launch.isEnabled() &&
-      !(await this.sendersAreTesters(channel, job.data))
+      !(await this.sendersAreTesters(channel, data))
     ) {
-      await this.answerComingSoon(channel, job.data);
+      await this.answerComingSoon(channel, data);
       return;
     }
     if (channel === 'whatsapp') {
-      await this.handleWhatsApp(job.data.payload ?? {});
+      await this.handleWhatsApp(data.payload ?? {});
       return;
     }
-    await this.handleTelegram(job.data.update ?? {});
+    await this.handleTelegram(data.update ?? {});
   }
 
   // ==========================================================================
@@ -468,6 +491,99 @@ export class MaestroBridgeProcessor extends WorkerHost {
     await this.safeRun(replier, link, text, 'whatsapp');
   }
 
+  // ==========================================================================
+  // WhatsApp agent transport (WhatsApp Agent Platform, "Third-Party Agents")
+  // ==========================================================================
+
+  /**
+   * One inbound message from the user's own WhatsApp agent, already polled
+   * and deduplicated by AgentPollerSupervisor. The key in Schedura binds the
+   * account, so there is no connect command: the first message is the hello.
+   *
+   * Order: resolve the connection (drop if gone) -> launch gate for THIS
+   * user (coming-soon line, nothing written) -> remember the creator's latest
+   * id -> welcome on the first hello -> text only (v1) -> the same commands,
+   * choices and turn as the other transports, reported as `'whatsapp'` so the
+   * web chat shows the WhatsApp source.
+   *
+   * Errors before any send propagate (BullMQ retries the job); after that,
+   * the transport's sends never throw and the rest is caught here, so a retry
+   * can never answer the same message twice.
+   */
+  private async handleWhatsAppAgent(data: WhatsAppAgentJobData): Promise<void> {
+    if (!this.waAgent) {
+      this.logger.error('whatsapp-agent job but no WhatsAppAgentTransport wired');
+      return;
+    }
+    const msg = data.message;
+    if (msg.type === 'reaction') return; // receive-only, nothing to answer
+    const ctx = await this.waAgent.open(data);
+    if (!ctx) return;
+    if (!this.launch.isEnabledFor(ctx.email)) {
+      await this.waAgent
+        .replier(ctx)
+        .sendText(MAESTRO_BRIDGE_COMING_SOON_TEXT);
+      return;
+    }
+    const firstHello = await this.waAgent.recordInbound(ctx, data);
+    try {
+      if (firstHello) await this.waAgent.replier(ctx).sendText(BRIDGE_WELCOME_TEXT);
+      if (msg.type !== 'text') {
+        // v1 is text only; see the TODO on WA_AGENT_TEXT_ONLY_REPLY.
+        await this.waAgent.markRead(ctx, msg.id);
+        await this.waAgent.replier(ctx).sendText(WA_AGENT_TEXT_ONLY_REPLY);
+        return;
+      }
+      const text = String(msg.text?.body ?? '').trim();
+      if (!text) return;
+
+      const typing = this.waAgent.startTyping(ctx, msg.id);
+      const replier = this.waAgent.replier(ctx, typing);
+      try {
+        await this.handleBridgeText(replier, ctx.link, text, 'whatsapp');
+      } finally {
+        typing.stop();
+      }
+    } catch (err) {
+      this.logger.error(
+        `whatsapp agent bridge failed: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+  }
+
+  /**
+   * Commands, a pending typed choice, or a turn -- for transports where a
+   * choice comes back as typed text (numbered list), not a button tap.
+   */
+  private async handleBridgeText(
+    replier: BridgeReplier,
+    link: MaestroChannelLink,
+    text: string,
+    channel: 'telegram' | 'whatsapp',
+  ): Promise<void> {
+    if (text === '/switch') {
+      await this.showWorkspaceSwitch(replier, link);
+      return;
+    }
+    if (text === '/new') {
+      await this.startNewSession(replier, link);
+      return;
+    }
+    const pending = (link.metadata as { pending?: PendingChoice }).pending;
+    if (pending) {
+      const index = this.resolveChoice(pending, text);
+      if (index !== null) {
+        await this.applyChoice(replier, link, pending, index, channel);
+        return;
+      }
+      // Not a choice — fall through and treat as a fresh message.
+      await this.links.setPending(link.id, null);
+    }
+    await this.safeRun(replier, link, text, channel);
+  }
+
   /** Map a free-text WhatsApp reply onto a pending choice index, or null. */
   private resolveChoice(pending: PendingChoice, text: string): number | null {
     const t = text.trim().toLowerCase();
@@ -530,9 +646,7 @@ export class MaestroBridgeProcessor extends WorkerHost {
       displayName,
       defaultWorkspaceId: verified.workspaceId,
     });
-    await replier.sendText(
-      '✅ Connected to Schedura. Send me anything — I can check your inbox, draft and publish posts, and more.\n\nTips: /switch to change workspace · /new for a fresh chat.',
-    );
+    await replier.sendText(BRIDGE_WELCOME_TEXT);
   }
 
   private async safeRun(

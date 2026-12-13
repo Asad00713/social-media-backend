@@ -153,7 +153,7 @@ export class WhatsAppAgentApiClient {
     this.baseUrl = (opts.baseUrl || DEFAULT_AGENT_API_BASE).replace(/\/+$/, '');
     this.pollReadGraceMs = opts.pollReadGraceMs ?? 10_000;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 30_000;
-    this.fetchImpl = opts.fetchImpl ?? ((...a) => fetch(...a));
+    this.fetchImpl = opts.fetchImpl ?? ((input, init) => fetch(input, init));
   }
 
   /**
