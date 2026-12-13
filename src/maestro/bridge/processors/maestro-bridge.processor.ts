@@ -7,6 +7,7 @@ import { TelegramService } from '../../../channels/services/telegram.service';
 import { WhatsAppService } from '../../../channels/services/whatsapp.service';
 import { parseWhatsAppMessages } from '../../../channels/services/whatsapp-webhook.util';
 import { WorkspaceService } from '../../../workspace/workspace.service';
+import { UsersService } from '../../../users/users.service';
 import { AnalyticsEventEmitter } from '../../../realtime/analytics-event-emitter.service';
 import {
   MaestroService,
@@ -72,6 +73,9 @@ export class MaestroBridgeProcessor extends WorkerHost {
     private readonly config: ConfigService,
     // Last on purpose: positional fakes in older specs keep their slots.
     private readonly launch: MaestroLaunch,
+    // After `launch` for the same reason. Only read to resolve a sender's
+    // email for the tester list while Maestro is OFF globally.
+    private readonly users: UsersService,
   ) {
     super();
   }
@@ -84,7 +88,10 @@ export class MaestroBridgeProcessor extends WorkerHost {
     }>,
   ): Promise<void> {
     const channel = job.data.channel ?? 'telegram';
-    if (!this.launch.isEnabled()) {
+    if (
+      !this.launch.isEnabled() &&
+      !(await this.sendersAreTesters(channel, job.data))
+    ) {
       await this.answerComingSoon(channel, job.data);
       return;
     }
@@ -100,7 +107,104 @@ export class MaestroBridgeProcessor extends WorkerHost {
   // ==========================================================================
 
   /**
-   * While Maestro is OFF the bridge answers every inbound message with ONE
+   * While Maestro is OFF globally, a job still runs normally when EVERY sender
+   * in it is a listed tester (`MAESTRO_TESTER_EMAILS`). The sender is resolved
+   * the way the live path would: a connect command by its token's user, any
+   * other message (or button tap) by the linked identity. Unknown, unlinked or
+   * an invalid token -> false -> the coming-soon reply, exactly as before.
+   *
+   * No tester listed -> false without touching the DB, so the OFF path keeps
+   * its "no DB read at all" property. Never throws: a failed lookup is a
+   * non-tester, so this cannot turn one message into a BullMQ retry.
+   */
+  private async sendersAreTesters(
+    channel: 'telegram' | 'whatsapp',
+    data: {
+      update?: Record<string, unknown>;
+      payload?: Record<string, unknown>;
+    },
+  ): Promise<boolean> {
+    if (!this.launch.hasTesters()) return false;
+    try {
+      const senders = this.bridgeSenders(channel, data);
+      if (senders.length === 0) return false;
+      const checked = new Map<string, boolean>();
+      for (const sender of senders) {
+        const userId = await this.resolveSenderUserId(channel, sender);
+        if (!userId) return false;
+        let ok = checked.get(userId);
+        if (ok === undefined) {
+          const user = await this.users.findOne(userId);
+          ok = this.launch.isEnabledFor(user.email);
+          checked.set(userId, ok);
+        }
+        if (!ok) return false;
+      }
+      return true;
+    } catch (err) {
+      this.logger.warn(
+        `bridge tester check failed: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      return false;
+    }
+  }
+
+  /**
+   * Who sent this job, as (external id, text) pairs -- the same messages the
+   * coming-soon reply would answer. `text` is null for a Telegram button tap
+   * (never a connect command).
+   */
+  private bridgeSenders(
+    channel: 'telegram' | 'whatsapp',
+    data: {
+      update?: Record<string, unknown>;
+      payload?: Record<string, unknown>;
+    },
+  ): Array<{ externalId: string; text: string | null }> {
+    if (channel === 'whatsapp') {
+      const pnid = this.config.get<string>('MAESTRO_WHATSAPP_PHONE_NUMBER_ID');
+      if (!pnid) return [];
+      return parseWhatsAppMessages(data.payload ?? {})
+        .filter(
+          (m) =>
+            m.isText && m.phoneNumberId === pnid && m.fromWaId && m.text.trim(),
+        )
+        .map((m) => ({ externalId: m.fromWaId, text: m.text.trim() }));
+    }
+    const update = data.update ?? {};
+    const callback = update.callback_query as TelegramCallbackQuery | undefined;
+    if (callback) {
+      if (!callback.from?.id || !callback.message?.chat?.id) return [];
+      return [{ externalId: String(callback.from.id), text: null }];
+    }
+    const msg = (update.message ?? null) as TelegramMessage | null;
+    if (!msg?.chat?.id || !msg.from?.id) return [];
+    const text = String(msg.text ?? '').trim();
+    if (!text) return [];
+    return [{ externalId: String(msg.from.id), text }];
+  }
+
+  /** The Schedura user behind one sender, or null when there is none. */
+  private async resolveSenderUserId(
+    channel: 'telegram' | 'whatsapp',
+    sender: { externalId: string; text: string | null },
+  ): Promise<string | null> {
+    const token =
+      sender.text !== null ? this.parseConnectToken(sender.text) : null;
+    if (token !== null) {
+      // A connect command is judged by the account it would link, not by
+      // whoever this identity is linked to now.
+      return token ? (this.links.verifyLinkToken(token)?.userId ?? null) : null;
+    }
+    const link = await this.links.findLink(channel, sender.externalId);
+    return link?.userId ?? null;
+  }
+
+  /**
+   * While Maestro is OFF (and the senders are not all testers -- see
+   * `sendersAreTesters`) the bridge answers every inbound message with ONE
    * fixed line and does nothing else: no agent turn, no conversation, no link
    * (a `/start <token>` is answered the same way, so nobody is half-linked to
    * an assistant that cannot answer), no DB read at all.
@@ -291,7 +395,9 @@ export class MaestroBridgeProcessor extends WorkerHost {
     };
   }
 
-  private async handleWhatsApp(payload: Record<string, unknown>): Promise<void> {
+  private async handleWhatsApp(
+    payload: Record<string, unknown>,
+  ): Promise<void> {
     const pnid = this.config.get<string>('MAESTRO_WHATSAPP_PHONE_NUMBER_ID');
     if (!pnid) return; // bridge not configured
     const messages = parseWhatsAppMessages(payload).filter(
@@ -299,7 +405,11 @@ export class MaestroBridgeProcessor extends WorkerHost {
     );
     for (const m of messages) {
       try {
-        await this.handleWhatsAppMessage(m.fromWaId, m.text.trim(), m.authorName);
+        await this.handleWhatsAppMessage(
+          m.fromWaId,
+          m.text.trim(),
+          m.authorName,
+        );
       } catch (err) {
         this.logger.error(
           `whatsapp bridge failed: ${
@@ -458,7 +568,10 @@ export class MaestroBridgeProcessor extends WorkerHost {
       link.defaultWorkspaceId,
     );
     let conversationId: string;
-    if (existing && Date.now() - existing.updatedAt.getTime() < SESSION_GAP_MS) {
+    if (
+      existing &&
+      Date.now() - existing.updatedAt.getTime() < SESSION_GAP_MS
+    ) {
       conversationId = existing.conversationId;
       await this.links.touchThread(link.userId, link.defaultWorkspaceId);
     } else {

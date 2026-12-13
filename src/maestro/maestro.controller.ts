@@ -41,7 +41,8 @@ import {
 
 /**
  * `MaestroLaunchGuard` closes EVERY route here while `MAESTRO_ENABLED` is not
- * 'true' (403 MAESTRO_COMING_SOON) -- reads and settings included. Gating the
+ * 'true' (403 MAESTRO_COMING_SOON) -- reads and settings included -- except
+ * for callers listed in `MAESTRO_TESTER_EMAILS`. Gating the
  * whole controller is the simple, consistent choice: the frontend hides
  * Maestro anyway, several "settings" routes are not read-only (saving a key
  * calls Anthropic to validate it, link-token mints a bridge link, creating a
