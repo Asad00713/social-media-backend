@@ -17,6 +17,7 @@ import { RecipientsService } from '../notifications/recipients.service';
 import { liveWorkspaces } from '../posts/soft-delete/soft-delete';
 import {
   assessAllowance,
+  dailyCapEnforced,
   thresholdsReached,
   utcDay,
   type AlertThreshold,
@@ -126,7 +127,12 @@ export class AiUsageAlertsService {
         threshold: t,
         key: `${workspaceId}:month:${month}:${t}`,
       })),
-      ...thresholdsReached(a.daily.used, a.daily.limit).map((t) => ({
+      // No daily alerts while the daily cap is off: "today's credits are
+      // used up" would announce a limit that refuses nothing.
+      ...(dailyCapEnforced()
+        ? thresholdsReached(a.daily.used, a.daily.limit)
+        : []
+      ).map((t) => ({
         scope: 'day' as const,
         threshold: t,
         key: `${workspaceId}:day:${day}:${t}`,

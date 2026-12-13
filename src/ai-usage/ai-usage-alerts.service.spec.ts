@@ -1,6 +1,17 @@
 import { AiUsageAlertsService, bellCopy } from './ai-usage-alerts.service';
 import { assessAllowance, type UsageCounters } from './daily-cap';
 
+// These specs cover the daily cap itself, so they run with it switched on
+// (it is off by default since 2026-12-13; see dailyCapEnforced()).
+const prevDailyCapEnv = process.env.AI_DAILY_CAP_ENABLED;
+beforeAll(() => {
+  process.env.AI_DAILY_CAP_ENABLED = 'true';
+});
+afterAll(() => {
+  if (prevDailyCapEnv === undefined) delete process.env.AI_DAILY_CAP_ENABLED;
+  else process.env.AI_DAILY_CAP_ENABLED = prevDailyCapEnv;
+});
+
 const WS = 'ws-1';
 const NOW = new Date('2026-12-09T15:00:00.000Z');
 const RESET = new Date('2027-01-01T00:00:00.000Z');
@@ -85,6 +96,19 @@ function lastNotify(notify: { notify: jest.Mock }) {
 }
 
 describe('AiUsageAlertsService', () => {
+  it('sends no daily alert while the daily cap is off (the default)', async () => {
+    delete process.env.AI_DAILY_CAP_ENABLED;
+    try {
+      const h = harness();
+      // Far past the would-be daily limit of 1,000; the month is fine.
+      await h.svc.afterCharge(WS, counters({ aiTokensUsedToday: 5_000 }), NOW);
+      expect([...h.claimed].filter((k) => k.includes(':day:'))).toEqual([]);
+      expect(h.notify.notify).not.toHaveBeenCalled();
+    } finally {
+      process.env.AI_DAILY_CAP_ENABLED = 'true';
+    }
+  });
+
   it('stays silent below 80%', async () => {
     const h = harness();
     await h.svc.afterCharge(WS, counters({ aiTokensUsedToday: 799 }), NOW);

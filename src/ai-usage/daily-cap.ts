@@ -30,6 +30,16 @@
 
 export const DAILY_SHARE = 0.1;
 export const DAILY_FLOOR = 100;
+/**
+ * Whether the daily limit refuses AI and raises daily alerts. OFF by default
+ * since 2026-12-13 (owner: 10% of the month a day was too little), so only
+ * the monthly allowance limits AI. `AI_DAILY_CAP_ENABLED=true` turns it back
+ * on without a code change. Read per call so a restart with a new value (or a
+ * test) never sees a stale answer. Today's spend is counted either way.
+ */
+export function dailyCapEnforced(): boolean {
+  return process.env.AI_DAILY_CAP_ENABLED === 'true';
+}
 
 /** The counters a usage row carries; the shape `workspace_usage` stores. */
 export interface UsageCounters {
@@ -101,7 +111,11 @@ export function assessAllowance(row: UsageCounters, now: Date): Allowance {
   // `>=`, not `>`: a limit reached is a limit exceeded, and a 0 limit is no
   // budget at all.
   const monthlyOut = monthlyUsed >= monthlyLimit;
-  const dailyOut = dayUsed >= dayLimit;
+  // The daily cap is OFF (owner, 2026-12-13: 10% of the month a day was too
+  // little). Today's spend is still counted and reported, but only the
+  // monthly allowance refuses. See dailyCapEnforced().
+  const enforceDaily = dailyCapEnforced();
+  const dailyOut = enforceDaily && dayUsed >= dayLimit;
 
   return {
     monthly: {
@@ -116,7 +130,9 @@ export function assessAllowance(row: UsageCounters, now: Date): Allowance {
       remaining: dayRemaining,
       resetsAt: nextUtcMidnight(now),
     },
-    remaining: Math.min(monthlyRemaining, dayRemaining),
+    remaining: enforceDaily
+      ? Math.min(monthlyRemaining, dayRemaining)
+      : monthlyRemaining,
     exceeded: monthlyOut || dailyOut,
     // The monthly limit wins a tie: waiting for tomorrow would not help.
     reason: monthlyOut ? 'monthly' : dailyOut ? 'daily' : null,
