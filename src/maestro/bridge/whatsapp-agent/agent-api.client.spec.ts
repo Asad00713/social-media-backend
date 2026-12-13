@@ -46,11 +46,16 @@ describe('WhatsAppAgentApiClient (against the fake Agent API)', () => {
     const big = 2n ** 62n + 12345n; // far past Number.MAX_SAFE_INTEGER
     fake.addAgent(KEY, { firstOffset: big });
     fake.push(KEY, { id: 'wamid.1', text: { body: 'hi' } });
-    const r = await client.getUpdates(KEY, { offset: big.toString(), timeout: 0 });
+    const r = await client.getUpdates(KEY, {
+      offset: big.toString(),
+      timeout: 0,
+    });
     expect(r.status === 200 && r.nextOffset).toBe((big + 1n).toString());
     // And the same string goes back out unchanged.
     await client.getUpdates(KEY, { offset: (big + 1n).toString(), timeout: 0 });
-    expect(fake.polls().at(-1)?.query.get('offset')).toBe((big + 1n).toString());
+    expect(fake.polls().at(-1)?.query.get('offset')).toBe(
+      (big + 1n).toString(),
+    );
   });
 
   it('returns 204 when the poll times out empty', async () => {
@@ -95,11 +100,15 @@ describe('WhatsAppAgentApiClient (against the fake Agent API)', () => {
   it('never puts the key in an error message, stack or JSON form', async () => {
     const errors: unknown[] = [];
     errors.push(
-      await client.getUpdates(KEY, { offset: '0', timeout: 0 }).catch((e) => e),
+      await client
+        .getUpdates(KEY, { offset: '0', timeout: 0 })
+        .catch((e: unknown) => e),
     );
-    errors.push(await client.sendText(KEY, 'user:1', 'x').catch((e) => e));
+    errors.push(
+      await client.sendText(KEY, 'user:1', 'x').catch((e: unknown) => e),
+    );
     const dead = new WhatsAppAgentApiClient({ baseUrl: 'http://127.0.0.1:1' });
-    errors.push(await dead.markRead(KEY, 'wamid.1').catch((e) => e));
+    errors.push(await dead.markRead(KEY, 'wamid.1').catch((e: unknown) => e));
     for (const e of errors) {
       expect(e).toBeInstanceOf(AgentApiError);
       const err = e as AgentApiError;
@@ -111,9 +120,13 @@ describe('WhatsAppAgentApiClient (against the fake Agent API)', () => {
 
   it('sendText posts the documented body and returns the wamid', async () => {
     const a = fake.addAgent(KEY, { creator: 'user:42' });
-    const r = await client.sendText(KEY, 'user:42', 'hello', { previewUrl: true });
+    const r = await client.sendText(KEY, 'user:42', 'hello', {
+      previewUrl: true,
+    });
     expect(r.messageId).toBe('wamid.out.1');
-    expect(a.sent).toEqual([{ to: 'user:42', body: 'hello', previewUrl: true }]);
+    expect(a.sent).toEqual([
+      { to: 'user:42', body: 'hello', previewUrl: true },
+    ]);
   });
 
   it('sendText to anyone but the creator is 403 code 131005', async () => {
@@ -139,16 +152,20 @@ describe('WhatsAppAgentApiClient (against the fake Agent API)', () => {
     fake.addAgent(KEY);
     fake.maxHoldMs = 5000;
     const ac = new AbortController();
-    const p = client.getUpdates(KEY, { offset: '1000', timeout: 25 }, ac.signal);
+    const p = client.getUpdates(
+      KEY,
+      { offset: '1000', timeout: 25 },
+      ac.signal,
+    );
     setTimeout(() => ac.abort(), 30);
     const e = (await p.catch((x: unknown) => x)) as AgentApiError;
     expect(e.kind).toBe('aborted');
   });
 
   it('refuses an offset that is not a signed 64-bit integer', async () => {
-    await expect(
-      client.getUpdates(KEY, { offset: '1.5' }),
-    ).rejects.toThrow(/64-bit/);
+    await expect(client.getUpdates(KEY, { offset: '1.5' })).rejects.toThrow(
+      /64-bit/,
+    );
   });
 });
 

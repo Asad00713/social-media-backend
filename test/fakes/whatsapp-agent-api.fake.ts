@@ -1,4 +1,9 @@
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http';
+import {
+  createServer,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from 'http';
 import type { AddressInfo } from 'net';
 
 /**
@@ -186,10 +191,15 @@ export class FakeAgentApi {
     if (route === 'updates') return this.updates(agent, url, res);
     const json = (body ? JSON.parse(body) : {}) as Record<string, unknown>;
     if (route === 'messages') {
-      const to = String(json.to ?? '');
-      if (to !== agent.creator) return send(res, 403, err(131005, 'not creator'));
-      const text = (json.text ?? {}) as { body?: string; preview_url?: boolean };
-      if ((text.body ?? '').length > 4096) return send(res, 400, err(100, 'text.body'));
+      const to = typeof json.to === 'string' ? json.to : '';
+      if (to !== agent.creator)
+        return send(res, 403, err(131005, 'not creator'));
+      const text = (json.text ?? {}) as {
+        body?: string;
+        preview_url?: boolean;
+      };
+      if ((text.body ?? '').length > 4096)
+        return send(res, 400, err(100, 'text.body'));
       agent.sent.push({
         to,
         body: text.body ?? '',
@@ -205,8 +215,12 @@ export class FakeAgentApi {
         }),
       );
     }
-    const typing = (json.typing_indicator as { type?: string } | undefined)?.type === 'text';
-    agent.statuses.push({ messageId: String(json.message_id ?? ''), typing });
+    const typing =
+      (json.typing_indicator as { type?: string } | undefined)?.type === 'text';
+    agent.statuses.push({
+      messageId: typeof json.message_id === 'string' ? json.message_id : '',
+      typing,
+    });
     return send(res, 200, JSON.stringify({ success: true }));
   }
 
@@ -220,11 +234,18 @@ export class FakeAgentApi {
     const rawOffset = url.searchParams.get('offset');
     let offset = rawOffset === null ? head : BigInt(rawOffset);
     if (offset < 0n) offset = 0n;
-    const limit = Math.min(100, Number(url.searchParams.get('limit') ?? 50) || 50);
-    const timeoutSec = Math.max(0, Math.min(25, Number(url.searchParams.get('timeout') ?? 15)));
+    const limit = Math.min(
+      100,
+      Number(url.searchParams.get('limit') ?? 50) || 50,
+    );
+    const timeoutSec = Math.max(
+      0,
+      Math.min(25, Number(url.searchParams.get('timeout') ?? 15)),
+    );
 
     const tryAnswer = (): boolean => {
-      const start = offset < agent.firstOffset ? 0 : Number(offset - agent.firstOffset);
+      const start =
+        offset < agent.firstOffset ? 0 : Number(offset - agent.firstOffset);
       const slice = agent.entries.slice(start, start + limit);
       if (slice.length === 0) return false;
       const next = agent.firstOffset + BigInt(start + slice.length);
@@ -241,7 +262,9 @@ export class FakeAgentApi {
                   contacts: [
                     {
                       wa_id: agent.creator,
-                      ...(agent.profileName ? { profile: { name: agent.profileName } } : {}),
+                      ...(agent.profileName
+                        ? { profile: { name: agent.profileName } }
+                        : {}),
                     },
                   ],
                   messages: slice,
@@ -295,7 +318,9 @@ function err(code: number, details?: string): string {
       message: `(#${code}) fake`,
       type: 'OAuthException',
       code,
-      ...(details ? { error_data: { messaging_product: 'whatsapp', details } } : {}),
+      ...(details
+        ? { error_data: { messaging_product: 'whatsapp', details } }
+        : {}),
       fbtrace_id: 'FAKE-TRACE',
     },
   });

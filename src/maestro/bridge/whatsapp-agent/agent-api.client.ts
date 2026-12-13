@@ -153,7 +153,10 @@ export class WhatsAppAgentApiClient {
     this.baseUrl = (opts.baseUrl || DEFAULT_AGENT_API_BASE).replace(/\/+$/, '');
     this.pollReadGraceMs = opts.pollReadGraceMs ?? 10_000;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 30_000;
-    this.fetchImpl = opts.fetchImpl ?? ((input, init) => fetch(input, init));
+    this.fetchImpl =
+      opts.fetchImpl ??
+      ((input: string | URL | Request, init?: RequestInit) =>
+        fetch(input, init));
   }
 
   /**
@@ -212,7 +215,9 @@ export class WhatsAppAgentApiClient {
     return {
       status: 200,
       agentId:
-        entry?.id !== undefined && entry.id !== null ? String(entry.id) : null,
+        typeof entry?.id === 'string' || typeof entry?.id === 'number'
+          ? String(entry.id)
+          : null,
       contacts,
       messages,
       nextOffset,

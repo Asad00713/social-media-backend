@@ -31,7 +31,9 @@ describe('WhatsApp agent wiring', () => {
   });
 
   it('spreads the WhatsApp agent providers into the module', () => {
-    expect(mod).toMatch(/providers: \[[\s\S]*\.\.\.WHATSAPP_AGENT_PROVIDERS,[\s\S]*\]/);
+    expect(mod).toMatch(
+      /providers: \[[\s\S]*\.\.\.WHATSAPP_AGENT_PROVIDERS,[\s\S]*\]/,
+    );
   });
 
   it('the supervisor gates itself on the process role at bootstrap', () => {

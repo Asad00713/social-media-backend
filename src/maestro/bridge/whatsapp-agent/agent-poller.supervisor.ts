@@ -12,7 +12,10 @@ import type { Queue } from 'bullmq';
 import { randomUUID } from 'crypto';
 import { hostname } from 'os';
 import { QUEUES } from '../../../queue/queue.module';
-import { processRole, runsQueues } from '../../../common/process-role/process-role';
+import {
+  processRole,
+  runsQueues,
+} from '../../../common/process-role/process-role';
 import { dedupById } from '../../../channels/utils/webhook-dedup.util';
 import { decrypt } from '../../../common/utils/encryption.util';
 import { NotificationEmitterService } from '../../../notifications/notification-emitter.service';
@@ -148,7 +151,8 @@ export class AgentPollerSupervisor
   constructor(
     private readonly repo: WhatsAppAgentRepository,
     private readonly api: WhatsAppAgentApiClient,
-    @Inject(WA_AGENT_STORE_TOKEN) private readonly store: AgentCoordinationStore,
+    @Inject(WA_AGENT_STORE_TOKEN)
+    private readonly store: AgentCoordinationStore,
     @InjectQueue(QUEUES.MAESTRO_BRIDGE) private readonly queue: Queue,
     private readonly notifier: NotificationEmitterService,
     private readonly launch: MaestroLaunch,
@@ -181,10 +185,15 @@ export class AgentPollerSupervisor
   start(): void {
     if (this.timer || this.stopping) return;
     if (this.tuning.maxPollers === 0) {
-      this.logger.log('WhatsApp agent polling off (MAESTRO_WA_AGENT_MAX_POLLERS=0)');
+      this.logger.log(
+        'WhatsApp agent polling off (MAESTRO_WA_AGENT_MAX_POLLERS=0)',
+      );
       return;
     }
-    this.timer = setInterval(() => void this.reconcile(), this.tuning.reconcileMs);
+    this.timer = setInterval(
+      () => void this.reconcile(),
+      this.tuning.reconcileMs,
+    );
     this.timer.unref?.();
     void this.reconcile();
   }
@@ -226,7 +235,9 @@ export class AgentPollerSupervisor
     }
     // A user who is not (or no longer) allowed Maestro costs no polls.
     const wanted = new Map(
-      rows.filter((r) => this.launch.isEnabledFor(r.email)).map((r) => [r.id, r]),
+      rows
+        .filter((r) => this.launch.isEnabledFor(r.email))
+        .map((r) => [r.id, r]),
     );
     for (const [id, loop] of this.running) {
       if (!wanted.has(id)) loop.abort.abort();
@@ -287,7 +298,10 @@ export class AgentPollerSupervisor
     let lastStart = 0;
 
     while (!signal.aborted) {
-      await abortableSleep(lastStart + t.minPollIntervalMs - Date.now(), signal);
+      await abortableSleep(
+        lastStart + t.minPollIntervalMs - Date.now(),
+        signal,
+      );
       if (signal.aborted) break;
       let ours = false;
       try {
@@ -342,7 +356,10 @@ export class AgentPollerSupervisor
             errText(err),
           )
           .catch(() => undefined);
-        const exp = Math.min(t.backoffMaxMs, t.backoffBaseMs * 2 ** (failures - 1));
+        const exp = Math.min(
+          t.backoffMaxMs,
+          t.backoffBaseMs * 2 ** (failures - 1),
+        );
         await abortableSleep(exp / 2 + Math.random() * (exp / 2), signal);
       }
     }
@@ -382,7 +399,9 @@ export class AgentPollerSupervisor
         `key rejected (${err.http}/${err.code ?? '-'})`,
       );
       if (!transitioned) return; // someone else already did; notify once.
-      this.logger.warn(`agent ${row.id}: WhatsApp rejected the key; marked broken`);
+      this.logger.warn(
+        `agent ${row.id}: WhatsApp rejected the key; marked broken`,
+      );
       await this.notifier.maestroBridgeDisconnected(transitioned.userId, {
         channel: 'whatsapp',
         reason: 'key_invalid',

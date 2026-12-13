@@ -72,7 +72,9 @@ describe('WhatsAppAgentTransport', () => {
     expect(api.markRead).toHaveBeenCalledTimes(1);
     await jest.advanceTimersByTimeAsync(20_000);
     expect(api.markRead).toHaveBeenCalledTimes(2);
-    expect(api.markRead).toHaveBeenLastCalledWith('k', 'wamid.in', { typing: true });
+    expect(api.markRead).toHaveBeenLastCalledWith('k', 'wamid.in', {
+      typing: true,
+    });
     typing.stop();
     await jest.advanceTimersByTimeAsync(60_000);
     expect(api.markRead).toHaveBeenCalledTimes(2);
@@ -94,9 +96,14 @@ describe('WhatsAppAgentTransport', () => {
   it('asks for a link preview when the chunk carries a URL', async () => {
     const { transport, api } = build();
     await transport.replier(ctx).sendText('see https://x.test/a.jpg');
-    expect(api.sendText).toHaveBeenCalledWith('k', 'user:1', 'see https://x.test/a.jpg', {
-      previewUrl: true,
-    });
+    expect(api.sendText).toHaveBeenCalledWith(
+      'k',
+      'user:1',
+      'see https://x.test/a.jpg',
+      {
+        previewUrl: true,
+      },
+    );
   });
 
   it.each([
@@ -107,17 +114,22 @@ describe('WhatsAppAgentTransport', () => {
     ['a 403 (not the creator)', new AgentApiError('api', 403, 131005), 1],
     ['a 429', new AgentApiError('api', 429, 130429), 4],
     ['a 503 (not accepted)', new AgentApiError('api', 503, 131016), 4],
-  ])('%s: the right number of attempts, never throws', async (_n, err, attempts) => {
-    const { transport, api } = build();
-    api.sendText.mockRejectedValue(err);
-    await expect(transport.replier(ctx).sendText('hi')).resolves.toBeUndefined();
-    expect(api.sendText).toHaveBeenCalledTimes(attempts);
-  });
+  ])(
+    '%s: the right number of attempts, never throws',
+    async (_n, err, attempts) => {
+      const { transport, api } = build();
+      api.sendText.mockRejectedValue(err);
+      await expect(
+        transport.replier(ctx).sendText('hi'),
+      ).resolves.toBeUndefined();
+      expect(api.sendText).toHaveBeenCalledTimes(attempts);
+    },
+  );
 
   it('sendChoices renders a numbered list', async () => {
     const { transport, api } = build();
     await transport.replier(ctx).sendChoices('Pick one', ['A', 'B']);
-    expect(api.sendText.mock.calls[0][2]).toBe(
+    expect((api.sendText.mock.calls[0] as unknown[])[2]).toBe(
       'Pick one\n\n1. A\n2. B\n\nReply with the number.',
     );
   });

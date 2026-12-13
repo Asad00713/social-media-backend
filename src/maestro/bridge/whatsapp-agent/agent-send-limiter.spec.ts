@@ -1,5 +1,8 @@
 import { InMemoryAgentCoordinationStore } from '../../../../test/fakes/agent-coordination.fake';
-import { AGENT_SEND_LIMIT_PER_MIN, AgentSendLimiter } from './agent-send-limiter';
+import {
+  AGENT_SEND_LIMIT_PER_MIN,
+  AgentSendLimiter,
+} from './agent-send-limiter';
 
 /** A virtual clock the limiter sleeps on: sleeping advances time instantly. */
 function virtualClock() {
@@ -71,7 +74,8 @@ describe('AgentSendLimiter', () => {
       new InMemoryAgentCoordinationStore(clock.now),
       clock,
     );
-    for (let i = 0; i < 12; i++) await limiter.send('a', () => Promise.resolve());
+    for (let i = 0; i < 12; i++)
+      await limiter.send('a', () => Promise.resolve());
     await limiter.send('b', () => Promise.resolve());
     expect(clock.sleeps).toHaveLength(0);
   });

@@ -512,7 +512,9 @@ export class MaestroBridgeProcessor extends WorkerHost {
    */
   private async handleWhatsAppAgent(data: WhatsAppAgentJobData): Promise<void> {
     if (!this.waAgent) {
-      this.logger.error('whatsapp-agent job but no WhatsAppAgentTransport wired');
+      this.logger.error(
+        'whatsapp-agent job but no WhatsAppAgentTransport wired',
+      );
       return;
     }
     const msg = data.message;
@@ -520,14 +522,13 @@ export class MaestroBridgeProcessor extends WorkerHost {
     const ctx = await this.waAgent.open(data);
     if (!ctx) return;
     if (!this.launch.isEnabledFor(ctx.email)) {
-      await this.waAgent
-        .replier(ctx)
-        .sendText(MAESTRO_BRIDGE_COMING_SOON_TEXT);
+      await this.waAgent.replier(ctx).sendText(MAESTRO_BRIDGE_COMING_SOON_TEXT);
       return;
     }
     const firstHello = await this.waAgent.recordInbound(ctx, data);
     try {
-      if (firstHello) await this.waAgent.replier(ctx).sendText(BRIDGE_WELCOME_TEXT);
+      if (firstHello)
+        await this.waAgent.replier(ctx).sendText(BRIDGE_WELCOME_TEXT);
       if (msg.type !== 'text') {
         // v1 is text only; see the TODO on WA_AGENT_TEXT_ONLY_REPLY.
         await this.waAgent.markRead(ctx, msg.id);

@@ -2,7 +2,10 @@ import type { ConfigService } from '@nestjs/config';
 import { FakeAgentApi } from '../../../../test/fakes/whatsapp-agent-api.fake';
 import { InMemoryAgentCoordinationStore } from '../../../../test/fakes/agent-coordination.fake';
 import { encrypt } from '../../../common/utils/encryption.util';
-import { MaestroBridgeProcessor, BRIDGE_WELCOME_TEXT } from './maestro-bridge.processor';
+import {
+  MaestroBridgeProcessor,
+  BRIDGE_WELCOME_TEXT,
+} from './maestro-bridge.processor';
 import {
   MAESTRO_BRIDGE_COMING_SOON_TEXT,
   MaestroLaunch,
@@ -98,7 +101,7 @@ describe('MaestroBridgeProcessor: WhatsApp agent transport', () => {
     };
     const repo = {
       findById: jest.fn(() => Promise.resolve(row)),
-      recordInbound: jest.fn((_id: string, _p: { from: string }) => {
+      recordInbound: jest.fn(() => {
         const firstHello = row.status === 'awaiting_hello';
         row.status = 'active';
         return Promise.resolve({ firstHello });
@@ -127,7 +130,9 @@ describe('MaestroBridgeProcessor: WhatsApp agent transport', () => {
         .mockResolvedValue(opts.answer ?? { text: 'agent answer' }),
     };
     const users = {
-      findOne: jest.fn().mockResolvedValue({ id: 'user-1', email: 'tester@x.test' }),
+      findOne: jest
+        .fn()
+        .mockResolvedValue({ id: 'user-1', email: 'tester@x.test' }),
     };
     const workspaces = {
       findAllByUser: jest.fn().mockResolvedValue([
@@ -158,7 +163,18 @@ describe('MaestroBridgeProcessor: WhatsApp agent transport', () => {
       users as never,
       transport,
     );
-    return { processor, repo, links, maestro, users, events, whatsapp, telegram, row, link };
+    return {
+      processor,
+      repo,
+      links,
+      maestro,
+      users,
+      events,
+      whatsapp,
+      telegram,
+      row,
+      link,
+    };
   }
 
   const sent = () => fake.sentTo(KEY).map((s) => s.body);
@@ -202,7 +218,11 @@ describe('MaestroBridgeProcessor: WhatsApp agent transport', () => {
     await t.processor.process(job(textJob('hi')));
     expect(sent()).toEqual([BRIDGE_WELCOME_TEXT, 'agent answer']);
     await t.processor.process(job(textJob('again')));
-    expect(sent()).toEqual([BRIDGE_WELCOME_TEXT, 'agent answer', 'agent answer']);
+    expect(sent()).toEqual([
+      BRIDGE_WELCOME_TEXT,
+      'agent answer',
+      'agent answer',
+    ]);
   });
 
   it('marks the message read with a typing indicator before answering', async () => {
@@ -236,7 +256,9 @@ describe('MaestroBridgeProcessor: WhatsApp agent transport', () => {
       answer: {
         text: 'Ready to post.',
         question: {
-          questions: [{ question: 'Publish now?', options: ['Yes, publish', 'No'] }],
+          questions: [
+            { question: 'Publish now?', options: ['Yes, publish', 'No'] },
+          ],
         },
       },
     });
@@ -245,13 +267,19 @@ describe('MaestroBridgeProcessor: WhatsApp agent transport', () => {
     t.maestro.runHeadlessTurn.mockResolvedValue({ text: 'Published.' });
     await t.processor.process(job(textJob('1')));
     expect(t.maestro.runHeadlessTurn).toHaveBeenLastCalledWith(
-      expect.objectContaining({ message: 'Yes, publish', sourceChannel: 'whatsapp' }),
+      expect.objectContaining({
+        message: 'Yes, publish',
+        sourceChannel: 'whatsapp',
+      }),
     );
   });
 
   it('splits a reply over 4096 characters into ordered messages', async () => {
     const para = 'x'.repeat(3000);
-    const t = build({ status: 'active', answer: { text: `${para}\n\n${para}` } });
+    const t = build({
+      status: 'active',
+      answer: { text: `${para}\n\n${para}` },
+    });
     await t.processor.process(job(textJob('long please')));
     expect(sent()).toEqual([para, para]);
   });
@@ -266,7 +294,11 @@ describe('MaestroBridgeProcessor: WhatsApp agent transport', () => {
   });
 
   it('a listed tester passes while Maestro is off for everyone else', async () => {
-    const t = build({ enabled: 'false', testers: 'Tester@X.test', status: 'active' });
+    const t = build({
+      enabled: 'false',
+      testers: 'Tester@X.test',
+      status: 'active',
+    });
     await t.processor.process(job(textJob('hi')));
     expect(t.maestro.runHeadlessTurn).toHaveBeenCalledTimes(1);
   });
@@ -303,7 +335,9 @@ describe('MaestroBridgeProcessor: WhatsApp agent transport', () => {
   it('a 500 on send is not resent (it may have been delivered) and never throws', async () => {
     const t = build({ status: 'active' });
     fake.failNext('messages', { status: 500, code: 2 });
-    await expect(t.processor.process(job(textJob('hi')))).resolves.toBeUndefined();
+    await expect(
+      t.processor.process(job(textJob('hi'))),
+    ).resolves.toBeUndefined();
     const attempts = fake.requests.filter((r) => r.route === 'messages');
     expect(attempts).toHaveLength(1);
     expect(t.maestro.runHeadlessTurn).toHaveBeenCalledTimes(1);
@@ -318,12 +352,15 @@ describe('MaestroBridgeProcessor: WhatsApp agent transport', () => {
     expect(fake.requests.filter((r) => r.route === 'messages')).toHaveLength(3);
   });
 
-  it.each(['broken', 'disconnected'])('a %s connection drops the job silently', async (status) => {
-    const t = build({ status });
-    await t.processor.process(job(textJob('hi')));
-    expect(sent()).toEqual([]);
-    expect(t.maestro.runHeadlessTurn).not.toHaveBeenCalled();
-  });
+  it.each(['broken', 'disconnected'])(
+    'a %s connection drops the job silently',
+    async (status) => {
+      const t = build({ status });
+      await t.processor.process(job(textJob('hi')));
+      expect(sent()).toEqual([]);
+      expect(t.maestro.runHeadlessTurn).not.toHaveBeenCalled();
+    },
+  );
 
   it('a revoked link drops the job silently', async () => {
     const t = build({ status: 'active' });

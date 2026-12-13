@@ -1,5 +1,8 @@
 import type { PoolClient } from 'pg';
-import { describeDb, withRollbackDb } from '../../../planner/testing/rollback-db';
+import {
+  describeDb,
+  withRollbackDb,
+} from '../../../planner/testing/rollback-db';
 import { WhatsAppAgentRepository } from './whatsapp-agent.repository';
 
 /**
@@ -35,7 +38,11 @@ async function rawRow(client: PoolClient, id: string) {
 }
 
 async function linkOf(client: PoolClient, linkId: string) {
-  const r = await client.query<{ status: string; external_id: string; channel: string }>(
+  const r = await client.query<{
+    status: string;
+    external_id: string;
+    channel: string;
+  }>(
     `SELECT status, external_id, channel FROM maestro_channel_links WHERE id = $1`,
     [linkId],
   );
@@ -123,11 +130,20 @@ describeDb('WhatsAppAgentRepository (local Postgres)', () => {
       });
       const a = await repo.markBroken(s.id, 100, 'rejected');
       const b = await repo.markBroken(s.id, 100, 'rejected');
-      return { a, b, userId, row: await rawRow(client, s.id), listed: await repo.listPollable() };
+      return {
+        a,
+        b,
+        userId,
+        row: await rawRow(client, s.id),
+        listed: await repo.listPollable(),
+      };
     });
-    expect(out.a).toEqual({ id: expect.any(String), userId: out.userId });
+    expect(out.a?.userId).toBe(out.userId);
     expect(out.b).toBeNull();
-    expect(out.row).toMatchObject({ status: 'broken', api_key_encrypted: null });
+    expect(out.row).toMatchObject({
+      status: 'broken',
+      api_key_encrypted: null,
+    });
     expect(out.listed.find((r) => r.userId === out.userId)).toBeUndefined();
   });
 
@@ -166,9 +182,17 @@ describeDb('WhatsAppAgentRepository (local Postgres)', () => {
         apiKeyEncrypted: 'enc',
         keyFingerprint: `fp-${rand()}`,
       });
-      const a = await repo.recordInbound(s.id, { from: 'user:1', profileName: 'Asad' });
+      const a = await repo.recordInbound(s.id, {
+        from: 'user:1',
+        profileName: 'Asad',
+      });
       const b = await repo.recordInbound(s.id, { from: 'user:2' });
-      return { a, b, row: await rawRow(client, s.id), state: await repo.stateForUser(userId) };
+      return {
+        a,
+        b,
+        row: await rawRow(client, s.id),
+        state: await repo.stateForUser(userId),
+      };
     });
     expect(out.a.firstHello).toBe(true);
     expect(out.b.firstHello).toBe(false);

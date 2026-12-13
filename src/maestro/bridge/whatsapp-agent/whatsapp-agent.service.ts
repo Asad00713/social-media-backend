@@ -85,7 +85,8 @@ export class WhatsAppAgentService {
       throw new ConflictException({
         statusCode: 409,
         code: WA_AGENT_ERRORS.KEY_TAKEN,
-        message: 'This WhatsApp agent is already connected to another Schedura account.',
+        message:
+          'This WhatsApp agent is already connected to another Schedura account.',
       });
     }
     if (bound) {
@@ -111,7 +112,8 @@ export class WhatsAppAgentService {
         throw new ConflictException({
           statusCode: 409,
           code: WA_AGENT_ERRORS.KEY_TAKEN,
-          message: 'This WhatsApp agent is already connected to another Schedura account.',
+          message:
+            'This WhatsApp agent is already connected to another Schedura account.',
         });
       }
       throw err;

@@ -46,13 +46,24 @@ describe('BridgeService.listLinks', () => {
     const agents = {
       statesForLinks: jest.fn().mockResolvedValue(new Map([['agent', state]])),
     };
-    const svc = new BridgeService({} as never, {} as never, {} as never, agents as never);
+    const svc = new BridgeService(
+      {} as never,
+      {} as never,
+      {} as never,
+      agents as never,
+    );
 
     const out = await svc.listLinks('user-1');
 
     expect(agents.statesForLinks).toHaveBeenCalledWith(['agent']);
     expect(out).toEqual([
-      { id: 'tg', channel: 'telegram', displayName: 'Asad', defaultWorkspaceId: 'ws-1', status: 'active' },
+      {
+        id: 'tg',
+        channel: 'telegram',
+        displayName: 'Asad',
+        defaultWorkspaceId: 'ws-1',
+        status: 'active',
+      },
       {
         id: 'cloud',
         channel: 'whatsapp',

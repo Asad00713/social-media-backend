@@ -37,6 +37,17 @@ async function waitFor(fn: () => boolean, ms = 3000): Promise<void> {
 }
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** A client whose every poll returns at most one message (a chatty user). */
+class OnePerPollClient extends WhatsAppAgentApiClient {
+  override getUpdates(
+    key: string,
+    p: { offset?: string; limit?: number; timeout?: number },
+    signal?: AbortSignal,
+  ) {
+    return super.getUpdates(key, { ...p, limit: 1 }, signal);
+  }
+}
+
 /** In-memory stand-in for the repository: one row, real transition rules. */
 class FakeRepo {
   rows = new Map<string, PollableAgent & { key: string | null }>();
@@ -64,7 +75,8 @@ class FakeRepo {
   listPollable = jest.fn(() =>
     Promise.resolve(
       [...this.rows.values()].filter(
-        (r) => (r.status === 'awaiting_hello' || r.status === 'active') && r.key,
+        (r) =>
+          (r.status === 'awaiting_hello' || r.status === 'active') && r.key,
       ),
     ),
   );
@@ -101,13 +113,21 @@ class FakeRepo {
 
 /** BullMQ stand-in with the dedup-key semantics the supervisor relies on. */
 class FakeQueue {
-  jobs: Array<{ name: string; data: WhatsAppAgentJobData; opts: Record<string, unknown> }> = [];
+  jobs: Array<{
+    name: string;
+    data: WhatsAppAgentJobData;
+    opts: Record<string, unknown>;
+  }> = [];
   dedupKeys = new Set<string>();
   deduped = 0;
   failTimes = 0;
   constructor(private readonly events: string[]) {}
   add = jest.fn(
-    (name: string, data: WhatsAppAgentJobData, opts: Record<string, unknown>) => {
+    (
+      name: string,
+      data: WhatsAppAgentJobData,
+      opts: Record<string, unknown>,
+    ) => {
       if (this.failTimes > 0) {
         this.failTimes -= 1;
         return Promise.reject(new Error('redis down'));
@@ -152,16 +172,21 @@ describe('AgentPollerSupervisor (against the fake Agent API)', () => {
       tuning?: Partial<AgentPollerTuning>;
       allowed?: (email: string | null) => boolean;
       env?: Record<string, string>;
+      api?: WhatsAppAgentApiClient;
     } = {},
   ) {
     const repo = opts.repo ?? new FakeRepo();
     const queue = new FakeQueue(repo.events);
-    const notifier = { maestroBridgeDisconnected: jest.fn().mockResolvedValue(undefined) };
+    const notifier = {
+      maestroBridgeDisconnected: jest.fn().mockResolvedValue(undefined),
+    };
     const launch = { isEnabledFor: jest.fn(opts.allowed ?? (() => true)) };
-    const config = { get: (k: string) => opts.env?.[k] } as unknown as ConfigService;
+    const config = {
+      get: (k: string) => opts.env?.[k],
+    } as unknown as ConfigService;
     const sup = new AgentPollerSupervisor(
       repo as never,
-      new WhatsAppAgentApiClient({ baseUrl: fake.baseUrl }),
+      opts.api ?? new WhatsAppAgentApiClient({ baseUrl: fake.baseUrl }),
       store,
       queue as never,
       notifier as never,
@@ -176,7 +201,11 @@ describe('AgentPollerSupervisor (against the fake Agent API)', () => {
   it('first start polls offset=0 and drops the backlog older than connected_at', async () => {
     fake.addAgent(KEY);
     const old = String(Math.floor(Date.now() / 1000) - 3600);
-    fake.push(KEY, { id: 'wamid.old', timestamp: old, text: { body: 'last week' } });
+    fake.push(KEY, {
+      id: 'wamid.old',
+      timestamp: old,
+      text: { body: 'last week' },
+    });
     fake.push(KEY, { id: 'wamid.new', text: { body: 'hi' } });
     const t = build();
     t.repo.add();
@@ -195,7 +224,11 @@ describe('AgentPollerSupervisor (against the fake Agent API)', () => {
     t.repo.add();
     await t.sup.reconcile();
     await waitFor(() => t.repo.events.includes('offset:1002'));
-    expect(t.repo.events.slice(0, 3)).toEqual(['job:wamid.1', 'job:wamid.2', 'offset:1002']);
+    expect(t.repo.events.slice(0, 3)).toEqual([
+      'job:wamid.1',
+      'job:wamid.2',
+      'offset:1002',
+    ]);
   });
 
   it('a failed enqueue keeps the offset, so the message is retried, not lost', async () => {
@@ -208,7 +241,12 @@ describe('AgentPollerSupervisor (against the fake Agent API)', () => {
     await waitFor(() => t.repo.rows.get('row-1')?.pollOffset === '1001');
     expect(t.queue.jobs.map((j) => j.data.message.id)).toEqual(['wamid.1']);
     // Both polls asked for the same offset: the first one was never stored.
-    expect(fake.polls().slice(0, 2).map((p) => p.query.get('offset'))).toEqual(['0', '0']);
+    expect(
+      fake
+        .polls()
+        .slice(0, 2)
+        .map((p) => p.query.get('offset')),
+    ).toEqual(['0', '0']);
   });
 
   it('a crash between enqueue and storing the offset causes no duplicate turn', async () => {
@@ -237,7 +275,9 @@ describe('AgentPollerSupervisor (against the fake Agent API)', () => {
     t.repo.add({ pollOffset: '1000' });
     await t.sup.reconcile();
     await waitFor(() => fake.polls().length >= 3);
-    expect(new Set(fake.polls().map((p) => p.query.get('offset')))).toEqual(new Set(['1000']));
+    expect(new Set(fake.polls().map((p) => p.query.get('offset')))).toEqual(
+      new Set(['1000']),
+    );
     expect(t.repo.rows.get('row-1')?.pollOffset).toBe('1000');
   });
 
@@ -249,7 +289,9 @@ describe('AgentPollerSupervisor (against the fake Agent API)', () => {
     t.repo.add({ pollOffset: big.toString() });
     await t.sup.reconcile();
     const next = (big + 1n).toString();
-    await waitFor(() => fake.polls().some((p) => p.query.get('offset') === next));
+    await waitFor(() =>
+      fake.polls().some((p) => p.query.get('offset') === next),
+    );
     expect(t.repo.rows.get('row-1')?.pollOffset).toBe(next);
   });
 
@@ -281,7 +323,9 @@ describe('AgentPollerSupervisor (against the fake Agent API)', () => {
     expect(gaps[2]).toBeGreaterThan(gaps[0]);
     expect(gaps[2]).toBeGreaterThanOrEqual(75);
     expect(t.repo.failures).toEqual([2, 2, 130429]);
-    expect(new Set(fake.polls().map((p) => p.query.get('offset')))).toEqual(new Set(['1000']));
+    expect(new Set(fake.polls().map((p) => p.query.get('offset')))).toEqual(
+      new Set(['1000']),
+    );
   });
 
   it('a rejected key (400 code 100) marks the row broken and notifies exactly once', async () => {
@@ -296,10 +340,13 @@ describe('AgentPollerSupervisor (against the fake Agent API)', () => {
     expect(t.repo.rows.get('row-1')?.status).toBe('broken');
     expect(t.repo.rows.get('row-1')?.key).toBeNull();
     expect(t.notifier.maestroBridgeDisconnected).toHaveBeenCalledTimes(1);
-    expect(t.notifier.maestroBridgeDisconnected).toHaveBeenCalledWith('user-1', {
-      channel: 'whatsapp',
-      reason: 'key_invalid',
-    });
+    expect(t.notifier.maestroBridgeDisconnected).toHaveBeenCalledWith(
+      'user-1',
+      {
+        channel: 'whatsapp',
+        reason: 'key_invalid',
+      },
+    );
     expect(fake.polls()).toHaveLength(1);
   });
 
@@ -324,27 +371,24 @@ describe('AgentPollerSupervisor (against the fake Agent API)', () => {
 
   it('paces poll starts at minPollIntervalMs even when every poll has messages', async () => {
     fake.addAgent(KEY);
-    for (let i = 0; i < 40; i++) fake.push(KEY, { id: `wamid.${i}`, text: { body: 'x' } });
-    const t = build({ tuning: { minPollIntervalMs: 60 } });
-    t.repo.add();
+    for (let i = 0; i < 40; i++)
+      fake.push(KEY, { id: `wamid.${i}`, text: { body: 'x' } });
     // limit=100 would drain all 40 at once; make every poll return 1.
-    const realGet = WhatsAppAgentApiClient.prototype.getUpdates;
-    jest
-      .spyOn(WhatsAppAgentApiClient.prototype, 'getUpdates')
-      .mockImplementation(function (this: WhatsAppAgentApiClient, key, p, s) {
-        return realGet.call(this, key, { ...p, limit: 1 }, s);
-      });
+    const api = new OnePerPollClient({ baseUrl: fake.baseUrl });
+    const t = build({ tuning: { minPollIntervalMs: 60 }, api });
+    t.repo.add();
     await t.sup.reconcile();
     await waitFor(() => fake.polls().length >= 6);
     const at = fake.polls().map((p) => p.at);
     for (let i = 1; i < at.length; i++) {
       expect(at[i] - at[i - 1]).toBeGreaterThanOrEqual(55);
     }
-    jest.restoreAllMocks();
   });
 
   it('the real pacing keeps one agent under WhatsApp’s 15 polls/min', () => {
-    expect(60_000 / DEFAULT_POLLER_TUNING.minPollIntervalMs).toBeLessThanOrEqual(15);
+    expect(
+      60_000 / DEFAULT_POLLER_TUNING.minPollIntervalMs,
+    ).toBeLessThanOrEqual(15);
     // A poll can return instantly (a chatty user), so pacing alone must hold it.
     expect(DEFAULT_POLLER_TUNING.pollTimeoutSec).toBeLessThanOrEqual(25);
   });
@@ -360,7 +404,9 @@ describe('AgentPollerSupervisor (against the fake Agent API)', () => {
     await pause(400);
     await Promise.all([a.sup.reconcile(), b.sup.reconcile()]);
     await pause(200);
-    const owners = [a.sup.activeAgentIds, b.sup.activeAgentIds].filter((x) => x.length);
+    const owners = [a.sup.activeAgentIds, b.sup.activeAgentIds].filter(
+      (x) => x.length,
+    );
     expect(owners).toEqual([['row-1']]);
     // A second concurrent poller would have replaced a held poll (409) and
     // recorded failures; neither happened.
@@ -376,7 +422,10 @@ describe('AgentPollerSupervisor (against the fake Agent API)', () => {
     await a.sup.reconcile();
     await waitFor(() => fake.polls().length >= 1);
     // Someone else now owns the lease (A's expired while it was stalled).
-    store.leases.set(pollLeaseKey('row-1'), { owner: 'ghost', expiresAt: Date.now() + 80 });
+    store.leases.set(pollLeaseKey('row-1'), {
+      owner: 'ghost',
+      expiresAt: Date.now() + 80,
+    });
     await waitFor(() => a.sup.activeAgentIds.length === 0);
 
     const b = build({ repo });
@@ -409,12 +458,15 @@ describe('AgentPollerSupervisor (against the fake Agent API)', () => {
     expect(t.repo.listPollable).not.toHaveBeenCalled();
   });
 
-  it.each(['worker', 'all', undefined])('ROLE=%s starts polling', async (role) => {
-    if (role) process.env.ROLE = role;
-    const t = build();
-    t.sup.onApplicationBootstrap();
-    await waitFor(() => t.repo.listPollable.mock.calls.length > 0);
-  });
+  it.each(['worker', 'all', undefined])(
+    'ROLE=%s starts polling',
+    async (role) => {
+      if (role) process.env.ROLE = role;
+      const t = build();
+      t.sup.onApplicationBootstrap();
+      await waitFor(() => t.repo.listPollable.mock.calls.length > 0);
+    },
+  );
 
   it('MAESTRO_WA_AGENT_MAX_POLLERS=0 turns polling off', () => {
     const t = build({ env: { MAESTRO_WA_AGENT_MAX_POLLERS: '0' }, tuning: {} });
@@ -476,7 +528,9 @@ describe('isBacklog', () => {
   const connectedAt = new Date('2026-12-13T10:00:00.400Z');
   const sec = Math.floor(connectedAt.getTime() / 1000);
   it('drops a message from before the connection', () => {
-    expect(isBacklog({ timestamp: String(sec - 3600) }, connectedAt, 30)).toBe(true);
+    expect(isBacklog({ timestamp: String(sec - 3600) }, connectedAt, 30)).toBe(
+      true,
+    );
   });
   it('keeps one in the connect second (timestamps are whole seconds)', () => {
     expect(isBacklog({ timestamp: String(sec) }, connectedAt, 30)).toBe(false);

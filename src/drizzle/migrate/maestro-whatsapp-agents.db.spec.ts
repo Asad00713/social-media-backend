@@ -124,7 +124,12 @@ describeDb('migration 0107 maestro whatsapp agents', () => {
   });
 
   it.each([
-    ['a disconnected row that still holds its key', 'disconnected', 'enc', 'fp'],
+    [
+      'a disconnected row that still holds its key',
+      'disconnected',
+      'enc',
+      'fp',
+    ],
     ['a broken row that still holds its key', 'broken', 'enc', null],
     ['a live row without a key', 'active', null, null],
   ])('refuses %s (CHECK)', async (_n, status, key, fp) => {

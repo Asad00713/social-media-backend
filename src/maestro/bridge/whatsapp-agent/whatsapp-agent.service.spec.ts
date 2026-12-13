@@ -46,7 +46,9 @@ describe('WhatsAppAgentService', () => {
     const repo = {
       findByFingerprint: jest.fn().mockResolvedValue(null),
       stateForUser: jest.fn().mockResolvedValue(null),
-      connect: jest.fn((_p: Record<string, string>) => Promise.resolve(state())),
+      connect: jest.fn<Promise<WhatsAppAgentState>, [Record<string, string>]>(
+        () => Promise.resolve(state()),
+      ),
       disconnect: jest.fn().mockResolvedValue(1),
     };
     const workspaces = { findOne: jest.fn().mockResolvedValue({ id: WS }) };
@@ -62,7 +64,10 @@ describe('WhatsAppAgentService', () => {
     const e = await p.catch((x: unknown) => x);
     expect(e).toBeInstanceOf(HttpException);
     const ex = e as HttpException;
-    return { status: ex.getStatus(), body: ex.getResponse() as { code?: string } };
+    return {
+      status: ex.getStatus(),
+      body: ex.getResponse() as { code?: string },
+    };
   }
 
   it('a valid key: one validation call, stored encrypted, awaiting the hello', async () => {
@@ -94,7 +99,9 @@ describe('WhatsAppAgentService', () => {
     fake.addAgent(KEY);
     const t = build();
     t.workspaces.findOne.mockRejectedValue(new NotFoundException());
-    await expect(t.service.connect('user-1', WS, KEY)).rejects.toThrow(NotFoundException);
+    await expect(t.service.connect('user-1', WS, KEY)).rejects.toThrow(
+      NotFoundException,
+    );
     expect(t.workspaces.findOne).toHaveBeenCalledWith(WS, 'user-1');
     expect(fake.polls()).toHaveLength(0);
     expect(t.repo.connect).not.toHaveBeenCalled();
@@ -113,7 +120,8 @@ describe('WhatsAppAgentService', () => {
     fake.failNext('updates', { status: 409, code: 1752041 });
     const t = build();
     const e = await errorOf(t.service.connect('user-1', WS, KEY));
-    expect(e).toEqual({ status: 409, body: expect.objectContaining({ code: WA_AGENT_ERRORS.KEY_IN_USE }) });
+    expect(e.status).toBe(409);
+    expect(e.body.code).toBe(WA_AGENT_ERRORS.KEY_IN_USE);
   });
 
   it.each([
@@ -142,7 +150,9 @@ describe('WhatsAppAgentService', () => {
   it('a race on the unique key index is the same 409', async () => {
     fake.addAgent(KEY);
     const t = build();
-    t.repo.connect.mockRejectedValue(Object.assign(new Error('dup'), { code: '23505' }));
+    t.repo.connect.mockRejectedValue(
+      Object.assign(new Error('dup'), { code: '23505' }),
+    );
     const e = await errorOf(t.service.connect('user-1', WS, KEY));
     expect(e.body.code).toBe(WA_AGENT_ERRORS.KEY_TAKEN);
   });
@@ -151,7 +161,9 @@ describe('WhatsAppAgentService', () => {
     fake.addAgent(KEY);
     const t = build();
     t.repo.findByFingerprint.mockResolvedValue({ userId: 'user-1' });
-    t.repo.stateForUser.mockResolvedValue(state({ status: 'active', profileName: 'Asad' }));
+    t.repo.stateForUser.mockResolvedValue(
+      state({ status: 'active', profileName: 'Asad' }),
+    );
     const res = await t.service.connect('user-1', WS, KEY);
     expect(res.agent.status).toBe('active');
     expect(fake.polls()).toHaveLength(0);
@@ -160,17 +172,27 @@ describe('WhatsAppAgentService', () => {
 
   it('disconnect wipes through the repository and answers { agent: null }', async () => {
     const t = build();
-    await expect(t.service.disconnect('user-1')).resolves.toEqual({ agent: null });
+    await expect(t.service.disconnect('user-1')).resolves.toEqual({
+      agent: null,
+    });
     expect(t.repo.disconnect).toHaveBeenCalledWith('user-1');
   });
 
   it('status never carries key material', async () => {
     const t = build();
-    t.repo.stateForUser.mockResolvedValue(state({ status: 'broken', lastErrorCode: 100 }));
+    t.repo.stateForUser.mockResolvedValue(
+      state({ status: 'broken', lastErrorCode: 100 }),
+    );
     const res = await t.service.status('user-1');
     expect(res.agent).toMatchObject({ status: 'broken', lastErrorCode: 100 });
     expect(Object.keys(res.agent ?? {}).sort()).toEqual(
-      ['connectedAt', 'lastErrorCode', 'lastInboundAt', 'profileName', 'status'].sort(),
+      [
+        'connectedAt',
+        'lastErrorCode',
+        'lastInboundAt',
+        'profileName',
+        'status',
+      ].sort(),
     );
   });
 });
@@ -178,24 +200,59 @@ describe('WhatsAppAgentService', () => {
 describe('ConnectWhatsAppAgentDto', () => {
   async function errors(body: Record<string, unknown>) {
     const dto = plainToInstance(ConnectWhatsAppAgentDto, body);
-    const errs = await validate(dto, { whitelist: true, forbidNonWhitelisted: true });
+    const errs = await validate(dto, {
+      whitelist: true,
+      forbidNonWhitelisted: true,
+    });
     return { dto, props: errs.map((e) => e.property).sort() };
   }
 
   it('accepts a key with consent, trimmed', async () => {
-    const r = await errors({ workspaceId: WS, apiKey: '  abc123  ', acceptedTerms: true });
+    const r = await errors({
+      workspaceId: WS,
+      apiKey: '  abc123  ',
+      acceptedTerms: true,
+    });
     expect(r.props).toEqual([]);
     expect(r.dto.apiKey).toBe('abc123');
   });
 
   it.each([
-    ['no consent', { workspaceId: WS, apiKey: 'k', acceptedTerms: false }, ['acceptedTerms']],
-    ['consent as a string', { workspaceId: WS, apiKey: 'k', acceptedTerms: 'true' }, ['acceptedTerms']],
-    ['an empty key', { workspaceId: WS, apiKey: '   ', acceptedTerms: true }, ['apiKey']],
-    ['a key with a space', { workspaceId: WS, apiKey: 'a b', acceptedTerms: true }, ['apiKey']],
-    ['a huge key', { workspaceId: WS, apiKey: 'k'.repeat(513), acceptedTerms: true }, ['apiKey']],
-    ['a non-uuid workspace', { workspaceId: 'ws-1', apiKey: 'k', acceptedTerms: true }, ['workspaceId']],
-    ['an extra field', { workspaceId: WS, apiKey: 'k', acceptedTerms: true, userId: 'x' }, ['userId']],
+    [
+      'no consent',
+      { workspaceId: WS, apiKey: 'k', acceptedTerms: false },
+      ['acceptedTerms'],
+    ],
+    [
+      'consent as a string',
+      { workspaceId: WS, apiKey: 'k', acceptedTerms: 'true' },
+      ['acceptedTerms'],
+    ],
+    [
+      'an empty key',
+      { workspaceId: WS, apiKey: '   ', acceptedTerms: true },
+      ['apiKey'],
+    ],
+    [
+      'a key with a space',
+      { workspaceId: WS, apiKey: 'a b', acceptedTerms: true },
+      ['apiKey'],
+    ],
+    [
+      'a huge key',
+      { workspaceId: WS, apiKey: 'k'.repeat(513), acceptedTerms: true },
+      ['apiKey'],
+    ],
+    [
+      'a non-uuid workspace',
+      { workspaceId: 'ws-1', apiKey: 'k', acceptedTerms: true },
+      ['workspaceId'],
+    ],
+    [
+      'an extra field',
+      { workspaceId: WS, apiKey: 'k', acceptedTerms: true, userId: 'x' },
+      ['userId'],
+    ],
   ])('rejects %s', async (_n, body, props) => {
     expect((await errors(body)).props).toEqual(props);
   });

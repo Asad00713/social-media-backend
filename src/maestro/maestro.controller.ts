@@ -128,11 +128,7 @@ export class MaestroController {
     @CurrentUser() user: { userId: string; email: string },
     @Body() dto: ConnectWhatsAppAgentDto,
   ) {
-    return this.whatsappAgent.connect(
-      user.userId,
-      dto.workspaceId,
-      dto.apiKey,
-    );
+    return this.whatsappAgent.connect(user.userId, dto.workspaceId, dto.apiKey);
   }
 
   /** Disconnect it: the key is wiped. Idempotent. `{ agent: null }`. */

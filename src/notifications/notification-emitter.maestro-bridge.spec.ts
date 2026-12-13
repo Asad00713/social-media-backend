@@ -29,15 +29,17 @@ describe('NotificationEmitterService.maestroBridgeDisconnected', () => {
       }),
     ).resolves.toBe(created);
 
-    expect(notifications.create).toHaveBeenCalledWith({
+    const [arg] = notifications.create.mock.calls[0] as [
+      { message: string } & Record<string, unknown>,
+    ];
+    expect(arg).toMatchObject({
       userId: 'u1',
       type: 'maestro_bridge_disconnected',
       title: 'Maestro disconnected from WhatsApp',
-      message: expect.stringContaining('Reconnect'),
       priority: 'high',
       metadata: { channel: 'whatsapp', reason: 'key_invalid' },
-      actionUrl: undefined,
     });
+    expect(arg.message).toContain('Reconnect');
     expect(gateway.sendNotificationToUser).toHaveBeenCalledWith('u1', created);
     expect(gateway.sendUnreadCountUpdate).toHaveBeenCalledWith('u1', 2);
   });

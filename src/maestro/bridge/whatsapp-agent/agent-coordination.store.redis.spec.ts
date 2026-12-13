@@ -55,9 +55,15 @@ describeRedis('RedisAgentCoordinationStore (real Redis)', () => {
     const key = `${prefix}slots`;
     const now = 1_000_000;
     for (let i = 0; i < 12; i++) {
-      expect(await store.takeSlot(key, 12, 60_000, now + i, randomUUID())).toBe(0);
+      expect(await store.takeSlot(key, 12, 60_000, now + i, randomUUID())).toBe(
+        0,
+      );
     }
-    expect(await store.takeSlot(key, 12, 60_000, now + 100, randomUUID())).toBe(59_900);
-    expect(await store.takeSlot(key, 12, 60_000, now + 60_001, randomUUID())).toBe(0);
+    expect(await store.takeSlot(key, 12, 60_000, now + 100, randomUUID())).toBe(
+      59_900,
+    );
+    expect(
+      await store.takeSlot(key, 12, 60_000, now + 60_001, randomUUID()),
+    ).toBe(0);
   });
 });
