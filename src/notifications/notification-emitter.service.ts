@@ -263,6 +263,26 @@ export class NotificationEmitterService {
     );
   }
 
+  /**
+   * A Maestro bridge channel stopped working on its own and needs the user to
+   * reconnect it. Today only the WhatsApp agent: WhatsApp refused its key
+   * (regenerated, or the agent was removed). Sent once per transition -- the
+   * poller only calls this when it is the one that marked the row broken.
+   * No actionUrl: Maestro's settings live in the Maestro panel, not a route.
+   */
+  async maestroBridgeDisconnected(
+    userId: string,
+    metadata: { channel: 'whatsapp'; reason: 'key_invalid' },
+  ) {
+    return this.emitNotification(
+      userId,
+      'maestro_bridge_disconnected',
+      'Maestro disconnected from WhatsApp',
+      'WhatsApp stopped accepting the agent key, so Maestro can no longer read or answer your messages there. Reconnect it from Maestro settings with a new key.',
+      { priority: 'high', metadata },
+    );
+  }
+
   async subscriptionExpiring(
     userId: string,
     daysRemaining: number,

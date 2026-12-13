@@ -46,7 +46,9 @@ export interface CoordinationRedis {
   ): Promise<unknown>;
 }
 
+/** DI tokens: the dedicated ioredis client and the store built on it. */
 export const WA_AGENT_REDIS = 'WA_AGENT_REDIS';
+export const WA_AGENT_STORE_TOKEN = 'WA_AGENT_STORE';
 
 /** A hung Redis must not stall a poll loop or a reply (see cron-lock.service). */
 const REDIS_TIMEOUT_MS = 2000;
