@@ -11,6 +11,17 @@ import {
   AiTokenService,
 } from './ai-token.service';
 
+// These specs cover the daily cap itself, so they run with it switched on
+// (it is off by default since 2026-12-13; see dailyCapEnforced()).
+const prevDailyCapEnv = process.env.AI_DAILY_CAP_ENABLED;
+beforeAll(() => {
+  process.env.AI_DAILY_CAP_ENABLED = 'true';
+});
+afterAll(() => {
+  if (prevDailyCapEnv === undefined) delete process.env.AI_DAILY_CAP_ENABLED;
+  else process.env.AI_DAILY_CAP_ENABLED = prevDailyCapEnv;
+});
+
 /**
  * A refused AI call names WHICH limit refused it.
  *

@@ -10,6 +10,17 @@ import {
   type UsageCounters,
 } from './daily-cap';
 
+// These specs cover the daily cap itself, so they run with it switched on
+// (it is off by default since 2026-12-13; see dailyCapEnforced()).
+const prevDailyCapEnv = process.env.AI_DAILY_CAP_ENABLED;
+beforeAll(() => {
+  process.env.AI_DAILY_CAP_ENABLED = 'true';
+});
+afterAll(() => {
+  if (prevDailyCapEnv === undefined) delete process.env.AI_DAILY_CAP_ENABLED;
+  else process.env.AI_DAILY_CAP_ENABLED = prevDailyCapEnv;
+});
+
 // Pinned. A wall-clock "now" in a rolling-window test passes on the day it
 // is written and fails weeks later.
 const NOW = new Date('2026-12-09T15:30:00.000Z');

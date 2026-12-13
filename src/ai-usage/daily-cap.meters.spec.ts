@@ -3,6 +3,17 @@ import { TokenTrackingService } from '../chatbot/services/token-tracking.service
 import { utcDay } from './daily-cap';
 import { AI_CREDITS_CHARGED } from './charge-events';
 
+// These specs cover the daily cap itself, so they run with it switched on
+// (it is off by default since 2026-12-13; see dailyCapEnforced()).
+const prevDailyCapEnv = process.env.AI_DAILY_CAP_ENABLED;
+beforeAll(() => {
+  process.env.AI_DAILY_CAP_ENABLED = 'true';
+});
+afterAll(() => {
+  if (prevDailyCapEnv === undefined) delete process.env.AI_DAILY_CAP_ENABLED;
+  else process.env.AI_DAILY_CAP_ENABLED = prevDailyCapEnv;
+});
+
 /**
  * The daily cap must hold in BOTH meters (audit #9).
  *

@@ -1,6 +1,17 @@
 import { TokenTrackingService } from '../../chatbot/services/token-tracking.service';
 import { MaestroService } from './maestro.service';
 
+// These specs cover the daily cap itself, so they run with it switched on
+// (it is off by default since 2026-12-13; see dailyCapEnforced()).
+const prevDailyCapEnv = process.env.AI_DAILY_CAP_ENABLED;
+beforeAll(() => {
+  process.env.AI_DAILY_CAP_ENABLED = 'true';
+});
+afterAll(() => {
+  if (prevDailyCapEnv === undefined) delete process.env.AI_DAILY_CAP_ENABLED;
+  else process.env.AI_DAILY_CAP_ENABLED = prevDailyCapEnv;
+});
+
 /**
  * `getUsage` feeds the Maestro panel's limit bar. Since the daily cap
  * (audit #9) `exceeded` can be true while the MONTH still has credits; the
