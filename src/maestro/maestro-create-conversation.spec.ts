@@ -18,6 +18,7 @@ function make(role: string | null) {
     {} as never,
     {} as never,
     new WorkspaceAccessService(roles as never),
+    {} as never,
   );
   return { controller, maestro };
 }

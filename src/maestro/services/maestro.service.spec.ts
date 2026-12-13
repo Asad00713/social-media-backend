@@ -732,6 +732,31 @@ describe('MaestroService.streamMessage', () => {
       expect(names(events)).toContain('done');
     });
 
+    it.each(['whatsapp', 'telegram'] as const)(
+      'a headless turn from %s stamps that source on the user message (the web-chat icon)',
+      async (source) => {
+        const h = makeHarness([...textDeltas('Hi.'), DONE_EVENT]);
+
+        await h.service.runHeadlessTurn({
+          conversationId: CONVERSATION_ID,
+          userId: USER_ID,
+          message: 'hello from my phone',
+          sourceChannel: source,
+        });
+
+        const user = h.addMessage.mock.calls.find((c) => c[1] === 'user');
+        expect(user?.[2]).toBe('hello from my phone');
+        expect(user?.[3]).toEqual({ maestroSource: source });
+      },
+    );
+
+    it('a web turn carries no source', async () => {
+      const h = makeHarness([...textDeltas('Hi.'), DONE_EVENT]);
+      await run(h);
+      const user = h.addMessage.mock.calls.find((c) => c[1] === 'user');
+      expect(user?.[3]).toBeUndefined();
+    });
+
     it('leaves exactly one assistant row for a completed turn', async () => {
       // The row is opened up front and finished in place. Inserting the reply
       // separately — as it once did — would leave the opened row behind empty.

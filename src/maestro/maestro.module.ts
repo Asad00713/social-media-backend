@@ -1,5 +1,8 @@
-import { Module } from '@nestjs/common';
-import { ConfigModule } from '@nestjs/config';
+import { Inject, Module, OnApplicationShutdown } from '@nestjs/common';
+import type { Provider } from '@nestjs/common';
+import { ConfigModule, ConfigService } from '@nestjs/config';
+import Redis from 'ioredis';
+import { closeRedisConnection } from '../common/redis-connection-closer';
 import { BullModule } from '@nestjs/bullmq';
 import { QUEUES } from '../queue/queue.module';
 import { UsersModule } from '../users/users.module';
@@ -64,6 +67,84 @@ import { WhatsAppService } from '../channels/services/whatsapp.service';
 import { BridgeLinkService } from './bridge/services/bridge-link.service';
 import { BridgeService } from './bridge/services/bridge.service';
 import { MaestroBridgeProcessor } from './bridge/processors/maestro-bridge.processor';
+// Maestro on WhatsApp through the user's OWN WhatsApp agent (WhatsApp Agent
+// Platform, "Third-Party Agents"): a long-poll supervisor (worker role only)
+// feeds MAESTRO_BRIDGE; the processor answers through the agent transport.
+// Independent of the Cloud API WhatsApp path above, which stays as it is.
+import { WhatsAppAgentApiClient } from './bridge/whatsapp-agent/agent-api.client';
+import {
+  RedisAgentCoordinationStore,
+  WA_AGENT_REDIS,
+  WA_AGENT_STORE_TOKEN,
+  type AgentCoordinationStore,
+} from './bridge/whatsapp-agent/agent-coordination.store';
+import { AgentSendLimiter } from './bridge/whatsapp-agent/agent-send-limiter';
+import { AgentPollerSupervisor } from './bridge/whatsapp-agent/agent-poller.supervisor';
+import { WhatsAppAgentRepository } from './bridge/whatsapp-agent/whatsapp-agent.repository';
+import { WhatsAppAgentService } from './bridge/whatsapp-agent/whatsapp-agent.service';
+import {
+  WA_AGENT_LIMITER,
+  WhatsAppAgentTransport,
+} from './bridge/whatsapp-agent/whatsapp-agent.transport';
+
+/**
+ * Its own Redis client for the poll leases and the send limiter, like
+ * `CronLockRedisProvider`: BullMQ holds its own connection, and
+ * `enableOfflineQueue: false` makes a command fail fast while disconnected
+ * instead of hanging a poll loop (every call is also time-bounded).
+ */
+const WhatsAppAgentRedisProvider: Provider = {
+  provide: WA_AGENT_REDIS,
+  inject: [ConfigService],
+  useFactory: (config: ConfigService) =>
+    new Redis({
+      host: config.get<string>('REDIS_HOST', 'localhost'),
+      port: config.get<number>('REDIS_PORT', 6379),
+      password: config.get<string>('REDIS_PASSWORD', ''),
+      ...(config.get<string>('REDIS_TLS') === 'true' && { tls: {} }),
+      maxRetriesPerRequest: null,
+      enableOfflineQueue: false,
+    }),
+};
+
+/** A factory's client gets no lifecycle hooks: close it on shutdown. Runs
+ *  after the supervisor's beforeApplicationShutdown has released its leases. */
+class WhatsAppAgentRedisCloser implements OnApplicationShutdown {
+  constructor(@Inject(WA_AGENT_REDIS) private readonly redis: Redis) {}
+
+  async onApplicationShutdown(): Promise<void> {
+    await closeRedisConnection(this.redis);
+  }
+}
+
+const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
+  WhatsAppAgentRedisProvider,
+  WhatsAppAgentRedisCloser,
+  {
+    provide: WA_AGENT_STORE_TOKEN,
+    inject: [WA_AGENT_REDIS],
+    useFactory: (redis: Redis) => new RedisAgentCoordinationStore(redis),
+  },
+  {
+    provide: WA_AGENT_LIMITER,
+    inject: [WA_AGENT_STORE_TOKEN],
+    useFactory: (store: AgentCoordinationStore) => new AgentSendLimiter(store),
+  },
+  {
+    provide: WhatsAppAgentApiClient,
+    inject: [ConfigService],
+    // MAESTRO_WA_AGENT_API_BASE: unset = https://api.whatsapp.com/agent/v1.
+    useFactory: (config: ConfigService) =>
+      new WhatsAppAgentApiClient({
+        baseUrl: config.get<string>('MAESTRO_WA_AGENT_API_BASE') || undefined,
+      }),
+  },
+  WhatsAppAgentRepository,
+  WhatsAppAgentTransport,
+  WhatsAppAgentService,
+  // Polls only where queues run (ROLE all / worker); checks the role itself.
+  AgentPollerSupervisor,
+];
 
 @Module({
   imports: [
@@ -112,6 +193,7 @@ import { MaestroBridgeProcessor } from './bridge/processors/maestro-bridge.proce
     BridgeLinkService,
     BridgeService,
     MaestroBridgeProcessor,
+    ...WHATSAPP_AGENT_PROVIDERS,
   ],
 })
 export class MaestroModule {}
