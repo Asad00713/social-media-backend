@@ -173,6 +173,16 @@ export const users = pgTable('users', {
 
   useCase: userUseCaseEnum('use_case'),
 
+  // Marketing email (Sender.net sync, migration 0106). NULL = subscribed:
+  // every user starts subscribed. Set when the user switches marketing email
+  // off ('user'), when Sender reports an unsubscribe, bounce or spam report
+  // ('sender'), or by an admin ('admin'). Only the user's own re-opt-in
+  // clears it. Transactional email ignores both columns.
+  marketingOptOutAt: timestamp('marketing_opt_out_at', { withTimezone: true }),
+  marketingOptOutSource: varchar('marketing_opt_out_source', {
+    length: 16,
+  }).$type<'user' | 'sender' | 'admin'>(),
+
   // Inactivity email tracking
   inactivityEmail15DaysSentAt: timestamp('inactivity_email_15_days_sent_at'),
   inactivityEmail25DaysSentAt: timestamp('inactivity_email_25_days_sent_at'),

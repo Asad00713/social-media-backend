@@ -32,6 +32,8 @@ export const QUEUES = {
   PLATFORM_STATUS: 'platform-status',
   // A workspace time-zone change too large to move its scheduled posts inline.
   WORKSPACE_TZ_MOVE: 'workspace-tz-move',
+  // One user's Sender.net marketing subscriber, brought in line (src/marketing).
+  MARKETING_SYNC: 'marketing-sync',
 } as const;
 
 @Module({
@@ -96,6 +98,7 @@ export const QUEUES = {
       { name: QUEUES.CHANNEL_DISCONNECT },
       { name: QUEUES.PLATFORM_STATUS },
       { name: QUEUES.WORKSPACE_TZ_MOVE },
+      { name: QUEUES.MARKETING_SYNC },
     ),
   ],
   providers: [RateLimiterService, WorkerDrainService],

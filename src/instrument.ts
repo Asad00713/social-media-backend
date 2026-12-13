@@ -20,9 +20,28 @@ import { sentryRelease } from './common/app-version';
  * needs a key to merge.
  */
 
+/**
+ * Sender.net (marketing ESP) URLs name a subscriber in the path, sometimes by
+ * email, and Sentry records every outgoing fetch URL as a breadcrumb. Any
+ * Sender URL, anywhere in a string, is cut to its origin.
+ */
+const SENDER_URL = /(https?:\/\/api\.sender\.net)[^\s"'<>]*/gi;
+
 /** Strips credentials that live in a URL's own path or query string. */
 function scrubUrl(url: string): string {
-  return redactTokenUrls(redactSensitivePath(url));
+  return redactTokenUrls(redactSensitivePath(url.replace(SENDER_URL, '$1')));
+}
+
+/** A breadcrumb's URL and message, scrubbed like every other URL. */
+function scrubBreadcrumb(crumb: {
+  message?: string;
+  data?: Record<string, unknown>;
+}): void {
+  if (typeof crumb.message === 'string') {
+    crumb.message = scrubUrl(crumb.message);
+  }
+  const url = crumb.data?.url;
+  if (crumb.data && typeof url === 'string') crumb.data.url = scrubUrl(url);
 }
 
 /**
@@ -136,5 +155,16 @@ Sentry.init({
   beforeSendSpan(span) {
     scrubSpan(span);
     return span;
+  },
+
+  /**
+   * Breadcrumbs travel inside every error event, and the fetch and http
+   * integrations record each outgoing request with its full URL. The
+   * marketing sync's Sender calls can name a subscriber by email in the
+   * path, so every breadcrumb URL goes through the same scrubbing.
+   */
+  beforeBreadcrumb(crumb) {
+    scrubBreadcrumb(crumb);
+    return crumb;
   },
 });

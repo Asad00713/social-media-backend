@@ -56,3 +56,4 @@ export * from './labels.schema';
 export * from './user-sessions.schema';
 export * from './two-factor.schema';
 export * from './workspace-brand-voice.schema';
+export * from './marketing.schema';
