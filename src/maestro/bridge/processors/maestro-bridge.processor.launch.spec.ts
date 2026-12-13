@@ -49,9 +49,15 @@ function waPayload(
   };
 }
 
-function build(enabled: string | undefined) {
+const EMAILS: Record<string, string> = {
+  'user-1': 'tester@x.test',
+  'user-2': 'plain@x.test',
+};
+
+function build(enabled: string | undefined, testers?: string) {
   const env: Record<string, string | undefined> = {
     MAESTRO_ENABLED: enabled,
+    MAESTRO_TESTER_EMAILS: testers,
     MAESTRO_WHATSAPP_PHONE_NUMBER_ID: PNID,
     MAESTRO_WHATSAPP_TOKEN: 'wa-token',
     MAESTRO_TELEGRAM_BOT_TOKEN: 'tg-token',
@@ -86,6 +92,14 @@ function build(enabled: string | undefined) {
   };
   const workspaces = { findAllByUser: jest.fn().mockResolvedValue([]) };
   const events = { emit: jest.fn() };
+  const users = {
+    findOne: jest.fn((id: string) => {
+      const email = EMAILS[id];
+      return email
+        ? Promise.resolve({ id, email })
+        : Promise.reject(new Error(`User with ID ${id} not found`));
+    }),
+  };
 
   const processor = new MaestroBridgeProcessor(
     links as never,
@@ -96,8 +110,9 @@ function build(enabled: string | undefined) {
     events as never,
     config,
     new MaestroLaunch(config),
+    users as never,
   );
-  return { processor, tg, whatsapp, links, maestro, workspaces };
+  return { processor, tg, whatsapp, links, maestro, workspaces, users };
 }
 
 type BridgeJob = Parameters<MaestroBridgeProcessor['process']>[0];
@@ -269,5 +284,211 @@ describe('MaestroBridgeProcessor while Maestro is ON ("true")', () => {
       '111',
       'agent answer',
     );
+  });
+});
+
+describe('MaestroBridgeProcessor while OFF, with MAESTRO_TESTER_EMAILS', () => {
+  const TESTERS = ' Tester@X.test , someone@x.test';
+
+  function expectComingSoonOnly(t: ReturnType<typeof build>) {
+    expect(t.maestro.runHeadlessTurn).not.toHaveBeenCalled();
+    expect(t.maestro.createConversation).not.toHaveBeenCalled();
+    expect(t.links.upsertLink).not.toHaveBeenCalled();
+  }
+
+  it('a linked tester message runs the agent and relays its answer', async () => {
+    const t = build(undefined, TESTERS);
+    await t.processor.process(tgMessage('what is in my inbox?'));
+    expect(t.links.findLink).toHaveBeenCalledWith('telegram', '42');
+    expect(t.users.findOne).toHaveBeenCalledWith('user-1');
+    expect(t.maestro.runHeadlessTurn).toHaveBeenCalledTimes(1);
+    expect(t.tg.sendMessage).toHaveBeenCalledWith(42, 'agent answer');
+    expect(t.tg.sendMessage).not.toHaveBeenCalledWith(
+      42,
+      MAESTRO_BRIDGE_COMING_SOON_TEXT,
+    );
+  });
+
+  it('a linked non-tester gets the one coming-soon reply', async () => {
+    const t = build(undefined, TESTERS);
+    t.links.findLink.mockResolvedValue({ ...LINK, userId: 'user-2' });
+    await t.processor.process(tgMessage('what is in my inbox?'));
+    expect(t.tg.sendMessage).toHaveBeenCalledTimes(1);
+    expect(t.tg.sendMessage).toHaveBeenCalledWith(
+      42,
+      MAESTRO_BRIDGE_COMING_SOON_TEXT,
+    );
+    expectComingSoonOnly(t);
+  });
+
+  it('an unlinked sender gets the coming-soon reply (not the connect nudge)', async () => {
+    const t = build(undefined, TESTERS);
+    t.links.findLink.mockResolvedValue(null);
+    await t.processor.process(tgMessage('hello'));
+    expect(t.users.findOne).not.toHaveBeenCalled();
+    expect(t.tg.sendMessage).toHaveBeenCalledTimes(1);
+    expect(t.tg.sendMessage).toHaveBeenCalledWith(
+      42,
+      MAESTRO_BRIDGE_COMING_SOON_TEXT,
+    );
+    expectComingSoonOnly(t);
+  });
+
+  it("a tester's connect token links the account", async () => {
+    const t = build(undefined, TESTERS);
+    // Not linked yet: the token, not a link, names the user.
+    t.links.findLink.mockResolvedValue(null);
+    await t.processor.process(tgMessage('/start sometoken'));
+    expect(t.links.verifyLinkToken).toHaveBeenCalledWith('sometoken');
+    expect(t.links.upsertLink).toHaveBeenCalledTimes(1);
+    expect(t.links.upsertLink).toHaveBeenCalledWith(
+      expect.objectContaining({ userId: 'user-1', externalId: '42' }),
+    );
+    expect(t.tg.sendMessage).not.toHaveBeenCalledWith(
+      42,
+      MAESTRO_BRIDGE_COMING_SOON_TEXT,
+    );
+  });
+
+  it("a non-tester's connect token is NOT linked, even from a tester's linked identity", async () => {
+    const t = build(undefined, TESTERS);
+    t.links.verifyLinkToken.mockReturnValue({
+      userId: 'user-2',
+      workspaceId: 'ws-1',
+    });
+    await t.processor.process(tgMessage('/start othertoken'));
+    expect(t.tg.sendMessage).toHaveBeenCalledTimes(1);
+    expect(t.tg.sendMessage).toHaveBeenCalledWith(
+      42,
+      MAESTRO_BRIDGE_COMING_SOON_TEXT,
+    );
+    expectComingSoonOnly(t);
+  });
+
+  it('an invalid connect token gets the coming-soon reply', async () => {
+    const t = build(undefined, TESTERS);
+    t.links.verifyLinkToken.mockReturnValue(null);
+    await t.processor.process(tgMessage('/start badtoken'));
+    expect(t.tg.sendMessage).toHaveBeenCalledTimes(1);
+    expect(t.tg.sendMessage).toHaveBeenCalledWith(
+      42,
+      MAESTRO_BRIDGE_COMING_SOON_TEXT,
+    );
+    expectComingSoonOnly(t);
+  });
+
+  it('a tester button tap is handled normally (acknowledged, no coming-soon)', async () => {
+    const t = build(undefined, TESTERS);
+    await t.processor.process(
+      job({
+        channel: 'telegram',
+        update: {
+          update_id: 3,
+          callback_query: {
+            id: 'cb-2',
+            from: { id: 42 },
+            message: { chat: { id: 42 } },
+            data: 'p:0',
+          },
+        },
+      }),
+    );
+    expect(t.tg.answerCallbackQuery).toHaveBeenCalledWith('cb-2');
+    expect(t.tg.sendMessage).not.toHaveBeenCalledWith(
+      42,
+      MAESTRO_BRIDGE_COMING_SOON_TEXT,
+    );
+  });
+
+  it('a failed user lookup is a non-tester: one coming-soon reply, never throws', async () => {
+    const t = build(undefined, TESTERS);
+    t.users.findOne.mockRejectedValueOnce(new Error('db down'));
+    await expect(
+      t.processor.process(tgMessage('hello')),
+    ).resolves.toBeUndefined();
+    expect(t.tg.sendMessage).toHaveBeenCalledTimes(1);
+    expect(t.tg.sendMessage).toHaveBeenCalledWith(
+      42,
+      MAESTRO_BRIDGE_COMING_SOON_TEXT,
+    );
+    expectComingSoonOnly(t);
+  });
+
+  it('whatsapp: a tester message runs the agent', async () => {
+    const t = build(undefined, TESTERS);
+    await t.processor.process(
+      job({
+        channel: 'whatsapp',
+        payload: waPayload([{ id: 'wamid.20', from: '111', text: 'hello' }]),
+      }),
+    );
+    expect(t.links.findLink).toHaveBeenCalledWith('whatsapp', '111');
+    expect(t.maestro.runHeadlessTurn).toHaveBeenCalledTimes(1);
+    expect(t.whatsapp.sendText).toHaveBeenCalledWith(
+      'wa-token',
+      PNID,
+      '111',
+      'agent answer',
+    );
+  });
+
+  it('whatsapp: a payload mixing a tester and a non-tester runs nothing', async () => {
+    const t = build(undefined, TESTERS);
+    t.links.findLink.mockImplementation((_ch: string, id: string) =>
+      Promise.resolve({
+        ...LINK,
+        externalId: id,
+        userId: id === '111' ? 'user-1' : 'user-2',
+      }),
+    );
+    await t.processor.process(
+      job({
+        channel: 'whatsapp',
+        payload: waPayload([
+          { id: 'wamid.21', from: '111', text: 'hello' },
+          { id: 'wamid.22', from: '222', text: 'hi' },
+        ]),
+      }),
+    );
+    expect(t.whatsapp.sendText).toHaveBeenCalledTimes(2);
+    expect(t.whatsapp.sendText).toHaveBeenCalledWith(
+      'wa-token',
+      PNID,
+      '111',
+      MAESTRO_BRIDGE_COMING_SOON_TEXT,
+    );
+    expect(t.whatsapp.sendText).toHaveBeenCalledWith(
+      'wa-token',
+      PNID,
+      '222',
+      MAESTRO_BRIDGE_COMING_SOON_TEXT,
+    );
+    expectComingSoonOnly(t);
+  });
+
+  it.each([
+    ['unset', undefined],
+    ['empty', ''],
+    ['blank', ' , '],
+  ])(
+    'tester list %s: coming-soon with no DB read at all',
+    async (_l, testers) => {
+      const t = build(undefined, testers);
+      await t.processor.process(tgMessage('what is in my inbox?'));
+      await t.processor.process(tgMessage('/start sometoken'));
+      expect(t.links.findLink).not.toHaveBeenCalled();
+      expect(t.links.verifyLinkToken).not.toHaveBeenCalled();
+      expect(t.users.findOne).not.toHaveBeenCalled();
+      expect(t.tg.sendMessage).toHaveBeenCalledTimes(2);
+      expectComingSoonOnly(t);
+    },
+  );
+
+  it('globally ON: the tester list is not consulted', async () => {
+    const t = build('true', TESTERS);
+    t.links.findLink.mockResolvedValue({ ...LINK, userId: 'user-2' });
+    await t.processor.process(tgMessage('hello'));
+    expect(t.users.findOne).not.toHaveBeenCalled();
+    expect(t.maestro.runHeadlessTurn).toHaveBeenCalledTimes(1);
   });
 });

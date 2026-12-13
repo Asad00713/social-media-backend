@@ -42,6 +42,9 @@ import {
   type PublicWorkspace,
 } from './workspace-membership.util';
 import { isEmailAllowlisted } from './allowlist';
+// A pure function, not MaestroModule: AuthModule must not import the agent's
+// module graph just to answer one boolean.
+import { isMaestroOpenForEnv } from '../maestro/maestro-launch';
 import {
   MAX_CODE_ATTEMPTS,
   verificationCodeError,
@@ -83,6 +86,12 @@ export interface MeResponse {
   workspaces: WorkspaceWithRole[];
   lastAccessedWorkspace: PublicWorkspace | null;
   isAllowlisted: boolean;
+  /**
+   * Whether Maestro (the agent) is open for THIS user: on for everyone
+   * (`MAESTRO_ENABLED`), or this user is a listed tester
+   * (`MAESTRO_TESTER_EMAILS`). The list itself is never sent.
+   */
+  maestroEnabled: boolean;
 }
 
 @Injectable()
@@ -275,6 +284,7 @@ export class AuthService {
       workspaces: merged,
       lastAccessedWorkspace,
       isAllowlisted: isEmailAllowlisted(user.email, user.role),
+      maestroEnabled: isMaestroOpenForEnv(user.email),
     };
   }
 

@@ -684,3 +684,57 @@ describe('AuthService.whoAmI approvalPolicy', () => {
     }
   });
 });
+
+describe('AuthService.whoAmI maestroEnabled', () => {
+  const saved = {
+    enabled: process.env.MAESTRO_ENABLED,
+    testers: process.env.MAESTRO_TESTER_EMAILS,
+  };
+  afterEach(() => {
+    if (saved.enabled === undefined) delete process.env.MAESTRO_ENABLED;
+    else process.env.MAESTRO_ENABLED = saved.enabled;
+    if (saved.testers === undefined) delete process.env.MAESTRO_TESTER_EMAILS;
+    else process.env.MAESTRO_TESTER_EMAILS = saved.testers;
+  });
+
+  function meFor(email: string) {
+    const db = {
+      query: {
+        workspace: {
+          findMany: jest.fn().mockResolvedValue([]),
+          findFirst: jest.fn(),
+        },
+        workspaceInvitation: { findMany: jest.fn().mockResolvedValue([]) },
+      },
+    };
+    const usersService = {
+      findOne: jest.fn().mockResolvedValue({ id: 'u-1', email, role: 'USER' }),
+    };
+    return makeAuthService({ db, usersService }).service.whoAmI('u-1');
+  }
+
+  it('is false for everyone while Maestro is off and no tester is listed', async () => {
+    delete process.env.MAESTRO_ENABLED;
+    delete process.env.MAESTRO_TESTER_EMAILS;
+    expect((await meFor('a@b.test')).maestroEnabled).toBe(false);
+  });
+
+  it('is true for everyone when MAESTRO_ENABLED is "true"', async () => {
+    process.env.MAESTRO_ENABLED = 'true';
+    delete process.env.MAESTRO_TESTER_EMAILS;
+    expect((await meFor('a@b.test')).maestroEnabled).toBe(true);
+  });
+
+  it('is true only for a listed tester while off (case/whitespace ignored)', async () => {
+    process.env.MAESTRO_ENABLED = 'false';
+    process.env.MAESTRO_TESTER_EMAILS = ' other@b.test , A@B.Test ';
+    expect((await meFor('a@b.test')).maestroEnabled).toBe(true);
+    expect((await meFor('nope@b.test')).maestroEnabled).toBe(false);
+  });
+
+  it('never carries the tester list itself', async () => {
+    process.env.MAESTRO_TESTER_EMAILS = 'secret-tester@b.test,a@b.test';
+    const me = await meFor('a@b.test');
+    expect(JSON.stringify(me)).not.toContain('secret-tester');
+  });
+});

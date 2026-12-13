@@ -89,8 +89,8 @@ import { MaestroBridgeProcessor } from './bridge/processors/maestro-bridge.proce
   ],
   controllers: [MaestroController],
   providers: [
-    // The launch switch (MAESTRO_ENABLED) -- read by the controller guard and
-    // the bridge processor. See maestro-launch.ts.
+    // The launch switch (MAESTRO_ENABLED + MAESTRO_TESTER_EMAILS) -- read by
+    // the controller guard and the bridge processor. See maestro-launch.ts.
     MaestroLaunch,
     MaestroLaunchGuard,
     MaestroService,

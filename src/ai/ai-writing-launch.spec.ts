@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-unsafe-argument -- Reflect metadata reads */
 import 'reflect-metadata';
-import { ForbiddenException } from '@nestjs/common';
+import { ExecutionContext, ForbiddenException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { REQUIRES_FEATURE } from '../billing/plan/requires-feature.decorator';
 import { FEATURE_MIN_PLAN } from '../billing/plan/plan-features';
@@ -116,9 +116,14 @@ describe('Maestro, the agent, stays "coming soon"', () => {
     (value) => {
       const config = { get: () => value } as unknown as ConfigService;
       const guard = new MaestroLaunchGuard(new MaestroLaunch(config));
+      const ctx = {
+        switchToHttp: () => ({
+          getRequest: () => ({ user: { email: 'someone@example.test' } }),
+        }),
+      } as unknown as ExecutionContext;
       let thrown: unknown;
       try {
-        guard.canActivate();
+        guard.canActivate(ctx);
       } catch (e) {
         thrown = e;
       }
