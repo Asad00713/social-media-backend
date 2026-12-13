@@ -3,6 +3,7 @@ import {
   Get,
   Post,
   Patch,
+  Delete,
   Body,
   Param,
   Query,
@@ -28,7 +29,11 @@ import {
   type MentionType,
 } from './services/mention-search.service';
 import { BridgeService } from './bridge/services/bridge.service';
-import { TelegramLinkTokenDto } from './bridge/dto/bridge.dto';
+import {
+  ConnectWhatsAppAgentDto,
+  TelegramLinkTokenDto,
+} from './bridge/dto/bridge.dto';
+import { WhatsAppAgentService } from './bridge/whatsapp-agent/whatsapp-agent.service';
 import {
   CreateMaestroConversationDto,
   MaestroWorkspaceDto,
@@ -60,6 +65,7 @@ export class MaestroController {
     private readonly bridge: BridgeService,
     private readonly mentions: MentionSearchService,
     private readonly access: WorkspaceAccessService,
+    private readonly whatsappAgent: WhatsAppAgentService,
   ) {}
 
   /** List the caller's Maestro bridge connections (Telegram/WhatsApp/Email). */
@@ -96,6 +102,46 @@ export class MaestroController {
       dto.workspaceId,
     );
     return { deepLink };
+  }
+
+  /**
+   * The caller's WhatsApp agent connection (WhatsApp Agent Platform), or
+   * `{ agent: null }`. Never returns the key or its fingerprint.
+   */
+  @Get('bridge/whatsapp-agent')
+  async getWhatsAppAgent(
+    @CurrentUser() user: { userId: string; email: string },
+  ) {
+    return this.whatsappAgent.status(user.userId);
+  }
+
+  /**
+   * Connect Maestro to the caller's own WhatsApp agent with its API key.
+   * One WhatsApp agent per user (a new key replaces the old connection).
+   * 200 `{ agent: { status: 'awaiting_hello', ... } }`; 422
+   * WA_AGENT_KEY_INVALID, 409 WA_AGENT_KEY_TAKEN / WA_AGENT_KEY_IN_USE,
+   * 503 WA_AGENT_UNAVAILABLE.
+   */
+  @Post('bridge/whatsapp-agent')
+  @HttpCode(HttpStatus.OK)
+  async connectWhatsAppAgent(
+    @CurrentUser() user: { userId: string; email: string },
+    @Body() dto: ConnectWhatsAppAgentDto,
+  ) {
+    return this.whatsappAgent.connect(
+      user.userId,
+      dto.workspaceId,
+      dto.apiKey,
+    );
+  }
+
+  /** Disconnect it: the key is wiped. Idempotent. `{ agent: null }`. */
+  @Delete('bridge/whatsapp-agent')
+  @HttpCode(HttpStatus.OK)
+  async disconnectWhatsAppAgent(
+    @CurrentUser() user: { userId: string; email: string },
+  ) {
+    return this.whatsappAgent.disconnect(user.userId);
   }
 
   /** Create a new Maestro conversation. */

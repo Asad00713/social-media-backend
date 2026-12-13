@@ -44,6 +44,16 @@ describe('process role wiring', () => {
     expect(main).toMatch(/req\.path === '\/health'/);
   });
 
+  // QueueRoleGate pauses WorkerHosts only. The WhatsApp agent poller is a
+  // plain service holding long polls, so it must check the role itself, or a
+  // web replica would poll too (and fight the worker for every agent).
+  it('the WhatsApp agent poller only starts where queues run', () => {
+    const sup = stripComments(
+      read('maestro/bridge/whatsapp-agent/agent-poller.supervisor.ts'),
+    );
+    expect(sup).toMatch(/if \(!runsQueues\(processRole\(\)\)\) return;/);
+  });
+
   it('keeps the cron single-run lock, which this does not replace', () => {
     // A rolling deploy runs two workers briefly; both would fire every cron.
     expect(appModule).toContain('SchedulingModule');

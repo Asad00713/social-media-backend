@@ -23,6 +23,7 @@ import {
 import { MaestroService } from './services/maestro.service';
 import { MentionSearchService } from './services/mention-search.service';
 import { BridgeService } from './bridge/services/bridge.service';
+import { WhatsAppAgentService } from './bridge/whatsapp-agent/whatsapp-agent.service';
 
 const WS = '11111111-1111-4111-8111-111111111111';
 const CONV = '22222222-2222-4222-8222-222222222222';
@@ -232,7 +233,14 @@ describe('MaestroController behind the launch gate (HTTP)', () => {
   };
   const mentions = { search: jest.fn() };
   const access = { assertCan: jest.fn() };
-  const all = [maestro, bridge, mentions, access];
+  // The WhatsApp agent routes: connecting validates the key against WhatsApp
+  // and stores it, so it must be behind the gate like the rest.
+  const whatsappAgent = {
+    status: jest.fn(),
+    connect: jest.fn(),
+    disconnect: jest.fn(),
+  };
+  const all = [maestro, bridge, mentions, access, whatsappAgent];
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({
@@ -255,6 +263,7 @@ describe('MaestroController behind the launch gate (HTTP)', () => {
         { provide: BridgeService, useValue: bridge },
         { provide: MentionSearchService, useValue: mentions },
         { provide: WorkspaceAccessService, useValue: access },
+        { provide: WhatsAppAgentService, useValue: whatsappAgent },
       ],
     })
       .overrideGuard(JwtAuthGuard)
@@ -304,6 +313,8 @@ describe('MaestroController behind the launch gate (HTTP)', () => {
         return server.post(url).send(body);
       case RequestMethod.PATCH:
         return server.patch(url).send(body);
+      case RequestMethod.DELETE:
+        return server.delete(url);
       default:
         throw new Error(`unhandled method ${method}`);
     }

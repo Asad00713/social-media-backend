@@ -5,6 +5,30 @@ import { db } from '../../../drizzle/db';
 import { maestroChannelLinks } from '../../../drizzle/schema/maestro-links.schema';
 import { WorkspaceService } from '../../../workspace/workspace.service';
 import { BridgeLinkService } from './bridge-link.service';
+import { WhatsAppAgentRepository } from '../whatsapp-agent/whatsapp-agent.repository';
+import {
+  presentAgent,
+  type WhatsAppAgentView,
+} from '../whatsapp-agent/whatsapp-agent.service';
+
+/** One row of `GET /maestro/bridge/links`. */
+export interface BridgeLinkView {
+  id: string;
+  channel: string;
+  displayName: string | null;
+  defaultWorkspaceId: string;
+  status: string;
+  /**
+   * WhatsApp links only: which WhatsApp path the link is. `cloud_api` is the
+   * old central-number bridge (keyed by phone), `agent` the user's own
+   * WhatsApp agent (WhatsApp Agent Platform).
+   */
+  transport?: 'cloud_api' | 'agent';
+  /** `agent` links only: the connection's state. Never key material. */
+  whatsappAgent?: WhatsAppAgentView;
+}
+
+const AGENT_PREFIX = 'wa-agent:';
 
 /**
  * Facade the in-app "Connect Maestro" UI talks to: builds the Telegram deep link
@@ -17,6 +41,7 @@ export class BridgeService {
     private readonly links: BridgeLinkService,
     private readonly workspaces: WorkspaceService,
     private readonly config: ConfigService,
+    private readonly agents: WhatsAppAgentRepository,
   ) {}
 
   /**
@@ -56,17 +81,32 @@ export class BridgeService {
     return `https://wa.me/${number}?text=${text}`;
   }
 
-  async listLinks(userId: string) {
+  async listLinks(userId: string): Promise<BridgeLinkView[]> {
     const rows = await db
       .select()
       .from(maestroChannelLinks)
       .where(eq(maestroChannelLinks.userId, userId));
-    return rows.map((r) => ({
-      id: r.id,
-      channel: r.channel,
-      displayName: r.displayName,
-      defaultWorkspaceId: r.defaultWorkspaceId,
-      status: r.status,
-    }));
+    const isAgent = (r: (typeof rows)[number]) =>
+      r.channel === 'whatsapp' && r.externalId.startsWith(AGENT_PREFIX);
+    const states = await this.agents.statesForLinks(
+      rows.filter(isAgent).map((r) => r.id),
+    );
+    return rows.map((r) => {
+      const view: BridgeLinkView = {
+        id: r.id,
+        channel: r.channel,
+        displayName: r.displayName,
+        defaultWorkspaceId: r.defaultWorkspaceId,
+        status: r.status,
+      };
+      if (r.channel !== 'whatsapp') return view;
+      if (!isAgent(r)) return { ...view, transport: 'cloud_api' };
+      const state = states.get(r.id);
+      return {
+        ...view,
+        transport: 'agent',
+        ...(state ? { whatsappAgent: presentAgent(state) } : {}),
+      };
+    });
   }
 }
