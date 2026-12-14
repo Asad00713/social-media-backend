@@ -16,17 +16,27 @@ describe('ThreadsService — alt_text on the container body', () => {
     service = new ThreadsService();
     fetchMock = jest.fn().mockResolvedValue({
       ok: true,
-      json: async () => ({ id: 'container-or-post' }),
+      // `status` answers the media containers' readiness check.
+      json: async () => ({ id: 'container-or-post', status: 'FINISHED' }),
     });
     global.fetch = fetchMock as unknown as typeof fetch;
+    // No real waits before the status checks.
+    jest
+      .spyOn(service as unknown as { sleep: () => Promise<void> }, 'sleep')
+      .mockResolvedValue(undefined);
   });
 
   afterEach(() => {
     global.fetch = realFetch;
   });
 
+  /** The parsed body of the Nth POST (the status checks are GETs). */
   const bodyOf = (n: number) =>
-    JSON.parse(fetchMock.mock.calls[n][1].body as string);
+    JSON.parse(
+      (fetchMock.mock.calls as Array<[string, RequestInit | undefined]>).filter(
+        (c) => c[1]?.method === 'POST',
+      )[n][1]!.body as string,
+    );
 
   it('sends an image its alt text, trimmed', async () => {
     await service.createImageThread(
