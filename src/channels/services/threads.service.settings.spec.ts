@@ -18,14 +18,23 @@ describe('ThreadsService — settings on the container body', () => {
     // Every create is container-then-publish, so both calls answer.
     fetchMock = jest.fn().mockResolvedValue({
       ok: true,
-      json: async () => ({ id: 'container-or-post' }),
+      // `status` answers the media containers' readiness check.
+      json: async () => ({ id: 'container-or-post', status: 'FINISHED' }),
     });
     global.fetch = fetchMock as unknown as typeof fetch;
+    // No real waits before the status checks.
+    jest
+      .spyOn(service as unknown as { sleep: () => Promise<void> }, 'sleep')
+      .mockResolvedValue(undefined);
   });
 
-  /** The parsed body of the Nth POST, 0-indexed. */
+  /** The parsed body of the Nth POST, 0-indexed (status checks are GETs). */
   const bodyOf = (n: number) =>
-    JSON.parse(fetchMock.mock.calls[n][1].body as string);
+    JSON.parse(
+      (fetchMock.mock.calls as Array<[string, RequestInit | undefined]>).filter(
+        (c) => c[1]?.method === 'POST',
+      )[n][1]!.body as string,
+    );
 
   describe('a text post', () => {
     it('names every setting as Threads spells it', async () => {

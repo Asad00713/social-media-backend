@@ -183,6 +183,79 @@ function applySettings(
  */
 const THREADS_GRAPH_HOST = 'https://graph.threads.net';
 
+/** How long to wait for a container, and how often to look. */
+export interface ThreadsContainerWait {
+  /** Before the first status check: nothing is ever ready at 0ms. */
+  initialDelayMs: number;
+  /** Between status checks. */
+  intervalMs: number;
+  /** The whole wait, from the first sleep to giving up. */
+  capMs: number;
+}
+
+/**
+ * Images, the carousel parent, and a carousel of images only.
+ *
+ * Meta's posts guide says to "wait about 30 seconds before publishing a
+ * Threads media container"; polling the status instead lets a typical
+ * image go out as soon as it is FINISHED (usually the first or second
+ * check, 1-3s) rather than always 30s. A check every 2s is at most 30 calls
+ * for one container, which is nothing next to the per-user call budget.
+ * The cap is twice Meta's 30s: an image still IN_PROGRESS after a minute is
+ * stuck, not slow. It is also what keeps "Publish now" safe: that runs
+ * inside the HTTP request (see `waitForContainers`).
+ */
+export const THREADS_IMAGE_WAIT: ThreadsContainerWait = {
+  initialDelayMs: 1_000,
+  intervalMs: 2_000,
+  capMs: 60_000,
+};
+
+/**
+ * Videos, and a carousel with a video in it. Video takes longer to
+ * process, so checks start later and come less often. Meta's troubleshooting
+ * page recommends checking "once per minute, for no more than 5 minutes",
+ * but 5 minutes cannot fit: "Publish now" runs inside the HTTP request, and
+ * Railway closes a request after 5 minutes with no data sent. 2 minutes is
+ * double the ~60s this service waited before, with room left for the other
+ * channels of the same post.
+ */
+export const THREADS_VIDEO_WAIT: ThreadsContainerWait = {
+  initialDelayMs: 3_000,
+  intervalMs: 5_000,
+  capMs: 120_000,
+};
+
+/**
+ * A publish that still answers "does not exist" (a media container already
+ * FINISHED, or a text one, which has no status to wait on) is retried once,
+ * after this long. 5s is two and a half image poll intervals:
+ * long enough for Meta's side to catch up, short enough for the request.
+ */
+export const THREADS_PUBLISH_RETRY_DELAY_MS = 5_000;
+
+/** One status call never holds the publish for longer than this. */
+const THREADS_STATUS_CALL_TIMEOUT_MS = 10_000;
+
+/** The statuses a container can be published from (or already was). */
+type ReadyStatus = 'FINISHED' | 'PUBLISHED';
+
+/** The error half of a Graph API answer. */
+interface MetaErrorBody {
+  error?: { message?: string; code?: number };
+}
+
+/**
+ * Threads' answer for a container it cannot see yet: "The requested
+ * resource does not exist" (production, 2026-12-14), or the same thing in
+ * other words. Matched on the words only: "does not have permission" is
+ * not one of them.
+ */
+function isNotReadyError(body: unknown): boolean {
+  const message = (body as MetaErrorBody | undefined)?.error?.message ?? '';
+  return /does not exist|is not available|not ready/i.test(message);
+}
+
 /**
  * Meta's own error message from a failed token call, for the log and the
  * thrown error. Only the parsed `error.message` (or a short plain body) is
@@ -428,11 +501,25 @@ export class ThreadsService {
       );
     }
 
-    const containerData = await containerResponse.json();
-    const creationId = containerData.id;
+    const { id: creationId } = (await containerResponse.json()) as {
+      id: string;
+    };
 
-    // Step 2: Publish the thread
-    return await this.publishThread(userId, accessToken, creationId);
+    // Step 2: wait for Threads to process the image, then publish. Meta:
+    // "Wait about 30 seconds before publishing a Threads media container".
+    // Published at once, a fresh container answered "The requested
+    // resource does not exist" (production, 2026-12-14).
+    const status = await this.waitForContainer(
+      creationId,
+      accessToken,
+      THREADS_IMAGE_WAIT,
+    );
+    return await this.publishThread(
+      userId,
+      accessToken,
+      creationId,
+      status === 'PUBLISHED',
+    );
   }
 
   /**
@@ -480,14 +567,22 @@ export class ThreadsService {
       );
     }
 
-    const containerData = await containerResponse.json();
-    const creationId = containerData.id;
+    const { id: creationId } = (await containerResponse.json()) as {
+      id: string;
+    };
 
-    // Wait for video to be processed
-    await this.waitForMediaReady(creationId, accessToken);
-
-    // Step 2: Publish the thread
-    return await this.publishThread(userId, accessToken, creationId);
+    // Step 2: wait for Threads to process the video, then publish
+    const status = await this.waitForContainer(
+      creationId,
+      accessToken,
+      THREADS_VIDEO_WAIT,
+    );
+    return await this.publishThread(
+      userId,
+      accessToken,
+      creationId,
+      status === 'PUBLISHED',
+    );
   }
 
   /**
@@ -550,12 +645,18 @@ export class ThreadsService {
 
       const containerData = await containerResponse.json();
       childContainerIds.push(containerData.id);
-
-      // Wait for video items to be ready
-      if (item.type === 'VIDEO') {
-        await this.waitForMediaReady(containerData.id, accessToken);
-      }
     }
+
+    // Every item FINISHED before the parent names it: images as well as
+    // videos. One cap for all of them, on the video schedule if any item is
+    // a video.
+    await this.waitForContainers(
+      childContainerIds,
+      accessToken,
+      mediaItems.some((item) => item.type === 'VIDEO')
+        ? THREADS_VIDEO_WAIT
+        : THREADS_IMAGE_WAIT,
+    );
 
     // Step 2: Create carousel container
     const carouselUrl = new URL(`${this.graphApiUrl}/${userId}/threads`);
@@ -594,51 +695,216 @@ export class ThreadsService {
       );
     }
 
-    const carouselData = await carouselResponse.json();
+    const carouselData = (await carouselResponse.json()) as { id: string };
 
-    // Step 3: Publish the carousel
-    return await this.publishThread(userId, accessToken, carouselData.id);
+    // Step 3: wait for the parent itself (its items are processed, so this
+    // is the short schedule), then publish the carousel
+    const status = await this.waitForContainer(
+      carouselData.id,
+      accessToken,
+      THREADS_IMAGE_WAIT,
+    );
+    return await this.publishThread(
+      userId,
+      accessToken,
+      carouselData.id,
+      status === 'PUBLISHED',
+    );
   }
 
   /**
-   * Wait for media container to be ready (for video uploads)
+   * Waits until every container is ready to publish, under ONE cap for all
+   * of them (a carousel's items share it, so 20 items cannot wait 20 caps).
+   * Resolves with each container's status: FINISHED or PUBLISHED.
+   *
+   * The statuses are Meta's (troubleshooting page, GET
+   * /{container-id}?fields=status,error_message): IN_PROGRESS waits;
+   * FINISHED is "ready to be published"; ERROR fails with Threads' own
+   * `error_message`; EXPIRED ("not published within 24 hours") fails;
+   * PUBLISHED means it is live already.
+   *
+   * The cap is counted twice, in time slept and on the clock, so slow
+   * status calls cannot stretch it: "Publish now" runs this inside the HTTP
+   * request (PublishOrchestratorService.publishInline), and Railway closes a
+   * request after 5 minutes with no data sent.
    */
-  private async waitForMediaReady(
-    containerId: string,
+  private async waitForContainers(
+    containerIds: string[],
     accessToken: string,
-    maxAttempts: number = 30,
-  ): Promise<void> {
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      const url = new URL(`${this.graphApiUrl}/${containerId}`);
-      url.searchParams.set('access_token', accessToken);
-      url.searchParams.set('fields', 'status');
+    wait: ThreadsContainerWait,
+  ): Promise<Map<string, ReadyStatus>> {
+    const ready = new Map<string, ReadyStatus>();
+    let pending = [...containerIds];
+    const deadline = Date.now() + wait.capMs;
+    let waited = 0;
+    let delay = wait.initialDelayMs;
+    let lastNote: string | undefined;
 
-      const response = await fetch(url.toString());
-      const data = await response.json();
+    while (waited + delay <= wait.capMs && Date.now() + delay <= deadline) {
+      await this.sleep(delay);
+      waited += delay;
+      delay = wait.intervalMs;
 
-      if (data.status === 'FINISHED') {
-        return;
+      const reads = await Promise.all(
+        pending.map(async (id) => ({
+          id,
+          read: await this.readContainerStatus(id, accessToken),
+        })),
+      );
+      for (const { id, read } of reads) {
+        if (read.status === 'FINISHED' || read.status === 'PUBLISHED') {
+          ready.set(id, read.status);
+        } else if (read.status === 'ERROR') {
+          this.logger.error(
+            `Threads container ${id} failed: ${read.errorMessage ?? 'no reason given'}`,
+          );
+          throw new BadRequestException(
+            `Threads could not process the media (${read.errorMessage ?? 'no reason given'}), so the post was not published`,
+          );
+        } else if (read.status === 'EXPIRED') {
+          throw new BadRequestException(
+            'The Threads media container expired before it was published (containers last 24 hours). Publish the post again.',
+          );
+        } else if (read.note) {
+          lastNote = read.note;
+        }
       }
-
-      if (data.status === 'ERROR') {
-        throw new BadRequestException('Media processing failed');
-      }
-
-      // Wait 2 seconds before next poll
-      await new Promise((resolve) => setTimeout(resolve, 2000));
+      pending = pending.filter((id) => !ready.has(id));
+      if (pending.length === 0) return ready;
     }
 
-    throw new BadRequestException('Media processing timed out');
+    this.logger.warn(
+      `Threads containers ${pending.join(',')} not FINISHED after ${waited}ms${lastNote ? ` (last answer: ${lastNote})` : ''}`,
+    );
+    throw new BadRequestException(
+      `Threads was still processing the media after ${Math.round(wait.capMs / 1000)} seconds, so the post was not published. Try publishing it again.`,
+    );
+  }
+
+  /** Waits for one container; see `waitForContainers`. */
+  private async waitForContainer(
+    containerId: string,
+    accessToken: string,
+    wait: ThreadsContainerWait,
+  ): Promise<ReadyStatus> {
+    const ready = await this.waitForContainers(
+      [containerId],
+      accessToken,
+      wait,
+    );
+    return ready.get(containerId)!;
   }
 
   /**
-   * Publish a thread container
+   * One status read. `status: null` means "no answer yet, look again": a
+   * status call that timed out or dropped, or a just-created container
+   * Threads cannot read yet. Any other error from Meta fails at once, so a
+   * dead token does not wait out the whole cap.
+   */
+  private async readContainerStatus(
+    containerId: string,
+    accessToken: string,
+  ): Promise<{ status: string | null; errorMessage?: string; note?: string }> {
+    const url = new URL(`${this.graphApiUrl}/${containerId}`);
+    url.searchParams.set('access_token', accessToken);
+    url.searchParams.set('fields', 'status,error_message');
+
+    let response: Response;
+    try {
+      response = await fetch(url.toString(), {
+        signal: AbortSignal.timeout(THREADS_STATUS_CALL_TIMEOUT_MS),
+      });
+    } catch (err) {
+      return {
+        status: null,
+        note: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    const data = (await response.json().catch(() => ({}))) as {
+      status?: string;
+      error_message?: string;
+    } & MetaErrorBody;
+
+    if (!response.ok) {
+      if (isNotReadyError(data)) {
+        return { status: null, note: data.error?.message };
+      }
+      this.logger.error(
+        `Failed to read Threads container ${containerId} status: ${data.error?.message ?? response.status}`,
+      );
+      throw new BadRequestException(
+        data.error?.message || 'Failed to read the Threads container status',
+      );
+    }
+    return {
+      status: data.status ?? null,
+      errorMessage: data.error_message,
+    };
+  }
+
+  /**
+   * Every wait in this service. A real timer, so jest's fake timers drive
+   * it; a spec can also replace it to run without waiting.
+   */
+  protected sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  /**
+   * Publishes a container. A media container is waited for first (see
+   * `waitForContainers`); `alreadyPublished` is its PUBLISHED status.
+   *
+   * Safety net: a publish that answers "does not exist" / not ready is
+   * retried ONCE, after THREADS_PUBLISH_RETRY_DELAY_MS. That is the answer
+   * production got on 2026-12-14 for an image published at once. A text
+   * container has no status to wait on, so for it this is the only guard.
+   *
+   * PUBLISHED: Meta's troubleshooting page ("Publishing does not return a
+   * media ID") says publishing the same `creation_id` again "doesn't publish
+   * it again. Instead, it returns the ID of the existing post." The status
+   * call does not return the post's id, so that one call is how the id is
+   * read; it is never retried.
    */
   private async publishThread(
     userId: string,
     accessToken: string,
     creationId: string,
+    alreadyPublished = false,
   ): Promise<{ postId: string }> {
+    const first = await this.postPublish(userId, accessToken, creationId);
+    if (first.ok) return { postId: first.id };
+
+    if (alreadyPublished || !isNotReadyError(first.body)) {
+      this.logger.error('Failed to publish thread:', first.body);
+      throw new BadRequestException(
+        first.body.error?.message || 'Failed to publish thread',
+      );
+    }
+
+    this.logger.warn(
+      `Threads container ${creationId} not ready to publish (${first.body.error?.message}); retrying once in ${THREADS_PUBLISH_RETRY_DELAY_MS}ms`,
+    );
+    await this.sleep(THREADS_PUBLISH_RETRY_DELAY_MS);
+
+    const second = await this.postPublish(userId, accessToken, creationId);
+    if (second.ok) return { postId: second.id };
+
+    this.logger.error('Failed to publish thread on retry:', second.body);
+    const message = second.body.error?.message || 'Failed to publish thread';
+    throw new BadRequestException(
+      isNotReadyError(second.body)
+        ? `Threads was not ready to publish the post, even after a retry (Threads said: "${message}"). Try publishing it again.`
+        : message,
+    );
+  }
+
+  /** One POST /{user}/threads_publish. */
+  private async postPublish(
+    userId: string,
+    accessToken: string,
+    creationId: string,
+  ): Promise<{ ok: true; id: string } | { ok: false; body: MetaErrorBody }> {
     const publishUrl = new URL(`${this.graphApiUrl}/${userId}/threads_publish`);
 
     const publishResponse = await fetch(publishUrl.toString(), {
@@ -650,16 +916,9 @@ export class ThreadsService {
       }),
     });
 
-    if (!publishResponse.ok) {
-      const error = await publishResponse.json();
-      this.logger.error('Failed to publish thread:', error);
-      throw new BadRequestException(
-        error.error?.message || 'Failed to publish thread',
-      );
-    }
-
-    const publishData = await publishResponse.json();
-    return { postId: publishData.id };
+    const body: unknown = await publishResponse.json().catch(() => ({}));
+    if (!publishResponse.ok) return { ok: false, body: body as MetaErrorBody };
+    return { ok: true, id: (body as { id: string }).id };
   }
 
   /**
