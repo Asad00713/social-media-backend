@@ -10,12 +10,14 @@ import {
   ArrayMaxSize,
   Min,
   MaxLength,
+  IsISO8601,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import {
   MAESTRO_TONES,
   type MaestroTone,
 } from '../../drizzle/schema/users.schema';
+import { POST_CARD_ACTIONS, type PostCardAction } from '../tools/post-preview';
 import {
   AGENT_RUNTIMES,
   type AgentRuntimeKind,
@@ -124,6 +126,32 @@ export class MaestroApprovalDto {
 }
 
 /**
+ * A click on a post preview card's Save / Schedule / Publish button.
+ *
+ * Names the message holding the preview, never the post itself: the server
+ * reads the proposal back from its own record, so a request can choose what
+ * happens to the post but not what it says or where it goes.
+ */
+export class MaestroPostActionDto {
+  /** The assistant message whose preview card was clicked. */
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(64)
+  messageId!: string;
+
+  @IsIn(POST_CARD_ACTIONS)
+  action!: PostCardAction;
+
+  /**
+   * Schedule only: the instant picked on the card, ISO-8601 with a zone.
+   * Omitted to keep the time the preview already carries.
+   */
+  @IsOptional()
+  @IsISO8601({ strict: true })
+  scheduledAt?: string;
+}
+
+/**
  * The entity a route names, when it names one — the campaign on a campaign
  * page, the post being edited. Lets the agent act on "this one" without
  * asking which.
@@ -214,6 +242,15 @@ export class SendMaestroMessageDto {
   @ValidateNested()
   @Type(() => MaestroApprovalDto)
   approval?: MaestroApprovalDto;
+
+  /**
+   * Set when this turn is a click on a post preview card. Performed by the
+   * server, never handed to the model. Takes precedence over `approval`.
+   */
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => MaestroPostActionDto)
+  postAction?: MaestroPostActionDto;
 
   /**
    * The screen the user is looking at. Absent for the bridges (Telegram,

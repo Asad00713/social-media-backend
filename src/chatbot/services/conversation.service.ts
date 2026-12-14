@@ -237,6 +237,57 @@ export class ConversationService {
   }
 
   /**
+   * Set ONE metadata key, but only if it is not already set. True when this
+   * call set it.
+   *
+   * A compare-and-set in a single UPDATE, so two concurrent requests cannot
+   * both win: used to make a Maestro post preview produce at most one post,
+   * however many times its buttons are pressed. A read-then-write would let a
+   * double click through.
+   */
+  async claimMessageMetadataKey(
+    messageId: string,
+    key: string,
+    value: Record<string, unknown>,
+  ): Promise<boolean> {
+    const rows = await this.db
+      .update(chatMessages)
+      .set({
+        metadata: sql`coalesce(${chatMessages.metadata}, '{}'::jsonb) || jsonb_build_object(${key}::text, ${JSON.stringify(value)}::jsonb)`,
+      })
+      .where(
+        and(
+          eq(chatMessages.id, messageId),
+          sql`(${chatMessages.metadata} -> ${key}::text) is null`,
+        ),
+      )
+      .returning({ id: chatMessages.id });
+    return rows.length > 0;
+  }
+
+  /**
+   * Set (or, with null, remove) ONE metadata key, leaving every other key as
+   * it is in the database — unlike `setMessageMetadata`, which replaces the
+   * whole blob from a copy the caller read earlier and can undo a concurrent
+   * change to another key.
+   */
+  async setMessageMetadataKey(
+    messageId: string,
+    key: string,
+    value: Record<string, unknown> | null,
+  ): Promise<void> {
+    await this.db
+      .update(chatMessages)
+      .set({
+        metadata:
+          value === null
+            ? sql`coalesce(${chatMessages.metadata}, '{}'::jsonb) - ${key}::text`
+            : sql`coalesce(${chatMessages.metadata}, '{}'::jsonb) || jsonb_build_object(${key}::text, ${JSON.stringify(value)}::jsonb)`,
+      })
+      .where(eq(chatMessages.id, messageId));
+  }
+
+  /**
    * Update a message in place.
    *
    * Maestro inserts its assistant row UP FRONT, the moment the turn starts, so

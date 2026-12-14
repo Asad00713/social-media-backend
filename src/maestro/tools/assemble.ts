@@ -23,6 +23,8 @@ import { createSlackTools } from './slack.tools';
 import { createTelegramTools } from './telegram.tools';
 import { createWhatsAppTools } from './whatsapp.tools';
 import { createPostTools } from './post.tools';
+import { createPostComposeTools } from './post-compose.tools';
+import type { PreviewStore } from './post-preview-ledger';
 import { createChannelTools } from './channel.tools';
 import { createCampaignTools } from './campaign.tools';
 import { createLibraryTools, type LibraryDeps } from './library.tools';
@@ -47,6 +49,8 @@ export interface MaestroToolDeps {
   scheduledMessages: ScheduledMessagesService;
   drips: DripService;
   library: LibraryDeps;
+  /** The Maestro chat's own messages — where post previews are claimed. */
+  chatMessages: PreviewStore;
 }
 
 export interface MaestroToolOptions {
@@ -80,6 +84,15 @@ export function assembleMaestroTools(
     ...createTelegramTools(d.inbox, { confirmBeforeSend }),
     ...createWhatsAppTools(d.inbox, { confirmBeforeSend }),
     ...createPostTools(d.posts, { confirmBeforeSend }),
+    ...createPostComposeTools(
+      d.posts,
+      {
+        channels: d.channels,
+        workspaces: d.workspaces,
+        previews: d.chatMessages,
+      },
+      { confirmBeforeSend },
+    ),
     ...createChannelTools(d.channels),
     ...createCampaignTools(d.campaigns),
     ...createLibraryTools(d.library, { confirmBeforeSend }),

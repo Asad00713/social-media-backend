@@ -104,7 +104,7 @@ function partsIn(iso: string, timeZone: string): Record<string, string> {
 }
 
 /** The calendar date an entry sits on, in the same YYYY-MM-DD the page keys by. */
-function dateKey(iso: string, timeZone: string): string {
+export function dateKey(iso: string, timeZone: string): string {
   if (!iso) return '';
   const p = partsIn(iso, timeZone);
   return `${p.year}-${p.month}-${p.day}`;
@@ -117,7 +117,7 @@ function dateKey(iso: string, timeZone: string): string {
  * nor the workspace zone, so any weekday or clock time it derives from a UTC
  * string is a guess. Reading a label back cannot be guessed wrong.
  */
-function humanTime(iso: string, timeZone: string): string {
+export function humanTime(iso: string, timeZone: string): string {
   if (!iso) return '';
   return new Intl.DateTimeFormat('en-US', {
     timeZone,
@@ -392,6 +392,34 @@ function zonedTime(
 }
 
 /**
+ * The instant a wall-clock date AND time in `timeZone` corresponds to —
+ * "2026-12-15 17:00 in Asia/Karachi". The same two-pass offset reading as
+ * `zonedTime`, for a time the user stated rather than a whole day.
+ */
+export function zonedDateTime(
+  dateKey: string,
+  hour: number,
+  minute: number,
+  timeZone: string,
+): Date | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateKey.trim());
+  if (!m) return null;
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
+  const wall = Date.UTC(
+    Number(m[1]),
+    Number(m[2]) - 1,
+    Number(m[3]),
+    hour,
+    minute,
+  );
+  // Date.UTC rolls an impossible date (Feb 31) into the next month; refuse it
+  // rather than schedule a day the user never said.
+  if (new Date(wall).toISOString().slice(0, 10) !== m[0]) return null;
+  const first = new Date(wall - offsetMs(new Date(wall), timeZone));
+  return new Date(wall - offsetMs(first, timeZone));
+}
+
+/**
  * The named windows a question usually means.
  *
  * "This week" is not the model's to work out. Asked the same question three
@@ -411,14 +439,14 @@ const PERIODS = [
 type Period = (typeof PERIODS)[number];
 
 /** Shift a YYYY-MM-DD key by whole days, staying on the calendar. */
-function addDays(key: string, days: number): string {
+export function addDays(key: string, days: number): string {
   const at = new Date(`${key}T12:00:00Z`);
   at.setUTCDate(at.getUTCDate() + days);
   return at.toISOString().slice(0, 10);
 }
 
 /** The weekday index (0 = Sunday) of a date key. */
-function weekdayOf(key: string): number {
+export function weekdayOf(key: string): number {
   return new Date(`${key}T12:00:00Z`).getUTCDay();
 }
 

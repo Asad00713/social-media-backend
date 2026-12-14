@@ -23,6 +23,11 @@ export const TOOL_ACCESS: Record<string, Capability | 'read'> = {
   list_posts: 'read',
   get_post: 'read',
   publish_post: 'posts:publish',
+  // create_post writes only a draft (the composer's right). schedule_post
+  // puts a post on the calendar that will go out publicly, so it needs the
+  // same right as publishing now.
+  create_post: 'posts:draft',
+  schedule_post: 'posts:publish',
   // planner
   list_scheduled: 'read',
   get_schedule_summary: 'read',
