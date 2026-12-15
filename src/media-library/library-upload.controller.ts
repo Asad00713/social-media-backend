@@ -1,8 +1,8 @@
-import { randomUUID } from 'crypto';
 import {
   BadRequestException,
   Body,
   Controller,
+  GoneException,
   HttpCode,
   HttpStatus,
   Post,
@@ -14,11 +14,11 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { WorkspaceAccessService } from '../workspace-members/workspace-access.service';
-import { CloudinaryService } from '../media/cloudinary.service';
 import { CloudflareR2Service } from '../media/cloudflare-r2.service';
 import {
   GetSignedUploadParamsDto,
   PresignComposerDocumentDto,
+  PresignComposerImageDto,
   PresignComposerVideoDto,
   UploadFileBodyDto,
   UploadFromBase64Dto,
@@ -26,7 +26,6 @@ import {
 } from '../media/dto/media.dto';
 import { LibraryIngestService } from './services/library-ingest.service';
 import { StorageQuotaService } from './services/storage-quota.service';
-import { cloudinaryUploadFolder } from './services/storage-object.service';
 
 interface AuthUser {
   userId: string;
@@ -48,7 +47,6 @@ export class LibraryUploadController {
   constructor(
     private readonly ingest: LibraryIngestService,
     private readonly quota: StorageQuotaService,
-    private readonly cloudinaryService: CloudinaryService,
     private readonly r2Service: CloudflareR2Service,
     private readonly access: WorkspaceAccessService,
   ) {}
@@ -92,8 +90,9 @@ export class LibraryUploadController {
   }
 
   /**
-   * Multipart upload to Cloudinary. A `thumbnail` ignores `categoryId` and
-   * `tags`. A document (PDF, PPT, PPTX, DOC, DOCX, or any other non-media
+   * Multipart upload: a picture (or a video poster) is stored on R2, a video
+   * on Cloudinary (`LibraryIngestService`). A `thumbnail` ignores `categoryId`
+   * and `tags`. A document (PDF, PPT, PPTX, DOC, DOCX, or any other non-media
    * file) is refused with 400 `DOCUMENT_NEEDS_R2`: documents are stored on R2
    * through `r2/presign-composer-document`.
    */
@@ -149,30 +148,53 @@ export class LibraryUploadController {
   }
 
   /**
-   * Signed parameters for a direct browser upload to Cloudinary. The
-   * signature pins one fresh public id in this workspace's folder with
-   * `overwrite: false`, so the upload lands there in either folder mode and
-   * `POST items` can tell it was issued for this workspace (SEC5). The
-   * client's `folder` is ignored. Pictures and videos only: `POST items`
-   * refuses a document stored this way and deletes it again.
+   * Retired: this signed a direct browser upload to Cloudinary. Pictures are
+   * no longer written to Cloudinary at all; they presign on R2
+   * (`r2/presign-composer-image`) and register with `POST items`, like videos
+   * and documents. 410 so a stale client fails loudly instead of storing.
    */
   @Post('signed-upload-params')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.OK)
-  async getSignedUploadParams(
-    @Body() dto: GetSignedUploadParamsDto,
+  getSignedUploadParams(
+    // Kept so the route's contract (and its validation) is unchanged.
+    @Body() _dto: GetSignedUploadParamsDto,
+    @CurrentUser() _user: AuthUser,
+  ): Promise<never> {
+    return Promise.reject(
+      new GoneException({
+        code: 'CLOUDINARY_UPLOADS_RETIRED',
+        message:
+          'Direct Cloudinary uploads are retired. Upload pictures through R2.',
+        route: 'POST /media/r2/presign-composer-image',
+      }),
+    );
+  }
+
+  /**
+   * Cloudflare R2 presigned upload for a Library picture (the composer's and
+   * the Library's). The browser PUTs the bytes straight to the bucket, then
+   * registers them with `POST items` (type `image` or `gif`), which reads the
+   * stored bytes: it refuses anything that is not a real picture and takes
+   * the width and height from the file, not from the client.
+   */
+  @Post('r2/presign-composer-image')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async presignComposerImage(
+    @Body() dto: PresignComposerImageDto,
     @CurrentUser() user: AuthUser,
   ) {
     await this.access.assertCan(dto.workspaceId, user.userId, 'posts:draft');
-    await this.quota.assertCanStore(dto.workspaceId, dto.bytes);
-
-    const params = this.cloudinaryService.generateSignedUploadParams(
-      `${cloudinaryUploadFolder(dto.workspaceId)}/${randomUUID()}`,
-    );
-    return {
-      ...params,
-      uploadUrl: `https://api.cloudinary.com/v1_1/${params.cloudName}/auto/upload`,
-    };
+    await this.quota.assertCanStore(dto.workspaceId, dto.sizeBytes);
+    return this.r2Service.createPresignedUpload({
+      workspaceId: dto.workspaceId,
+      userId: user.userId,
+      kind: 'composer-image',
+      contentType: dto.contentType,
+      sizeBytes: dto.sizeBytes,
+      filename: dto.filename,
+    });
   }
 
   /**

@@ -1,11 +1,10 @@
 import 'reflect-metadata';
-import { NotFoundException } from '@nestjs/common';
+import { GoneException, NotFoundException } from '@nestjs/common';
 import { GUARDS_METADATA } from '@nestjs/common/constants';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { StorageFullException } from './lib/storage';
 import { LibraryUploadController } from './library-upload.controller';
 import { StorageQuotaService } from './services/storage-quota.service';
-import { cloudinaryUploadFolder } from './services/storage-object.service';
 
 const WS = '3f2b1c9e-0a4d-4c55-9a77-1d2e3f4a5b6c';
 const user = { userId: 'u1', email: 'u@x.com' };
@@ -80,8 +79,12 @@ const calls: Array<[string, (c: LibraryUploadController) => Promise<unknown>]> =
     ],
     ['uploadFile', (c) => c.uploadFile(file, { workspaceId: WS }, user)],
     [
-      'getSignedUploadParams',
-      (c) => c.getSignedUploadParams({ workspaceId: WS, bytes: 10 }, user),
+      'presignComposerImage',
+      (c) =>
+        c.presignComposerImage(
+          { workspaceId: WS, contentType: 'image/png', sizeBytes: 10 },
+          user,
+        ),
     ],
     [
       'presignComposerVideo',
@@ -133,37 +136,59 @@ describe('LibraryUploadController', () => {
     expect(access.assertCan).toHaveBeenCalledWith(WS, 'u1', 'posts:draft');
   });
 
-  it('signed-upload-params over the limit is a 413 and signs nothing', async () => {
-    const { c, cloudinaryService } = make(okAccess(), quotaUsing(900));
-    await expect(
-      c.getSignedUploadParams({ workspaceId: WS, bytes: 200 }, user),
-    ).rejects.toBeInstanceOf(StorageFullException);
+  // Cloudinary is no longer written for a picture: the direct-upload
+  // signature is retired, and pictures presign on R2 instead.
+  it('signed-upload-params is gone (410) and signs nothing', async () => {
+    const { c, cloudinaryService } = make(okAccess());
+    const err = await c
+      .getSignedUploadParams({ workspaceId: WS, bytes: 10 }, user)
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(GoneException);
+    expect((err as GoneException).getResponse()).toMatchObject({
+      code: 'CLOUDINARY_UPLOADS_RETIRED',
+      route: 'POST /media/r2/presign-composer-image',
+    });
     expect(cloudinaryService.generateSignedUploadParams).not.toHaveBeenCalled();
   });
 
-  it('signed-upload-params pins a fresh public id under the workspace, overwrite off', async () => {
-    const { c, cloudinaryService } = make(okAccess());
-    const res = await c.getSignedUploadParams(
-      { workspaceId: WS, bytes: 10, folder: 'elsewhere' },
+  it('signed-upload-params still sits behind JwtAuthGuard', () => {
+    const guards = Reflect.getMetadata(
+      GUARDS_METADATA,
+      LibraryUploadController.prototype.getSignedUploadParams,
+    ) as unknown[];
+    expect(guards).toContain(JwtAuthGuard);
+  });
+
+  it('a picture presign asks R2 for the composer-image kind', async () => {
+    const { c, r2Service } = make(okAccess());
+    await c.presignComposerImage(
+      {
+        workspaceId: WS,
+        contentType: 'image/webp',
+        sizeBytes: 10,
+        filename: 'a.webp',
+      },
       user,
     );
-    const again = await c.getSignedUploadParams(
-      { workspaceId: WS, bytes: 10 },
-      user,
-    );
-    const pid = new RegExp(
-      `^${cloudinaryUploadFolder(WS)}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`,
-    );
-    const signed =
-      cloudinaryService.generateSignedUploadParams.mock.calls[0][0];
-    expect(signed).toMatch(pid);
-    expect(res).toMatchObject({
-      publicId: signed,
-      overwrite: false,
-      uploadUrl: 'https://api.cloudinary.com/v1_1/acme/auto/upload',
+    expect(r2Service.createPresignedUpload).toHaveBeenCalledWith({
+      workspaceId: WS,
+      userId: 'u1',
+      kind: 'composer-image',
+      contentType: 'image/webp',
+      sizeBytes: 10,
+      filename: 'a.webp',
     });
-    expect(res).not.toHaveProperty('folder');
-    expect(again.publicId).not.toBe(res.publicId);
+  });
+
+  it('a picture presign over the limit is a 413 and presigns nothing', async () => {
+    const { c, r2Service } = make(okAccess(), quotaUsing(900));
+    await expect(
+      c.presignComposerImage(
+        { workspaceId: WS, contentType: 'image/png', sizeBytes: 200 },
+        user,
+      ),
+    ).rejects.toBeInstanceOf(StorageFullException);
+    expect(r2Service.createPresignedUpload).not.toHaveBeenCalled();
   });
 
   it('presign over the limit is a 413 and presigns nothing', async () => {

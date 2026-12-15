@@ -117,6 +117,8 @@ export function makeStorageMocks() {
     verifyObject: jest
       .fn()
       .mockResolvedValue({ exists: true, contentLength: 1 }),
+    // An R2 picture's stored bytes, read by `POST items`: a real 2x1 PNG.
+    getObject: jest.fn().mockResolvedValue(TEST_PNG),
   };
   return { cloudinary, r2 };
 }
@@ -149,6 +151,32 @@ export function ownPoster(
     url: `${TEST_CLOUDINARY_BASE}/image/upload/v1/${publicId}.jpg`,
     publicId,
   };
+}
+
+/** A real 2x1 PNG (decodable by sharp), for an R2 picture's stored bytes. */
+export const TEST_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADklEQVR4nGP4z8DAwMAAAA0BAP8a7ceSAAAAAElFTkSuQmCC',
+  'base64',
+);
+
+const hex24 = () =>
+  Array.from({ length: 24 }, () =>
+    Math.floor(Math.random() * 16).toString(16),
+  ).join('');
+
+/** An R2 picture this workspace stored, keyed the way R2 issues it. */
+export function ownR2Image(
+  workspaceId: string,
+  ext = 'png',
+): { fileUrl: string; cloudinaryPublicId: string } {
+  const key = `composer/images/${workspaceId}/user-1/${Date.now()}-${hex24()}.${ext}`;
+  return { fileUrl: `${TEST_R2_BASE}/${key}`, cloudinaryPublicId: key };
+}
+
+/** An R2 video poster this workspace stored (`upload/file`, purpose=thumbnail). */
+export function ownR2Poster(workspaceId: string): { url: string; key: string } {
+  const key = `composer/thumbs/${workspaceId}/system/${Date.now()}-${hex24()}.jpg`;
+  return { url: `${TEST_R2_BASE}/${key}`, key };
 }
 
 /** An R2 composer video this workspace stored, keyed the way R2 issues it. */

@@ -6,7 +6,16 @@ export const ALT_TEXT_USER_PROMPT = 'Write alt text for this image.';
 const MAX_ALT_TEXT_LENGTH = 250;
 const CLOUDINARY_IMAGE_UPLOAD = '/image/upload/';
 
-/** Ask Cloudinary for a small JPEG so the vision model gets a bounded payload. */
+/** True for a Cloudinary picture URL, which can be asked for a small JPEG. */
+export function isCloudinaryImageUrl(fileUrl: string): boolean {
+  return fileUrl.includes(CLOUDINARY_IMAGE_UPLOAD);
+}
+
+/**
+ * Ask Cloudinary for a small JPEG so the vision model gets a bounded payload.
+ * Legacy pictures only: an R2 picture has no transform URL, and the server
+ * shrinks it itself (`toVisionJpeg`).
+ */
 export function visionImageUrl(fileUrl: string): string {
   const at = fileUrl.indexOf(CLOUDINARY_IMAGE_UPLOAD);
   if (at === -1) return fileUrl;

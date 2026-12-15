@@ -21,8 +21,10 @@ import {
   ALT_TEXT_SYSTEM_PROMPT,
   ALT_TEXT_USER_PROMPT,
   cleanAltText,
+  isCloudinaryImageUrl,
   visionImageUrl,
 } from '../lib/vision';
+import { inspectImage, toVisionJpeg } from '../../media/image-tools';
 import type { AiTokensExhaustedError, NotAnImageError } from '../dto/contract';
 import { MediaItemService } from './media-item.service';
 import { StorageObjectService } from './storage-object.service';
@@ -30,6 +32,11 @@ import { StorageObjectService } from './storage-object.service';
 const OPERATION = 'generate_alt_text';
 const FETCH_TIMEOUT_MS = 15_000;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+/**
+ * The largest R2 ORIGINAL read to be shrunk: an R2 picture arrives full size
+ * (no transform URL), and the server makes the small JPEG itself.
+ */
+const MAX_ORIGINAL_BYTES = 50 * 1024 * 1024;
 // Formats Gemini accepts as inline image data.
 const VISION_MIME_TYPES = new Set([
   'image/png',
@@ -154,8 +161,8 @@ export class AltTextService {
   }
 
   private async describeWithGemini(fileUrl: string): Promise<string> {
-    const image = await this.fetchImage(
-      visionImageUrl(fileUrl),
+    const image = await this.loadForVision(
+      fileUrl,
       VISION_MIME_TYPES,
       GEMINI_FORMATS,
     );
@@ -168,8 +175,8 @@ export class AltTextService {
   }
 
   private async describeWithClaude(fileUrl: string): Promise<string> {
-    const image = await this.fetchImage(
-      visionImageUrl(fileUrl),
+    const image = await this.loadForVision(
+      fileUrl,
       CLAUDE_MIME_TYPES,
       CLAUDE_FORMATS,
     );
@@ -237,6 +244,56 @@ export class AltTextService {
     }
   }
 
+  /**
+   * The picture as the model gets it: a legacy Cloudinary picture through
+   * its `f_jpg,w_1024,c_limit` transform; any other (an R2 picture) fetched
+   * whole and shrunk here to the same 1024 JPEG, so the payload and the token
+   * price (`ai-token.service.ts`) stay what they were.
+   */
+  private loadForVision(
+    fileUrl: string,
+    allowed: ReadonlySet<string>,
+    formats: string,
+  ): Promise<Image> {
+    return isCloudinaryImageUrl(fileUrl)
+      ? this.fetchImage(visionImageUrl(fileUrl), allowed, formats)
+      : this.fetchAndShrink(fileUrl);
+  }
+
+  private async fetchAndShrink(url: string): Promise<Image> {
+    const controller = new AbortController();
+    const res = await fetch(url, {
+      signal: AbortSignal.any([
+        controller.signal,
+        AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      ]),
+      redirect: 'error',
+    });
+    if (!res.ok) {
+      throw notAnImage('The image could not be read from the Library.');
+    }
+    const declaredHeader = res.headers.get('content-length');
+    const declared = declaredHeader === null ? NaN : Number(declaredHeader);
+    if (Number.isFinite(declared) && declared > MAX_ORIGINAL_BYTES) {
+      controller.abort();
+      throw tooLarge();
+    }
+    const bytes = await this.readCapped(res, controller, MAX_ORIGINAL_BYTES);
+    // The bytes decide, not the bucket's content-type: an SVG is refused.
+    try {
+      await inspectImage(bytes);
+    } catch {
+      throw notAnImage('Alt text can only be written for pictures.');
+    }
+    let small: Buffer;
+    try {
+      small = await toVisionJpeg(bytes);
+    } catch {
+      throw notAnImage('This picture could not be read to describe it.');
+    }
+    return { mimeType: 'image/jpeg', data: small.toString('base64') };
+  }
+
   private async fetchImage(
     url: string,
     allowed: ReadonlySet<string>,
@@ -277,6 +334,7 @@ export class AltTextService {
   private async readCapped(
     res: Response,
     controller: AbortController,
+    cap = MAX_IMAGE_BYTES,
   ): Promise<Buffer> {
     if (!res.body)
       throw notAnImage('The image could not be read from the Library.');
@@ -287,7 +345,7 @@ export class AltTextService {
       const { done, value } = await reader.read();
       if (done) break;
       total += value.byteLength;
-      if (total > MAX_IMAGE_BYTES) {
+      if (total > cap) {
         controller.abort();
         await reader.cancel().catch(() => undefined);
         throw tooLarge();

@@ -108,8 +108,9 @@ export const AI_OPERATION_COSTS: Record<string, number> = {
   //     (alt-text.service.ts picks Claude whenever ANTHROPIC_API_KEY is set,
   //     so this is the production path, not a fallback)
   //   - the image itself is ~800–1,400 input tokens. Claude charges
-  //     (width x height) / 750, and Cloudinary caps the long edge at 1024
-  //     (`vision.ts`), so a square photo alone is ~1,400 tokens before the
+  //     (width x height) / 750, and the long edge is capped at 1024 (by
+  //     Cloudinary for a legacy picture, `vision.ts`; by sharp for an R2 one,
+  //     `toVisionJpeg`), so a square photo alone is ~1,400 tokens before the
   //     prompt
   //   - `max_tokens` is 2048 to leave room for the model's thinking, which
   //     bills as output

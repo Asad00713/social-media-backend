@@ -351,3 +351,169 @@ describe('presignExpirySeconds', () => {
     );
   });
 });
+
+// Pictures and video posters: browser → R2 like videos, never Cloudinary.
+describe('CloudflareR2Service composer-image and composer-thumbnail', () => {
+  const env: Record<string, string> = {
+    CLOUDFLARE_R2_ACCOUNT_ID: 'acct',
+    CLOUDFLARE_R2_ACCESS_KEY_ID: 'key',
+    CLOUDFLARE_R2_SECRET_ACCESS_KEY: 'secret',
+    CLOUDFLARE_R2_BUCKET: 'bucket',
+    CLOUDFLARE_R2_PUBLIC_URL: 'https://pub.r2.dev',
+  };
+  const make = () =>
+    new CloudflareR2Service({
+      get: (name: string, fallback?: string) => env[name] ?? fallback,
+    } as unknown as ConfigService);
+  const service = make();
+  const presign = (
+    kind: 'composer-image' | 'composer-thumbnail',
+    contentType: string,
+    sizeBytes = 1024,
+    filename?: string,
+  ) =>
+    service.createPresignedUpload({
+      workspaceId: 'ws-1',
+      userId: 'user-1',
+      kind,
+      contentType,
+      sizeBytes,
+      filename,
+    });
+
+  it.each([
+    ['image/jpeg', 'a.jpg'],
+    ['image/png', 'a.png'],
+    ['image/gif', 'a.gif'],
+    ['image/webp', 'a.webp'],
+    ['image/heic', 'a.heic'],
+    ['image/heif', 'a.heif'],
+    ['image/avif', 'a.avif'],
+  ])('a picture %s goes under composer/images/<ws>/', async (type, name) => {
+    const res = await presign('composer-image', type, 1024, name);
+    expect(res.key).toMatch(
+      /^composer\/images\/ws-1\/user-1\/\d+-[0-9a-f]{24}\.[a-z]+$/,
+    );
+    expect(res.publicUrl).toBe(`https://pub.r2.dev/${res.key}`);
+  });
+
+  it.each(['image/svg+xml', 'video/mp4', 'application/pdf', 'text/html', ''])(
+    'a picture presign refuses %s',
+    async (type) => {
+      await expect(presign('composer-image', type)).rejects.toBeInstanceOf(
+        BadRequestException,
+      );
+    },
+  );
+
+  it('a picture keeps the 100 MB cap upload/file had', async () => {
+    const limit = 100 * 1024 * 1024;
+    await expect(
+      presign('composer-image', 'image/png', limit + 1),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    await expect(
+      presign('composer-image', 'image/png', limit),
+    ).resolves.toBeDefined();
+  });
+
+  it('a poster goes under composer/thumbs/<ws>/, apart from pictures', async () => {
+    const res = await presign('composer-thumbnail', 'image/jpeg', 1024);
+    expect(res.key).toMatch(
+      /^composer\/thumbs\/ws-1\/user-1\/\d+-[0-9a-f]{24}\.jpg$/,
+    );
+  });
+
+  it('a poster keeps the 10 MB poster cap', async () => {
+    const limit = 10 * 1024 * 1024;
+    await expect(
+      presign('composer-thumbnail', 'image/jpeg', limit + 1),
+    ).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('a server-side picture upload is keyed under the workspace, user "system"', async () => {
+    const r2 = make();
+    const send = jest.fn().mockResolvedValue({});
+    (r2 as unknown as { client: { send: jest.Mock } }).client.send = send;
+    const res = await r2.uploadBuffer({
+      kind: 'composer-image',
+      workspaceId: 'ws-1',
+      buffer: Buffer.from('x'),
+      contentType: 'image/png',
+    });
+    expect(res.key).toMatch(
+      /^composer\/images\/ws-1\/system\/\d+-[0-9a-f]{24}\.png$/,
+    );
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  describe('getObject', () => {
+    const stream = (chunks: Buffer[]) => ({
+      async *[Symbol.asyncIterator]() {
+        for (const c of chunks) yield c;
+      },
+    });
+
+    it('returns the bytes of a stored object', async () => {
+      const r2 = make();
+      (r2 as unknown as { client: { send: jest.Mock } }).client.send = jest
+        .fn()
+        .mockResolvedValue({
+          ContentLength: 6,
+          Body: stream([Buffer.from('abc'), Buffer.from('def')]),
+        });
+      await expect(r2.getObject('composer/images/x', 100)).resolves.toEqual(
+        Buffer.from('abcdef'),
+      );
+    });
+
+    it('refuses an object larger than the cap, by its declared length', async () => {
+      const r2 = make();
+      (r2 as unknown as { client: { send: jest.Mock } }).client.send = jest
+        .fn()
+        .mockResolvedValue({ ContentLength: 101, Body: stream([]) });
+      await expect(r2.getObject('k', 100)).rejects.toThrow(/limit/);
+    });
+
+    it('stops reading once the bytes pass the cap, whatever was declared', async () => {
+      const r2 = make();
+      (r2 as unknown as { client: { send: jest.Mock } }).client.send = jest
+        .fn()
+        .mockResolvedValue({
+          Body: stream([Buffer.alloc(60), Buffer.alloc(60)]),
+        });
+      await expect(r2.getObject('k', 100)).rejects.toThrow(/limit/);
+    });
+
+    it('is null for a missing object', async () => {
+      const r2 = make();
+      (r2 as unknown as { client: { send: jest.Mock } }).client.send = jest
+        .fn()
+        .mockRejectedValue(
+          Object.assign(new Error('nope'), { name: 'NoSuchKey' }),
+        );
+      await expect(r2.getObject('k', 100)).resolves.toBeNull();
+    });
+  });
+
+  it('putObject writes the bytes at exactly the key given', async () => {
+    const r2 = make();
+    const send = jest.fn().mockResolvedValue({});
+    (r2 as unknown as { client: { send: jest.Mock } }).client.send = send;
+    const res = await r2.putObject(
+      'derived/ig-jpeg/abc.jpg',
+      Buffer.from('x'),
+      'image/jpeg',
+    );
+    expect(res).toEqual({
+      key: 'derived/ig-jpeg/abc.jpg',
+      publicUrl: 'https://pub.r2.dev/derived/ig-jpeg/abc.jpg',
+    });
+    const input = (send.mock.calls[0][0] as { input: Record<string, unknown> })
+      .input;
+    expect(input).toMatchObject({
+      Bucket: 'bucket',
+      Key: 'derived/ig-jpeg/abc.jpg',
+      ContentType: 'image/jpeg',
+    });
+  });
+});

@@ -5,6 +5,7 @@ import {
   NotFoundException,
   BadRequestException,
   BadGatewayException,
+  UnsupportedMediaTypeException,
 } from '@nestjs/common';
 import {
   eq,
@@ -53,6 +54,16 @@ import { mediaTypeFromUpload } from '../lib/upload-type';
 import { isSampleAssetUrl } from '../samples/sample-assets';
 import type { Page, UserRef } from '../dto/contract';
 import type { UploadResult } from '../../media/cloudinary.service';
+import type { ImageInfo } from '../../media/image-tools';
+
+/**
+ * A file the server just stored: Cloudinary's upload result, or the same
+ * shape for an R2 picture (`storageProvider: 'r2'`, `publicId` = the key).
+ */
+export interface StoredUpload extends UploadResult {
+  /** Absent means Cloudinary, as every upload was before R2 pictures. */
+  storageProvider?: 'r2' | 'cloudinary';
+}
 import {
   NO_ITEM_ID,
   StorageObjectService,
@@ -179,18 +190,19 @@ export class MediaItemService {
     if (size.kind === 'missing') throw new UploadNotFinishedException();
     if (size.kind === 'error') throw new SizeUnavailableException();
     const bytes = size.bytes;
+    const picture = await this.readR2Picture(ref, dto);
 
     const values: NewMediaItem = {
       workspaceId,
       uploadedById: userId,
-      type: dto.type,
+      type: picture?.type ?? dto.type,
       name: dto.name,
       description: dto.description,
       fileUrl: dto.fileUrl,
       thumbnailUrl: dto.thumbnailUrl,
-      mimeType: dto.mimeType,
-      width: dto.width,
-      height: dto.height,
+      mimeType: picture?.mimeType ?? dto.mimeType,
+      width: picture ? (picture.width ?? dto.width) : dto.width,
+      height: picture ? (picture.height ?? dto.height) : dto.height,
       duration: dto.duration,
       cloudinaryPublicId: dto.cloudinaryPublicId,
       cloudinaryAssetId: dto.cloudinaryAssetId,
@@ -217,15 +229,61 @@ export class MediaItemService {
   }
 
   /**
-   * Saves a file the server just stored in Cloudinary as a Library item. The
-   * size is the upload's own; the same lock, idempotency and delete-on-413 as
-   * `create` apply (B2). An asset Cloudinary already held under that public
-   * id is refused with 409 and left alone: it belongs to someone else.
+   * For a picture the browser PUT to R2 (`composer/images/`): what its stored
+   * bytes really are. The PUT carried whatever the browser sent, so neither
+   * the type nor the size the client reports is evidence. Not a picture: the
+   * object is deleted (unless something already uses it) and refused (415).
+   * Null for every other file, whose bytes are not read.
+   *
+   * A HEIC the server cannot decode keeps the client's size, as Cloudinary
+   * accepted one.
+   */
+  private async readR2Picture(
+    ref: StoredFileRef,
+    dto: CreateMediaItemDto,
+  ): Promise<{
+    type: 'image' | 'gif';
+    mimeType: string;
+    width: number | null;
+    height: number | null;
+  } | null> {
+    // `assertWorkspaceObject` already proved the URL is this workspace's own
+    // R2 key, so the folder in its path is the folder R2 issued.
+    if (ref.storageProvider !== 'r2') return null;
+    if (!ref.fileUrl.includes('/composer/images/')) return null;
+    if (dto.type !== 'image' && dto.type !== 'gif') {
+      throw new BadRequestException(
+        'A picture uploaded to the Library must be saved as an image or a gif',
+      );
+    }
+    let info: ImageInfo;
+    try {
+      info = await this.storageObjects.inspectR2Image(ref);
+    } catch (error) {
+      if (error instanceof UnsupportedMediaTypeException) {
+        await this.discardUnusedFile(ref, 'refused');
+      }
+      throw error;
+    }
+    return {
+      type: info.mime === 'image/gif' ? 'gif' : 'image',
+      mimeType: info.mime,
+      width: info.width,
+      height: info.height,
+    };
+  }
+
+  /**
+   * Saves a file the server just stored (an R2 picture, or a Cloudinary
+   * video) as a Library item. The size is the upload's own; the same lock,
+   * idempotency and delete-on-413 as `create` apply (B2). An asset Cloudinary
+   * already held under that public id is refused with 409 and left alone: it
+   * belongs to someone else.
    */
   async createFromUpload(
     workspaceId: string,
     userId: string,
-    upload: UploadResult,
+    upload: StoredUpload,
     meta: UploadItemMeta,
   ): Promise<MediaItemView> {
     if (upload.existing) {
@@ -239,9 +297,11 @@ export class MediaItemService {
       format: upload.format,
       mimeType: meta.mimeType,
     });
+    const storageProvider = upload.storageProvider ?? 'cloudinary';
     const ref: StoredFileRef = {
       workspaceId,
-      storageProvider: 'cloudinary',
+      storageProvider,
+      // An R2 row keeps its key here, as a browser-registered R2 row does.
       cloudinaryPublicId: upload.publicId,
       fileUrl: upload.secureUrl,
       type,
@@ -263,7 +323,7 @@ export class MediaItemService {
       duration:
         upload.duration !== undefined ? Math.round(upload.duration) : null,
       cloudinaryPublicId: upload.publicId,
-      storageProvider: 'cloudinary',
+      storageProvider,
       // Cloudinary also reports a GIF's frame count as `pages`.
       pageCount: type === 'document' ? (upload.pages ?? null) : null,
       categoryId: meta.categoryId ?? null,
