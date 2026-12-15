@@ -9,10 +9,16 @@ import {
   workspace,
   workspaceUsage,
   socialMediaChannels,
+  users,
   Subscription,
   INTEGRATION_PLATFORMS,
 } from '../../drizzle/schema';
-import { PlanLimits, AddonQuantities, UNLIMITED } from './limit-resolver.util';
+import {
+  PlanLimits,
+  AddonQuantities,
+  accountChannelCeiling,
+  countsBonusChannels,
+} from './limit-resolver.util';
 import {
   buildUsageFanout,
   pickPrimaryWorkspaceId,
@@ -106,6 +112,21 @@ export class SubscriptionLookupService {
       queuedPostsPerChannel: plan.queuedPostsPerChannel,
       storageBytesPerWorkspace: plan.storageBytesPerWorkspace,
     };
+  }
+
+  /**
+   * Extra channel slots an operator granted this account
+   * (`users.bonus_channels`, migration 0108). 0 for an unknown user, and never
+   * negative. Whether it COUNTS is the caller's question: only on FREE
+   * (countsBonusChannels).
+   */
+  async getBonusChannels(userId: string): Promise<number> {
+    const rows = await db
+      .select({ bonusChannels: users.bonusChannels })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1);
+    return Math.max(0, rows[0]?.bonusChannels ?? 0);
   }
 
   /**
@@ -251,10 +272,18 @@ export class SubscriptionLookupService {
       `Applied ${planCode} limits to ${writes.length} workspace(s) for user ${userId}`,
     );
 
-    const channelCeiling =
-      plan.channelsPerWorkspace === UNLIMITED
-        ? UNLIMITED
-        : plan.channelsPerWorkspace + addons.extraChannels;
+    // The same ceiling AccountChannelsService.limitForUser enforces, bonus
+    // included on FREE: a reset to FREE must not lock the channels an
+    // operator's bonus let in. Read only when it can count.
+    const bonus = countsBonusChannels(planCode)
+      ? await this.getBonusChannels(userId)
+      : 0;
+    const channelCeiling = accountChannelCeiling(
+      planCode,
+      plan.channelsPerWorkspace,
+      addons.extraChannels,
+      bonus,
+    );
     await this.applyAccountChannelLocks(userId, channelCeiling);
   }
 

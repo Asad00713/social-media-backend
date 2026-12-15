@@ -8,7 +8,11 @@ import {
   INTEGRATION_PLATFORMS,
 } from '../../drizzle/schema';
 import { SubscriptionLookupService } from './subscription-lookup.service';
-import { UNLIMITED } from './limit-resolver.util';
+import {
+  UNLIMITED,
+  accountChannelCeiling,
+  countsBonusChannels,
+} from './limit-resolver.util';
 import { channelLimitReached } from './channel-limit.error';
 import type { SupportedPlatform } from '../../drizzle/schema/channels.schema';
 import {
@@ -78,7 +82,13 @@ export class AccountChannelsService {
 
   /**
    * The account's channel ceiling: the plan's allowance plus whatever it
-   * bought. `-1` means unlimited.
+   * bought, plus the operator's bonus (`users.bonus_channels`) - the bonus
+   * ONLY while the entitled plan (entitledPlanCode) is FREE. On any paid plan
+   * the ceiling is plan + add-ons and the bonus is ignored (kept in the
+   * column, not counted); it counts again once the account falls back to
+   * FREE (canceled, past_due, ...). The bonus is a channel count only: it
+   * never makes the plan paid, so paid-only platforms (X) stay refused by
+   * assertPlatformAllowed. `-1` means unlimited.
    */
   async limitForUser(userId: string): Promise<number> {
     const subscription = await this.lookup.findByUserId(userId);
@@ -97,7 +107,16 @@ export class AccountChannelsService {
           extraAiTokens: 0,
         };
 
-    return plan.channelsPerWorkspace + addons.extraChannels;
+    const bonus = countsBonusChannels(planCode)
+      ? await this.lookup.getBonusChannels(userId)
+      : 0;
+
+    return accountChannelCeiling(
+      planCode,
+      plan.channelsPerWorkspace,
+      addons.extraChannels,
+      bonus,
+    );
   }
 
   async getUsage(
