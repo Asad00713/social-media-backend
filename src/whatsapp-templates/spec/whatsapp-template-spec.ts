@@ -1,7 +1,7 @@
 // Compile and parse of a WhatsApp template: spec §5.9, one pure module.
-// This file holds the PARSE half (Meta components → TemplateSpec). BE-2 adds the
-// compile half (`compileSpec`) here and round-trips it on the golden fixtures in
-// `__fixtures__/golden-templates.ts`.
+// PARSE (Meta components → TemplateSpec) comes first; COMPILE (`compileSpec`,
+// TemplateSpec → Meta's create body) and `emptySpecFor` are at the end. Both are
+// round-tripped on `__fixtures__/golden-compile.ts` and `golden-templates.ts`.
 //
 // Hand-written: it maps Meta's component JSON onto this product's own template
 // contract (spec §4), which no package knows about.
@@ -12,6 +12,7 @@
 // as `{ type: 'OTHER', spec: null }`: read-only, shown from Meta's components.
 
 import { ALLOWED_TYPES } from '../lib/template-status';
+import { TTL } from '../whatsapp-template-limits';
 import type {
   ButtonSpec,
   CardSpec,
@@ -726,4 +727,395 @@ export function mergeLocalFields(
     carousel: mergeCards(parsed.carousel, previous.carousel),
     categoryHintDismissedFor: previous.categoryHintDismissedFor,
   };
+}
+
+// ---------------------------------------------------------------------------
+// COMPILE: TemplateSpec → the body of Meta's create / edit call (spec §5.9).
+//
+// A faithful translation, not a validator: what the spec holds is what Meta is
+// sent. The §6 rules (the rules module) block a bad spec before submit; compile
+// never drops, renumbers or "fixes" anything — a NAMED carousel or OTP spec is
+// compiled NAMED, as it is.
+// ---------------------------------------------------------------------------
+
+/** Meta upload handles of the sample media (§5.7), made at submit. Cards by 0-based index. */
+export interface MediaHandles {
+  header?: string;
+  cards?: string[];
+}
+
+/** What `compileSpec` produces; the Graph client adds `name` and `language`. */
+export interface MetaCreateBody {
+  category: TemplateCategory;
+  parameter_format: ParameterFormat;
+  components: object[];
+  message_send_ttl_seconds?: number;
+}
+
+/** The copy-code fallback of a one-tap or zero-tap OTP button: fixed (controller ruling). */
+const OTP_COPY_CODE_TEXT = 'Copy code';
+
+type SampleOf = (key: string) => string;
+
+/** The review sample of one variable occurrence; '' when the spec has none. */
+function samplesOf(
+  variables: VariableSpec[],
+  component: VariableComponent,
+  ctx: ButtonContext = {},
+): SampleOf {
+  return (key) =>
+    variables.find(
+      (v) =>
+        v.component === component &&
+        v.key === key &&
+        (v.buttonIndex ?? undefined) === ctx.buttonIndex &&
+        (v.cardIndex ?? undefined) === ctx.cardIndex,
+    )?.sample ?? '';
+}
+
+/**
+ * Meta's `example` for a body or header text: one sample per variable, in the
+ * order the keys first appear. No variables, no example: a `variables` entry
+ * the text no longer holds is never sent.
+ */
+function textExample(
+  text: string,
+  component: VariableComponent,
+  part: 'body' | 'header',
+  format: ParameterFormat,
+  sample: SampleOf,
+): Obj | undefined {
+  const keys = extractVariables(text, component);
+  if (keys.length === 0) return undefined;
+  if (format === 'NAMED')
+    return {
+      [`${part}_text_named_params`]: keys.map((key) => ({
+        param_name: key,
+        example: sample(key),
+      })),
+    };
+  const samples = keys.map(sample);
+  return part === 'body' ? { body_text: [samples] } : { header_text: samples };
+}
+
+function withExample(component: Obj, example: unknown): Obj {
+  return example === undefined ? component : { ...component, example };
+}
+
+/** A media header's handle; none yet (not uploaded) → no example, Meta answers for it. */
+function mediaHeader(format: string, handle: string | undefined): Obj {
+  return withExample(
+    { type: 'HEADER', format },
+    handle === undefined ? undefined : { header_handle: [handle] },
+  );
+}
+
+function compileHeader(
+  header: HeaderSpec,
+  handle: string | undefined,
+  format: ParameterFormat,
+  variables: VariableSpec[],
+): Obj {
+  switch (header.format) {
+    case 'TEXT':
+      return withExample(
+        { type: 'HEADER', format: header.format, text: header.text },
+        textExample(
+          header.text,
+          'HEADER',
+          'header',
+          format,
+          samplesOf(variables, 'HEADER'),
+        ),
+      );
+    case 'LOCATION':
+      // The place is chosen when sending (§5.10); Meta's template holds no example.
+      return { type: 'HEADER', format: header.format };
+    default:
+      return mediaHeader(header.format, handle);
+  }
+}
+
+function compileBody(
+  text: string,
+  component: 'BODY' | 'CARD_BODY',
+  format: ParameterFormat,
+  sample: SampleOf,
+): Obj {
+  return withExample(
+    { type: 'BODY', text },
+    textExample(text, component, 'body', format, sample),
+  );
+}
+
+/** One button in Meta's create shape. A URL's example is the suffix only (Meta's create docs). */
+function compileButton(button: ButtonSpec, sample: SampleOf): Obj {
+  switch (button.type) {
+    case 'QUICK_REPLY':
+    case 'CATALOG':
+    case 'MPM':
+    case 'SHARE_CONTACT':
+      return { type: button.type, text: button.text };
+    case 'VOICE_CALL':
+      // `activeForDays` waits for live test L5 to name Meta's field (§5.9).
+      return { type: button.type, text: button.text };
+    case 'URL': {
+      const keys = extractVariables(button.url, 'BUTTON');
+      return withExample(
+        { type: button.type, text: button.text, url: button.url },
+        keys.length === 0 ? undefined : [sample(keys[0])],
+      );
+    }
+    case 'PHONE_NUMBER':
+      return {
+        type: button.type,
+        text: button.text,
+        phone_number: button.phoneNumber,
+      };
+    case 'COPY_CODE':
+      // `whenSending` is Schedura's own choice (§6.4): never sent to Meta.
+      return { type: button.type, example: button.example };
+    case 'FLOW':
+      // Always NAVIGATE to the Flow's first screen; `navigate_screen` omitted (L6).
+      return {
+        type: button.type,
+        text: button.text,
+        flow_id: button.flowId,
+        flow_action: 'NAVIGATE',
+        icon: button.icon,
+      };
+  }
+}
+
+function compileButtons(
+  buttons: ButtonSpec[],
+  component: 'BUTTON' | 'CARD_BUTTON',
+  variables: VariableSpec[],
+  cardIndex?: number,
+): Obj {
+  return {
+    type: 'BUTTONS',
+    buttons: buttons.map((button, buttonIndex) =>
+      compileButton(
+        button,
+        samplesOf(
+          variables,
+          component,
+          cardIndex === undefined
+            ? { buttonIndex }
+            : { buttonIndex, cardIndex },
+        ),
+      ),
+    ),
+  };
+}
+
+function compileCard(
+  card: CardSpec,
+  cardIndex: number,
+  handle: string | undefined,
+  format: ParameterFormat,
+  variables: VariableSpec[],
+): Obj {
+  const components: Obj[] = [mediaHeader(card.header.format, handle)];
+  if (card.body !== null)
+    components.push(
+      compileBody(
+        card.body.text,
+        'CARD_BODY',
+        format,
+        samplesOf(variables, 'CARD_BODY', { cardIndex }),
+      ),
+    );
+  if (card.buttons.length > 0)
+    components.push(
+      compileButtons(card.buttons, 'CARD_BUTTON', variables, cardIndex),
+    );
+  return { components };
+}
+
+/** Every type but OTP: HEADER, BODY, FOOTER, BUTTONS, CAROUSEL, CALL_PERMISSION_REQUEST, each when present. */
+function compileStandard(spec: TemplateSpec, handles: MediaHandles): Obj[] {
+  const format = spec.parameterFormat;
+  const components: Obj[] = [];
+  if (spec.header !== null)
+    components.push(
+      compileHeader(spec.header, handles.header, format, spec.variables),
+    );
+  components.push(
+    compileBody(
+      spec.body.text,
+      'BODY',
+      format,
+      samplesOf(spec.variables, 'BODY'),
+    ),
+  );
+  // An empty footer is no footer (parse reads it back as null).
+  if (spec.footer !== null && spec.footer.text !== '')
+    components.push({ type: 'FOOTER', text: spec.footer.text });
+  if (spec.buttons.length > 0)
+    components.push(compileButtons(spec.buttons, 'BUTTON', spec.variables));
+  if (spec.carousel !== null)
+    components.push({
+      type: 'CAROUSEL',
+      cards: spec.carousel.cards.map((card, cardIndex) =>
+        compileCard(
+          card,
+          cardIndex,
+          handles.cards?.[cardIndex],
+          format,
+          spec.variables,
+        ),
+      ),
+    });
+  if (spec.callPermission) components.push({ type: 'CALL_PERMISSION_REQUEST' });
+  return components;
+}
+
+/**
+ * The OTP button. COPY_CODE: `text` is the button's label. ONE_TAP / ZERO_TAP:
+ * `text` is the fixed copy-code fallback and `buttonText` the autofill label.
+ * An empty label means Meta's default, so the field is left out.
+ */
+function compileOtpButton(otp: OtpSpec): Obj {
+  const label = otp.buttonText.trim() === '' ? undefined : otp.buttonText;
+  if (otp.deliveryType === 'COPY_CODE')
+    return { type: 'OTP', otp_type: otp.deliveryType, text: label };
+  return {
+    type: 'OTP',
+    otp_type: otp.deliveryType,
+    text: OTP_COPY_CODE_TEXT,
+    autofill_text: label,
+    supported_apps: otp.supportedApps.map((app) => ({
+      package_name: app.packageName,
+      signature_hash: app.signatureHash,
+    })),
+    ...(otp.deliveryType === 'ZERO_TAP'
+      ? { zero_tap_terms_accepted: otp.zeroTapTermsAccepted }
+      : {}),
+  };
+}
+
+/** Authentication: Meta writes the text; we send the switches and the button. */
+function compileOtp(spec: TemplateSpec): Obj[] {
+  const otp = spec.otp;
+  if (otp === null)
+    throw new Error('compileSpec: an authentication template has no otp');
+  const components: Obj[] = [
+    {
+      type: 'BODY',
+      add_security_recommendation: otp.addSecurityRecommendation,
+    },
+  ];
+  if (otp.codeExpirationMinutes !== null)
+    components.push({
+      type: 'FOOTER',
+      code_expiration_minutes: otp.codeExpirationMinutes,
+    });
+  components.push({ type: 'BUTTONS', buttons: [compileOtpButton(otp)] });
+  return components;
+}
+
+/** Copies the object without its `undefined` fields, so they are absent from the JSON and from `toEqual`'s eyes alike. */
+function dropUndefined(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(dropUndefined);
+  if (!isObj(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(([, v]) => v !== undefined)
+      .map(([k, v]) => [k, dropUndefined(v)]),
+  );
+}
+
+/**
+ * TemplateSpec → Meta's create body (spec §5.9). Enums go as the spec holds them,
+ * UPPERCASE. Marketing never carries a TTL (§2.1); Utility and Authentication do
+ * when `ttlSeconds` is set. Pure: no I/O, the media handles come in `handles`.
+ */
+export function compileSpec(
+  spec: TemplateSpec,
+  handles: MediaHandles,
+): MetaCreateBody {
+  const components =
+    spec.category === 'AUTHENTICATION'
+      ? compileOtp(spec)
+      : compileStandard(spec, handles);
+  const body: MetaCreateBody = {
+    category: spec.category,
+    parameter_format: spec.parameterFormat,
+    components: components.map((c) => dropUndefined(c) as Obj),
+  };
+  if (spec.category !== 'MARKETING' && spec.ttlSeconds !== null)
+    body.message_send_ttl_seconds = spec.ttlSeconds;
+  return body;
+}
+
+function emptyCard(): CardSpec {
+  return {
+    header: { format: 'IMAGE', sample: null, whenSending: 'template_file' },
+    body: null,
+    buttons: [],
+  };
+}
+
+/**
+ * A blank spec of a category and type: the server's twin of the builder's
+ * `emptySpec` (FE `lib/spec-factory.ts`, ruling 12). Each call returns fresh
+ * objects, safe to change.
+ */
+export function emptySpecFor(
+  category: TemplateCategory,
+  type: TemplateType,
+): TemplateSpec {
+  const spec: TemplateSpec = {
+    version: 1,
+    category,
+    type,
+    parameterFormat: 'POSITIONAL',
+    header: null,
+    body: { text: '' },
+    footer: null,
+    buttons: [],
+    variables: [],
+    carousel: null,
+    catalog: null,
+    callPermission: false,
+    otp: null,
+    ttlSeconds:
+      category === 'AUTHENTICATION' ? TTL.AUTHENTICATION.default : null,
+    categoryHintDismissedFor: null,
+  };
+  switch (type) {
+    case 'CATALOG':
+      return {
+        ...spec,
+        catalog: { format: 'CATALOG' },
+        buttons: [{ type: 'CATALOG', text: 'View catalog' }],
+      };
+    case 'FLOW':
+      return {
+        ...spec,
+        buttons: [
+          { type: 'FLOW', text: '', flowId: '', flowName: '', icon: 'DEFAULT' },
+        ],
+      };
+    case 'CALL_PERMISSION':
+      return { ...spec, callPermission: true };
+    case 'CAROUSEL':
+      return { ...spec, carousel: { cards: [emptyCard(), emptyCard()] } };
+    case 'OTP':
+      return {
+        ...spec,
+        otp: {
+          deliveryType: 'COPY_CODE',
+          supportedApps: [],
+          zeroTapTermsAccepted: false,
+          addSecurityRecommendation: true,
+          codeExpirationMinutes: 10,
+          buttonText: 'Copy code',
+        },
+      };
+    default:
+      return spec;
+  }
 }

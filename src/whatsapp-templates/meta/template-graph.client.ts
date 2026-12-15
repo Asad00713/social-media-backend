@@ -4,10 +4,7 @@ import {
   whatsappGraphBase,
 } from '../../channels/services/meta-graph';
 import { MetaNoAnswerError } from '../lib/meta-write-error';
-import type {
-  ParameterFormat,
-  TemplateCategory,
-} from '../types/template-spec.types';
+import type { MetaCreateBody } from '../spec/whatsapp-template-spec';
 
 /**
  * Every Graph call the template feature makes that `WhatsAppService` does not
@@ -23,18 +20,6 @@ import type {
 
 export const META_WRITE_TIMEOUT_MS = 30_000;
 export const META_UPLOAD_TIMEOUT_MS = 120_000;
-
-/**
- * Structural shape of what `compileSpec` produces (BE-2 compile task). Kept
- * local so this client does not depend on the compiler; the compiler's
- * `MetaCreateBody` is assignable to it.
- */
-interface MetaCreateBody {
-  category: TemplateCategory;
-  parameter_format: ParameterFormat;
-  components: object[];
-  message_send_ttl_seconds?: number;
-}
 
 export interface CreatedTemplate {
   id: string;
