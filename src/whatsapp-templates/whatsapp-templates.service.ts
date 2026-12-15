@@ -7,7 +7,10 @@ import {
   type WhatsAppTemplateCategory,
   type WhatsAppTemplateStatus,
 } from '../drizzle/schema/whatsapp-templates.schema';
-import { WhatsAppService } from '../channels/services/whatsapp.service';
+import {
+  TEMPLATE_LIST_FIELDS_PHASE1,
+  WhatsAppService,
+} from '../channels/services/whatsapp.service';
 import { ChannelService } from '../channels/services/channel.service';
 import {
   mapMetaTemplateRow,
@@ -166,9 +169,10 @@ export class WhatsAppTemplatesService {
           channel.id,
           workspaceId,
         );
-        const rows = await this.whatsapp.listMessageTemplates(
+        const { templates: rows } = await this.whatsapp.listMessageTemplates(
           accessToken,
           wabaId,
+          { fields: TEMPLATE_LIST_FIELDS_PHASE1, withSummary: false },
         );
         const incoming = rows.map((row) => mapMetaTemplateRow(row));
         const result = reconcile(existingForChannel, incoming);
