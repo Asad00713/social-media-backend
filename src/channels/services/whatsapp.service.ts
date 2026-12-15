@@ -1,8 +1,9 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { WhatsAppApiError } from './meta-graph';
-
-export const GRAPH_API_VERSION = 'v21.0';
-export const WHATSAPP_GRAPH_BASE = `https://graph.facebook.com/${GRAPH_API_VERSION}`;
+import {
+  metaGraphErrorFrom,
+  metaNetworkError,
+  whatsappGraphBase,
+} from './meta-graph';
 
 /** The number already has two-step verification on, and our PIN is not its PIN. */
 export const WA_ERROR_PIN_MISMATCH = 133005;
@@ -22,6 +23,22 @@ export { WhatsAppApiError } from './meta-graph';
 export class WhatsAppService {
   private readonly logger = new Logger(WhatsAppService.name);
 
+  /** `fetch` whose transport failures (DNS, reset, timeout) become a NETWORK MetaGraphError. */
+  private async graphFetch(
+    url: string,
+    init?: RequestInit,
+  ): Promise<Response> {
+    try {
+      return await fetch(url, init);
+    } catch (err) {
+      throw metaNetworkError(err);
+    }
+  }
+
+  private async graphJson(res: Response): Promise<any> {
+    return res.json().catch(() => ({}));
+  }
+
   /** Send a plain text message. Only valid inside the 24h customer window. */
   async sendText(
     accessToken: string,
@@ -29,7 +46,7 @@ export class WhatsAppService {
     toWaId: string,
     text: string,
   ): Promise<{ messageId: string }> {
-    const res = await fetch(`${WHATSAPP_GRAPH_BASE}/${phoneNumberId}/messages`, {
+    const res = await this.graphFetch(`${whatsappGraphBase()}/${phoneNumberId}/messages`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -43,10 +60,13 @@ export class WhatsAppService {
         text: { body: text, preview_url: false },
       }),
     });
-    const data = await res.json().catch(() => ({}));
+    const data = await this.graphJson(res);
     if (!res.ok) {
-      const msg = data?.error?.message || `WhatsApp send failed (${res.status})`;
-      throw new Error(msg);
+      throw metaGraphErrorFrom(
+        res.status,
+        data,
+        `WhatsApp send failed (${res.status})`,
+      );
     }
     return { messageId: data?.messages?.[0]?.id ?? '' };
   }
@@ -58,7 +78,7 @@ export class WhatsAppService {
     messageId: string,
   ): Promise<void> {
     try {
-      await fetch(`${WHATSAPP_GRAPH_BASE}/${phoneNumberId}/messages`, {
+      await this.graphFetch(`${whatsappGraphBase()}/${phoneNumberId}/messages`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${accessToken}`,
@@ -83,20 +103,26 @@ export class WhatsAppService {
     accessToken: string,
     mediaId: string,
   ): Promise<{ buffer: Buffer; contentType: string }> {
-    const metaRes = await fetch(`${WHATSAPP_GRAPH_BASE}/${mediaId}`, {
+    const metaRes = await this.graphFetch(`${whatsappGraphBase()}/${mediaId}`, {
       headers: { Authorization: `Bearer ${accessToken}` },
     });
-    const meta = await metaRes.json().catch(() => ({}));
+    const meta = await this.graphJson(metaRes);
     if (!metaRes.ok || !meta?.url) {
-      const msg =
-        meta?.error?.message || `WhatsApp media lookup failed (${metaRes.status})`;
-      throw new Error(msg);
+      throw metaGraphErrorFrom(
+        metaRes.status,
+        meta,
+        `WhatsApp media lookup failed (${metaRes.status})`,
+      );
     }
-    const binRes = await fetch(meta.url as string, {
+    const binRes = await this.graphFetch(meta.url as string, {
       headers: { Authorization: `Bearer ${accessToken}` },
     });
     if (!binRes.ok) {
-      throw new Error(`WhatsApp media download failed (${binRes.status})`);
+      throw metaGraphErrorFrom(
+        binRes.status,
+        {},
+        `WhatsApp media download failed (${binRes.status})`,
+      );
     }
     const buffer = Buffer.from(await binRes.arrayBuffer());
     const contentType =
@@ -112,18 +138,20 @@ export class WhatsAppService {
    * WABA must list the app under subscribed_apps. Throws so the caller can log.
    */
   async subscribeWaba(accessToken: string, wabaId: string): Promise<void> {
-    const res = await fetch(
-      `${WHATSAPP_GRAPH_BASE}/${wabaId}/subscribed_apps`,
+    const res = await this.graphFetch(
+      `${whatsappGraphBase()}/${wabaId}/subscribed_apps`,
       {
         method: 'POST',
         headers: { Authorization: `Bearer ${accessToken}` },
       },
     );
-    const data = await res.json().catch(() => ({}));
+    const data = await this.graphJson(res);
     if (!res.ok || data?.success === false) {
-      const msg =
-        data?.error?.message || `WABA subscribe failed (${res.status})`;
-      throw new Error(msg);
+      throw metaGraphErrorFrom(
+        res.status,
+        data,
+        `WABA subscribe failed (${res.status})`,
+      );
     }
   }
 
@@ -140,15 +168,18 @@ export class WhatsAppService {
       throw new Error('META_APP_ID / META_APP_SECRET are not configured');
     }
     const url =
-      `${WHATSAPP_GRAPH_BASE}/oauth/access_token` +
+      `${whatsappGraphBase()}/oauth/access_token` +
       `?client_id=${encodeURIComponent(appId)}` +
       `&client_secret=${encodeURIComponent(appSecret)}` +
       `&code=${encodeURIComponent(code)}`;
-    const res = await fetch(url);
-    const data = await res.json().catch(() => ({}));
+    const res = await this.graphFetch(url);
+    const data = await this.graphJson(res);
     if (!res.ok || !data?.access_token) {
-      const msg = data?.error?.message || `Code exchange failed (${res.status})`;
-      throw new Error(msg);
+      throw metaGraphErrorFrom(
+        res.status,
+        data,
+        `Code exchange failed (${res.status})`,
+      );
     }
     return {
       accessToken: data.access_token as string,
@@ -173,15 +204,17 @@ export class WhatsAppService {
       throw new Error('META_APP_ID / META_APP_SECRET are not configured');
     }
     const url =
-      `${WHATSAPP_GRAPH_BASE}/debug_token` +
+      `${whatsappGraphBase()}/debug_token` +
       `?input_token=${encodeURIComponent(accessToken)}` +
       `&access_token=${encodeURIComponent(`${appId}|${appSecret}`)}`;
-    const res = await fetch(url);
-    const data = await res.json().catch(() => ({}));
+    const res = await this.graphFetch(url);
+    const data = await this.graphJson(res);
     if (!res.ok) {
-      const msg =
-        data?.error?.message || `Token inspection failed (${res.status})`;
-      throw new Error(msg);
+      throw metaGraphErrorFrom(
+        res.status,
+        data,
+        `Token inspection failed (${res.status})`,
+      );
     }
     const scopes = (data?.data?.granular_scopes as any[]) ?? [];
     const managed = scopes.find(
@@ -200,7 +233,7 @@ export class WhatsAppService {
     phoneNumberId: string,
     pin: string,
   ): Promise<void> {
-    const res = await fetch(`${WHATSAPP_GRAPH_BASE}/${phoneNumberId}/register`, {
+    const res = await this.graphFetch(`${whatsappGraphBase()}/${phoneNumberId}/register`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -208,15 +241,15 @@ export class WhatsAppService {
       },
       body: JSON.stringify({ messaging_product: 'whatsapp', pin }),
     });
-    const data = await res.json().catch(() => ({}));
+    const data = await this.graphJson(res);
     if (res.ok) return;
-    const msg = (data?.error?.message as string) || '';
-    if (/already\s+registered/i.test(msg)) return; // idempotent
-    const code = typeof data?.error?.code === 'number' ? data.error.code : null;
-    throw new WhatsAppApiError(
-      msg || `Phone number register failed (${res.status})`,
-      code,
+    const err = metaGraphErrorFrom(
+      res.status,
+      data,
+      `Phone number register failed (${res.status})`,
     );
+    if (/already\s+registered/i.test(err.message)) return; // idempotent
+    throw err;
   }
 
   /**
@@ -229,14 +262,17 @@ export class WhatsAppService {
   ): Promise<
     Array<{ id: string; displayPhoneNumber: string | null; verifiedName: string | null }>
   > {
-    const res = await fetch(
-      `${WHATSAPP_GRAPH_BASE}/${wabaId}/phone_numbers?fields=id,display_phone_number,verified_name`,
+    const res = await this.graphFetch(
+      `${whatsappGraphBase()}/${wabaId}/phone_numbers?fields=id,display_phone_number,verified_name`,
       { headers: { Authorization: `Bearer ${accessToken}` } },
     );
-    const data = await res.json().catch(() => ({}));
+    const data = await this.graphJson(res);
     if (!res.ok) {
-      const msg = data?.error?.message || `WABA phone lookup failed (${res.status})`;
-      throw new Error(msg);
+      throw metaGraphErrorFrom(
+        res.status,
+        data,
+        `WABA phone lookup failed (${res.status})`,
+      );
     }
     return ((data?.data as any[]) ?? []).map((p) => ({
       id: String(p.id),
@@ -264,7 +300,7 @@ export class WhatsAppService {
     if (media.caption && media.type !== 'audio') mediaObj.caption = media.caption;
     if (media.filename && media.type === 'document') mediaObj.filename = media.filename;
 
-    const res = await fetch(`${WHATSAPP_GRAPH_BASE}/${phoneNumberId}/messages`, {
+    const res = await this.graphFetch(`${whatsappGraphBase()}/${phoneNumberId}/messages`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -278,11 +314,13 @@ export class WhatsAppService {
         [media.type]: mediaObj,
       }),
     });
-    const data = await res.json().catch(() => ({}));
+    const data = await this.graphJson(res);
     if (!res.ok) {
-      const msg =
-        data?.error?.message || `WhatsApp media send failed (${res.status})`;
-      throw new Error(msg);
+      throw metaGraphErrorFrom(
+        res.status,
+        data,
+        `WhatsApp media send failed (${res.status})`,
+      );
     }
     return { messageId: data?.messages?.[0]?.id ?? '' };
   }
@@ -297,21 +335,22 @@ export class WhatsAppService {
   ): Promise<any[]> {
     const out: any[] = [];
     let url =
-      `${WHATSAPP_GRAPH_BASE}/${wabaId}/message_templates` +
+      `${whatsappGraphBase()}/${wabaId}/message_templates` +
       `?limit=100&fields=id,name,language,category,status,components`;
     // Bounded so a malformed paging cursor cannot spin forever. At limit=100
     // this covers up to MAX_TEMPLATE_PAGES * 100 templates in one sync.
     let page = 0;
     for (; page < MAX_TEMPLATE_PAGES && url; page++) {
-      const res = await fetch(url, {
+      const res = await this.graphFetch(url, {
         headers: { Authorization: `Bearer ${accessToken}` },
       });
-      const data = await res.json().catch(() => ({}));
+      const data = await this.graphJson(res);
       if (!res.ok) {
-        const msg =
-          data?.error?.message ||
-          `WhatsApp template list failed (${res.status})`;
-        throw new Error(msg);
+        throw metaGraphErrorFrom(
+          res.status,
+          data,
+          `WhatsApp template list failed (${res.status})`,
+        );
       }
       out.push(...(data?.data ?? []));
       url = data?.paging?.next ?? '';
@@ -345,18 +384,20 @@ export class WhatsAppService {
     metaTemplateId: string,
   ): Promise<void> {
     const url =
-      `${WHATSAPP_GRAPH_BASE}/${wabaId}/message_templates` +
+      `${whatsappGraphBase()}/${wabaId}/message_templates` +
       `?name=${encodeURIComponent(name)}` +
       `&hsm_id=${encodeURIComponent(metaTemplateId)}`;
-    const res = await fetch(url, {
+    const res = await this.graphFetch(url, {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${accessToken}` },
     });
-    const data = await res.json().catch(() => ({}));
+    const data = await this.graphJson(res);
     if (!res.ok) {
-      const msg =
-        data?.error?.message || `WhatsApp template delete failed (${res.status})`;
-      throw new Error(msg);
+      throw metaGraphErrorFrom(
+        res.status,
+        data,
+        `WhatsApp template delete failed (${res.status})`,
+      );
     }
   }
 
@@ -372,7 +413,7 @@ export class WhatsAppService {
     language: string,
     components?: Array<Record<string, any>>,
   ): Promise<{ messageId: string }> {
-    const res = await fetch(`${WHATSAPP_GRAPH_BASE}/${phoneNumberId}/messages`, {
+    const res = await this.graphFetch(`${whatsappGraphBase()}/${phoneNumberId}/messages`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -390,11 +431,13 @@ export class WhatsAppService {
         },
       }),
     });
-    const data = await res.json().catch(() => ({}));
+    const data = await this.graphJson(res);
     if (!res.ok) {
-      const msg =
-        data?.error?.message || `WhatsApp template send failed (${res.status})`;
-      throw new Error(msg);
+      throw metaGraphErrorFrom(
+        res.status,
+        data,
+        `WhatsApp template send failed (${res.status})`,
+      );
     }
     return { messageId: data?.messages?.[0]?.id ?? '' };
   }

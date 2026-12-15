@@ -110,6 +110,7 @@ import { TelegramService } from './services/telegram.service';
 import { ConnectTelegramBotDto } from './dto/telegram-connect.dto';
 import { ConnectWhatsAppDto } from './dto/connect-whatsapp.dto';
 import { WhatsAppService } from './services/whatsapp.service';
+import { whatsappGraphBase } from './services/meta-graph';
 import { EmbeddedSignupWhatsAppDto } from './dto/embedded-signup-whatsapp.dto';
 import { WhatsAppOnboardingService } from './services/whatsapp-onboarding.service';
 import {
@@ -6274,7 +6275,7 @@ export class ChannelsController {
     );
 
     // Validate the token + phone number id against Meta before persisting.
-    const metaUrl = `https://graph.facebook.com/v21.0/${dto.phoneNumberId}?fields=display_phone_number,verified_name`;
+    const metaUrl = `${whatsappGraphBase()}/${dto.phoneNumberId}?fields=display_phone_number,verified_name`;
     let verifiedName: string | undefined;
     let displayPhoneNumber: string | undefined;
 
