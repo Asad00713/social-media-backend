@@ -9,13 +9,15 @@ import { TemplateNamesService } from './template-names.service';
 import { TemplateNotifyService } from './template-notify.service';
 import { TemplateEventsService } from './template-events.service';
 import { TemplateSyncService } from './template-sync.service';
+import { TemplateWebhooksService } from './template-webhooks.service';
 
 // Task 6 (webhook routing) made this circular: WebhooksController lives in
-// InboxModule and now needs WhatsAppTemplatesService, so InboxModule imports
-// this module (forwardRef'd on that side). InboxModule -> ChannelsModule is
-// already forwardRef'd both ways, which means the ChannelsModule import
-// below now sits on a real cycle (InboxModule -> WhatsAppTemplatesModule ->
-// ChannelsModule -> ... -> InboxModule) and resolves to undefined at scan
+// InboxModule and needs TemplateWebhooksService (WhatsAppTemplatesService
+// before Task 11), so InboxModule imports this module (forwardRef'd on that
+// side). InboxModule -> ChannelsModule is already forwardRef'd both ways,
+// which means the ChannelsModule import below now sits on a real cycle
+// (InboxModule -> WhatsAppTemplatesModule -> ChannelsModule -> ... ->
+// InboxModule) and resolves to undefined at scan
 // time without forwardRef here too. Same pattern as channels.module.ts's
 // CalendarSyncModule import.
 //
@@ -41,6 +43,7 @@ import { TemplateSyncService } from './template-sync.service';
     TemplateNotifyService,
     TemplateEventsService,
     TemplateSyncService,
+    TemplateWebhooksService,
   ],
   exports: [
     WhatsAppTemplatesService,
@@ -49,6 +52,7 @@ import { TemplateSyncService } from './template-sync.service';
     TemplateNotifyService,
     TemplateEventsService,
     TemplateSyncService,
+    TemplateWebhooksService,
   ],
 })
 export class WhatsAppTemplatesModule {}

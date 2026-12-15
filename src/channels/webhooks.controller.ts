@@ -34,9 +34,12 @@ import {
   telegramUpdateDedup,
   whatsappDeliveryDedup,
 } from './utils/webhook-dedup.util';
-import { parseWhatsAppTemplateEvents } from './services/whatsapp-template.util';
+import {
+  hasMessagesField,
+  parseWhatsAppTemplateWebhook,
+} from './services/whatsapp-template.util';
 import { InboxService } from '../inbox/inbox.service';
-import { WhatsAppTemplatesService } from '../whatsapp-templates/whatsapp-templates.service';
+import { TemplateWebhooksService } from '../whatsapp-templates/template-webhooks.service';
 import { FacebookService } from './services/facebook.service';
 import { InstagramService } from './services/instagram.service';
 import { ChannelService } from './services/channel.service';
@@ -83,8 +86,8 @@ export class WebhooksController {
     private readonly maestroBridgeQueue: Queue,
     // WhatsAppTemplatesModule -> ChannelsModule -> (forwardRef) InboxModule,
     // and this controller lives in InboxModule -> forwardRef on both sides.
-    @Inject(forwardRef(() => WhatsAppTemplatesService))
-    private readonly whatsappTemplates: WhatsAppTemplatesService,
+    @Inject(forwardRef(() => TemplateWebhooksService))
+    private readonly templateWebhooks: TemplateWebhooksService,
   ) {}
 
   // ==========================================================================
@@ -258,20 +261,13 @@ export class WebhooksController {
     }
     // ACK fast, then process async.
     res.status(200).send('EVENT_RECEIVED');
+    // Template fields first; one payload can carry several fields, so this
+    // never returns early and never throws (spec 5.12).
+    await this.applyWhatsAppTemplateUpdates(req.body);
+    // Only a `messages` change (inbound messages, delivery statuses) has
+    // anything for the inbox or Maestro; the ingest reads nothing else.
+    if (!hasMessagesField(req.body)) return;
     try {
-      // Template status updates carry no `messages`, so they would fall
-      // through to inbox ingest and vanish. Handle them first and return.
-      const templateEvents = parseWhatsAppTemplateEvents(req.body);
-      if (templateEvents.length > 0) {
-        try {
-          await this.whatsappTemplates.applyStatusEvents(templateEvents);
-        } catch (err) {
-          this.logger.error(
-            `WhatsApp template status update failed: ${(err as Error).message}`,
-          );
-        }
-        return;
-      }
       // One Meta app = one webhook URL. If this payload is for the dedicated
       // Maestro number, divert it to the bridge instead of the inbox ingest so a
       // single callback URL can serve both.
@@ -318,6 +314,54 @@ export class WebhooksController {
       this.logger.error(
         `WhatsApp webhook enqueue failed: ${(err as Error).message}`,
       );
+    }
+  }
+
+  /**
+   * Every template field of a WhatsApp delivery, each kind isolated: a
+   * failure is logged and the next kind (and the message ingest) still runs.
+   */
+  private async applyWhatsAppTemplateUpdates(payload: unknown): Promise<void> {
+    let batch: ReturnType<typeof parseWhatsAppTemplateWebhook>;
+    try {
+      batch = parseWhatsAppTemplateWebhook(payload);
+    } catch (err) {
+      this.logger.error(
+        `WhatsApp template webhook could not be read: ${err instanceof Error ? err.name : typeof err}`,
+      );
+      return;
+    }
+    const kinds = [
+      [
+        'status',
+        batch.status.length,
+        () => this.templateWebhooks.applyStatus(batch.status),
+      ],
+      [
+        'quality',
+        batch.quality.length,
+        () => this.templateWebhooks.applyQuality(batch.quality),
+      ],
+      [
+        'category',
+        batch.category.length,
+        () => this.templateWebhooks.applyCategory(batch.category),
+      ],
+      [
+        'components',
+        batch.components.length,
+        () => this.templateWebhooks.applyComponents(batch.components),
+      ],
+    ] as const;
+    for (const [kind, count, apply] of kinds) {
+      if (count === 0) continue;
+      try {
+        await apply();
+      } catch (err) {
+        this.logger.error(
+          `WhatsApp template ${kind} update failed: ${err instanceof Error ? err.name : typeof err}`,
+        );
+      }
     }
   }
 
