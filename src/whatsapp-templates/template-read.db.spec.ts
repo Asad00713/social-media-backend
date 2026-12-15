@@ -1,5 +1,6 @@
 import type { PoolClient } from 'pg';
 import { describeDb, withRollbackDb } from '../planner/testing/rollback-db';
+import { TemplateEventsService } from './template-events.service';
 import { TemplateReadService } from './template-read.service';
 import type { TemplateSyncService } from './template-sync.service';
 import type { WabaResolver } from './waba-resolver.service';
@@ -244,6 +245,56 @@ describeDb('TemplateReadService (database)', () => {
       const out = await service.getGroup(w.wsA, ar, VIEWER);
       expect(out.languages.map((l) => l.id)).toEqual([en, ar]);
       expect(out.account).toEqual({ wabaId: w.wabaA, name: null });
+    });
+  });
+
+  it('edited + status_changed recorded in one transaction come back in write order', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const w = await world(client);
+      const id = await template(client, {
+        workspaceId: w.wsA,
+        channelId: w.chanA,
+        wabaId: w.wabaA,
+        name: 'weekend_box',
+        status: 'PENDING',
+      });
+      const events = new TemplateEventsService(db);
+      // One transaction: the column default now() would give both one time.
+      await db.transaction(async (tx) => {
+        await events.record(tx, {
+          templateId: id,
+          workspaceId: w.wsA,
+          type: 'edited',
+          data: { countsTowardQuota: true },
+        });
+        await events.record(tx, {
+          templateId: id,
+          workspaceId: w.wsA,
+          type: 'status_changed',
+          fromStatus: 'APPROVED',
+          toStatus: 'PENDING',
+        });
+      });
+
+      const stored = await client.query<{ type: string }>(
+        `SELECT type FROM whatsapp_template_events
+          WHERE template_id = $1 ORDER BY created_at`,
+        [id],
+      );
+      expect(stored.rows.map((r) => r.type)).toEqual([
+        'edited',
+        'status_changed',
+      ]);
+
+      // History hides the PENDING the edit already announced; it could only
+      // show if the two came back the other way round.
+      const service = new TemplateReadService(
+        db,
+        resolverFor(w.wabaA),
+        idleSync,
+      );
+      const detail = await service.getLanguageDetail(w.wsA, id, VIEWER);
+      expect(detail.history.map((h) => h.type)).toEqual(['edited']);
     });
   });
 });

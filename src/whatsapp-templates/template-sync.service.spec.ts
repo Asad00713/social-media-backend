@@ -71,23 +71,37 @@ function stubDb(selects: Record<string, Rows[]>) {
   /** What each `.returning()` answers, in call order; default: the row landed. */
   const returning: Rows[] = [];
   const selectWhere: Record<string, SQL[]> = {};
+  /** Every `.for(...)` read: its table, lock mode, WHERE, and whether in the tx. */
+  const lockedReads: {
+    table: string;
+    mode: string;
+    inTx: boolean;
+    where?: SQL;
+  }[] = [];
   const timeline: string[] = [];
   let inTx = false;
   let failCommit: Error | null = null;
 
   const select = jest.fn(() => {
     let table = '';
+    let where: SQL | undefined;
+    const calledInTx = inTx;
     const chain: Record<string, unknown> = {};
     chain.from = (tbl: unknown) => {
       table = getTableName(tbl as never);
       return chain;
     };
     chain.where = (w: SQL) => {
+      where = w;
       (selectWhere[table] ??= []).push(w);
       return chain;
     };
     chain.orderBy = () => chain;
     chain.limit = () => chain;
+    chain.for = (mode: string) => {
+      lockedReads.push({ table, mode, inTx: calledInTx, where });
+      return chain;
+    };
     chain.then = (
       resolve: (v: Rows) => unknown,
       reject: (e: unknown) => unknown,
@@ -139,6 +153,7 @@ function stubDb(selects: Record<string, Rows[]>) {
   };
 
   const tx = {
+    select,
     insert: writer('insert'),
     update: writer('update'),
     delete: writer('delete'),
@@ -155,11 +170,12 @@ function stubDb(selects: Record<string, Rows[]>) {
   });
 
   return {
-    db: { select, transaction, ...tx },
+    db: { transaction, ...tx },
     tx,
     returning,
     ops,
     selectWhere,
+    lockedReads,
     timeline,
     failCommitWith: (e: Error) => {
       failCommit = e;
@@ -179,6 +195,9 @@ interface BuildOpts {
   state?: Record<string, unknown> | null;
   existing?: Rows;
   submitting?: Rows;
+  /** The rows to update or adopt as re-read FOR UPDATE in the transaction
+   *  (default: the stored rows, unchanged). */
+  locked?: Rows;
   /** Rows re-read after commit for the notifications. */
   notifyRows?: Rows;
   channels?: ReturnType<typeof channel>[];
@@ -190,7 +209,12 @@ function build(o: BuildOpts = {}) {
   const stub = stubDb(
     o.selects ?? {
       [STATES]: [o.state ? [o.state] : []],
-      [TEMPLATES]: [o.existing ?? [], o.submitting ?? [], o.notifyRows ?? []],
+      [TEMPLATES]: [
+        o.existing ?? [],
+        o.submitting ?? [],
+        o.locked ?? [...(o.existing ?? []), ...(o.submitting ?? [])],
+        o.notifyRows ?? [],
+      ],
     },
   );
   const channels = {
@@ -750,6 +774,54 @@ describe('TemplateSyncService', () => {
     const [state] = statesWrite(failing.ops);
     expect(state.set.lastSyncError).toBeNull();
     expect(state.set).not.toHaveProperty('name');
+  });
+
+  it('plans an update from the row re-read FOR UPDATE inside the transaction', async () => {
+    // The unlocked read saw PENDING; a webhook committed APPROVED before the
+    // lock. Planning from the locked row records nothing a second time.
+    const t = build({
+      existing: [stored({ status: 'PENDING' })],
+      locked: [stored({ status: 'APPROVED', firstApprovedAt: new Date() })],
+    });
+    t.whatsapp.listMessageTemplates.mockResolvedValueOnce({
+      templates: [metaRow('1', 'weekend_box', 'APPROVED')],
+      summary: { count: 1, limit: 250 },
+    });
+    await t.service.syncWaba(WS, WABA);
+
+    expect(t.lockedReads).toHaveLength(1);
+    const [read] = t.lockedReads;
+    expect(read).toMatchObject({
+      table: TEMPLATES,
+      mode: 'update',
+      inTx: true,
+    });
+    const where = sqlOf(read.where);
+    expect(where).toMatch(/"workspace_id" = \$\d+/);
+    expect(where).toMatch(/"id" in/);
+
+    expect(t.events.record).not.toHaveBeenCalled();
+    expect(t.notifier.notify).not.toHaveBeenCalled();
+    // The newer-webhook guard is still on the UPDATE itself.
+    const [update] = templateWrites(t.ops).filter((o) => o.kind === 'update');
+    expect(update.inTx).toBe(true);
+    expect(sqlOf(update.where)).toMatch(/"meta_updated_at"/);
+  });
+
+  it('a row deleted before the lock is not written', async () => {
+    const t = build({
+      existing: [stored({ status: 'PENDING' })],
+      locked: [],
+    });
+    t.whatsapp.listMessageTemplates.mockResolvedValueOnce({
+      templates: [metaRow('1', 'weekend_box', 'APPROVED')],
+      summary: { count: 1, limit: 250 },
+    });
+    await t.service.syncWaba(WS, WABA);
+    expect(templateWrites(t.ops).filter((o) => o.kind === 'update')).toEqual(
+      [],
+    );
+    expect(t.events.record).not.toHaveBeenCalled();
   });
 
   it('notifies after commit, not inside the transaction', async () => {

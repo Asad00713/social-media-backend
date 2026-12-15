@@ -370,6 +370,14 @@ describe('TemplateReadService.listGroups', () => {
     ]);
   });
 
+  it('a language filter in hyphen form matches the stored Meta form', async () => {
+    const t = build({
+      templates: [tpl({ name: 'box' }), tpl({ name: 'other', language: 'ar' })],
+    });
+    const out = await list(t.service, { language: ['en-US'] });
+    expect(out.groups.map((g) => g.name)).toEqual(['box']);
+  });
+
   it('q matches title and body, case-insensitive', async () => {
     const t = build({
       templates: [

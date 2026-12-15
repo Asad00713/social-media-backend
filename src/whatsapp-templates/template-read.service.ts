@@ -29,6 +29,7 @@ import {
   type Viewer,
 } from './lib/template-presenter';
 import { shouldSyncWaba } from './lib/template-reconcile';
+import { toMetaLanguage } from './lib/template-language';
 import { toUiStatus } from './lib/template-status';
 import type { SavedPlaceRef } from './spec/whatsapp-template-preview';
 import type { ListTemplatesQuery } from './dto/list-templates.query';
@@ -218,7 +219,8 @@ export class TemplateReadService {
     const groups = groupRows(rows);
 
     const categories = q.category ?? [];
-    const languages = q.language ?? [];
+    // Stored languages are in Meta's form; so is the filter (`en-US` → `en_US`).
+    const languages = (q.language ?? []).map(toMetaLanguage);
     const search = q.q?.trim() ?? '';
     const base = groups.filter(
       (g) =>

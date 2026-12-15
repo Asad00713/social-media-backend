@@ -10,6 +10,7 @@ import {
   WHATSAPP_TEMPLATE_CATEGORY,
   type WhatsAppTemplateCategory,
 } from '../../drizzle/schema/whatsapp-templates.schema';
+import { toMetaLanguage } from '../lib/template-language';
 import {
   LIST_SORTS,
   LIST_STATUS_FILTERS,
@@ -26,6 +27,15 @@ import {
 function toArray({ value }: TransformFnParams): unknown {
   if (value === undefined || value === null) return undefined;
   return Array.isArray(value) ? value : [value];
+}
+
+/** `toArray`, with each language code in Meta's form (`en-US` → `en_US`),
+ *  the form rows are stored in. A non-string is left for `@IsString`. */
+function toLanguageArray(params: TransformFnParams): unknown {
+  const list = toArray(params);
+  return Array.isArray(list)
+    ? list.map((v: unknown) => (typeof v === 'string' ? toMetaLanguage(v) : v))
+    : list;
 }
 
 /**
@@ -51,7 +61,7 @@ export class ListTemplatesQuery {
   category?: WhatsAppTemplateCategory[];
 
   @IsOptional()
-  @Transform(toArray)
+  @Transform(toLanguageArray)
   @IsArray()
   @IsString({ each: true })
   @MaxLength(32, { each: true })

@@ -1,6 +1,7 @@
 import { HttpException, Inject, Injectable, Logger } from '@nestjs/common';
 import {
   and,
+  asc,
   eq,
   inArray,
   isNotNull,
@@ -129,6 +130,10 @@ function parseInput(row: MappedMetaTemplate, stored: StoredParseFields | null) {
  * local row is touched only to adopt a SUBMITTING row Meta now has, or to
  * revert one Meta never got. Never throws: a failed sync is recorded on the
  * WABA's state and the mirror is left as it was.
+ *
+ * Each update or adoption is planned from the row re-read FOR UPDATE inside
+ * the write transaction, and skipped when a webhook wrote it after the list
+ * was fetched, so sync and a webhook never record the same move twice.
  */
 @Injectable()
 export class TemplateSyncService {
@@ -280,19 +285,8 @@ export class TemplateSyncService {
       const toDelete = plan.toDelete.filter(
         (d) => !incompleteIds.has(byId.get(d.id)?.metaTemplateId ?? ''),
       );
-      // Every id in the plan came from `existing` / `submitting`.
-      const prepare = ({
-        id,
-        row,
-      }: {
-        id: string;
-        row: MappedMetaTemplate;
-      }) => {
-        const stored = byId.get(id);
-        return stored ? [this.prepareWrite(stored, row, full, now)] : [];
-      };
-      const updates = plan.toUpdate.flatMap(prepare);
-      const adoptions = plan.toAdopt.flatMap(prepare);
+      // Planned inside the transaction, from the row locked there (below).
+      const toWrite = [...plan.toUpdate, ...plan.toAdopt];
       const inserts = plan.toInsert.map((row) =>
         this.prepareInsert(
           workspaceId,
@@ -305,7 +299,7 @@ export class TemplateSyncService {
       );
       const lockedUntil = new Date(now.getTime() + NAME_LOCK_DAYS * DAY_MS);
 
-      const written: string[] = [];
+      const written: PreparedWrite[] = [];
       await this.db.transaction(async (tx) => {
         for (const d of toDelete) {
           // Already DELETED / PENDING_DELETION here: locked when it got there.
@@ -348,16 +342,42 @@ export class TemplateSyncService {
             );
         }
 
-        for (const w of [...updates, ...adoptions]) {
-          const ok = await this.write(
-            tx,
-            workspaceId,
-            wabaId,
-            w,
-            lockedUntil,
-            listedAt,
-          );
-          if (ok) written.push(w.id);
+        if (toWrite.length > 0) {
+          // Re-read every row to update or adopt FOR UPDATE and plan from
+          // that, not from the unlocked read above: a webhook that committed
+          // in between has already recorded its move, and a planned event
+          // from the older read would record it a second time. A webhook
+          // that arrives now waits for this commit and then sees the move as
+          // done. One statement, in id order, so two syncs lock alike.
+          const locked = await tx
+            .select()
+            .from(t)
+            .where(
+              and(
+                eq(t.workspaceId, workspaceId),
+                inArray(
+                  t.id,
+                  toWrite.map((w) => w.id),
+                ),
+              ),
+            )
+            .orderBy(asc(t.id))
+            .for('update');
+          const lockedById = new Map(locked.map((r) => [r.id, r] as const));
+          for (const { id, row } of toWrite) {
+            const current = lockedById.get(id);
+            if (!current) continue; // deleted since the read
+            const w = this.prepareWrite(current, row, full, now);
+            const ok = await this.write(
+              tx,
+              workspaceId,
+              wabaId,
+              w,
+              lockedUntil,
+              listedAt,
+            );
+            if (ok) written.push(w);
+          }
         }
 
         if (inserts.length > 0) {
@@ -384,10 +404,8 @@ export class TemplateSyncService {
         });
       });
 
-      toNotify = [...updates, ...adoptions].flatMap((w) =>
-        w.plan.notify && written.includes(w.id)
-          ? [{ id: w.id, event: w.plan.notify }]
-          : [],
+      toNotify = written.flatMap((w) =>
+        w.plan.notify ? [{ id: w.id, event: w.plan.notify }] : [],
       );
       synced = incoming.length;
     } catch (err) {

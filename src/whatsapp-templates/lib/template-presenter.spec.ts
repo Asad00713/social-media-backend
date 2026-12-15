@@ -157,6 +157,16 @@ describe('toTemplateLanguage', () => {
     expect(disabled.canSend).toBe(false);
   });
 
+  it('a row with no stored type and no spec reads as OTHER and cannot be edited', () => {
+    const out = toLanguageDetail(
+      row({ templateType: null, spec: null }),
+      ctx(),
+      { events: [], editTimes: [] },
+    );
+    expect(out.type).toBe('OTHER');
+    expect(out.canEdit).toEqual({ ok: false, reason: 'OTHER_TYPE' });
+  });
+
   it('quality is null for in-review rows', () => {
     expect(
       toTemplateLanguage(row({ status: 'PENDING' }), ctx()).quality,

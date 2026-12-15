@@ -321,6 +321,22 @@ describe('WhatsAppTemplatesController', () => {
     expect(reads.listGroups).toHaveBeenCalledTimes(1);
   });
 
+  it('language filter values reach the service in Meta’s form (en-US → en_US)', async () => {
+    await request(app.getHttpServer())
+      .get(`${BASE}?language=en-US&language=pt_BR&language=ar`)
+      .expect(200);
+    expect(reads.listGroups.mock.calls[0][1].language).toEqual([
+      'en_US',
+      'pt_BR',
+      'ar',
+    ]);
+
+    await request(app.getHttpServer())
+      .get(`${BASE}?language=zh-HK`)
+      .expect(200);
+    expect(reads.listGroups.mock.calls[1][1].language).toEqual(['zh_HK']);
+  });
+
   it('GUEST can list but not check a name', async () => {
     await request(app.getHttpServer()).get(BASE).expect(200);
     expect(reads.listGroups).toHaveBeenCalledWith(WS, expect.any(Object), {

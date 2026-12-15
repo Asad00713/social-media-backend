@@ -115,7 +115,9 @@ export function toTemplateLanguage(
 
   let canEdit: TemplateLanguage['canEdit'] = { ok: true };
   if (!canManage) canEdit = { ok: false, reason: 'NO_ACCESS' };
-  else if (row.templateType === 'OTHER') {
+  // The type the row reports (typeOf): a row with neither a stored type nor a
+  // spec reads as OTHER, so it must not be editable either.
+  else if (typeOf(row) === 'OTHER') {
     canEdit = { ok: false, reason: 'OTHER_TYPE' };
   } else if (IN_REVIEW_STATUSES.includes(status)) {
     canEdit = { ok: false, reason: 'IN_REVIEW' };
