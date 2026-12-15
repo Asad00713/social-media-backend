@@ -73,7 +73,11 @@ export class TemplateNamesService {
 
     // Add-language mode: the draft only has to clear its own (name, language).
     // Any other draft (a brand-new template) is checked by name alone.
-    const addLanguage = await this.isAddLanguageMode(workspaceId, q.excludeId);
+    const addLanguage = await this.isAddLanguageMode(
+      workspaceId,
+      q.wabaId,
+      q.excludeId,
+    );
     const languageScope = addLanguage
       ? eq(whatsappTemplateNameLocks.language, q.language)
       : undefined;
@@ -160,9 +164,10 @@ export class TemplateNamesService {
     return rows.length > 0;
   }
 
-  /** `excludeId` is a DRAFT of this workspace that was made by Add language. */
+  /** `excludeId` is a DRAFT of this workspace and WABA made by Add language. */
   private async isAddLanguageMode(
     workspaceId: string,
+    wabaId: string,
     excludeId: string | undefined,
   ): Promise<boolean> {
     if (!excludeId) return false;
@@ -173,6 +178,7 @@ export class TemplateNamesService {
         and(
           eq(whatsappMessageTemplates.id, excludeId),
           eq(whatsappMessageTemplates.workspaceId, workspaceId),
+          eq(whatsappMessageTemplates.wabaId, wabaId),
         ),
       )
       .limit(1);

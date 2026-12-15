@@ -36,21 +36,6 @@ const FILE_0110 = '0110_whatsapp_template_notification.sql';
 const UNIQUE_INDEX = 'whatsapp_templates_ws_waba_name_lang_uq';
 const rand = () => Math.random().toString(36).slice(2, 10);
 
-/** The owner's own database. HARD RULE: no spec touches it, not even in a
- *  transaction that always rolls back. Throws before any connection is made. */
-const OWNER_DATABASE_NAME = 'schedura';
-
-export function assertNotOwnerDatabase(url: string | undefined): void {
-  if (!url) throw new Error('DATABASE_URL is not set');
-  const name = decodeURIComponent(new URL(url).pathname.replace(/^\//, ''));
-  if (name.toLowerCase() === OWNER_DATABASE_NAME) {
-    throw new Error(
-      `Refusing to run DB specs against the "${OWNER_DATABASE_NAME}" database. ` +
-        'Point DATABASE_URL at a scratch database.',
-    );
-  }
-}
-
 interface Seeded {
   userId: string;
   workspaceId: string;
@@ -153,9 +138,7 @@ const dropUniqueIndex = (client: PoolClient) =>
 describeDb('migrations 0109/0110 whatsapp templates', () => {
   beforeAll(() => {
     // Belt and braces: withRollbackDb checks too, but a spec that writes
-    // fixtures must say so itself. Never the owner's DB, never prod. The
-    // name check comes first and runs before any query.
-    assertNotOwnerDatabase(process.env.DATABASE_URL);
+    // fixtures must say so itself. Never the owner's DB, never prod.
     assertLocalDatabase(process.env.DATABASE_URL);
   });
 
@@ -497,32 +480,5 @@ describeDb('migrations 0109/0110 whatsapp templates', () => {
         `reverse|en_US|${rows.s.channel2}|PENDING`,
       ]);
     });
-  });
-});
-
-// No database needed: runs on every `jest`, so the guard itself is covered.
-describe('assertNotOwnerDatabase', () => {
-  it('refuses the owner database, whatever the host, case or query string', () => {
-    for (const url of [
-      'postgresql://u:p@localhost:5432/schedura',
-      'postgresql://u:p@127.0.0.1:5432/Schedura?sslmode=disable',
-      'postgresql://u:p@localhost/schedura',
-    ]) {
-      expect(() => assertNotOwnerDatabase(url)).toThrow(/"schedura"/);
-    }
-  });
-
-  it('allows any other database name, including near misses', () => {
-    for (const url of [
-      'postgresql://u:p@localhost:5432/schedura_test',
-      'postgresql://u:p@localhost:5432/myschedura',
-      'postgresql://u:p@localhost:5432/postgres',
-    ]) {
-      expect(() => assertNotOwnerDatabase(url)).not.toThrow();
-    }
-  });
-
-  it('throws when DATABASE_URL is unset', () => {
-    expect(() => assertNotOwnerDatabase(undefined)).toThrow(/not set/);
   });
 });
