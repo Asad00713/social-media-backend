@@ -1,22 +1,60 @@
 import { HttpException, Inject, Injectable, Logger } from '@nestjs/common';
+import { eq } from 'drizzle-orm';
 import type { DbType } from '../../drizzle/db';
 import { DRIZZLE } from '../../drizzle/drizzle.module';
-import type { WhatsAppMessageTemplate } from '../../drizzle/schema/whatsapp-templates.schema';
+import type {
+  NewWhatsAppMessageTemplate,
+  WhatsAppMessageTemplate,
+} from '../../drizzle/schema/whatsapp-templates.schema';
+import { workspace } from '../../drizzle/schema/workspace.schema';
+import { usableZone } from '../../email/links/format-when';
 import { mapMetaWriteError } from '../lib/meta-write-error';
-import { HIDDEN_STATUSES } from '../lib/template-status';
+import { formatTemplateDate } from '../lib/template-dates';
+import { toMetaLanguage } from '../lib/template-language';
+import type { Viewer } from '../lib/template-presenter';
+import { ALLOWED_TYPES, HIDDEN_STATUSES } from '../lib/template-status';
+import { FIELD_MESSAGE } from '../lib/whatsapp-template-rules-fields';
 import { TemplateGraphClient } from '../meta/template-graph.client';
 import { TemplateWriteRepository } from '../repositories/template-write.repository';
+import { checkSpecShape } from '../spec/spec-shape';
+import { emptySpecFor } from '../spec/whatsapp-template-spec';
 import { TemplateDraftsService } from '../template-drafts.service';
+import { TemplateEventsService } from '../template-events.service';
 import { TemplateNamesService } from '../template-names.service';
 import { TemplateReadService } from '../template-read.service';
+import type { TemplateLanguageDetail } from '../types/template-api.types';
+import type { TemplateSpec } from '../types/template-spec.types';
 import { WabaResolver } from '../waba-resolver.service';
 import {
   templateError,
+  validationFailed,
   type TemplateErrorBody,
 } from '../whatsapp-template-errors';
-import { NAME_LOCK_DAYS } from '../whatsapp-template-limits';
+import { NAME_LOCK_DAYS, NAME_MAX } from '../whatsapp-template-limits';
 
 export type DeleteScope = 'language' | 'all';
+
+/** `POST /:id/languages` (spec 5.6.5). `language` arrives in Meta's form. */
+export interface AddLanguageInput {
+  language: string;
+  startFrom: 'copy' | 'empty';
+}
+
+/** Both routes need `channels:manage`, so the caller manages. */
+const MANAGER: Viewer = { canManage: true };
+
+/** NEW copy (spec 5.6.3): a row we cannot rebuild as a TemplateSpec. */
+const EDIT_IN_MANAGER =
+  'This kind of template can only be edited in WhatsApp Manager.';
+
+/**
+ * How many `_copy`, `_copy_2`… names Duplicate tries before it gives up.
+ * Each try is a few indexed reads; past this many copies something is off.
+ */
+const MAX_COPY_TRIES = 50;
+
+/** The `title` column's length. */
+const TITLE_MAX = 512;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -53,7 +91,267 @@ export class TemplateGroupOpsService {
     private readonly names: TemplateNamesService,
     private readonly wabas: WabaResolver,
     private readonly graph: TemplateGraphClient,
+    private readonly events: TemplateEventsService,
   ) {}
+
+  /**
+   * `POST /:id/languages` (spec 5.6.5): a new DRAFT of the group in another
+   * language, its spec a copy of the source's (`copy`) or the type's empty
+   * spec keeping the header's format, "When sending, use" and media sample,
+   * and every variable's fill-from (`empty`). The name check runs in
+   * add-language mode: only (name, language) must be free.
+   */
+  async addLanguage(
+    workspaceId: string,
+    userId: string,
+    id: string,
+    body: AddLanguageInput,
+  ): Promise<TemplateLanguageDetail> {
+    const row = await this.reads.findRowInWorkspace(workspaceId, id);
+    if (row.name === '') {
+      throw validationFailed([
+        {
+          path: 'name',
+          rule: 'name.pattern',
+          message: FIELD_MESSAGE['name.pattern'],
+        },
+      ]);
+    }
+    const source = this.sourceSpec(row);
+    const language = toMetaLanguage(body.language);
+
+    // Any row of the group in that language, drafts and hidden rows too: the
+    // unique (name, language) index would refuse its submit anyway.
+    const group = await this.repo.findGroupRows(
+      this.db,
+      workspaceId,
+      row.wabaId,
+      row.name,
+    );
+    if (group.some((r) => toMetaLanguage(r.language) === language)) {
+      throw this.nameTaken(row.wabaId, row.name);
+    }
+    const check = await this.names.check(workspaceId, {
+      wabaId: row.wabaId,
+      name: row.name,
+      language,
+      addLanguage: true,
+    });
+    switch (check.state) {
+      case 'available':
+        break;
+      case 'invalid': {
+        const rule =
+          row.name.length > NAME_MAX ? 'name.length' : 'name.pattern';
+        throw validationFailed([
+          { path: 'name', rule, message: FIELD_MESSAGE[rule] },
+        ]);
+      }
+      case 'locked':
+        throw await this.nameLocked(
+          workspaceId,
+          row.name,
+          new Date(check.lockedUntil ?? Date.now()),
+        );
+      case 'taken':
+        throw this.nameTaken(row.wabaId, row.name, check.taken?.groupKey);
+    }
+
+    const spec = body.startFrom === 'copy' ? source : this.emptyFrom(source);
+    return this.createDraft(workspaceId, userId, row, {
+      name: row.name,
+      language,
+      title: row.title,
+      spec,
+      via: 'add_language',
+    });
+  }
+
+  /**
+   * `POST /:id/duplicate` (spec 5.6.6): a new DRAFT from the row's spec, same
+   * language, titled "{title or name} copy" and named `{name}_copy`, then
+   * `_copy_2`, `_copy_3`… until the name is free (§5.6.1) and no draft of
+   * this workspace and WABA has it. A draft with no name yet stays unnamed.
+   * Where the row came from (`origin`, the library name) is not copied.
+   */
+  async duplicate(
+    workspaceId: string,
+    userId: string,
+    id: string,
+  ): Promise<TemplateLanguageDetail> {
+    const row = await this.reads.findRowInWorkspace(workspaceId, id);
+    const spec = this.sourceSpec(row);
+    const language = toMetaLanguage(row.language);
+    const name =
+      row.name === ''
+        ? ''
+        : await this.freeCopyName(workspaceId, row.wabaId, row.name, language);
+
+    return this.createDraft(workspaceId, userId, row, {
+      name,
+      language,
+      title: copyTitle(row.title, row.name),
+      spec,
+      via: 'duplicate',
+    });
+  }
+
+  /** The source row's spec, shape-checked: the copy never stores raw JSON. */
+  private sourceSpec(row: WhatsAppMessageTemplate): TemplateSpec {
+    if (row.spec === null) {
+      throw templateError('NOT_EDITABLE', {
+        message: EDIT_IN_MANAGER,
+        details: { status: row.status.toUpperCase() },
+      });
+    }
+    const shape = checkSpecShape(row.spec);
+    if (!shape.ok) throw validationFailed(shape.issues);
+    return shape.spec;
+  }
+
+  /**
+   * The type's empty spec (only for an allowed category and type), with the
+   * source's parameter format, its header's format, "When sending, use" and
+   * media sample (a TEXT header's text emptied), and its variables with
+   * their fill-from but no sample: retyping `{{k}}` finds them again.
+   */
+  private emptyFrom(source: TemplateSpec): TemplateSpec {
+    if (!ALLOWED_TYPES[source.category]?.includes(source.type)) {
+      throw validationFailed([
+        {
+          path: 'type',
+          rule: 'type.pair',
+          message: 'This kind of template can’t be started empty.',
+        },
+      ]);
+    }
+    const empty = emptySpecFor(source.category, source.type);
+    const header =
+      source.header?.format === 'TEXT'
+        ? { format: 'TEXT' as const, text: '' }
+        : source.header;
+    return {
+      ...empty,
+      parameterFormat: source.parameterFormat,
+      header,
+      variables: source.variables.map((v) => ({ ...v, sample: '' })),
+    };
+  }
+
+  /** `{name}_copy`, then `_copy_2`, `_copy_3`…, the base cut so it fits. */
+  private async freeCopyName(
+    workspaceId: string,
+    wabaId: string,
+    name: string,
+    language: string,
+  ): Promise<string> {
+    for (let n = 1; n <= MAX_COPY_TRIES; n++) {
+      const candidate = copyName(name, n);
+      const check = await this.names.check(workspaceId, {
+        wabaId,
+        name: candidate,
+        language,
+      });
+      // `invalid`: the source's own name breaks Meta's pattern; drafts may
+      // hold one (submit refuses it), so only the drafts decide.
+      if (check.state !== 'available' && check.state !== 'invalid') continue;
+      if (
+        await this.repo.draftNameExists(this.db, workspaceId, wabaId, candidate)
+      ) {
+        continue;
+      }
+      return candidate;
+    }
+    throw this.nameTaken(wabaId, copyName(name, MAX_COPY_TRIES));
+  }
+
+  /**
+   * The new DRAFT and its `draft_created` event (`data.via` tells
+   * `TemplateNamesService.isAddLanguageDraft` how it was made), in one
+   * transaction, on the WABA's acting channel.
+   */
+  private async createDraft(
+    workspaceId: string,
+    userId: string,
+    source: WhatsAppMessageTemplate,
+    d: {
+      name: string;
+      language: string;
+      title: string | null;
+      spec: TemplateSpec;
+      via: 'add_language' | 'duplicate';
+    },
+  ): Promise<TemplateLanguageDetail> {
+    // WABA_NOT_FOUND / NO_ACTIVE_CHANNEL propagate (spec 5.1).
+    const acting = await this.wabas.resolveActing(workspaceId, source.wabaId);
+    const now = new Date();
+    const row: NewWhatsAppMessageTemplate = {
+      workspaceId,
+      channelId: acting.channelId,
+      wabaId: source.wabaId,
+      metaTemplateId: null,
+      // Kept exactly as given: submit and adoption compare names as raw strings.
+      name: d.name,
+      language: d.language,
+      title: d.title,
+      status: 'DRAFT',
+      spec: d.spec,
+      category: d.spec.category,
+      templateType: d.spec.type,
+      parameterFormat: d.spec.parameterFormat,
+      draftVersion: 0,
+      createdByUserId: userId,
+      lastEditedByUserId: userId,
+      lastEditedAt: now,
+      origin: null,
+      libraryTemplateName: null,
+    };
+    const newId = await this.db.transaction(async (tx) => {
+      const inserted = await this.repo.insertDraft(tx, row);
+      await this.events.record(tx, {
+        templateId: inserted,
+        workspaceId,
+        type: 'draft_created',
+        data: { via: d.via },
+        actorUserId: userId,
+      });
+      return inserted;
+    });
+    return this.reads.getLanguageDetail(workspaceId, newId, MANAGER);
+  }
+
+  private nameTaken(
+    wabaId: string,
+    name: string,
+    groupKey = `${wabaId}:${name}`,
+  ): HttpException {
+    return templateError('NAME_TAKEN', {
+      params: { name },
+      details: { groupKey },
+    });
+  }
+
+  private async nameLocked(
+    workspaceId: string,
+    name: string,
+    lockedUntil: Date,
+  ): Promise<HttpException> {
+    const [ws] = await this.db
+      .select({ timezone: workspace.timezone })
+      .from(workspace)
+      .where(eq(workspace.id, workspaceId))
+      .limit(1);
+    const date = formatTemplateDate(
+      lockedUntil,
+      usableZone(ws?.timezone ?? 'UTC'),
+      'date',
+      new Date(),
+    );
+    return templateError('NAME_LOCKED', {
+      params: { name, date },
+      details: { lockedUntil: lockedUntil.toISOString() },
+    });
+  }
 
   /** `DELETE /:id?scope=language|all` (spec 5.6.4). */
   async delete(
@@ -250,4 +548,17 @@ export class TemplateGroupOpsService {
       }
     });
   }
+}
+
+/** `{name}_copy`, `{name}_copy_2`…, the base cut so the result fits Meta's 512. */
+export function copyName(name: string, n: number): string {
+  const suffix = n === 1 ? '_copy' : `_copy_${n}`;
+  return name.slice(0, NAME_MAX - suffix.length) + suffix;
+}
+
+/** `{title or name} copy`, within the 512 the title column holds. */
+export function copyTitle(title: string | null, name: string): string {
+  const from = title || name;
+  if (!from) return 'copy';
+  return `${from.slice(0, TITLE_MAX - ' copy'.length)} copy`;
 }

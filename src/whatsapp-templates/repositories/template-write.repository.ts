@@ -360,6 +360,41 @@ export class TemplateWriteRepository {
     return deleted.length;
   }
 
+  /** Inserts a new row (a draft made by Add language or Duplicate); its id. */
+  async insertDraft(
+    dbx: DbOrTx,
+    row: NewWhatsAppMessageTemplate,
+  ): Promise<string> {
+    const [inserted] = await dbx.insert(t).values(row).returning({ id: t.id });
+    return inserted.id;
+  }
+
+  /**
+   * Whether a draft of this workspace and WABA already has the name. Drafts
+   * never make a name taken for `TemplateNamesService.check`, so Duplicate
+   * asks this too: two copies of one template should not share a name.
+   */
+  async draftNameExists(
+    dbx: DbOrTx,
+    workspaceId: string,
+    wabaId: string,
+    name: string,
+  ): Promise<boolean> {
+    const rows = await dbx
+      .select({ id: t.id })
+      .from(t)
+      .where(
+        and(
+          eq(t.workspaceId, workspaceId),
+          eq(t.wabaId, wabaId),
+          eq(t.name, name),
+          eq(t.status, 'DRAFT'),
+        ),
+      )
+      .limit(1);
+    return rows.length > 0;
+  }
+
   /** The row as it stands, for the notification after commit. */
   async findById(
     dbx: DbOrTx,

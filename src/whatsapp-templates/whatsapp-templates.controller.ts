@@ -27,6 +27,7 @@ import {
   type WorkspaceRole,
 } from '../workspace-members/role-capabilities';
 import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
+import { AddLanguageDto } from './dto/add-language.dto';
 import { CreateDraftDto } from './dto/create-draft.dto';
 import { DeleteTemplateQuery } from './dto/delete-template.query';
 import { EditTemplateDto } from './dto/edit-template.dto';
@@ -219,6 +220,35 @@ export class WhatsAppTemplatesController {
     });
     res.status(result.httpStatus);
     return result.body;
+  }
+
+  /**
+   * Adds a language to the template as a new DRAFT (spec 5.6.5), copied from
+   * this row or started empty. 201 with the new row.
+   */
+  @Post(':id/languages')
+  @RequireCapability('channels:manage')
+  async addLanguage(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @Param('id', TemplateIdPipe) id: string,
+    @CurrentUser() user: AuthUser,
+    @Body() dto: AddLanguageDto,
+  ) {
+    return this.groupOps.addLanguage(workspaceId, user.userId, id, {
+      language: dto.language,
+      startFrom: dto.startFrom,
+    });
+  }
+
+  /** Duplicates this row as a new DRAFT (spec 5.6.6). 201 with the new row. */
+  @Post(':id/duplicate')
+  @RequireCapability('channels:manage')
+  async duplicate(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @Param('id', TemplateIdPipe) id: string,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.groupOps.duplicate(workspaceId, user.userId, id);
   }
 
   /**

@@ -64,12 +64,18 @@ type Handler =
   | 'presignUpload'
   | 'readiness'
   | 'submitDraft'
-  | 'edit';
+  | 'edit'
+  | 'addLanguage'
+  | 'duplicate';
 
 describe('WhatsAppTemplatesController', () => {
   let app: INestApplication<App>;
   const roles = { getRole: jest.fn(), isPlatformSuperAdmin: jest.fn() };
-  const groupOps = { delete: jest.fn() };
+  const groupOps = {
+    delete: jest.fn(),
+    addLanguage: jest.fn(),
+    duplicate: jest.fn(),
+  };
   const templateSync = { syncWorkspace: jest.fn() };
   const reads = {
     listAccounts: jest.fn(),
@@ -196,6 +202,8 @@ describe('WhatsAppTemplatesController', () => {
     ['updateDraft', 'channels:manage'],
     ['submitDraft', 'channels:manage'],
     ['edit', 'channels:manage'],
+    ['addLanguage', 'channels:manage'],
+    ['duplicate', 'channels:manage'],
   ] as const)('%s requires %s', (m, cap) => {
     expect(capabilityOf(m)).toBe(cap);
   });
@@ -754,6 +762,97 @@ describe('WhatsAppTemplatesController', () => {
           'Approved templates can be edited once a day. Try again after Dec 16, 7:00 AM.',
         details: { nextEditAt: '2026-12-16T07:00:00.000Z' },
       });
+    });
+  });
+
+  describe('POST :id/languages', () => {
+    const add = (id: string, body: Record<string, unknown>) =>
+      request(app.getHttpServer()).post(`${BASE}/${id}/languages`).send(body);
+
+    it('is 201 with the new draft, as the caller; en-US arrives as en_US', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      groupOps.addLanguage.mockResolvedValue({ id: 'new', status: 'DRAFT' });
+      await add(ID, { language: 'en-US', startFrom: 'empty' }).expect(201, {
+        id: 'new',
+        status: 'DRAFT',
+      });
+      expect(groupOps.addLanguage).toHaveBeenCalledWith(WS, 'user-1', ID, {
+        language: 'en_US',
+        startFrom: 'empty',
+      });
+    });
+
+    it('a language that is not a Meta code, or a startFrom other than copy/empty, is 422 VALIDATION_FAILED', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      for (const body of [
+        { language: 'English', startFrom: 'copy' },
+        { language: 'ar', startFrom: 'blank' },
+        { startFrom: 'copy' },
+        { language: 'ar' },
+      ]) {
+        const res = await add(ID, body).expect(422);
+        expect(res.body.code).toBe('VALIDATION_FAILED');
+      }
+      expect(groupOps.addLanguage).not.toHaveBeenCalled();
+    });
+
+    it('a non-uuid id is 404 TEMPLATE_NOT_FOUND', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      const res = await add('abc', {
+        language: 'ar',
+        startFrom: 'copy',
+      }).expect(404);
+      expect(res.body.code).toBe('TEMPLATE_NOT_FOUND');
+      expect(groupOps.addLanguage).not.toHaveBeenCalled();
+    });
+
+    it('a GUEST cannot add a language', async () => {
+      await add(ID, { language: 'ar', startFrom: 'copy' }).expect(403);
+      expect(groupOps.addLanguage).not.toHaveBeenCalled();
+    });
+
+    it('NAME_TAKEN from the service keeps its envelope', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      groupOps.addLanguage.mockRejectedValue(
+        templateError('NAME_TAKEN', {
+          params: { name: 'weekend_box' },
+          details: { groupKey: '1234:weekend_box' },
+        }),
+      );
+      const res = await add(ID, {
+        language: 'en_US',
+        startFrom: 'copy',
+      }).expect(409);
+      expect(res.body).toEqual({
+        statusCode: 409,
+        code: 'NAME_TAKEN',
+        message: 'weekend_box already exists. Add a language to it instead.',
+        details: { groupKey: '1234:weekend_box' },
+      });
+    });
+  });
+
+  describe('POST :id/duplicate', () => {
+    const dup = (id: string) =>
+      request(app.getHttpServer()).post(`${BASE}/${id}/duplicate`);
+
+    it('is 201 with the new draft, as the caller', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      groupOps.duplicate.mockResolvedValue({ id: 'copy', status: 'DRAFT' });
+      await dup(ID).expect(201, { id: 'copy', status: 'DRAFT' });
+      expect(groupOps.duplicate).toHaveBeenCalledWith(WS, 'user-1', ID);
+    });
+
+    it('a non-uuid id is 404 TEMPLATE_NOT_FOUND', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      const res = await dup('abc').expect(404);
+      expect(res.body.code).toBe('TEMPLATE_NOT_FOUND');
+      expect(groupOps.duplicate).not.toHaveBeenCalled();
+    });
+
+    it('a GUEST cannot duplicate', async () => {
+      await dup(ID).expect(403);
+      expect(groupOps.duplicate).not.toHaveBeenCalled();
     });
   });
 

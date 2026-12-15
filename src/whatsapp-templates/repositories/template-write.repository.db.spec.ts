@@ -178,6 +178,7 @@ function groupOpsOver(db: Parameters<typeof repo.findById>[0]) {
       }),
     } as never,
     graph as never,
+    { record: jest.fn() } as never,
   );
   return { service, graph };
 }
@@ -733,6 +734,55 @@ describeDb('TemplateWriteRepository (database)', () => {
       ]);
       const left = await repo.findGroupRows(db, w.ws, w.waba, 'weekend_box');
       expect(left.map((r) => r.id)).toEqual([deleted]);
+    });
+  });
+
+  it('insertDraft stores a draft as given; draftNameExists sees drafts of this workspace and WABA only', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const w = await world(client);
+      const id = await repo.insertDraft(db, {
+        workspaceId: w.ws,
+        channelId: w.chan,
+        wabaId: w.waba,
+        metaTemplateId: null,
+        name: 'weekend_box_copy',
+        language: 'en_US',
+        title: 'Weekend box copy',
+        status: 'DRAFT',
+        spec: SPEC,
+        category: 'MARKETING',
+        templateType: 'DEFAULT',
+        parameterFormat: 'POSITIONAL',
+        draftVersion: 0,
+        createdByUserId: w.userId,
+        lastEditedByUserId: w.userId,
+        lastEditedAt: new Date(),
+        origin: null,
+        libraryTemplateName: null,
+      });
+      const row = await repo.findById(db, id);
+      expect(row).toMatchObject({
+        name: 'weekend_box_copy',
+        status: 'DRAFT',
+        draftVersion: 0,
+        createdByUserId: w.userId,
+        origin: null,
+      });
+
+      expect(
+        await repo.draftNameExists(db, w.ws, w.waba, 'weekend_box_copy'),
+      ).toBe(true);
+      expect(
+        await repo.draftNameExists(db, w.ws, w.waba, 'weekend_box_copy_2'),
+      ).toBe(false);
+      // Another WABA, or a Meta row with the name, is not a draft holding it.
+      expect(
+        await repo.draftNameExists(db, w.ws, 'waba-other', 'weekend_box_copy'),
+      ).toBe(false);
+      await insertRow(client, w, { status: 'APPROVED', metaTemplateId: '1' });
+      expect(await repo.draftNameExists(db, w.ws, w.waba, 'weekend_box')).toBe(
+        false,
+      );
     });
   });
 });

@@ -206,6 +206,26 @@ describe('TemplateNamesService.check', () => {
     });
   });
 
+  it('addLanguage: true is add-language mode without a draft to read: only (name, language) counts', async () => {
+    // ar is free though en_US of the name is approved; no draft or event read.
+    const free = build({ [LOCKS]: [[]], [TEMPLATES]: [[]] });
+    await expect(
+      free.service.check(WS, q({ language: 'ar', addLanguage: true })),
+    ).resolves.toMatchObject({ state: 'available', taken: null });
+    expect(free.asked).toEqual([LOCKS, TEMPLATES]);
+
+    const used = build({
+      [LOCKS]: [[]],
+      [TEMPLATES]: [[{ language: 'en_US' }]],
+    });
+    await expect(
+      used.service.check(WS, q({ language: 'en_US', addLanguage: true })),
+    ).resolves.toMatchObject({
+      state: 'taken',
+      taken: { groupKey: '1234:weekend_box', languages: ['en_US'] },
+    });
+  });
+
   it('a new-template draft with excludeId is still checked by name', async () => {
     // The draft was created via 'new': no add_language event, so any language
     // of the name counts and the lookups carry no language scope.

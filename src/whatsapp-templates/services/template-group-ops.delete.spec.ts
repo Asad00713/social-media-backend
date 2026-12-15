@@ -113,6 +113,7 @@ function setup(
     names as never,
     wabas as never,
     new TemplateGraphClient(),
+    { record: jest.fn() } as never,
   );
   return { db, tx, repo, reads, drafts, names, wabas, service };
 }
