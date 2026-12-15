@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { WhatsAppApiError } from './meta-graph';
 
 export const GRAPH_API_VERSION = 'v21.0';
 export const WHATSAPP_GRAPH_BASE = `https://graph.facebook.com/${GRAPH_API_VERSION}`;
@@ -14,20 +15,8 @@ export const WA_ERROR_PIN_MISMATCH = 133005;
  */
 export const MAX_TEMPLATE_PAGES = 20;
 
-/**
- * A Graph error that carries Meta's numeric code. Callers branch on `code` rather
- * than pattern-matching `message`, which is prose Meta is free to reword or
- * localise.
- */
-export class WhatsAppApiError extends Error {
-  constructor(
-    message: string,
-    readonly code: number | null,
-  ) {
-    super(message);
-    this.name = 'WhatsAppApiError';
-  }
-}
+// Moved to ./meta-graph; re-exported so existing importers compile unchanged.
+export { WhatsAppApiError } from './meta-graph';
 
 @Injectable()
 export class WhatsAppService {
