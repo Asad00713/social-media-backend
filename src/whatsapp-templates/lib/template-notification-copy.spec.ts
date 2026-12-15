@@ -100,6 +100,12 @@ describe('templateNotificationCopy', () => {
       'Marketing messages are priced differently and have their own limits.',
     ],
     [
+      'recategorised to marketing, lower case from Meta',
+      { event: 'RECATEGORISED', newCategory: 'marketing' },
+      'Meta moved weekend_box to Marketing',
+      'Marketing messages are priced differently and have their own limits.',
+    ],
+    [
       'recategorised to utility',
       { event: 'RECATEGORISED', newCategory: 'UTILITY' },
       'Meta moved weekend_box to Utility',

@@ -19,6 +19,24 @@ export type { TemplateNotifyEvent };
 const ACTIVE_STATUSES = ['APPROVED', 'REINSTATED', 'UNARCHIVED'];
 
 /**
+ * `name` and `code` of an error, for a log line. A pg error's code lives on
+ * the error itself or, wrapped by Drizzle, on its `cause`.
+ */
+function describeError(err: unknown): string {
+  if (!(err instanceof Error)) return typeof err;
+  const own = (err as { code?: unknown }).code;
+  const cause = (err as { cause?: unknown }).cause;
+  const fromCause =
+    cause && typeof cause === 'object'
+      ? (cause as { code?: unknown }).code
+      : undefined;
+  const code = own ?? fromCause;
+  return typeof code === 'string' || typeof code === 'number'
+    ? `${err.name} (code ${code})`
+    : err.name;
+}
+
+/**
  * Tells one person when Meta changes a template (spec 5.15): the submitter,
  * else the creator, else the workspace owner (a template made in WhatsApp
  * Manager has neither). Never throws: a failed bell must not fail the webhook
@@ -114,11 +132,11 @@ export class TemplateNotifyService {
         },
       );
     } catch (err) {
-      // Ids only: the message and the name can carry customer text.
+      // Ids, the error class and its code only. Never err.message: a Drizzle
+      // message embeds the query parameters, and those carry the template
+      // name and other customer text.
       this.logger.warn(
-        `Template notification failed (template ${row.id}, workspace ${row.workspaceId}, ${event}): ${
-          err instanceof Error ? err.message : String(err)
-        }`,
+        `Template notification failed (template ${row.id}, workspace ${row.workspaceId}, ${event}): ${describeError(err)}`,
       );
     }
   }

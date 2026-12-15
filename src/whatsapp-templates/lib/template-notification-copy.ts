@@ -110,7 +110,7 @@ export function templateNotificationCopy(
           ? `Meta moved ${i.name} to ${category}`
           : `Meta moved ${i.name} to a new category`,
         message:
-          i.newCategory === 'MARKETING'
+          i.newCategory?.toUpperCase() === 'MARKETING'
             ? 'Marketing messages are priced differently and have their own limits.'
             : `${category ?? 'Its new category'} messages are priced differently.`,
         priority: 'medium',
