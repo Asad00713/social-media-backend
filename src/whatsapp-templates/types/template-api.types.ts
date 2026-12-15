@@ -167,3 +167,47 @@ export interface EditQuota {
   monthLeft: number;
   nextEditAt: string | null;
 }
+
+/** The sync line of a WABA (spec 5.2 / 5.3). */
+export interface SyncState {
+  lastSyncedAt: string | null;
+  error: { message: string; at: string } | null;
+}
+
+/** One account of `GET /accounts` (spec 5.2). Mirrors the FE `WaAccount`. */
+export interface AccountDto {
+  wabaId: string;
+  name: string | null;
+  templateCount: number | null;
+  templateLimit: number | null;
+  numbers: {
+    channelId: number;
+    displayPhoneNumber: string | null;
+    label: string;
+  }[];
+  sync: SyncState;
+}
+
+/** The `status` filter of the list (spec 5.3). `draft` also matches `submitting`. */
+export const LIST_STATUS_FILTERS = [
+  'draft',
+  'in_review',
+  'active',
+  'rejected',
+  'paused',
+  'disabled',
+] as const;
+export type ListStatusFilter = (typeof LIST_STATUS_FILTERS)[number];
+
+export const LIST_SORTS = ['edited', 'name', 'newest'] as const;
+export type ListSort = (typeof LIST_SORTS)[number];
+
+export type ListCounts = Record<'all' | ListStatusFilter, number>;
+
+/** `GET /` (spec 5.3). Mirrors the FE `WaListResponse`. */
+export interface ListTemplatesResponse {
+  wabaId: string | null;
+  groups: TemplateGroupSummary[];
+  counts: ListCounts;
+  sync: SyncState & { stale: boolean };
+}

@@ -214,7 +214,8 @@ export function groupKeyOf(
     : `${row.wabaId}:${row.name}`;
 }
 
-function byCreated(
+/** Group order: earliest created first; tie: id. */
+export function byCreated(
   a: WhatsAppMessageTemplate,
   b: WhatsAppMessageTemplate,
 ): number {
