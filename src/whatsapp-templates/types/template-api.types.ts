@@ -59,7 +59,7 @@ export interface TemplateLanguage {
         reason: 'IN_REVIEW' | 'OTHER_TYPE' | 'NO_ACCESS' | 'DELETING';
       };
   canDelete: { ok: true } | { ok: false; reason: 'DISABLED' | 'NO_ACCESS' };
-  canSend: boolean; // uiStatus === 'active'
+  canSend: boolean; // status === 'APPROVED' (spec §3.2)
 }
 
 /** What the WhatsApp bubble draws; computed server-side from spec. */

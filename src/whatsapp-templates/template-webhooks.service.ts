@@ -185,9 +185,10 @@ export function applyComponentsUpdate(
  * quality, category and components. Every update fans out to each row of
  * (`waba_id`, `meta_template_id`), in whichever workspace: one WABA can be
  * connected to two workspaces. Each row is written in its own transaction
- * with its own History event; its bell rings after the commit. Status and
- * category re-read the row `FOR UPDATE` inside that transaction and plan from
- * it, so two deliveries (or a sync) never record the same move twice. A
+ * with its own History event; its bell rings after the commit. Every kind
+ * (status, quality, category, components) re-reads the row `FOR UPDATE`
+ * inside that transaction and plans from it, so two deliveries (or a sync)
+ * never record the same move twice. A
  * template we do not have is a logged no-op, and one failing row never stops
  * the others.
  *
@@ -358,6 +359,14 @@ export class TemplateWebhooksService {
     for (const row of rows) {
       await this.isolatedRow('quality', row.id, () =>
         this.db.transaction(async (tx) => {
+          // Read FOR UPDATE: a concurrent delivery waits, then sees this
+          // quality as already recorded and writes no second History event.
+          const [locked] = await tx
+            .select()
+            .from(t)
+            .where(eq(t.id, row.id))
+            .for('update');
+          if (!locked) return;
           await tx
             .update(t)
             .set({
@@ -367,13 +376,13 @@ export class TemplateWebhooksService {
               updatedAt: now,
             })
             .where(eq(t.id, row.id));
-          if (row.qualityScore === e.next) return;
+          if (locked.qualityScore === e.next) return;
           await this.events.record(tx, {
             type: 'quality_changed',
-            templateId: row.id,
-            workspaceId: row.workspaceId,
+            templateId: locked.id,
+            workspaceId: locked.workspaceId,
             data: facts({
-              previousQuality: e.previous ?? row.qualityScore,
+              previousQuality: e.previous ?? locked.qualityScore,
               newQuality: e.next,
             }),
             actorUserId: null,
@@ -469,13 +478,24 @@ export class TemplateWebhooksService {
     }
     const now = new Date();
     for (const row of rows) {
-      await this.isolatedRow('components', row.id, async () => {
-        const current = Array.isArray(row.components) ? row.components : [];
-        const components = applyComponentsUpdate(current, e);
-        // A repeated delivery: the components already read this way.
-        if (isDeepStrictEqual(components, current)) return;
-        const derived = this.deriveSpec(row, components);
-        await this.db.transaction(async (tx) => {
+      await this.isolatedRow('components', row.id, () =>
+        // Read FOR UPDATE, compared and written in one transaction: a
+        // concurrent delivery waits, then finds the components already read
+        // this way and records nothing.
+        this.db.transaction(async (tx) => {
+          const [locked] = await tx
+            .select()
+            .from(t)
+            .where(eq(t.id, row.id))
+            .for('update');
+          if (!locked) return;
+          const current = Array.isArray(locked.components)
+            ? locked.components
+            : [];
+          const components = applyComponentsUpdate(current, e);
+          // A repeated delivery: the components already read this way.
+          if (isDeepStrictEqual(components, current)) return;
+          const derived = this.deriveSpec(locked, components);
           await tx
             .update(t)
             .set({
@@ -488,13 +508,13 @@ export class TemplateWebhooksService {
             .where(eq(t.id, row.id));
           await this.events.record(tx, {
             type: 'components_changed',
-            templateId: row.id,
-            workspaceId: row.workspaceId,
+            templateId: locked.id,
+            workspaceId: locked.workspaceId,
             data: {},
             actorUserId: null,
           });
-        });
-      });
+        }),
+      );
     }
   }
 

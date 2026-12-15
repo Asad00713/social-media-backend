@@ -221,6 +221,26 @@ describe('toTemplateLanguage', () => {
     expect(toTemplateLanguage(draft(), ctx()).metaTemplateId).toBeNull();
   });
 
+  it('only APPROVED is sendable: REINSTATED and UNARCHIVED read active but are not', () => {
+    expect(toTemplateLanguage(row({ status: 'APPROVED' }), ctx()).canSend).toBe(
+      true,
+    );
+    expect(
+      toTemplateLanguage(
+        row({
+          // Meta's casing is not ours to trust: read case-insensitively.
+          status: 'approved' as string as WhatsAppMessageTemplate['status'],
+        }),
+        ctx(),
+      ).canSend,
+    ).toBe(true);
+    for (const status of ['REINSTATED', 'UNARCHIVED'] as const) {
+      const out = toTemplateLanguage(row({ status }), ctx());
+      expect(out.uiStatus).toBe('active');
+      expect(out.canSend).toBe(false);
+    }
+  });
+
   it('a paused row sends its pause fields as ISO', () => {
     const out = toTemplateLanguage(
       row({

@@ -501,6 +501,28 @@ describe('TemplateWebhooksService · quality', () => {
     expect(t.updates).toHaveLength(1);
     expect(t.events.record).not.toHaveBeenCalled();
   });
+
+  it('reads each row FOR UPDATE in its transaction; a change a concurrent delivery recorded first is not recorded again', async () => {
+    // The plain read saw GREEN; by the time the lock is held, another
+    // delivery of the same YELLOW has committed.
+    const t = build([[stored({ qualityScore: 'GREEN' })]], [], {
+      r1: stored({ qualityScore: 'YELLOW' }),
+    });
+    await t.service.applyQuality([quality()]);
+    expect(t.lockedReads).toHaveLength(1);
+    expect(t.lockedReads[0]).toMatchObject({ inTx: true, mode: 'update' });
+    expect(sqlOf(t.lockedReads[0].where)).toContain('"id" = $1');
+    expect(t.updates).toHaveLength(1);
+    expect(t.updates[0].inTx).toBe(true);
+    expect(t.events.record).not.toHaveBeenCalled();
+  });
+
+  it('a row gone by the time the lock is held writes nothing', async () => {
+    const t = build([[stored({ qualityScore: 'GREEN' })]], [], { r1: null });
+    await t.service.applyQuality([quality()]);
+    expect(t.updates).toHaveLength(0);
+    expect(t.events.record).not.toHaveBeenCalled();
+  });
 });
 
 describe('TemplateWebhooksService · category', () => {
@@ -690,6 +712,36 @@ describe('TemplateWebhooksService · components', () => {
     ]);
     expect(t.updates).toHaveLength(0);
     expect(t.events.record).not.toHaveBeenCalled();
+  });
+
+  it('reads the row FOR UPDATE in the transaction and compares against it: a change a concurrent delivery wrote first is not recorded again', async () => {
+    const NEW_FOOTER = 'Reply STOP to opt out';
+    const before = (C1c.meta.components as Row[]).filter(
+      (c) => c.type !== 'FOOTER',
+    );
+    const after = applyComponentsUpdate(
+      before as WhatsAppTemplateComponent[],
+      components({ footer: NEW_FOOTER }),
+    );
+    // The plain read has no footer; the locked row already has the new one.
+    const t = build([[stored({ components: before })]], [], {
+      r1: stored({ components: after }),
+    });
+    await t.service.applyComponents([components({ footer: NEW_FOOTER })]);
+    expect(t.lockedReads).toHaveLength(1);
+    expect(t.lockedReads[0]).toMatchObject({ inTx: true, mode: 'update' });
+    expect(sqlOf(t.lockedReads[0].where)).toContain('"id" = $1');
+    expect(t.updates).toHaveLength(0);
+    expect(t.events.record).not.toHaveBeenCalled();
+  });
+
+  it('writes the change in the same transaction as the locked read', async () => {
+    const t = build([[stored({ components: C1c.meta.components })]]);
+    await t.service.applyComponents([components({ footer: 'New footer' })]);
+    expect(t.lockedReads).toHaveLength(1);
+    expect(t.updates).toHaveLength(1);
+    expect(t.updates[0].inTx).toBe(true);
+    expect(t.events.record).toHaveBeenCalledTimes(1);
   });
 
   it('a stored spec that fails the shape check falls back to the fresh parse', async () => {

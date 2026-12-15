@@ -25,7 +25,12 @@ import type {
 } from '../types/template-spec.types';
 import { historyOf, type TemplateEvent } from './template-history';
 import { computeEditQuota } from './template-quota';
-import { rejectionLabel, toQuality, toUiStatus } from './template-status';
+import {
+  isSendableStatus,
+  rejectionLabel,
+  toQuality,
+  toUiStatus,
+} from './template-status';
 
 export interface Viewer {
   canManage: boolean;
@@ -151,7 +156,9 @@ export function toTemplateLanguage(
     lastSentBy: userOf(ctx, row.lastSentByUserId),
     canEdit,
     canDelete,
-    canSend: uiStatus === 'active',
+    // Spec §3.2: only APPROVED is sendable (BE-3 refuses the rest with
+    // TEMPLATE_NOT_SENDABLE), so REINSTATED / UNARCHIVED are not offered Send.
+    canSend: isSendableStatus(status),
   };
 }
 
