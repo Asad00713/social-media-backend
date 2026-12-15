@@ -82,6 +82,7 @@ describe('ChannelsController - cloud storage connect routes', () => {
       noop, // channelConnect
       noop, // connectLinkAccess
       noop, // connectLinkConnect
+      noop, // whatsAppLaunch
     );
 
     return { controller, createChannel, googleDriveService, googlePhotosService };
