@@ -12,6 +12,7 @@ import { TemplateEventsService } from './template-events.service';
 import { TemplateSyncService } from './template-sync.service';
 import { TemplateWebhooksService } from './template-webhooks.service';
 import { TemplateReadService } from './template-read.service';
+import { TemplateDraftsService } from './template-drafts.service';
 
 // Task 6 (webhook routing) made this circular: WebhooksController lives in
 // InboxModule and needs TemplateWebhooksService (WhatsAppTemplatesService
@@ -54,6 +55,7 @@ import { TemplateReadService } from './template-read.service';
     TemplateReadService,
     TemplateWebhooksService,
     TemplateNotifyService,
+    TemplateDraftsService,
   ],
   exports: [
     WhatsAppTemplatesService,
@@ -64,6 +66,7 @@ import { TemplateReadService } from './template-read.service';
     TemplateReadService,
     TemplateWebhooksService,
     TemplateNotifyService,
+    TemplateDraftsService,
   ],
 })
 export class WhatsAppTemplatesModule {}

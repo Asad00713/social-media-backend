@@ -1,4 +1,5 @@
 import {
+  Body,
   Controller,
   Delete,
   Get,
@@ -6,11 +7,13 @@ import {
   HttpStatus,
   Param,
   ParseUUIDPipe,
+  Patch,
   Post,
   Query,
   UseFilters,
   UseGuards,
 } from '@nestjs/common';
+import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { PlanFeatureGuard } from '../billing/plan/plan-feature.guard';
 import { RequiresFeature } from '../billing/plan/requires-feature.decorator';
@@ -22,15 +25,27 @@ import {
   type WorkspaceRole,
 } from '../workspace-members/role-capabilities';
 import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
+import { CreateDraftDto } from './dto/create-draft.dto';
+import { DeleteTemplateQuery } from './dto/delete-template.query';
 import { ListTemplatesQuery } from './dto/list-templates.query';
 import { NameAvailabilityQuery } from './dto/name-availability.query';
+import { UpdateDraftDto } from './dto/update-draft.dto';
 import type { Viewer } from './lib/template-presenter';
+import { TemplateDraftsService } from './template-drafts.service';
 import { TemplateIdPipe } from './template-id.pipe';
 import { TemplateNamesService } from './template-names.service';
 import { TemplateReadService } from './template-read.service';
 import { TemplateSyncService } from './template-sync.service';
 import { TemplateValidationFilter } from './whatsapp-template-errors';
 import { WhatsAppTemplatesService } from './whatsapp-templates.service';
+
+/** What JwtStrategy puts on `req.user`. */
+interface AuthUser {
+  userId: string;
+}
+
+/** Every draft route requires `channels:manage`, so its caller manages. */
+const MANAGER: Viewer = { canManage: true };
 
 /** Managing templates is `channels:manage`; reading never needs it. */
 function viewerOf(role: WorkspaceRole | 'SUPER_ADMIN' | undefined): Viewer {
@@ -46,8 +61,8 @@ function viewerOf(role: WorkspaceRole | 'SUPER_ADMIN' | undefined): Viewer {
  * and the Inbox plan feature. Guard order matters: the launch guard reads
  * `req.user` (JwtAuthGuard first); the role guard resolves the caller's role
  * before the plan guard runs. Static paths are declared before `:id` so
- * `accounts` and `name-availability` are never read as an id. Webhooks live
- * on the webhooks controller and are never gated.
+ * `accounts`, `name-availability` and `drafts` are never read as an id.
+ * Webhooks live on the webhooks controller and are never gated.
  */
 @Controller('workspaces/:workspaceId/whatsapp-templates')
 @UseGuards(
@@ -64,6 +79,7 @@ export class WhatsAppTemplatesController {
     private readonly templateSync: TemplateSyncService,
     private readonly reads: TemplateReadService,
     private readonly names: TemplateNamesService,
+    private readonly drafts: TemplateDraftsService,
   ) {}
 
   @Get('accounts')
@@ -99,6 +115,29 @@ export class WhatsAppTemplatesController {
     return this.templateSync.syncWorkspace(workspaceId, { force: true });
   }
 
+  @Post('drafts')
+  @RequireCapability('channels:manage')
+  @HttpCode(HttpStatus.CREATED)
+  async createDraft(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @CurrentUser() user: AuthUser,
+    @Body() dto: CreateDraftDto,
+  ) {
+    return this.drafts.create(workspaceId, user.userId, dto, MANAGER);
+  }
+
+  @Patch('drafts/:id')
+  @RequireCapability('channels:manage')
+  @HttpCode(HttpStatus.OK)
+  async updateDraft(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @Param('id', TemplateIdPipe) id: string,
+    @CurrentUser() user: AuthUser,
+    @Body() dto: UpdateDraftDto,
+  ) {
+    return this.drafts.update(workspaceId, user.userId, id, dto);
+  }
+
   @Get(':id')
   @RequireCapability('inbox:view')
   async get(
@@ -115,7 +154,8 @@ export class WhatsAppTemplatesController {
   async remove(
     @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
     @Param('id', TemplateIdPipe) id: string,
+    @Query() q: DeleteTemplateQuery,
   ) {
-    await this.service.deleteTemplate(workspaceId, id);
+    await this.service.deleteTemplate(workspaceId, id, q.scope ?? 'language');
   }
 }

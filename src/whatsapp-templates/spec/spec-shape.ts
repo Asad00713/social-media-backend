@@ -350,10 +350,178 @@ function checkTypePair(c: ShapeChecker, spec: Obj): void {
   );
 }
 
+// ---- Rebuild: a shape-valid spec projected onto the §4 keys only ----
+//
+// Runs only after the check passed, so every value read here has the type the
+// check proved. Unknown keys (at any depth) are dropped: what is stored is the
+// contract, never the raw request body.
+
+/** Copies the optional keys that are present (an absent key stays absent). */
+function optional(v: Obj, keys: string[]): Obj {
+  const out: Obj = {};
+  for (const key of keys) if (v[key] !== undefined) out[key] = v[key];
+  return out;
+}
+
+function rebuildMediaRef(v: unknown): unknown {
+  if (v === null) return null;
+  const m = v as Obj;
+  if (m.source === 'meta') return { source: 'meta', url: m.url };
+  const sized = ['width', 'height', 'durationSec', 'pageCount'];
+  return m.source === 'library'
+    ? {
+        source: 'library',
+        mediaItemId: m.mediaItemId,
+        url: m.url,
+        name: m.name,
+        mimeType: m.mimeType,
+        sizeBytes: m.sizeBytes,
+        ...optional(m, [...sized, 'folderName']),
+      }
+    : {
+        source: 'upload',
+        r2Key: m.r2Key,
+        url: m.url,
+        name: m.name,
+        mimeType: m.mimeType,
+        sizeBytes: m.sizeBytes,
+        ...optional(m, sized),
+      };
+}
+
+function rebuildHeader(v: unknown): unknown {
+  if (v === null) return null;
+  const h = v as Obj;
+  if (h.format === 'TEXT') return { format: 'TEXT', text: h.text };
+  if (h.format === 'LOCATION') {
+    const when = h.whenSending as Obj;
+    return {
+      format: 'LOCATION',
+      whenSending:
+        when.kind === 'place'
+          ? { kind: 'place', placeId: when.placeId }
+          : { kind: 'ask' },
+    };
+  }
+  return {
+    format: h.format,
+    sample: rebuildMediaRef(h.sample),
+    whenSending: h.whenSending,
+  };
+}
+
+function rebuildButton(v: unknown): unknown {
+  const b = v as Obj;
+  switch (b.type) {
+    case 'URL':
+      return { type: 'URL', text: b.text, url: b.url, urlType: b.urlType };
+    case 'PHONE_NUMBER':
+      return { type: 'PHONE_NUMBER', text: b.text, phoneNumber: b.phoneNumber };
+    case 'COPY_CODE':
+      return {
+        type: 'COPY_CODE',
+        example: b.example,
+        ...optional(b, ['whenSending']),
+      };
+    case 'VOICE_CALL':
+      return {
+        type: 'VOICE_CALL',
+        text: b.text,
+        activeForDays: b.activeForDays,
+      };
+    case 'FLOW':
+      return {
+        type: 'FLOW',
+        text: b.text,
+        flowId: b.flowId,
+        flowName: b.flowName,
+        icon: b.icon,
+      };
+    default:
+      // QUICK_REPLY, SHARE_CONTACT, CATALOG, MPM: a type and its text.
+      return { type: b.type, text: b.text };
+  }
+}
+
+function rebuildVariable(v: unknown): unknown {
+  const x = v as Obj;
+  const fill = x.fillFrom as Obj;
+  return {
+    component: x.component,
+    key: x.key,
+    ...optional(x, ['buttonIndex', 'cardIndex']),
+    sample: x.sample,
+    fillFrom:
+      fill.kind === 'same_as'
+        ? { kind: 'same_as', component: fill.component, key: fill.key }
+        : { kind: fill.kind },
+  };
+}
+
+function rebuildCard(v: unknown): unknown {
+  const card = v as Obj;
+  const header = card.header as Obj;
+  const body = card.body as Obj | null;
+  return {
+    header: {
+      format: header.format,
+      sample: rebuildMediaRef(header.sample),
+      whenSending: header.whenSending,
+    },
+    body: body === null ? null : { text: body.text },
+    buttons: (card.buttons as unknown[]).map(rebuildButton),
+  };
+}
+
+function rebuildOtp(v: unknown): unknown {
+  if (v === null) return null;
+  const o = v as Obj;
+  return {
+    deliveryType: o.deliveryType,
+    supportedApps: (o.supportedApps as Obj[]).map((app) => ({
+      packageName: app.packageName,
+      signatureHash: app.signatureHash,
+    })),
+    zeroTapTermsAccepted: o.zeroTapTermsAccepted,
+    addSecurityRecommendation: o.addSecurityRecommendation,
+    codeExpirationMinutes: o.codeExpirationMinutes,
+    buttonText: o.buttonText,
+  };
+}
+
+function rebuildSpec(spec: Obj): TemplateSpec {
+  const footer = spec.footer as Obj | null;
+  const carousel = spec.carousel as Obj | null;
+  const catalog = spec.catalog as Obj | null;
+  const rebuilt = {
+    version: 1,
+    category: spec.category,
+    type: spec.type,
+    parameterFormat: spec.parameterFormat,
+    header: rebuildHeader(spec.header),
+    body: { text: (spec.body as Obj).text },
+    footer: footer === null ? null : { text: footer.text },
+    buttons: (spec.buttons as unknown[]).map(rebuildButton),
+    variables: (spec.variables as unknown[]).map(rebuildVariable),
+    carousel:
+      carousel === null
+        ? null
+        : { cards: (carousel.cards as unknown[]).map(rebuildCard) },
+    catalog: catalog === null ? null : { format: catalog.format },
+    callPermission: spec.callPermission,
+    otp: rebuildOtp(spec.otp),
+    ttlSeconds: spec.ttlSeconds,
+    categoryHintDismissedFor: spec.categoryHintDismissedFor,
+  };
+  return rebuilt as unknown as TemplateSpec;
+}
+
 /**
  * Structural check of a TemplateSpec (spec §4). Never throws; returns every
  * issue found, with dotted paths (`buttons.2.type`). Meta's rules (§6) are NOT
- * checked here.
+ * checked here. On success `spec` is a fresh copy holding only the §4 keys:
+ * unknown keys, at any depth, are dropped, so callers store `spec`, never the
+ * value they passed in.
  */
 export function checkSpecShape(spec: unknown): ShapeResult {
   const c = new ShapeChecker();
@@ -398,6 +566,6 @@ export function checkSpecShape(spec: unknown): ShapeResult {
   c.nullableText('categoryHintDismissedFor', spec.categoryHintDismissedFor);
 
   return c.issues.length === 0
-    ? { ok: true, spec: spec as unknown as TemplateSpec }
+    ? { ok: true, spec: rebuildSpec(spec) }
     : { ok: false, issues: c.issues };
 }
