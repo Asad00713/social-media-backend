@@ -1,10 +1,12 @@
 import { Module, forwardRef } from '@nestjs/common';
 import { ChannelsModule } from '../channels/channels.module';
+import { NotificationsModule } from '../notifications/notifications.module';
 import { WorkspaceRoleModule } from '../workspace-members/workspace-role.module';
 import { WhatsAppTemplatesService } from './whatsapp-templates.service';
 import { WhatsAppTemplatesController } from './whatsapp-templates.controller';
 import { WabaResolver } from './waba-resolver.service';
 import { TemplateNamesService } from './template-names.service';
+import { TemplateNotifyService } from './template-notify.service';
 
 // Task 6 (webhook routing) made this circular: WebhooksController lives in
 // InboxModule and now needs WhatsAppTemplatesService, so InboxModule imports
@@ -15,15 +17,32 @@ import { TemplateNamesService } from './template-names.service';
 // time without forwardRef here too. Same pattern as channels.module.ts's
 // CalendarSyncModule import.
 //
+// NotificationsModule is forwardRef'd the way InboxModule does it (bell
+// notifications); it sits on the same cycle through ChannelsModule.
+//
 // WorkspaceRoleModule (not the full WorkspaceMembersModule) supplies
 // WorkspaceRoleGuard's dependencies. Pulling in WorkspaceMembersModule here
 // would drag in BillingModule and re-create the same
 // NotificationsModule -> ChannelsModule -> WorkspaceMembers -> Billing ->
 // NotificationsModule cycle that channels.module.ts documents avoiding.
 @Module({
-  imports: [forwardRef(() => ChannelsModule), WorkspaceRoleModule],
+  imports: [
+    forwardRef(() => ChannelsModule),
+    forwardRef(() => NotificationsModule),
+    WorkspaceRoleModule,
+  ],
   controllers: [WhatsAppTemplatesController],
-  providers: [WhatsAppTemplatesService, WabaResolver, TemplateNamesService],
-  exports: [WhatsAppTemplatesService, WabaResolver, TemplateNamesService],
+  providers: [
+    WhatsAppTemplatesService,
+    WabaResolver,
+    TemplateNamesService,
+    TemplateNotifyService,
+  ],
+  exports: [
+    WhatsAppTemplatesService,
+    WabaResolver,
+    TemplateNamesService,
+    TemplateNotifyService,
+  ],
 })
 export class WhatsAppTemplatesModule {}
