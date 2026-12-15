@@ -127,8 +127,8 @@ describe('WhatsApp on the generic OAuth routes (behavioural)', () => {
   }
 
   const WHO: Array<[string, { userId: string; email: string }, string?]> = [
-    ['a tester', TESTER],
-    ['a non-tester', STRANGER],
+    ['a tester', TESTER, undefined],
+    ['a non-tester', STRANGER, undefined],
     ['anyone when WHATSAPP_ENABLED=true', STRANGER, 'true'],
   ];
 
