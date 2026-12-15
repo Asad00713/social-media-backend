@@ -1,5 +1,14 @@
 import { HttpException, Inject, Injectable, Logger } from '@nestjs/common';
-import { and, eq, inArray, isNotNull, isNull, notInArray } from 'drizzle-orm';
+import {
+  and,
+  eq,
+  inArray,
+  isNotNull,
+  isNull,
+  lte,
+  notInArray,
+  or,
+} from 'drizzle-orm';
 import type { DbTx, DbType } from '../drizzle/db';
 import { DRIZZLE } from '../drizzle/drizzle.module';
 import {
@@ -26,6 +35,8 @@ import {
 } from '../channels/services/whatsapp-template.util';
 import { reconcileWaba, shouldSyncWaba } from './lib/template-reconcile';
 import {
+  impliesApproved,
+  isLockingStatus,
   planStatusUpdate,
   resolveRejectionReason,
   type StatusPlan,
@@ -92,13 +103,23 @@ function syncErrorMessage(err: unknown): string {
   return TEMPLATE_ERRORS.META_UNAVAILABLE.message;
 }
 
-/** Meta's list row → the parse input of `parseComponents`. */
-function parseInput(row: MappedMetaTemplate) {
+/** Stored columns the Phase 1 list does not return; the parse keeps them. */
+type StoredParseFields = Pick<
+  WhatsAppMessageTemplate,
+  'parameterFormat' | 'ttlSeconds'
+>;
+
+/**
+ * Meta's list row → the parse input of `parseComponents`. On the Phase 1
+ * fallback Meta was not asked for the format or the TTL: the stored values
+ * stand in, so the re-derived spec does not lose its `ttlSeconds`.
+ */
+function parseInput(row: MappedMetaTemplate, stored: StoredParseFields | null) {
   return {
     category: row.category,
-    parameter_format: row.parameterFormat,
+    parameter_format: stored ? stored.parameterFormat : row.parameterFormat,
     components: row.components,
-    message_send_ttl_seconds: row.ttlSeconds,
+    message_send_ttl_seconds: stored ? stored.ttlSeconds : row.ttlSeconds,
   };
 }
 
@@ -190,6 +211,8 @@ export class TemplateSyncService {
     let synced = 0;
     try {
       const acting = await this.wabas.resolveActing(workspaceId, wabaId);
+      // A webhook that writes a row after this moment is newer than the list.
+      const listedAt = new Date();
       const { list, full } = await this.fetchList(acting.accessToken, wabaId);
       const wabaName =
         state?.name == null || force
@@ -282,9 +305,12 @@ export class TemplateSyncService {
       );
       const lockedUntil = new Date(now.getTime() + NAME_LOCK_DAYS * DAY_MS);
 
+      const written: string[] = [];
       await this.db.transaction(async (tx) => {
         for (const d of toDelete) {
-          if (d.lock) {
+          // Already DELETED / PENDING_DELETION here: locked when it got there.
+          const storedStatus = byId.get(d.id)?.status ?? '';
+          if (d.lock && !isLockingStatus(storedStatus)) {
             await this.names.addLock(tx, {
               wabaId,
               name: d.name,
@@ -323,11 +349,31 @@ export class TemplateSyncService {
         }
 
         for (const w of [...updates, ...adoptions]) {
-          await this.write(tx, workspaceId, wabaId, w, lockedUntil);
+          const ok = await this.write(
+            tx,
+            workspaceId,
+            wabaId,
+            w,
+            lockedUntil,
+            listedAt,
+          );
+          if (ok) written.push(w.id);
         }
 
         if (inserts.length > 0) {
           await tx.insert(t).values(inserts).onConflictDoNothing();
+          // First seen already deleted: its lock starts now, once.
+          for (const row of inserts) {
+            if (row.firstApprovedAt && isLockingStatus(row.status)) {
+              await this.names.addLock(tx, {
+                wabaId,
+                name: row.name,
+                language: row.language,
+                lockedUntil,
+                source: 'deleted_elsewhere',
+              });
+            }
+          }
         }
 
         await this.saveState(tx, workspaceId, wabaId, {
@@ -339,7 +385,9 @@ export class TemplateSyncService {
       });
 
       toNotify = [...updates, ...adoptions].flatMap((w) =>
-        w.plan.notify ? [{ id: w.id, event: w.plan.notify }] : [],
+        w.plan.notify && written.includes(w.id)
+          ? [{ id: w.id, event: w.plan.notify }]
+          : [],
       );
       synced = incoming.length;
     } catch (err) {
@@ -436,8 +484,9 @@ export class TemplateSyncService {
     rowId: string | null,
     row: MappedMetaTemplate,
     previous: unknown,
+    stored: StoredParseFields | null = null,
   ): { spec: TemplateSpec | null; templateType: TemplateType } {
-    const parsed = parseComponents(parseInput(row));
+    const parsed = parseComponents(parseInput(row, stored));
     const fresh = { spec: parsed.spec, templateType: parsed.type };
     if (parsed.spec === null || previous === null || previous === undefined) {
       return fresh;
@@ -501,7 +550,13 @@ export class TemplateSyncService {
     full: boolean,
     now: Date,
   ): PreparedWrite {
-    const derived = this.deriveSpec(stored.id, row, stored.spec);
+    // Phase 1: Meta's format and TTL were not asked for; keep the stored ones.
+    const derived = this.deriveSpec(
+      stored.id,
+      row,
+      stored.spec,
+      full ? null : stored,
+    );
     const plan = planStatusUpdate(stored, {
       status: row.status,
       category: row.category,
@@ -546,19 +601,42 @@ export class TemplateSyncService {
       rejectionReason: full
         ? (resolveRejectionReason(row.rejectedReason) ?? null)
         : null,
-      firstApprovedAt: row.status === 'APPROVED' ? now : null,
+      // First seen PAUSED, DELETED, …: it was approved once, so a later
+      // delete still locks the name.
+      firstApprovedAt: impliesApproved(row.status) ? now : null,
       metaUpdatedAt: now,
     };
   }
 
+  /**
+   * One update or adoption, with its event and lock. Skipped (false) when a
+   * webhook wrote the row after the list was fetched: the list is older, and
+   * writing it would move the status back and repeat the event and the bell.
+   */
   private async write(
     tx: DbTx,
     workspaceId: string,
     wabaId: string,
     w: PreparedWrite,
     lockedUntil: Date,
-  ): Promise<void> {
-    await tx.update(t).set(w.values).where(eq(t.id, w.id));
+    listedAt: Date,
+  ): Promise<boolean> {
+    const updated = await tx
+      .update(t)
+      .set(w.values)
+      .where(
+        and(
+          eq(t.id, w.id),
+          or(isNull(t.metaUpdatedAt), lte(t.metaUpdatedAt, listedAt)),
+        ),
+      )
+      .returning({ id: t.id });
+    if (updated.length === 0) {
+      this.logger.debug(
+        `Template ${w.id} changed after the list was fetched; sync left it`,
+      );
+      return false;
+    }
     if (w.plan.event) {
       await this.events.record(tx, {
         ...w.plan.event,
@@ -575,6 +653,7 @@ export class TemplateSyncService {
         source: 'deleted_elsewhere',
       });
     }
+    return true;
   }
 
   /** Success: counts (when Meta gave them), the clock, the error cleared. */

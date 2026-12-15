@@ -59,6 +59,7 @@ interface Op {
   set?: any;
   where?: SQL;
   conflict?: 'nothing' | 'update';
+  returning?: boolean;
 }
 
 /**
@@ -67,6 +68,8 @@ interface Op {
  */
 function stubDb(selects: Record<string, Rows[]>) {
   const ops: Op[] = [];
+  /** What each `.returning()` answers, in call order; default: the row landed. */
+  const returning: Rows[] = [];
   const selectWhere: Record<string, SQL[]> = {};
   const timeline: string[] = [];
   let inTx = false;
@@ -122,8 +125,14 @@ function stubDb(selects: Record<string, Rows[]>) {
         op.set = c.set;
         return chain;
       },
+      returning() {
+        op.returning = true;
+        return chain;
+      },
       then(resolve: (v: unknown) => unknown) {
-        return resolve(undefined);
+        return resolve(
+          op.returning ? (returning.shift() ?? [{ id: 'x' }]) : undefined,
+        );
       },
     };
     return chain;
@@ -147,6 +156,8 @@ function stubDb(selects: Record<string, Rows[]>) {
 
   return {
     db: { select, transaction, ...tx },
+    tx,
+    returning,
     ops,
     selectWhere,
     timeline,
@@ -794,6 +805,189 @@ describe('TemplateSyncService', () => {
     await expect(first).resolves.toEqual({ synced: 0, skipped: false });
     expect(t.service.isSyncing(WS, WABA)).toBe(false);
     expect(t.whatsapp.listMessageTemplates).toHaveBeenCalledTimes(1);
+  });
+
+  it('an update into DELETED locks the name once, in the transaction; a repeat does not', async () => {
+    const approvedAt = new Date(Date.now() - 60 * MINUTE);
+    const t = build({
+      existing: [stored({ status: 'APPROVED', firstApprovedAt: approvedAt })],
+    });
+    t.whatsapp.listMessageTemplates.mockResolvedValueOnce({
+      templates: [metaRow('1', 'weekend_box', 'DELETED')],
+      summary: { count: 1, limit: 250 },
+    });
+    await t.service.syncWaba(WS, WABA);
+    expect(t.names.addLock).toHaveBeenCalledTimes(1);
+    const [exec, lock] = t.names.addLock.mock.calls[0];
+    expect(exec).toBe(t.tx);
+    expect(lock).toMatchObject({
+      wabaId: WABA,
+      name: 'weekend_box',
+      language: 'en_US',
+      source: 'deleted_elsewhere',
+    });
+
+    // Every later sync still lists it DELETED: the lock must not slide.
+    const again = build({
+      existing: [stored({ status: 'DELETED', firstApprovedAt: approvedAt })],
+    });
+    again.whatsapp.listMessageTemplates.mockResolvedValueOnce({
+      templates: [metaRow('1', 'weekend_box', 'DELETED')],
+      summary: { count: 1, limit: 250 },
+    });
+    await again.service.syncWaba(WS, WABA);
+    expect(again.names.addLock).not.toHaveBeenCalled();
+  });
+
+  it('a vanished row that was already DELETED adds no lock', async () => {
+    const t = build({
+      existing: [
+        stored({ status: 'DELETED', firstApprovedAt: new Date(0) }),
+        stored({
+          id: 'r2',
+          metaTemplateId: '2',
+          name: 'other_box',
+          status: 'PENDING_DELETION',
+          firstApprovedAt: new Date(0),
+        }),
+      ],
+    });
+    await t.service.syncWaba(WS, WABA);
+    expect(
+      templateWrites(t.ops).filter((o) => o.kind === 'delete'),
+    ).toHaveLength(2);
+    expect(t.names.addLock).not.toHaveBeenCalled();
+  });
+
+  it('never overwrites a row a webhook wrote after the list was fetched', async () => {
+    let listedBy = 0;
+    const before = Date.now();
+    const t = build({ existing: [stored({ status: 'PENDING' })] });
+    t.whatsapp.listMessageTemplates.mockImplementationOnce(() => {
+      listedBy = Date.now();
+      return Promise.resolve({
+        templates: [metaRow('1', 'weekend_box', 'APPROVED')],
+        summary: { count: 1, limit: 250 },
+      });
+    });
+    // The guarded UPDATE matched nothing: a webhook got there first.
+    t.returning.push([]);
+    await expect(t.service.syncWaba(WS, WABA)).resolves.toMatchObject({
+      skipped: false,
+    });
+
+    const update = templateWrites(t.ops).find((o) => o.kind === 'update');
+    const q = new PgDialect().sqlToQuery(update?.where as SQL);
+    expect(q.sql).toMatch(
+      /"meta_updated_at" is null or "whatsapp_message_templates"\."meta_updated_at" <= \$\d+/,
+    );
+    // The bound is taken just before the list call.
+    const bound = q.params
+      .map((p) =>
+        p instanceof Date
+          ? p.getTime()
+          : typeof p === 'string'
+            ? Date.parse(p)
+            : Number.NaN,
+      )
+      .find((ms) => !Number.isNaN(ms));
+    expect(bound).toBeGreaterThanOrEqual(before);
+    expect(bound).toBeLessThanOrEqual(listedBy);
+
+    // Skipped: no History event, no bell (and no re-read for one).
+    expect(t.events.record).not.toHaveBeenCalled();
+    expect(t.notifier.notify).not.toHaveBeenCalled();
+  });
+
+  it('Phase 1 keeps the newer columns and the stored TTL in the spec', async () => {
+    quiet();
+    const C6 = golden('C6');
+    const t = build({
+      existing: [
+        stored({
+          status: 'APPROVED',
+          category: 'UTILITY',
+          requestedCategory: 'UTILITY',
+          firstApprovedAt: new Date(0),
+          spec: C6.spec,
+          ttlSeconds: 3600,
+          parameterFormat: 'POSITIONAL',
+          subCategory: 'ORDER_DETAILS',
+          qualityScore: 'GREEN',
+        }),
+      ],
+    });
+    t.whatsapp.listMessageTemplates
+      .mockRejectedValueOnce(
+        new MetaGraphError({
+          httpStatus: 400,
+          code: 100,
+          subcode: null,
+          type: 'OAuthException',
+          message:
+            '(#100) Tried accessing nonexisting field (previous_category) on node type (WhatsAppMessageTemplate)',
+          userTitle: null,
+          userMessage: null,
+          fbtraceId: null,
+        }),
+      )
+      .mockResolvedValueOnce({
+        // The Phase 1 fields: no format, no TTL.
+        templates: [
+          {
+            ...metaRow('1', 'weekend_box', 'APPROVED', C6),
+            parameter_format: undefined,
+            message_send_ttl_seconds: undefined,
+          },
+        ],
+        summary: { count: 1, limit: 250 },
+      });
+    await t.service.syncWaba(WS, WABA);
+
+    const update = templateWrites(t.ops).find((o) => o.kind === 'update');
+    for (const column of [
+      'subCategory',
+      'parameterFormat',
+      'ttlSeconds',
+      'qualityScore',
+      'previousCategory',
+    ]) {
+      expect(update?.set).not.toHaveProperty(column);
+    }
+    expect(update?.set.spec.ttlSeconds).toBe(3600);
+    expect(update?.set.spec.parameterFormat).toBe('POSITIONAL');
+  });
+
+  it('a template first seen after approval gets firstApprovedAt; first seen deleted, its lock', async () => {
+    const t = build();
+    t.whatsapp.listMessageTemplates.mockResolvedValueOnce({
+      templates: [
+        metaRow('7', 'paused_box', 'PAUSED'),
+        metaRow('8', 'gone_box', 'DELETED'),
+        metaRow('9', 'new_box', 'PENDING'),
+        metaRow('10', 'back_box', 'REINSTATED'),
+      ],
+      summary: { count: 4, limit: 250 },
+    });
+    await t.service.syncWaba(WS, WABA);
+
+    const insert = templateWrites(t.ops).find((o) => o.kind === 'insert');
+    const firstApproved = Object.fromEntries(
+      (insert?.values as any[]).map((v) => [v.name, v.firstApprovedAt]),
+    );
+    expect(firstApproved.paused_box).toBeInstanceOf(Date);
+    expect(firstApproved.gone_box).toBeInstanceOf(Date);
+    expect(firstApproved.back_box).toBeInstanceOf(Date);
+    expect(firstApproved.new_box).toBeNull();
+
+    expect(t.names.addLock).toHaveBeenCalledTimes(1);
+    expect(t.names.addLock).toHaveBeenCalledWith(
+      t.tx,
+      expect.objectContaining({
+        name: 'gone_box',
+        source: 'deleted_elsewhere',
+      }),
+    );
   });
 
   it('never reaches the network', async () => {

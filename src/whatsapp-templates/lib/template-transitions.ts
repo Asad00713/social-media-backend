@@ -26,6 +26,30 @@ type NotifyStatus = (typeof NOTIFY_STATUSES)[number];
 /** Statuses after which Meta keeps the name locked for 30 days. */
 const LOCKING_STATUSES = ['DELETED', 'PENDING_DELETION'];
 
+/**
+ * Statuses a template only reaches after it was approved: a row first seen in
+ * one of them was approved at some point (its name locks when deleted).
+ */
+const AFTER_APPROVAL_STATUSES = [
+  'APPROVED',
+  'PAUSED',
+  'DISABLED',
+  'REINSTATED',
+  'UNARCHIVED',
+  'DELETED',
+  'PENDING_DELETION',
+];
+
+/** Whether Meta locks the name of a template in this status (case-insensitive). */
+export function isLockingStatus(status: string): boolean {
+  return LOCKING_STATUSES.includes(status.trim().toUpperCase());
+}
+
+/** Whether a template in this status must have been approved before. */
+export function impliesApproved(status: string): boolean {
+  return AFTER_APPROVAL_STATUSES.includes(status.trim().toUpperCase());
+}
+
 export interface StatusUpdate {
   status: string;
   category?: string;
@@ -147,8 +171,12 @@ export function planStatusUpdate(
       ? (status as NotifyStatus)
       : null;
 
+  // Only on the move INTO a deleted status: the lock starts once. A repeat
+  // (every sync while Meta still lists it) would slide it 30 days forward.
   const lock =
-    LOCKING_STATUSES.includes(status) && row.firstApprovedAt !== null;
+    changed &&
+    LOCKING_STATUSES.includes(status) &&
+    row.firstApprovedAt !== null;
 
   return { patch, event, notify, lock };
 }

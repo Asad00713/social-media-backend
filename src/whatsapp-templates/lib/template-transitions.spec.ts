@@ -1,5 +1,7 @@
 import type { WhatsAppMessageTemplate } from '../../drizzle/schema/whatsapp-templates.schema';
 import {
+  impliesApproved,
+  isLockingStatus,
   planStatusUpdate,
   resolveRejectionReason,
 } from './template-transitions';
@@ -211,6 +213,37 @@ describe('planStatusUpdate', () => {
     expect(planStatusUpdate(approved, { status: 'PAUSED', at }).lock).toBe(
       false,
     );
+  });
+
+  it('a repeated DELETED update does not lock again', () => {
+    const deleted = row('DELETED', { firstApprovedAt: at });
+    expect(planStatusUpdate(deleted, { status: 'DELETED', at }).lock).toBe(
+      false,
+    );
+    const pending = row('PENDING_DELETION', { firstApprovedAt: at });
+    expect(
+      planStatusUpdate(pending, { status: 'pending_deletion', at }).lock,
+    ).toBe(false);
+  });
+
+  it('isLockingStatus and impliesApproved read any casing', () => {
+    expect(isLockingStatus('deleted')).toBe(true);
+    expect(isLockingStatus('PENDING_DELETION')).toBe(true);
+    expect(isLockingStatus('APPROVED')).toBe(false);
+    for (const s of [
+      'APPROVED',
+      'paused',
+      'DISABLED',
+      'REINSTATED',
+      'UNARCHIVED',
+      'DELETED',
+      'PENDING_DELETION',
+    ]) {
+      expect(impliesApproved(s)).toBe(true);
+    }
+    for (const s of ['PENDING', 'REJECTED', 'IN_APPEAL', 'SUBMITTING']) {
+      expect(impliesApproved(s)).toBe(false);
+    }
   });
 
   it('NONE reason clears rejectionReason; omitted reason leaves it', () => {
