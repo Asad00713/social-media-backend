@@ -20,6 +20,8 @@ const WS = '11111111-1111-4111-8111-111111111111';
 const ID = '22222222-2222-4222-8222-222222222222';
 const AR = '44444444-4444-4444-8444-444444444444';
 const FR = '55555555-5555-4555-8555-555555555555';
+const GONE = '66666666-6666-4666-8666-666666666666';
+const GOING = '77777777-7777-4777-8777-777777777777';
 const WABA = '1234';
 const TOKEN = 'EAAG-channel-token';
 const NOW = new Date('2026-12-15T10:00:00.000Z');
@@ -84,6 +86,7 @@ function setup(
   const repo = {
     findGroupRows: jest.fn().mockResolvedValue(o.group ?? [rowOf()]),
     deleteRows: jest.fn().mockResolvedValue(undefined),
+    deleteDraftRows: jest.fn().mockResolvedValue(0),
   };
   const row = o.row === undefined ? rowOf() : o.row;
   const reads = {
@@ -154,6 +157,11 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  // Never a name-only delete: it would remove every language of the name at
+  // Meta, including ones this workspace does not hold.
+  for (const [url] of fetchSpy.mock.calls as [string][]) {
+    expect(new URL(url).searchParams.get('hsm_id')).toMatch(/^\d+$/);
+  }
   jest.useRealTimers();
   fetchSpy.mockRestore();
   jest.restoreAllMocks();
@@ -231,6 +239,34 @@ describe('TemplateGroupOpsService.delete', () => {
     expect(s.repo.deleteRows).not.toHaveBeenCalled();
   });
 
+  it.each(['PENDING_DELETION', 'DELETED'])(
+    'a %s row → 404 TEMPLATE_NOT_FOUND (hidden, being deleted at Meta); no Graph call, nothing deleted',
+    async (status) => {
+      for (const scope of ['language', 'all'] as const) {
+        const s = setup({ row: rowOf({ status }) });
+        const r = await refusal(s.service.delete(WS, ID, scope));
+        expect(r.status).toBe(404);
+        expect(r.body.code).toBe('TEMPLATE_NOT_FOUND');
+        expect(s.repo.findGroupRows).not.toHaveBeenCalled();
+        expect(s.repo.deleteRows).not.toHaveBeenCalled();
+      }
+      expect(fetchSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('Meta answers the language delete 2xx { success: false } → 422 META_REJECTED_REQUEST; nothing local changes', async () => {
+    fetchSpy.mockImplementation(() =>
+      Promise.resolve(reply({ success: false })),
+    );
+    const s = setup();
+    const r = await refusal(s.service.delete(WS, ID, 'language'));
+    expect(r.status).toBe(422);
+    expect(r.body.code).toBe('META_REJECTED_REQUEST');
+    expect(s.db.transaction).not.toHaveBeenCalled();
+    expect(s.repo.deleteRows).not.toHaveBeenCalled();
+    expect(s.names.addLock).not.toHaveBeenCalled();
+  });
+
   it('Meta 190 on a language delete → 409 META_TOKEN_INVALID; nothing local changes', async () => {
     fetchSpy.mockImplementation(() =>
       Promise.resolve(
@@ -286,7 +322,7 @@ describe('TemplateGroupOpsService.delete', () => {
 
   // --------------------------------------------------------------- all
 
-  it('scope=all: one DELETE ?name=weekend_box (no hsm_id), then every row incl. the draft, one lock per ever-approved language', async () => {
+  it('scope=all: one DELETE ?name=&hsm_id= per owned language, never a name-only delete; Meta rows then drafts (DRAFT-only WHERE) go, one lock per ever-approved language', async () => {
     const s = setup({ group: weekendBoxGroup() });
 
     await s.service.delete(WS, ID, 'all');
@@ -297,16 +333,130 @@ describe('TemplateGroupOpsService.delete', () => {
       WABA,
       'weekend_box',
     );
+    expect(s.wabas.resolveActing).toHaveBeenCalledTimes(1);
     expect(graphCalls()).toEqual([
       {
-        url: `${whatsappGraphBase()}/${WABA}/message_templates?name=weekend_box`,
+        url: `${whatsappGraphBase()}/${WABA}/message_templates?name=weekend_box&hsm_id=1`,
+        method: 'DELETE',
+        auth: `Bearer ${TOKEN}`,
+      },
+      {
+        url: `${whatsappGraphBase()}/${WABA}/message_templates?name=weekend_box&hsm_id=2`,
         method: 'DELETE',
         auth: `Bearer ${TOKEN}`,
       },
     ]);
-    expect(s.repo.deleteRows).toHaveBeenCalledWith(s.tx, [ID, AR, FR]);
+    expect(graphCalls().map((c) => c.url)).not.toContain(
+      `${whatsappGraphBase()}/${WABA}/message_templates?name=weekend_box`,
+    );
+    expect(s.repo.deleteRows).toHaveBeenCalledWith(s.tx, [ID, AR]);
+    // The draft goes only while still a draft (no race with a submit claim).
+    expect(s.repo.deleteDraftRows).toHaveBeenCalledWith(s.tx, [FR]);
     expect(s.names.addLock.mock.calls).toEqual([[s.tx, lock('en_US')]]);
     expect(s.drafts.deleteDraft).not.toHaveBeenCalled();
+    // Meta first, local after.
+    expect(fetchSpy.mock.invocationCallOrder[1]).toBeLessThan(
+      s.repo.deleteRows.mock.invocationCallOrder[0],
+    );
+  });
+
+  it('scope=all touches only the languages this workspace holds: a language at Meta it does not track is never addressed', async () => {
+    // Meta holds weekend_box in en_US, ar and es (id 3); this workspace only
+    // tracks en_US and ar. es must survive: only owned hsm_ids are sent.
+    const s = setup({ group: weekendBoxGroup().slice(0, 2) });
+
+    await s.service.delete(WS, ID, 'all');
+
+    const ids = graphCalls().map((c) =>
+      new URL(c.url).searchParams.get('hsm_id'),
+    );
+    expect(ids).toEqual(['1', '2']);
+    expect(ids).not.toContain('3');
+  });
+
+  it('scope=all leaves hidden rows alone: DELETED and PENDING_DELETION are neither sent to Meta nor deleted locally', async () => {
+    const group = [
+      ...weekendBoxGroup(),
+      rowOf({
+        id: GONE,
+        language: 'de',
+        status: 'DELETED',
+        metaTemplateId: '4',
+      }),
+      rowOf({
+        id: GOING,
+        language: 'it',
+        status: 'PENDING_DELETION',
+        metaTemplateId: '5',
+      }),
+    ];
+    const s = setup({ group });
+
+    await s.service.delete(WS, ID, 'all');
+
+    const ids = graphCalls().map((c) =>
+      new URL(c.url).searchParams.get('hsm_id'),
+    );
+    expect(ids).toEqual(['1', '2']);
+    expect(s.repo.deleteRows).toHaveBeenCalledWith(s.tx, [ID, AR]);
+    expect(s.repo.deleteDraftRows).toHaveBeenCalledWith(s.tx, [FR]);
+    const touched = [
+      ...s.repo.deleteRows.mock.calls.flatMap((c) => c[1] as string[]),
+      ...s.repo.deleteDraftRows.mock.calls.flatMap((c) => c[1] as string[]),
+    ];
+    expect(touched).not.toContain(GONE);
+    expect(touched).not.toContain(GOING);
+  });
+
+  it('scope=all, partial failure: en_US deleted at Meta goes locally with its lock; ar refused stays, as do the drafts; 422 with details.failedLanguages', async () => {
+    fetchSpy.mockImplementation((url: string) =>
+      Promise.resolve(
+        url.endsWith('hsm_id=2')
+          ? reply(
+              {
+                error: {
+                  message: 'Invalid parameter',
+                  code: 100,
+                  error_user_msg: 'Template is in use.',
+                },
+              },
+              400,
+            )
+          : reply({ success: true }),
+      ),
+    );
+    const s = setup({ group: weekendBoxGroup() });
+
+    const r = await refusal(s.service.delete(WS, ID, 'all'));
+
+    expect(r.status).toBe(422);
+    expect(r.body).toMatchObject({
+      code: 'META_REJECTED_REQUEST',
+      message: 'Meta didn’t accept this template: Template is in use.',
+      details: { failedLanguages: ['ar'], metaCode: 100 },
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(s.repo.deleteRows).toHaveBeenCalledTimes(1);
+    expect(s.repo.deleteRows).toHaveBeenCalledWith(s.tx, [ID]);
+    expect(s.repo.deleteDraftRows).toHaveBeenCalledWith(s.tx, []);
+    expect(s.names.addLock.mock.calls).toEqual([[s.tx, lock('en_US')]]);
+  });
+
+  it('scope=all where Meta answers 2xx { success: false } for a language → that language counts as refused (META_REJECTED_REQUEST)', async () => {
+    fetchSpy.mockImplementation((url: string) =>
+      Promise.resolve(reply({ success: !url.endsWith('hsm_id=1') })),
+    );
+    const s = setup({ group: weekendBoxGroup() });
+
+    const r = await refusal(s.service.delete(WS, ID, 'all'));
+
+    expect(r.status).toBe(422);
+    expect(r.body).toMatchObject({
+      code: 'META_REJECTED_REQUEST',
+      details: { failedLanguages: ['en_US'] },
+    });
+    expect(s.repo.deleteRows).toHaveBeenCalledWith(s.tx, [AR]);
+    expect(s.names.addLock).not.toHaveBeenCalled();
   });
 
   it('scope=all with a DISABLED language: 409 DISABLED_UNDELETABLE { languages } before any Meta call', async () => {
@@ -351,7 +501,8 @@ describe('TemplateGroupOpsService.delete', () => {
 
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(s.wabas.resolveActing).not.toHaveBeenCalled();
-    expect(s.repo.deleteRows).toHaveBeenCalledWith(s.tx, [ID, AR, FR]);
+    expect(s.repo.deleteRows).toHaveBeenCalledWith(s.tx, []);
+    expect(s.repo.deleteDraftRows).toHaveBeenCalledWith(s.tx, [ID, AR, FR]);
     expect(s.names.addLock).not.toHaveBeenCalled();
   });
 
@@ -365,7 +516,7 @@ describe('TemplateGroupOpsService.delete', () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it('Meta refuses the group delete (100) → 422 META_REJECTED_REQUEST; nothing local changes', async () => {
+  it('Meta refuses every language of the group (100) → 422 META_REJECTED_REQUEST with both failedLanguages; nothing local changes', async () => {
     fetchSpy.mockImplementation(() =>
       Promise.resolve(
         reply(
@@ -386,8 +537,11 @@ describe('TemplateGroupOpsService.delete', () => {
     expect(r.body).toMatchObject({
       code: 'META_REJECTED_REQUEST',
       message: 'Meta didn’t accept this template: Template not found.',
+      details: { failedLanguages: ['en_US', 'ar'] },
     });
+    expect(s.db.transaction).not.toHaveBeenCalled();
     expect(s.repo.deleteRows).not.toHaveBeenCalled();
+    expect(s.repo.deleteDraftRows).not.toHaveBeenCalled();
     expect(s.names.addLock).not.toHaveBeenCalled();
   });
 });

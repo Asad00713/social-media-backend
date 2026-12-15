@@ -10,7 +10,7 @@ import {
   MetaNoAnswerError,
   type MappedWriteError,
 } from '../lib/meta-write-error';
-import { editCountsTowardQuota } from '../lib/edit-diff';
+import { editCountsTowardQuota, metaBodyUnchanged } from '../lib/edit-diff';
 import { formatTemplateDate } from '../lib/template-dates';
 import { toMetaLanguage } from '../lib/template-language';
 import type { Viewer } from '../lib/template-presenter';
@@ -29,7 +29,10 @@ import {
   type MediaHandles,
   type MetaCreateBody,
 } from '../spec/whatsapp-template-spec';
-import { TemplateEventsService } from '../template-events.service';
+import {
+  TemplateEventsService,
+  type NewTemplateEvent,
+} from '../template-events.service';
 import { TemplateNamesService } from '../template-names.service';
 import { TemplateNotifyService } from '../template-notify.service';
 import { TemplateReadService } from '../template-read.service';
@@ -94,6 +97,33 @@ const EDIT_IN_MANAGER =
 
 /** NEW copy: the category is locked once submitted (spec 5.6.3). */
 const CATEGORY_LOCKED = 'The category can’t be changed after submitting.';
+
+/** NEW copy: the template type is locked once submitted, like the category. */
+const TYPE_LOCKED = 'The template type can’t be changed after submitting.';
+
+/**
+ * NEW copy: `compileSpec` threw on a spec that passed every check. Neutral on
+ * purpose: the cause is ours, and the log carries it.
+ */
+const NOT_COMPILABLE =
+  'This template can’t be sent to Meta as it is. Check its fields and try again.';
+
+/**
+ * The `submitted` event: the submitter as actor, at the claim's moment, so it
+ * sorts before any move a sync recorded.
+ */
+function submittedEvent(c: Claimed): NewTemplateEvent {
+  return {
+    templateId: c.id,
+    workspaceId: c.workspaceId,
+    type: 'submitted',
+    fromStatus: 'DRAFT',
+    toStatus: 'SUBMITTING',
+    data: { requestedCategory: c.spec.category },
+    actorUserId: c.userId,
+    createdAt: c.submittedAt,
+  };
+}
 
 const SUBMITTING: SubmitResult = {
   httpStatus: 202,
@@ -186,7 +216,8 @@ export class TemplateWritesService {
     });
 
     // Every media header and card has a sample of ours, before any Meta call.
-    await this.media.resolveSamples(workspaceId, spec);
+    // Resolved once: the upload after the claim reuses it.
+    const samples = await this.media.resolveSamples(workspaceId, spec);
 
     const counts = await this.wabaCounts(workspaceId, row.wabaId);
     if (
@@ -244,6 +275,7 @@ export class TemplateWritesService {
         wabaId: row.wabaId,
         accessToken: acting.accessToken,
         spec,
+        resolved: samples,
       });
     } catch (err) {
       const error =
@@ -258,12 +290,7 @@ export class TemplateWritesService {
     try {
       body = compileSpec(spec, handles);
     } catch (err) {
-      this.logger.warn(
-        `Template ${id} could not be compiled: ${(err as Error).message}`,
-      );
-      const error = validationFailed([
-        { path: 'otp', rule: 'shape', message: OTP_MISSING },
-      ]);
+      const error = this.compileRefusal(id, spec, err);
       await this.revert(claimed, error, null);
       throw error;
     }
@@ -290,10 +317,13 @@ export class TemplateWritesService {
 
   /**
    * `POST /:id/edit` (spec 5.6.3). Checks, in order: the row can be edited,
-   * the spec's shape, its category, the APPROVED edit quota, the §6 rules,
-   * a sample for every media slot; then every sample is uploaded again
-   * (`components` is a full replace, L4), the spec compiled and Meta called.
-   * Nothing local changes before Meta accepts the edit.
+   * the spec's shape, its category and type, then:
+   * - nothing Meta receives changed (`metaBodyUnchanged`): the §6 rules,
+   *   then a local save only. No Meta call, no quota, no status change.
+   * - otherwise the APPROVED edit quota, the §6 rules, a sample for every
+   *   media slot; then every sample is uploaded again (`components` is a
+   *   full replace, L4), the spec compiled and Meta called. Nothing local
+   *   changes before Meta accepts the edit.
    */
   async edit(
     workspaceId: string,
@@ -325,6 +355,18 @@ export class TemplateWritesService {
         { path: 'category', rule: 'type.pair', message: CATEGORY_LOCKED },
       ]);
     }
+    if (spec.type !== row.templateType) {
+      throw validationFailed([
+        { path: 'type', rule: 'type.pair', message: TYPE_LOCKED },
+      ]);
+    }
+
+    // Only Schedura's own fields changed (fill-from, when-sending, …): Meta
+    // already holds this body, so asking it again would spend a review and
+    // the quota for nothing.
+    if (metaBodyUnchanged(row.spec, spec)) {
+      return this.saveLocally(workspaceId, userId, row.id, spec);
+    }
 
     // Meta: an edit of only the free passcode fields needs no review and
     // costs no quota. Only APPROVED templates have a quota (§2.1).
@@ -348,7 +390,8 @@ export class TemplateWritesService {
     }
 
     // Every media header and card has a sample of ours, before any Meta call.
-    await this.media.resolveSamples(workspaceId, spec);
+    // Resolved once: the upload reuses it.
+    const samples = await this.media.resolveSamples(workspaceId, spec);
 
     const acting = await this.wabas.resolveActing(workspaceId, row.wabaId);
     let handles: MediaHandles;
@@ -358,6 +401,7 @@ export class TemplateWritesService {
         wabaId: row.wabaId,
         accessToken: acting.accessToken,
         spec,
+        resolved: samples,
       });
     } catch (err) {
       throw err instanceof HttpException
@@ -369,12 +413,7 @@ export class TemplateWritesService {
     try {
       body = compileSpec(spec, handles);
     } catch (err) {
-      this.logger.warn(
-        `Template ${id} could not be compiled for edit: ${(err as Error).message}`,
-      );
-      throw validationFailed([
-        { path: 'otp', rule: 'shape', message: OTP_MISSING },
-      ]);
+      throw this.compileRefusal(id, spec, err);
     }
     // compileSpec only carries a TTL when the category takes one and it is
     // set; a null never clears Meta's value.
@@ -394,13 +433,15 @@ export class TemplateWritesService {
     }
 
     const at = new Date();
-    await this.db.transaction(async (tx) => {
-      // Meta answers an edit with `success` only: in review again, unless
-      // nothing Meta reviews changed.
-      const plan = needsReview
-        ? planStatusUpdate(row, { status: 'PENDING', at })
-        : null;
-      await this.repo.storeEdited(tx, row.id, {
+    // Meta answers an edit with `success` only: in review again, unless
+    // nothing Meta reviews changed.
+    const plan = needsReview
+      ? planStatusUpdate(row, { status: 'PENDING', at })
+      : null;
+    const stored = await this.db.transaction(async (tx) => {
+      // Only over the status read before Meta was called: a webhook or sync
+      // that moved it meanwhile keeps its status.
+      const result = await this.repo.storeEdited(tx, row.id, row.status, {
         spec,
         parameterFormat: spec.parameterFormat,
         templateType: spec.type,
@@ -409,16 +450,20 @@ export class TemplateWritesService {
         at,
         statusPatch: plan?.patch ?? null,
       });
+      if (result.outcome === 'gone') return result;
+
+      const moved = result.outcome === 'status_moved';
+      // Recorded either way: Meta accepted the edit, so it counts.
       await this.events.record(tx, {
         templateId: row.id,
         workspaceId,
         type: 'edited',
         fromStatus: row.status,
-        toStatus: plan ? 'PENDING' : row.status,
+        toStatus: moved ? result.status : plan ? 'PENDING' : row.status,
         data: { countsTowardQuota },
         actorUserId: userId,
       });
-      if (plan?.event) {
+      if (!moved && plan?.event) {
         await this.events.record(tx, {
           ...plan.event,
           templateId: row.id,
@@ -426,12 +471,78 @@ export class TemplateWritesService {
           actorUserId: userId,
         });
       }
+      return result;
     });
+
+    if (stored.outcome === 'gone') {
+      // Deleted while Meta took the edit: nothing to store or record.
+      this.logger.warn(
+        `Template ${id} was deleted before Meta's acceptance of the edit was stored`,
+      );
+      throw templateError('TEMPLATE_NOT_FOUND');
+    }
+    if (stored.outcome === 'status_moved') {
+      this.logger.warn(
+        `Template ${id} moved to ${stored.status} during the edit; its status was kept`,
+      );
+    }
 
     return {
       httpStatus: 200,
       body: await this.reads.getLanguageDetail(workspaceId, id, MANAGER),
     };
+  }
+
+  /**
+   * A local-only edit: the §6 rules still hold for what is stored (no
+   * readiness read: that asks Meta, and nothing Meta reviews changed), then
+   * the spec and its editor. No event: History's "Edited and submitted"
+   * would say Meta was asked.
+   */
+  private async saveLocally(
+    workspaceId: string,
+    userId: string,
+    id: string,
+    spec: TemplateSpec,
+  ): Promise<EditResult> {
+    const issues: TemplateIssue[] = validateTemplateSpec(spec, {
+      readiness: null,
+    });
+    if (issues.length > 0) throw validationFailed(issues);
+
+    const saved = await this.repo.storeLocalEdit(this.db, id, {
+      spec,
+      userId,
+      at: new Date(),
+    });
+    if (!saved) throw templateError('TEMPLATE_NOT_FOUND');
+    return {
+      httpStatus: 200,
+      body: await this.reads.getLanguageDetail(workspaceId, id, MANAGER),
+    };
+  }
+
+  /**
+   * `compileSpec` threw. Only an Authentication template with no passcode
+   * settings has a copy of its own; anything else is our bug, logged, and
+   * refused with a neutral issue on `spec`. Never a 500.
+   */
+  private compileRefusal(
+    id: string,
+    spec: TemplateSpec,
+    err: unknown,
+  ): HttpException {
+    const reason = err instanceof Error ? err.message : String(err);
+    if (spec.category === 'AUTHENTICATION' && spec.otp === null) {
+      this.logger.warn(`Template ${id} has no passcode settings: ${reason}`);
+      return validationFailed([
+        { path: 'otp', rule: 'shape', message: OTP_MISSING },
+      ]);
+    }
+    this.logger.error(`Template ${id} could not be compiled: ${reason}`);
+    return validationFailed([
+      { path: 'spec', rule: 'shape', message: NOT_COMPILABLE },
+    ]);
   }
 
   /** `EDIT_QUOTA_MONTH` first, then `EDIT_QUOTA_DAY`, with the §5.0 copy. */
@@ -533,17 +644,7 @@ export class TemplateWritesService {
       });
       if (stored === 'gone') return stored;
 
-      // At the claim's moment, so it sorts before any move a sync recorded.
-      await this.events.record(tx, {
-        templateId: c.id,
-        workspaceId: c.workspaceId,
-        type: 'submitted',
-        fromStatus: 'DRAFT',
-        toStatus: 'SUBMITTING',
-        data: { requestedCategory: c.spec.category },
-        actorUserId: c.userId,
-        createdAt: c.submittedAt,
-      });
+      await this.events.record(tx, submittedEvent(c));
       if (stored === 'stored') {
         plan = planStatusUpdate(
           {
@@ -594,6 +695,7 @@ export class TemplateWritesService {
       this.logger.warn(
         `Template ${c.id}: Meta did not answer the create; left SUBMITTING`,
       );
+      await this.recordSubmitted(c);
       return SUBMITTING;
     }
     const mapped = mapMetaWriteError(err, {
@@ -605,6 +707,7 @@ export class TemplateWritesService {
       this.logger.warn(
         `Template ${c.id}: Meta unavailable on create ${JSON.stringify(mapped.log)}; left SUBMITTING`,
       );
+      await this.recordSubmitted(c);
       return SUBMITTING;
     }
 
@@ -613,6 +716,21 @@ export class TemplateWritesService {
     const error = await this.exactCopy(c, mapped, lockedUntil, now);
     await this.revert(c, error, mapped, lockedUntil);
     throw error;
+  }
+
+  /**
+   * The 202 path: the row stays SUBMITTING and a sync settles it, but who
+   * submitted it, and when, is known now. Without this History would lose
+   * "Submitted by". A failed write is logged; the answer is still 202.
+   */
+  private async recordSubmitted(c: Claimed): Promise<void> {
+    try {
+      await this.events.record(this.db, submittedEvent(c));
+    } catch (err) {
+      this.logger.error(
+        `Template ${c.id}: could not record the submit: ${(err as Error).name}`,
+      );
+    }
   }
 
   /**

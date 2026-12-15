@@ -20,6 +20,7 @@ import {
   specWith,
 } from '../lib/__fixtures__/rules.fixtures';
 import { TemplateGraphClient } from '../meta/template-graph.client';
+import * as specModule from '../spec/whatsapp-template-spec';
 import { compileSpec } from '../spec/whatsapp-template-spec';
 import type { TemplateSpec } from '../types/template-spec.types';
 import { templateError } from '../whatsapp-template-errors';
@@ -91,12 +92,32 @@ function metaRow(spec: TemplateSpec = specWith(), over = {}) {
 
 const DETAIL = { id: ID, status: 'PENDING' };
 
+/** What `resolveSamples` answered, passed on to `uploadSamples` as is. */
+const RESOLVED = [
+  {
+    slot: {
+      path: 'header.sample',
+      format: 'IMAGE',
+      ref: IMAGE_SAMPLE,
+      slot: 'header',
+    },
+    sample: {
+      kind: 'r2',
+      key: 'wa-samples/weekend-box.jpg',
+      name: 'weekend-box.jpg',
+      mimeType: 'image/jpeg',
+      sizeBytes: 412000,
+    },
+  },
+];
+
 function setup(
   o: { row?: ReturnType<typeof metaRow>; editTimes?: Date[] } = {},
 ) {
   const { db, tx } = fakeDb();
   const repo = {
-    storeEdited: jest.fn().mockResolvedValue(true),
+    storeEdited: jest.fn().mockResolvedValue({ outcome: 'stored' }),
+    storeLocalEdit: jest.fn().mockResolvedValue(true),
     setLastSubmitError: jest.fn().mockResolvedValue(undefined),
   };
   const reads = {
@@ -243,7 +264,7 @@ describe('TemplateWritesService.edit', () => {
     expect(s.events.editTimes).not.toHaveBeenCalled();
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     // In review again; Meta's quota is for approved templates only.
-    expect(s.repo.storeEdited.mock.calls[0][2].statusPatch.status).toBe(
+    expect(s.repo.storeEdited.mock.calls[0][3].statusPatch.status).toBe(
       'PENDING',
     );
     expect(s.events.record.mock.calls[0][1].data).toEqual({
@@ -347,6 +368,8 @@ describe('TemplateWritesService.edit', () => {
     expect(s.repo.storeEdited).toHaveBeenCalledWith(
       s.tx,
       ID,
+      // Only over the status read before Meta was called.
+      'APPROVED',
       expect.objectContaining({
         spec,
         parameterFormat: 'POSITIONAL',
@@ -361,7 +384,7 @@ describe('TemplateWritesService.edit', () => {
       }),
     );
     // Our edit body (handles) is never stored as components.
-    expect(s.repo.storeEdited.mock.calls[0][2]).not.toHaveProperty(
+    expect(s.repo.storeEdited.mock.calls[0][3]).not.toHaveProperty(
       'components',
     );
     expect(s.events.record.mock.calls.map((c) => c[1])).toEqual([
@@ -396,7 +419,7 @@ describe('TemplateWritesService.edit', () => {
       }),
     });
     await s.edit(specWith({ body: { text: SUNDAY } }));
-    expect(s.repo.storeEdited.mock.calls[0][2].statusPatch).toMatchObject({
+    expect(s.repo.storeEdited.mock.calls[0][3].statusPatch).toMatchObject({
       status: 'PENDING',
       pauseReason: null,
       pausedUntil: null,
@@ -426,7 +449,7 @@ describe('TemplateWritesService.edit', () => {
       parameter_format: 'POSITIONAL',
       message_send_ttl_seconds: 600,
     });
-    const stored = s.repo.storeEdited.mock.calls[0][2];
+    const stored = s.repo.storeEdited.mock.calls[0][3];
     expect(stored.statusPatch).toBeNull();
     expect(stored.ttlSeconds).toBe(600);
     expect(s.events.record).toHaveBeenCalledTimes(1);
@@ -444,7 +467,7 @@ describe('TemplateWritesService.edit', () => {
 
     await s.edit(utility, 3600);
     expect(metaCall().body.message_send_ttl_seconds).toBe(3600);
-    expect(s.repo.storeEdited.mock.calls[0][2]).toMatchObject({
+    expect(s.repo.storeEdited.mock.calls[0][3]).toMatchObject({
       ttlSeconds: 3600,
       spec: { ...utility, ttlSeconds: 3600 },
     });
@@ -452,7 +475,7 @@ describe('TemplateWritesService.edit', () => {
     fetchSpy.mockClear();
     await s.edit(specWith({ category: 'UTILITY', body: { text: SUNDAY } }));
     expect(metaCall().body).not.toHaveProperty('message_send_ttl_seconds');
-    expect(s.repo.storeEdited.mock.calls[1][2].ttlSeconds).toBeUndefined();
+    expect(s.repo.storeEdited.mock.calls[1][3].ttlSeconds).toBeUndefined();
   });
 
   it('every media sample is uploaded again and its handle sent (components is a full replace)', async () => {
@@ -460,6 +483,7 @@ describe('TemplateWritesService.edit', () => {
       header: { format: 'IMAGE', sample: IMAGE_SAMPLE, whenSending: 'ask' },
     });
     const s = setup({ row: metaRow(spec) });
+    s.media.resolveSamples.mockResolvedValue(RESOLVED);
     s.media.uploadSamples.mockResolvedValue({ header: '4::aW1hZ2U=' });
 
     await s.edit({ ...spec, body: { text: SUNDAY } });
@@ -468,11 +492,14 @@ describe('TemplateWritesService.edit', () => {
       WS,
       expect.objectContaining({ header: spec.header }),
     );
+    // Resolved once; the upload reuses what was resolved.
+    expect(s.media.resolveSamples).toHaveBeenCalledTimes(1);
     expect(s.media.uploadSamples).toHaveBeenCalledWith({
       workspaceId: WS,
       wabaId: WABA,
       accessToken: TOKEN,
       spec: expect.objectContaining({ header: spec.header }),
+      resolved: RESOLVED,
     });
     expect(metaCall().body.components).toContainEqual(
       expect.objectContaining({
@@ -587,5 +614,165 @@ describe('TemplateWritesService.edit', () => {
     expect(r.status).toBe(409);
     expect(r.body.code).toBe('NO_ACTIVE_CHANNEL');
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  // ------------------------------------------------------- local only
+
+  it('only Schedura’s own fields changed (Meta’s body identical) → saved locally: no Meta call, no quota read, no status change, no event', async () => {
+    // The day quota is spent: a local save must not care.
+    const s = setup({ editTimes: [new Date(NOW.getTime() - HOUR_MS)] });
+    const spec = specWith({ categoryHintDismissedFor: 'h:5f1c' });
+
+    await expect(s.edit(spec)).resolves.toEqual({
+      httpStatus: 200,
+      body: DETAIL,
+    });
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(s.events.editTimes).not.toHaveBeenCalled();
+    expect(s.wabas.resolveActing).not.toHaveBeenCalled();
+    expect(s.media.uploadSamples).not.toHaveBeenCalled();
+    expect(s.repo.storeEdited).not.toHaveBeenCalled();
+    expect(s.repo.storeLocalEdit).toHaveBeenCalledWith(s.db, ID, {
+      spec,
+      userId: USER,
+      at: NOW,
+    });
+    expect(s.events.record).not.toHaveBeenCalled();
+  });
+
+  it('a media header’s when-sending choice alone is local; swapping its sample is not (a new example goes to Meta)', async () => {
+    const before = specWith({
+      header: {
+        format: 'IMAGE',
+        sample: IMAGE_SAMPLE,
+        whenSending: 'template_file',
+      },
+    });
+    const local = setup({ row: metaRow(before) });
+    await local.edit({
+      ...before,
+      header: { format: 'IMAGE', sample: IMAGE_SAMPLE, whenSending: 'ask' },
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(local.repo.storeLocalEdit).toHaveBeenCalledTimes(1);
+
+    const swapped = setup({ row: metaRow(before) });
+    await swapped.edit({
+      ...before,
+      header: {
+        format: 'IMAGE',
+        sample: { ...IMAGE_SAMPLE, r2Key: 'wa-samples/other.jpg' },
+        whenSending: 'template_file',
+      },
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(swapped.repo.storeLocalEdit).not.toHaveBeenCalled();
+    expect(swapped.repo.storeEdited).toHaveBeenCalledTimes(1);
+  });
+
+  it('a local-only save of a row gone meanwhile → 404 TEMPLATE_NOT_FOUND', async () => {
+    const s = setup();
+    s.repo.storeLocalEdit.mockResolvedValue(false);
+    const r = await refusal(
+      s.edit(specWith({ categoryHintDismissedFor: 'h:5f1c' })),
+    );
+    expect(r.status).toBe(404);
+    expect(r.body.code).toBe('TEMPLATE_NOT_FOUND');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('a different template type than the row’s → 422 type.pair on type, no Meta call', async () => {
+    const s = setup({ row: metaRow(specWith(), { templateType: 'CAROUSEL' }) });
+    const r = await refusal(s.edit(specWith({ body: { text: SUNDAY } })));
+    expect(r.status).toBe(422);
+    expect(r.body.details.issues).toEqual([
+      {
+        path: 'type',
+        rule: 'type.pair',
+        message: 'The template type can’t be changed after submitting.',
+      },
+    ]);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(s.repo.storeLocalEdit).not.toHaveBeenCalled();
+  });
+
+  // --------------------------------------------------- conditional store
+
+  it('the status moved while Meta took the edit (a webhook): its status is kept, the edit is recorded, no status_changed', async () => {
+    const s = setup();
+    s.repo.storeEdited.mockResolvedValue({
+      outcome: 'status_moved',
+      status: 'PENDING',
+    });
+    const current = { id: ID, status: 'PENDING' };
+    s.reads.getLanguageDetail.mockResolvedValue(current);
+
+    await expect(s.edit(specWith({ body: { text: SUNDAY } }))).resolves.toEqual(
+      { httpStatus: 200, body: current },
+    );
+
+    expect(s.events.record).toHaveBeenCalledTimes(1);
+    expect(s.events.record.mock.calls[0][1]).toMatchObject({
+      type: 'edited',
+      fromStatus: 'APPROVED',
+      toStatus: 'PENDING',
+      data: { countsTowardQuota: true },
+      actorUserId: USER,
+    });
+  });
+
+  it('the row was deleted while Meta took the edit → no events, 404 TEMPLATE_NOT_FOUND, never a 500', async () => {
+    const s = setup();
+    s.repo.storeEdited.mockResolvedValue({ outcome: 'gone' });
+
+    const r = await refusal(s.edit(specWith({ body: { text: SUNDAY } })));
+
+    expect(r.status).toBe(404);
+    expect(r.body.code).toBe('TEMPLATE_NOT_FOUND');
+    expect(s.events.record).not.toHaveBeenCalled();
+    expect(s.repo.setLastSubmitError).not.toHaveBeenCalled();
+  });
+
+  // ------------------------------------------------------ compile, Meta
+
+  it('compileSpec throwing on a non-Authentication spec → neutral 422 on path spec (never the passcode copy), no Meta call', async () => {
+    const compile = jest
+      .spyOn(specModule, 'compileSpec')
+      .mockImplementation(() => {
+        throw new Error('compileSpec: unexpected');
+      });
+    const s = setup();
+
+    const r = await refusal(s.edit(specWith({ body: { text: SUNDAY } })));
+
+    expect(compile).toHaveBeenCalled();
+    expect(r.status).toBe(422);
+    expect(r.body.details.issues).toEqual([
+      {
+        path: 'spec',
+        rule: 'shape',
+        message:
+          'This template can’t be sent to Meta as it is. Check its fields and try again.',
+      },
+    ]);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('Meta answers the edit 2xx { success: false } → 422 META_REJECTED_REQUEST, nothing stored, last_submit_error set', async () => {
+    fetchSpy.mockImplementation(() =>
+      Promise.resolve(reply({ success: false })),
+    );
+    const s = setup();
+
+    const r = await refusal(s.edit(specWith({ body: { text: SUNDAY } })));
+
+    expect(r.status).toBe(422);
+    expect(r.body.code).toBe('META_REJECTED_REQUEST');
+    expect(s.repo.storeEdited).not.toHaveBeenCalled();
+    expect(s.events.record).not.toHaveBeenCalled();
+    expect(s.repo.setLastSubmitError.mock.calls[0][2].code).toBe(
+      'META_REJECTED_REQUEST',
+    );
   });
 });

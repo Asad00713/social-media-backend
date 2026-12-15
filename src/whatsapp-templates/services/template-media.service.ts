@@ -60,6 +60,9 @@ export interface SampleSlot {
   slot: 'header' | number;
 }
 
+/** Every media sample of a spec, resolved (`resolveSamples`). */
+export type ResolvedSamples = { slot: SampleSlot; sample: ResolvedSample }[];
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** A sample download gets this long; Meta's own upload has 120 s. */
@@ -270,13 +273,14 @@ export class TemplateMediaService {
    * and resolved without calling Meta: a media header or card with no sample
    * is 422 VALIDATION_FAILED on its path, and each sample passes
    * `resolveSample`. Submit runs this before it claims the row, so a missing
-   * or foreign sample never costs a Meta call; `uploadSamples` runs it again.
+   * or foreign sample never costs a Meta call; it passes the result to
+   * `uploadSamples`, so each sample is resolved once per submit or edit.
    */
   async resolveSamples(
     workspaceId: string,
     spec: TemplateSpec,
-  ): Promise<{ slot: SampleSlot; sample: ResolvedSample }[]> {
-    const resolved: { slot: SampleSlot; sample: ResolvedSample }[] = [];
+  ): Promise<ResolvedSamples> {
+    const resolved: ResolvedSamples = [];
     for (const slot of this.sampleSlots(spec)) {
       if (!slot.ref) {
         throw validationFailed([
@@ -308,14 +312,19 @@ export class TemplateMediaService {
    * Resumable Upload. Every sample is checked before the first Meta call; the
    * uploads run one after another (Meta rate-limits per app). Any failure that
    * is not one of our own 422s is `502 HEADER_UPLOAD_FAILED`.
+   *
+   * `resolved` is `resolveSamples(workspaceId, spec)` already run by the
+   * caller; without it the samples are resolved here.
    */
   async uploadSamples(i: {
     workspaceId: string;
     wabaId: string;
     accessToken: string;
     spec: TemplateSpec;
+    resolved?: ResolvedSamples;
   }): Promise<MediaHandles> {
-    const resolved = await this.resolveSamples(i.workspaceId, i.spec);
+    const resolved =
+      i.resolved ?? (await this.resolveSamples(i.workspaceId, i.spec));
     if (resolved.length === 0) return {};
 
     const appId = await this.tokenAppId(i.workspaceId, i.wabaId, i.accessToken);

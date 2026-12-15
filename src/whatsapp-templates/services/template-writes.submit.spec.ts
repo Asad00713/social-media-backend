@@ -22,6 +22,7 @@ import {
   specWith,
 } from '../lib/__fixtures__/rules.fixtures';
 import { META_SUBCODES, MetaNoAnswerError } from '../lib/meta-write-error';
+import * as specModule from '../spec/whatsapp-template-spec';
 import { compileSpec } from '../spec/whatsapp-template-spec';
 import type { TemplateSpec, VariableSpec } from '../types/template-spec.types';
 import { templateError } from '../whatsapp-template-errors';
@@ -696,7 +697,30 @@ describe('TemplateWritesService.submit', () => {
     });
     expect(s.repo.revertToDraft).not.toHaveBeenCalled();
     expect(s.repo.storeSubmitted).not.toHaveBeenCalled();
-    expect(s.events.record).not.toHaveBeenCalled();
+    // History keeps "Submitted by": the submitter, at the claim's moment.
+    expect(s.events.record).toHaveBeenCalledTimes(1);
+    expect(s.events.record).toHaveBeenCalledWith(s.db, {
+      templateId: ID,
+      workspaceId: WS,
+      type: 'submitted',
+      fromStatus: 'DRAFT',
+      toStatus: 'SUBMITTING',
+      data: { requestedCategory: 'MARKETING' },
+      actorUserId: USER,
+      createdAt: NOW,
+    });
+  });
+
+  it('the 202 path still answers 202 when the submitted event cannot be written', async () => {
+    const s = setup();
+    s.graph.createTemplate.mockRejectedValue(
+      new MetaNoAnswerError('Template create: timed out'),
+    );
+    s.events.record.mockRejectedValue(new Error('connection reset'));
+    await expect(s.submit()).resolves.toEqual({
+      httpStatus: 202,
+      body: { status: 'SUBMITTING' },
+    });
   });
 
   it.each([
@@ -713,8 +737,63 @@ describe('TemplateWritesService.submit', () => {
         body: { status: 'SUBMITTING' },
       });
       expect(s.repo.revertToDraft).not.toHaveBeenCalled();
+      expect(s.events.record).toHaveBeenCalledWith(
+        s.db,
+        expect.objectContaining({
+          type: 'submitted',
+          actorUserId: USER,
+          createdAt: NOW,
+        }),
+      );
     },
   );
+
+  it('compileSpec throwing on a non-Authentication spec → neutral 422 on path spec, reverted; never the passcode copy', async () => {
+    jest.spyOn(specModule, 'compileSpec').mockImplementation(() => {
+      throw new Error('compileSpec: unexpected');
+    });
+    const s = setup();
+
+    const { status, body } = await refusal(s.submit());
+
+    expect(status).toBe(422);
+    expect(body.details.issues).toEqual([
+      {
+        path: 'spec',
+        rule: 'shape',
+        message:
+          'This template can’t be sent to Meta as it is. Check its fields and try again.',
+      },
+    ]);
+    expect(s.graph.createTemplate).not.toHaveBeenCalled();
+    expect(s.repo.revertToDraft).toHaveBeenCalledWith(
+      s.tx,
+      ID,
+      expect.objectContaining({ code: 'VALIDATION_FAILED' }),
+    );
+  });
+
+  it('samples are resolved once: the upload after the claim gets what was resolved before it', async () => {
+    const spec = specWith({
+      header: { format: 'IMAGE', sample: IMAGE_SAMPLE, whenSending: 'ask' },
+    });
+    const s = setup({ row: draftRow(spec) });
+    const resolved = [
+      { slot: { path: 'header.sample' }, sample: { kind: 'r2' } },
+    ];
+    s.media.resolveSamples.mockResolvedValue(resolved);
+
+    await s.submit();
+
+    expect(s.media.resolveSamples).toHaveBeenCalledTimes(1);
+    expect(s.media.uploadSamples).toHaveBeenCalledWith({
+      workspaceId: WS,
+      wabaId: WABA,
+      accessToken: TOKEN,
+      spec,
+      resolved,
+    });
+  });
 
   it('handles are never stored', async () => {
     const spec = specWith({

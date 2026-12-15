@@ -376,7 +376,7 @@ describeDb('TemplateWriteRepository (database)', () => {
       };
 
       await expect(
-        repo.storeEdited(db, id, {
+        repo.storeEdited(db, id, 'PAUSED', {
           spec: edited,
           parameterFormat: 'POSITIONAL',
           templateType: 'DEFAULT',
@@ -384,7 +384,7 @@ describeDb('TemplateWriteRepository (database)', () => {
           at,
           statusPatch: { status: 'PENDING', pauseReason: null },
         }),
-      ).resolves.toBe(true);
+      ).resolves.toEqual({ outcome: 'stored' });
 
       const r = await client.query<Record<string, any>>(
         `SELECT status, spec, components, ttl_seconds, last_edited_at,
@@ -418,7 +418,7 @@ describeDb('TemplateWriteRepository (database)', () => {
         status: 'APPROVED',
         metaTemplateId: '546151681022936',
       });
-      await repo.storeEdited(db, id, {
+      await repo.storeEdited(db, id, 'APPROVED', {
         spec: SPEC,
         parameterFormat: 'POSITIONAL',
         templateType: 'DEFAULT',
@@ -511,12 +511,11 @@ describeDb('TemplateWriteRepository (database)', () => {
 
       await service.delete(w.ws, en, 'all');
 
-      expect(graph.deleteTemplate).toHaveBeenCalledWith(
-        'tok',
-        w.waba,
-        'weekend_box',
-        undefined,
-      );
+      // One delete per owned language, each by its own id.
+      expect(graph.deleteTemplate.mock.calls).toEqual([
+        ['tok', w.waba, 'weekend_box', '1'],
+        ['tok', w.waba, 'weekend_box', '2'],
+      ]);
       expect(await repo.findGroupRows(db, w.ws, w.waba, 'weekend_box')).toEqual(
         [],
       );
@@ -567,6 +566,173 @@ describeDb('TemplateWriteRepository (database)', () => {
         repo.storeSubmitted(db, id, submitted('PENDING')),
       ).resolves.toBe('gone');
       expect((await rowOf(client, id)).status).toBe('DRAFT');
+    });
+  });
+
+  it('storeEdited over a status a webhook moved meanwhile: the edit is stored, the webhook’s status and meta_updated_at stay', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const w = await world(client);
+      const id = await insertRow(client, w, {
+        status: 'PENDING',
+        metaTemplateId: '546151681022936',
+      });
+      const webhookAt = new Date('2026-12-15T10:00:01.000Z');
+      await client.query(
+        `UPDATE whatsapp_message_templates
+            SET meta_updated_at = $2, last_submit_error = '{"code":"X"}'
+          WHERE id = $1`,
+        [id, webhookAt],
+      );
+      const edited = {
+        ...SPEC,
+        body: { text: 'Fresh beans every Sunday. Reply STOP to opt out.' },
+      };
+
+      // Read APPROVED before Meta; the plan would move it to PENDING again.
+      await expect(
+        repo.storeEdited(db, id, 'APPROVED', {
+          spec: edited,
+          parameterFormat: 'POSITIONAL',
+          templateType: 'DEFAULT',
+          userId: w.userId,
+          at: new Date('2026-12-15T10:00:02.000Z'),
+          statusPatch: { status: 'APPROVED' },
+        }),
+      ).resolves.toEqual({ outcome: 'status_moved', status: 'PENDING' });
+
+      const r = await client.query<Record<string, any>>(
+        `SELECT status, spec, last_edited_by_user_id, last_submit_error,
+                meta_updated_at
+           FROM whatsapp_message_templates WHERE id = $1`,
+        [id],
+      );
+      expect(r.rows[0]).toMatchObject({
+        status: 'PENDING',
+        spec: edited,
+        last_edited_by_user_id: w.userId,
+        last_submit_error: null,
+      });
+      expect(new Date(r.rows[0].meta_updated_at).toISOString()).toBe(
+        webhookAt.toISOString(),
+      );
+    });
+  });
+
+  it('storeEdited on a deleted row is gone and writes nothing', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const w = await world(client);
+      const id = await insertRow(client, w, {
+        status: 'APPROVED',
+        metaTemplateId: '546151681022936',
+      });
+      await repo.deleteRows(db, [id]);
+      await expect(
+        repo.storeEdited(db, id, 'APPROVED', {
+          spec: SPEC,
+          parameterFormat: 'POSITIONAL',
+          templateType: 'DEFAULT',
+          userId: w.userId,
+          at: new Date(),
+          statusPatch: null,
+        }),
+      ).resolves.toEqual({ outcome: 'gone' });
+    });
+  });
+
+  it('storeLocalEdit writes the spec and the editor only: status, meta_updated_at and last_submit_error stay', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const w = await world(client);
+      const id = await insertRow(client, w, {
+        status: 'APPROVED',
+        metaTemplateId: '546151681022936',
+      });
+      const metaAt = new Date('2026-12-01T00:00:00.000Z');
+      await client.query(
+        `UPDATE whatsapp_message_templates
+            SET meta_updated_at = $2, last_submit_error = '{"code":"X"}'
+          WHERE id = $1`,
+        [id, metaAt],
+      );
+      const local = { ...SPEC, categoryHintDismissedFor: 'h:5f1c' };
+      const at = new Date('2026-12-15T10:00:00.000Z');
+
+      await expect(
+        repo.storeLocalEdit(db, id, { spec: local, userId: w.userId, at }),
+      ).resolves.toBe(true);
+
+      const r = await client.query<Record<string, any>>(
+        `SELECT status, spec, last_edited_at, last_edited_by_user_id,
+                last_submit_error, meta_updated_at
+           FROM whatsapp_message_templates WHERE id = $1`,
+        [id],
+      );
+      expect(r.rows[0]).toMatchObject({
+        status: 'APPROVED',
+        spec: local,
+        last_edited_by_user_id: w.userId,
+        last_submit_error: { code: 'X' },
+      });
+      expect(new Date(r.rows[0].last_edited_at).toISOString()).toBe(
+        at.toISOString(),
+      );
+      expect(new Date(r.rows[0].meta_updated_at).toISOString()).toBe(
+        metaAt.toISOString(),
+      );
+
+      await repo.deleteRows(db, [id]);
+      await expect(
+        repo.storeLocalEdit(db, id, { spec: local, userId: w.userId, at }),
+      ).resolves.toBe(false);
+    });
+  });
+
+  it('deleteDraftRows removes only rows still DRAFT: a draft a submit claimed meanwhile stays', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const w = await world(client);
+      const draft = await insertLanguage(client, w, {
+        language: 'fr',
+        status: 'DRAFT',
+        metaTemplateId: null,
+        firstApprovedAt: null,
+      });
+      const claimed = await insertLanguage(client, w, {
+        language: 'de',
+        status: 'SUBMITTING',
+        metaTemplateId: null,
+        firstApprovedAt: null,
+      });
+
+      await expect(repo.deleteDraftRows(db, [draft, claimed])).resolves.toBe(1);
+      const left = await repo.findGroupRows(db, w.ws, w.waba, 'weekend_box');
+      expect(left.map((r) => r.id)).toEqual([claimed]);
+      await expect(repo.deleteDraftRows(db, [])).resolves.toBe(0);
+    });
+  });
+
+  it('scope=all leaves a DELETED language in place and never sends it to Meta', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const w = await world(client);
+      const en = await insertLanguage(client, w, {
+        language: 'en_US',
+        status: 'APPROVED',
+        metaTemplateId: '1',
+        firstApprovedAt: new Date('2026-11-01T00:00:00.000Z'),
+      });
+      const deleted = await insertLanguage(client, w, {
+        language: 'de',
+        status: 'DELETED',
+        metaTemplateId: '9',
+        firstApprovedAt: new Date('2026-11-01T00:00:00.000Z'),
+      });
+      const { service, graph } = groupOpsOver(db);
+
+      await service.delete(w.ws, en, 'all');
+
+      expect(graph.deleteTemplate.mock.calls).toEqual([
+        ['tok', w.waba, 'weekend_box', '1'],
+      ]);
+      const left = await repo.findGroupRows(db, w.ws, w.waba, 'weekend_box');
+      expect(left.map((r) => r.id)).toEqual([deleted]);
     });
   });
 });

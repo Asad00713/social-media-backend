@@ -3,7 +3,9 @@
 // reviews is specific to this product's own template contract.
 
 import { isDeepStrictEqual } from 'node:util';
-import type { TemplateSpec } from '../types/template-spec.types';
+import { checkSpecShape } from '../spec/spec-shape';
+import { compileSpec, type MediaHandles } from '../spec/whatsapp-template-spec';
+import type { MediaRef, TemplateSpec } from '../types/template-spec.types';
 
 /**
  * The spec with the passcode fields Meta lets change freely blanked ("Edits
@@ -35,4 +37,63 @@ export function editCountsTowardQuota(
   after: TemplateSpec,
 ): boolean {
   return !isDeepStrictEqual(reviewedPart(before), reviewedPart(after));
+}
+
+/**
+ * Which sample a media slot holds, as a stand-in for the handle Meta would
+ * get: a swapped sample is a new example for Meta's review, so it must make
+ * the two bodies differ even though no handle exists yet.
+ */
+function sampleMarker(ref: MediaRef | null): string {
+  if (ref === null) return '';
+  switch (ref.source) {
+    case 'upload':
+      return `upload:${ref.r2Key}`;
+    case 'library':
+      return `library:${ref.mediaItemId}`;
+    case 'meta':
+      return `meta:${ref.url}`;
+  }
+}
+
+function sampleMarkers(spec: TemplateSpec): MediaHandles {
+  const header =
+    spec.header !== null && 'sample' in spec.header
+      ? sampleMarker(spec.header.sample)
+      : undefined;
+  const cards = spec.carousel?.cards.map((c) => sampleMarker(c.header.sample));
+  return {
+    ...(header !== undefined && { header }),
+    ...(cards !== undefined && { cards }),
+  };
+}
+
+/** The body Meta would receive, as JSON; null when it cannot be compiled. */
+function metaBodyOf(spec: TemplateSpec): unknown {
+  try {
+    return JSON.parse(
+      JSON.stringify(compileSpec(spec, sampleMarkers(spec))),
+    ) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `true` when an edit changes nothing Meta receives: `compileSpec` of the
+ * stored spec (shape-checked first) equals `compileSpec` of the new one, the
+ * samples compared by identity. Such an edit (`variables[].fillFrom`,
+ * `whenSending`, `categoryHintDismissedFor`, …) is saved locally only: no
+ * Meta call, no quota, no status change. A stored spec that fails the shape
+ * check, or either spec that cannot be compiled, is never "unchanged".
+ */
+export function metaBodyUnchanged(
+  stored: unknown,
+  next: TemplateSpec,
+): boolean {
+  const shape = checkSpecShape(stored);
+  if (!shape.ok) return false;
+  const before = metaBodyOf(shape.spec);
+  const after = metaBodyOf(next);
+  return before !== null && after !== null && isDeepStrictEqual(before, after);
 }

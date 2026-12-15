@@ -101,6 +101,21 @@ export class TemplateGraphClient {
     };
   }
 
+  /**
+   * Edit and delete answer `{ success: true }`. A 2xx carrying
+   * `success: false` did not happen: it is a refusal (META_REJECTED_REQUEST
+   * through `mapMetaWriteError`), never a success.
+   */
+  private confirmed(data: Json): void {
+    if (data.success === false) {
+      throw metaGraphErrorFrom(
+        200,
+        data,
+        'Meta answered without confirming the change.',
+      );
+    }
+  }
+
   private created(operation: string, data: Json): CreatedTemplate {
     if (data.id === undefined || data.id === null) {
       throw metaGraphErrorFrom(200, data, `${operation} returned no id`);
@@ -162,7 +177,7 @@ export class TemplateGraphClient {
       message_send_ttl_seconds?: number;
     },
   ): Promise<void> {
-    await this.call(
+    const data = await this.call(
       'Template edit',
       `${whatsappGraphBase()}/${metaTemplateId}`,
       {
@@ -171,6 +186,7 @@ export class TemplateGraphClient {
         body: JSON.stringify(body),
       },
     );
+    this.confirmed(data);
   }
 
   async getTemplate(
@@ -210,13 +226,18 @@ export class TemplateGraphClient {
     };
   }
 
+  /**
+   * One language, by `?name=&hsm_id=`. `hsmId` is required: a name-only
+   * delete removes every language of the name at Meta, including languages
+   * another workspace on the same WABA mirrors, so it is never sent.
+   */
   async deleteTemplate(
     token: string,
     wabaId: string,
     name: string,
-    hsmId?: string,
+    hsmId: string,
   ): Promise<void> {
-    await this.call(
+    const data = await this.call(
       'Template delete',
       `${whatsappGraphBase()}/${wabaId}/message_templates${query({
         name,
@@ -224,6 +245,7 @@ export class TemplateGraphClient {
       })}`,
       { method: 'DELETE', headers: this.bearer(token) },
     );
+    this.confirmed(data);
   }
 
   /** The app a token belongs to; Resumable Upload sessions hang off that app. */

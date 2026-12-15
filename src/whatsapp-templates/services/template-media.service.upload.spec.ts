@@ -698,6 +698,32 @@ describe('TemplateMediaService (Resumable Upload)', () => {
     });
   });
 
+  it('samples the caller already resolved are not resolved again; their handles come back as usual', async () => {
+    const { service } = make({ tokenAppId: APP_ID });
+    const ref = await uploadRef();
+    jest.spyOn(r2, 'verifyObject').mockResolvedValue({
+      exists: true,
+      contentType: 'image/jpeg',
+      contentLength: 412_000,
+    });
+    jest.spyOn(r2, 'getObject').mockResolvedValue(Buffer.alloc(412_000, 7));
+    const spec = imageHeader(ref);
+    const resolved = await service.resolveSamples(WS, spec);
+    const resolveSamples = jest.spyOn(service, 'resolveSamples');
+
+    const handles = await service.uploadSamples({
+      workspaceId: WS,
+      wabaId: WABA,
+      accessToken: TOKEN,
+      spec,
+      resolved,
+    });
+
+    expect(resolveSamples).not.toHaveBeenCalled();
+    expect(handles).toEqual({ header: '4::aW1hZ2U' });
+    expect(sessions()).toHaveLength(1);
+  });
+
   it('a spec with no media: {} and no HTTP call, no read', async () => {
     const { service, db } = make({ tokenAppId: null });
     await expect(

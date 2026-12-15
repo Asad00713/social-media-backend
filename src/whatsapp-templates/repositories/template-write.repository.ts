@@ -72,6 +72,26 @@ export interface EditedTemplate {
 }
 
 /**
+ * What `storeEdited` did:
+ * - `stored`: the row still had the status read before Meta was called; it
+ *   holds the edit and the status move.
+ * - `status_moved`: a webhook or sync moved the status meanwhile. The edit
+ *   (spec, editor) is stored, the status they wrote is left alone.
+ * - `gone`: the row no longer exists; nothing was written.
+ */
+export type EditStoreResult =
+  | { outcome: 'stored' }
+  | { outcome: 'status_moved'; status: string }
+  | { outcome: 'gone' };
+
+/** A local-only edit (spec 5.6.3): nothing Meta receives changed. */
+export interface LocalEdit {
+  spec: TemplateSpec;
+  userId: string;
+  at: Date;
+}
+
+/**
  * - `stored`: the row was still SUBMITTING and now holds Meta's answer.
  * - `adopted`: a sync adopted the row first (it carries our Meta id); only
  *   the submit error is cleared, Meta's columns are the sync's.
@@ -214,28 +234,70 @@ export class TemplateWriteRepository {
 
   /**
    * Meta accepted an edit: the new spec, who edited it and when, the status
-   * move (if any) and `meta_updated_at = now`, so a sync holding an older
+   * move (if any) and `meta_updated_at = at`, so a sync holding an older
    * list defers to it. `last_submit_error` is cleared. Our edit body is never
    * stored as `components` (it carries sample handles); the next sync writes
-   * Meta's own. False when the row is gone.
+   * Meta's own.
+   *
+   * Conditional on `expectedStatus` (the status read before Meta was
+   * called): a status a webhook or sync wrote meanwhile is never overwritten.
+   * Then only the edit itself is stored, without the status patch.
    */
   async storeEdited(
     dbx: DbOrTx,
     id: string,
+    expectedStatus: string,
     e: EditedTemplate,
+  ): Promise<EditStoreResult> {
+    const edit = {
+      spec: e.spec,
+      parameterFormat: e.parameterFormat,
+      templateType: e.templateType,
+      ...(e.ttlSeconds !== undefined && { ttlSeconds: e.ttlSeconds }),
+      lastEditedAt: e.at,
+      lastEditedByUserId: e.userId,
+      lastSubmitError: null,
+      updatedAt: e.at,
+    };
+    const stored = await dbx
+      .update(t)
+      .set({ ...edit, ...e.statusPatch, metaUpdatedAt: e.at })
+      .where(
+        and(
+          eq(t.id, id),
+          eq(t.status, expectedStatus as WhatsAppTemplateRowStatus),
+        ),
+      )
+      .returning({ id: t.id });
+    if (stored.length > 0) return { outcome: 'stored' };
+
+    // The status moved: keep it (and its meta_updated_at), store the edit.
+    const [moved] = await dbx
+      .update(t)
+      .set(edit)
+      .where(eq(t.id, id))
+      .returning({ status: t.status });
+    return moved
+      ? { outcome: 'status_moved', status: moved.status }
+      : { outcome: 'gone' };
+  }
+
+  /**
+   * A local-only edit: the spec and who edited it. The status,
+   * `meta_updated_at` and `last_submit_error` stay as they are (Meta was not
+   * asked). False when the row is gone.
+   */
+  async storeLocalEdit(
+    dbx: DbOrTx,
+    id: string,
+    e: LocalEdit,
   ): Promise<boolean> {
     const stored = await dbx
       .update(t)
       .set({
         spec: e.spec,
-        parameterFormat: e.parameterFormat,
-        templateType: e.templateType,
-        ...(e.ttlSeconds !== undefined && { ttlSeconds: e.ttlSeconds }),
         lastEditedAt: e.at,
         lastEditedByUserId: e.userId,
-        lastSubmitError: null,
-        ...e.statusPatch,
-        metaUpdatedAt: e.at,
         updatedAt: e.at,
       })
       .where(eq(t.id, id))
@@ -282,6 +344,20 @@ export class TemplateWriteRepository {
   async deleteRows(dbx: DbOrTx, ids: string[]): Promise<void> {
     if (ids.length === 0) return;
     await dbx.delete(t).where(inArray(t.id, ids));
+  }
+
+  /**
+   * Deletes the rows that are still drafts. `status = 'DRAFT'` is in the
+   * statement, so a draft a submit claimed meanwhile (SUBMITTING) is never
+   * removed under it. Returns how many went.
+   */
+  async deleteDraftRows(dbx: DbOrTx, ids: string[]): Promise<number> {
+    if (ids.length === 0) return 0;
+    const deleted = await dbx
+      .delete(t)
+      .where(and(inArray(t.id, ids), eq(t.status, 'DRAFT')))
+      .returning({ id: t.id });
+    return deleted.length;
   }
 
   /** The row as it stands, for the notification after commit. */

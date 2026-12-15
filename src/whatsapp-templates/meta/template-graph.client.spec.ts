@@ -272,14 +272,35 @@ describe('TemplateGraphClient', () => {
     expect(out).not.toHaveProperty('message_send_ttl_seconds');
   });
 
+  it('editTemplate: a 2xx with { success: false } is a refusal (MetaGraphError, HTTP 200), never a success', async () => {
+    fetchSpy.mockResolvedValueOnce(reply({ success: false }));
+    const err = (await client
+      .editTemplate('tok', '555', { components: [] })
+      .catch((e: unknown) => e)) as MetaGraphError;
+    expect(err).toBeInstanceOf(MetaGraphError);
+    expect(err.httpStatus).toBe(200);
+    expect(err.code).toBeNull();
+  });
+
   describe('deleteTemplate', () => {
-    it('DELETEs by name', async () => {
+    it('DELETEs one language by name and hsm_id, with a bearer token', async () => {
       fetchSpy.mockResolvedValueOnce(reply({ success: true }));
-      await client.deleteTemplate('tok', '1234', 'weekend_box');
+      await client.deleteTemplate('tok', '1234', 'weekend_box', '1');
       const { url, init, headers } = lastCall();
-      expect(url).toBe(`${BASE}/1234/message_templates?name=weekend_box`);
+      expect(url).toBe(
+        `${BASE}/1234/message_templates?name=weekend_box&hsm_id=1`,
+      );
       expect(init.method).toBe('DELETE');
       expect(headers.Authorization).toBe('Bearer tok');
+    });
+
+    it('a 2xx with { success: false } is a refusal (MetaGraphError, HTTP 200)', async () => {
+      fetchSpy.mockResolvedValueOnce(reply({ success: false }));
+      const err = (await client
+        .deleteTemplate('tok', '1234', 'weekend_box', '1')
+        .catch((e: unknown) => e)) as MetaGraphError;
+      expect(err).toBeInstanceOf(MetaGraphError);
+      expect(err.httpStatus).toBe(200);
     });
 
     it('adds hsm_id when given and encodes the name', async () => {
