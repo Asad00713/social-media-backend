@@ -54,6 +54,9 @@
 -- timeout stops the first ALTER queueing behind a long transaction on the
 -- still-running old instance and holding every request behind it. A blocked
 -- deploy fails fast and rolls back. Retry the deploy.
+-- The new foreign keys to "users" and "workspace" take a brief SHARE ROW
+-- EXCLUSIVE lock on those two tables until COMMIT, bounded by the same
+-- lock_timeout and held for milliseconds.
 --
 -- OLD CODE ON THE NEW SCHEMA
 -- Old code never writes a local status, so it keeps working. Its sync would

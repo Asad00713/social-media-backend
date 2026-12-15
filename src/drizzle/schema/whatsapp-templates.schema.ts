@@ -13,6 +13,14 @@ import { relations, sql } from 'drizzle-orm';
 import { workspace } from './workspace.schema';
 import { socialMediaChannels } from './channels.schema';
 import { users } from './users.schema';
+// Type-only: erased at build, so no runtime cycle with the contract types.
+import type {
+  MetaQualityScore,
+  ParameterFormat,
+  TemplateOrigin,
+  TemplateSpec,
+  TemplateType,
+} from '../../whatsapp-templates/types/template-spec.types';
 
 /** Meta's full status set. Stored verbatim — the UI groups these into tones.
  *  Meta may add values, so consumers must tolerate an unrecognized string. */
@@ -122,14 +130,17 @@ export const whatsappMessageTemplates = pgTable(
     /** What the user typed ("Weekend box"); `name` is the slug. */
     title: varchar('title', { length: 512 }),
     /** DEFAULT, CATALOG, FLOW, CALL_PERMISSION, CAROUSEL, OTP, OTHER. */
-    templateType: varchar('template_type', { length: 32 }),
+    templateType: varchar('template_type', {
+      length: 32,
+    }).$type<TemplateType | null>(),
     /** Meta's sub_category, verbatim. */
     subCategory: varchar('sub_category', { length: 64 }),
     /** POSITIONAL | NAMED. */
-    parameterFormat: varchar('parameter_format', { length: 16 }),
-    /** Our editable TemplateSpec (spec 4). Typed by the spec module that owns
-     *  it; unknown here so the schema does not import a later module. */
-    spec: jsonb('spec').$type<unknown>(),
+    parameterFormat: varchar('parameter_format', {
+      length: 16,
+    }).$type<ParameterFormat | null>(),
+    /** Our editable TemplateSpec (spec 4); null for rows we cannot parse. */
+    spec: jsonb('spec').$type<TemplateSpec | null>(),
     /** The category the user submitted; != category when Meta overrode it. */
     requestedCategory: varchar('requested_category', { length: 32 }),
     previousCategory: varchar('previous_category', { length: 32 }),
@@ -139,7 +150,9 @@ export const whatsappMessageTemplates = pgTable(
       withTimezone: true,
     }),
     /** GREEN | YELLOW | RED | UNKNOWN. */
-    qualityScore: varchar('quality_score', { length: 16 }),
+    qualityScore: varchar('quality_score', {
+      length: 16,
+    }).$type<MetaQualityScore | null>(),
     qualityUpdatedAt: timestamp('quality_updated_at', { withTimezone: true }),
     rejectionInfo: jsonb('rejection_info').$type<{
       reason: string;
@@ -154,12 +167,7 @@ export const whatsappMessageTemplates = pgTable(
     /** Set when created from Meta's template library. */
     libraryTemplateName: varchar('library_template_name', { length: 512 }),
     /** Lane G: `{ kind: 'inbox_reply', threadKey, inboxItemId, contactName }`. */
-    origin: jsonb('origin').$type<{
-      kind: 'inbox_reply';
-      threadKey: string;
-      inboxItemId: string | null;
-      contactName: string;
-    } | null>(),
+    origin: jsonb('origin').$type<TemplateOrigin | null>(),
 
     createdByUserId: uuid('created_by_user_id').references(() => users.id, {
       onDelete: 'set null',

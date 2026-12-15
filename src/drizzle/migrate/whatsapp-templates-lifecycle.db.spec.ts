@@ -36,6 +36,21 @@ const FILE_0110 = '0110_whatsapp_template_notification.sql';
 const UNIQUE_INDEX = 'whatsapp_templates_ws_waba_name_lang_uq';
 const rand = () => Math.random().toString(36).slice(2, 10);
 
+/** The owner's own database. HARD RULE: no spec touches it, not even in a
+ *  transaction that always rolls back. Throws before any connection is made. */
+const OWNER_DATABASE_NAME = 'schedura';
+
+export function assertNotOwnerDatabase(url: string | undefined): void {
+  if (!url) throw new Error('DATABASE_URL is not set');
+  const name = decodeURIComponent(new URL(url).pathname.replace(/^\//, ''));
+  if (name.toLowerCase() === OWNER_DATABASE_NAME) {
+    throw new Error(
+      `Refusing to run DB specs against the "${OWNER_DATABASE_NAME}" database. ` +
+        'Point DATABASE_URL at a scratch database.',
+    );
+  }
+}
+
 interface Seeded {
   userId: string;
   workspaceId: string;
@@ -138,7 +153,9 @@ const dropUniqueIndex = (client: PoolClient) =>
 describeDb('migrations 0109/0110 whatsapp templates', () => {
   beforeAll(() => {
     // Belt and braces: withRollbackDb checks too, but a spec that writes
-    // fixtures must say so itself. Never the owner's DB, never prod.
+    // fixtures must say so itself. Never the owner's DB, never prod. The
+    // name check comes first and runs before any query.
+    assertNotOwnerDatabase(process.env.DATABASE_URL);
     assertLocalDatabase(process.env.DATABASE_URL);
   });
 
@@ -178,7 +195,9 @@ describeDb('migrations 0109/0110 whatsapp templates', () => {
         return {
           tables: tables.rows.map((r) => r.t),
           metaIdNullable: col.rows[0].is_nullable,
-          indexes: idx.rows.map((r) => r.indexname),
+          // Sorted here, not by the database: indexname collation must not
+          // decide the order this test expects.
+          indexes: idx.rows.map((r) => r.indexname).sort(),
         };
       },
     );
@@ -190,10 +209,9 @@ describeDb('migrations 0109/0110 whatsapp templates', () => {
     ]);
     expect(shape.metaIdNullable).toBe('YES');
     // The old per-channel index is gone; the two new ones exist.
-    expect(shape.indexes).toEqual([
-      UNIQUE_INDEX,
-      'whatsapp_templates_ws_waba_name_idx',
-    ]);
+    expect(shape.indexes).toEqual(
+      [UNIQUE_INDEX, 'whatsapp_templates_ws_waba_name_idx'].sort(),
+    );
   });
 
   it('allows two DRAFT rows with the same (workspace, waba, name, language)', async () => {
@@ -453,16 +471,58 @@ describeDb('migrations 0109/0110 whatsapp templates', () => {
             name: 'reverse',
             status: 'PENDING',
           });
+          // Positive control: a plain Meta-vs-Meta pair under another name.
+          // The DELETE must remove the higher channel's row in this same
+          // run, so a statement that matched nothing would fail the test.
+          await template(c, s, {
+            channelId: s.channel1,
+            name: 'control',
+            status: 'PENDING',
+          });
+          await template(c, s, {
+            channelId: s.channel2,
+            name: 'control',
+            status: 'PENDING',
+          });
           await c.query(del[0]);
           return { left: await rowsOf(c, s), s };
         },
       );
       expect(rows.left).toEqual([
+        // The control: only the lower channel's copy is left.
+        `control|en_US|${rows.s.channel1}|PENDING`,
         `order_update|en_US|${rows.s.channel1}|PENDING`,
         `order_update|en_US|${rows.s.channel2}|SUBMITTING`,
         `reverse|en_US|${rows.s.channel1}|SUBMITTING`,
         `reverse|en_US|${rows.s.channel2}|PENDING`,
       ]);
     });
+  });
+});
+
+// No database needed: runs on every `jest`, so the guard itself is covered.
+describe('assertNotOwnerDatabase', () => {
+  it('refuses the owner database, whatever the host, case or query string', () => {
+    for (const url of [
+      'postgresql://u:p@localhost:5432/schedura',
+      'postgresql://u:p@127.0.0.1:5432/Schedura?sslmode=disable',
+      'postgresql://u:p@localhost/schedura',
+    ]) {
+      expect(() => assertNotOwnerDatabase(url)).toThrow(/"schedura"/);
+    }
+  });
+
+  it('allows any other database name, including near misses', () => {
+    for (const url of [
+      'postgresql://u:p@localhost:5432/schedura_test',
+      'postgresql://u:p@localhost:5432/myschedura',
+      'postgresql://u:p@localhost:5432/postgres',
+    ]) {
+      expect(() => assertNotOwnerDatabase(url)).not.toThrow();
+    }
+  });
+
+  it('throws when DATABASE_URL is unset', () => {
+    expect(() => assertNotOwnerDatabase(undefined)).toThrow(/not set/);
   });
 });
