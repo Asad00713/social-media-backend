@@ -1,5 +1,6 @@
 import { Test } from '@nestjs/testing';
 import { InstagramPublisher } from './instagram.publisher';
+import { InstagramJpegService } from '../../media/instagram-jpeg.service';
 import { InstagramService } from '../../channels/services/instagram.service';
 
 /**
@@ -30,6 +31,11 @@ describe('InstagramPublisher — tagged people', () => {
     const moduleRef = await Test.createTestingModule({
       providers: [
         InstagramPublisher,
+        // Pictures pass through untouched here; the conversion has its own spec.
+        {
+          provide: InstagramJpegService,
+          useValue: { ensureJpeg: (u: string) => Promise.resolve(u) },
+        },
         {
           provide: InstagramService,
           useValue: {
@@ -97,9 +103,7 @@ describe('InstagramPublisher — tagged people', () => {
 
     const [, , items] = createCarouselPostWithUserToken.mock.calls[0];
     expect(items[0].userTags).toEqual([{ username: 'ada', x: 0.1, y: 0.1 }]);
-    expect(items[1].userTags).toEqual([
-      { username: 'grace', x: 0.9, y: 0.9 },
-    ]);
+    expect(items[1].userTags).toEqual([{ username: 'grace', x: 0.9, y: 0.9 }]);
   });
 
   // A story mention IS `user_tags` — not the sticker API, which Meta does

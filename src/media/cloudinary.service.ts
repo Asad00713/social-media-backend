@@ -113,119 +113,16 @@ export class CloudinaryService {
     return url.startsWith(`https://res.cloudinary.com/${this.cloudName}/`);
   }
 
-  /**
-   * Upload a file from a URL
+  /*
+   * No upload by URL or base64, and no browser-signed upload: new pictures
+   * go to Cloudflare R2. Cloudinary keeps its legacy files (read + delete)
+   * and takes only a video the server itself received (`uploadFromBuffer`),
+   * whose duration it reports.
    */
-  async uploadFromUrl(
-    url: string,
-    options: UploadOptions = {},
-  ): Promise<UploadResult> {
-    if (!this.isConfigured) {
-      throw new BadRequestException('Cloudinary is not configured');
-    }
-
-    const {
-      resourceType = 'auto',
-      transformation,
-      tags = [],
-      publicId,
-    } = options;
-    const folder = targetFolder(options);
-
-    try {
-      this.logger.log(`Uploading from URL: ${url}`);
-
-      const uploadOptions: Record<string, any> = {
-        resource_type: resourceType,
-        tags,
-        unique_filename: true,
-        overwrite: false,
-      };
-
-      if (folder) {
-        uploadOptions.folder = folder;
-      }
-
-      if (publicId) {
-        uploadOptions.public_id = publicId;
-      }
-
-      if (transformation) {
-        uploadOptions.transformation = transformation;
-      }
-
-      const result = await cloudinary.uploader.upload(url, uploadOptions);
-
-      this.logger.log(`Upload successful: ${result.public_id}`);
-
-      return this.mapUploadResult(result);
-    } catch (error) {
-      this.logger.error(`Upload failed: ${error}`);
-      throw new BadRequestException(`Failed to upload media: ${error.message}`);
-    }
-  }
 
   /**
-   * Upload a file from base64 string
-   */
-  async uploadFromBase64(
-    base64Data: string,
-    options: UploadOptions = {},
-  ): Promise<UploadResult> {
-    if (!this.isConfigured) {
-      throw new BadRequestException('Cloudinary is not configured');
-    }
-
-    const {
-      resourceType = 'auto',
-      transformation,
-      tags = [],
-      publicId,
-    } = options;
-    const folder = targetFolder(options);
-
-    try {
-      // Ensure base64 has proper data URI prefix
-      let dataUri = base64Data;
-      if (!base64Data.startsWith('data:')) {
-        // Try to detect the type from the base64 header
-        dataUri = `data:application/octet-stream;base64,${base64Data}`;
-      }
-
-      this.logger.log('Uploading from base64 data');
-
-      const uploadOptions: Record<string, any> = {
-        resource_type: resourceType,
-        tags,
-        unique_filename: true,
-        overwrite: false,
-      };
-
-      if (folder) {
-        uploadOptions.folder = folder;
-      }
-
-      if (publicId) {
-        uploadOptions.public_id = publicId;
-      }
-
-      if (transformation) {
-        uploadOptions.transformation = transformation;
-      }
-
-      const result = await cloudinary.uploader.upload(dataUri, uploadOptions);
-
-      this.logger.log(`Upload successful: ${result.public_id}`);
-
-      return this.mapUploadResult(result);
-    } catch (error) {
-      this.logger.error(`Base64 upload failed: ${error}`);
-      throw new BadRequestException(`Failed to upload media: ${error.message}`);
-    }
-  }
-
-  /**
-   * Upload a file from buffer
+   * Upload a file from buffer. Videos only: `LibraryIngestService` sends every
+   * picture to R2.
    */
   async uploadFromBuffer(
     buffer: Buffer,
@@ -343,41 +240,6 @@ export class CloudinaryService {
       this.logger.warn(`Could not read the size of ${publicId}: ${detail}`);
       return { kind: 'error' };
     }
-  }
-
-  /**
-   * Signed parameters for a direct browser upload of exactly one asset: the
-   * signature covers an explicit `public_id` and `overwrite: false`, which
-   * the client sends unchanged. The location is the same in either Cloudinary
-   * folder mode, and an id that is taken yields Cloudinary's existing asset
-   * rather than a replacement.
-   */
-  generateSignedUploadParams(publicId: string): {
-    signature: string;
-    timestamp: number;
-    cloudName: string;
-    apiKey: string;
-    publicId: string;
-    overwrite: false;
-  } {
-    if (!this.isConfigured) {
-      throw new BadRequestException('Cloudinary is not configured');
-    }
-
-    const timestamp = Math.round(new Date().getTime() / 1000);
-    const signature = cloudinary.utils.api_sign_request(
-      { timestamp, public_id: publicId, overwrite: false },
-      this.configService.get<string>('CLOUDINARY_API_SECRET')!,
-    );
-
-    return {
-      signature,
-      timestamp,
-      cloudName: this.configService.get<string>('CLOUDINARY_CLOUD_NAME')!,
-      apiKey: this.configService.get<string>('CLOUDINARY_API_KEY')!,
-      publicId,
-      overwrite: false,
-    };
   }
 
   /**

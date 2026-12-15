@@ -3,6 +3,7 @@ import {
   Inject,
   Injectable,
   Logger,
+  PayloadTooLargeException,
 } from '@nestjs/common';
 import { and, eq, inArray, notInArray, or, sql } from 'drizzle-orm';
 import type { DbType } from '../../drizzle/db';
@@ -17,6 +18,13 @@ import {
   type StoredSize,
 } from '../../media/cloudinary.service';
 import { CloudflareR2Service } from '../../media/cloudflare-r2.service';
+import { imageWork } from '../../media/image-slots';
+import { inspectImage, type ImageInfo } from '../../media/image-tools';
+import { SNIFF_BYTES, sniffMedia } from '../lib/media-allowlist';
+import {
+  SizeUnavailableException,
+  UploadNotFinishedException,
+} from '../lib/storage';
 import { itemBytesKeptSql } from '../lib/usage-sql';
 
 /**
@@ -48,26 +56,60 @@ export interface StoredFileRef {
 /** Characters and segments that never appear in a key we generated. */
 const FORBIDDEN_KEY_CHARS = /[%?#\\]/;
 
-/**
- * True only for a key that R2 issued for this workspace. Mirrors the layout
- * `CloudflareR2Service` builds for composer media:
- * `composer/videos/<workspaceId>/<user segment>/<timestamp>-<24 hex><ext>`,
- * and the same under `composer/documents/` for a LinkedIn Document post's
- * file. Only those prefixes are allowed: the Library stores composer media, and the
- * `inbox/*` objects belong to message rows `isFileShared` cannot see. `fileUrl` is client-supplied, so the
- * whole key is matched, not just one segment: no traversal, no encoded
- * separators, no query or fragment.
- */
-export function isWorkspaceR2Key(key: string, workspaceId: string): boolean {
+/** The R2 folders a Library item's own file lives under. */
+const R2_UPLOAD_FOLDERS = ['videos', 'documents', 'images'] as const;
+
+/** The R2 folder a video's poster lives under, apart from every item file. */
+const R2_THUMB_FOLDERS = ['thumbs'] as const;
+
+function matchesR2Layout(
+  key: string,
+  workspaceId: string,
+  folders: readonly string[],
+): boolean {
   if (FORBIDDEN_KEY_CHARS.test(key)) return false;
   if (key.split('/').some((s) => s === '' || s === '.' || s === '..')) {
     return false;
   }
   const escaped = workspaceId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return new RegExp(
-    `^composer/(?:videos|documents)/${escaped}/[A-Za-z0-9-]+/\\d+-[0-9a-f]{24}(?:\\.[A-Za-z0-9]+)?$`,
+    `^composer/(?:${folders.join('|')})/${escaped}/[A-Za-z0-9-]+/\\d+-[0-9a-f]{24}(?:\\.[A-Za-z0-9]+)?$`,
   ).test(key);
 }
+
+/**
+ * True only for a key that R2 issued for this workspace's Library FILES.
+ * Mirrors the layout `CloudflareR2Service` builds for composer media:
+ * `composer/videos/<workspaceId>/<user segment>/<timestamp>-<24 hex><ext>`,
+ * and the same under `composer/documents/` (a LinkedIn Document post's file)
+ * and `composer/images/` (a picture). Only those prefixes are allowed: the
+ * Library stores composer media, and the `inbox/*` objects belong to message
+ * rows `isFileShared` cannot see. `fileUrl` is client-supplied, so the whole
+ * key is matched, not just one segment: no traversal, no encoded separators,
+ * no query or fragment. A poster (`composer/thumbs/`) is NOT one of them, so
+ * it can never be registered as an item (M6).
+ */
+export function isWorkspaceR2Key(key: string, workspaceId: string): boolean {
+  return matchesR2Layout(key, workspaceId, R2_UPLOAD_FOLDERS);
+}
+
+/** True only for a video poster R2 issued for this workspace. */
+export function isWorkspaceR2ThumbKey(
+  key: string,
+  workspaceId: string,
+): boolean {
+  return matchesR2Layout(key, workspaceId, R2_THUMB_FOLDERS);
+}
+
+/** The largest stored picture `inspectR2Image` accepts: the presign cap. */
+export const R2_IMAGE_MAX_BYTES = 100 * 1024 * 1024;
+
+/**
+ * How much of a stored picture is read to learn its type and size: the
+ * header of every format sits in the first few KB, and a JPEG's even after
+ * a large EXIF/XMP block. The whole file is read only when it does not.
+ */
+export const R2_IMAGE_HEAD_BYTES = 2 * 1024 * 1024;
 
 /**
  * The Cloudinary folder a workspace's direct uploads go to. The signed upload
@@ -216,9 +258,9 @@ export class StorageObjectService {
    * URL. Anything else (a foreign URL, another workspace's object) is
    * refused, so a row can never be pointed at bytes it does not own.
    *
-   * `location: 'thumbnail'` asks the same of a video poster (M6): a
-   * Cloudinary public id under `library-thumbs/<ws>/`. Posters never live in
-   * R2, so an R2 URL is refused there.
+   * `location: 'thumbnail'` asks the same of a video poster (M6): an R2 key
+   * under `composer/thumbs/<ws>/`, or (legacy) a Cloudinary public id under
+   * `library-thumbs/<ws>/`. The two locations never overlap.
    */
   assertWorkspaceObject(
     ref: Pick<StoredFileRef, 'fileUrl' | 'cloudinaryPublicId'>,
@@ -229,8 +271,9 @@ export class StorageObjectService {
     const publicId = ref.cloudinaryPublicId;
     const isOwned =
       r2Key !== null
-        ? location === 'upload' &&
-          isWorkspaceR2Key(r2Key, workspaceId) &&
+        ? (location === 'upload'
+            ? isWorkspaceR2Key(r2Key, workspaceId)
+            : isWorkspaceR2ThumbKey(r2Key, workspaceId)) &&
           (!publicId || publicId === r2Key)
         : !!publicId &&
           this.cloudinary.isOwnUrl(ref.fileUrl) &&
@@ -251,10 +294,11 @@ export class StorageObjectService {
    * 400. Only a ref from here may have its bytes discarded as a poster.
    */
   posterRef(thumbnailUrl: string, workspaceId: string): StoredFileRef {
+    const r2Key = this.r2.keyFromPublicUrl(thumbnailUrl);
     const ref: StoredFileRef = {
       workspaceId,
-      storageProvider: 'cloudinary',
-      cloudinaryPublicId: cloudinaryPublicIdFromUrl(thumbnailUrl),
+      storageProvider: r2Key !== null ? 'r2' : 'cloudinary',
+      cloudinaryPublicId: r2Key ?? cloudinaryPublicIdFromUrl(thumbnailUrl),
       fileUrl: thumbnailUrl,
       type: 'image',
       mimeType: null,
@@ -445,6 +489,49 @@ export class StorageObjectService {
     return new Set(found.map((r) => r.id));
   }
 
+  /**
+   * What an R2 picture really is, read from its stored bytes: the browser
+   * PUT whatever it liked to the presigned URL (its Content-Length is not
+   * signed), so neither its claimed type nor its size is evidence.
+   *
+   * Without holding the file: HEAD gives the real size, and a picture over
+   * the cap is refused (413) before a byte is read. Then a Range read of the
+   * head gives the type and size; the whole object is read (within the cap,
+   * in an image slot) only when a picture's header is not in that head.
+   *
+   * 400 (not uploaded yet) when the object is not there, 413 over the cap,
+   * 415 when the bytes are not an allowed, decodable picture.
+   */
+  async inspectR2Image(ref: StoredFileRef): Promise<ImageInfo> {
+    const key = this.r2.keyFromPublicUrl(ref.fileUrl) ?? ref.cloudinaryPublicId;
+    if (!key) throw new UploadNotFinishedException();
+    const stat = await this.r2.verifyObject(key);
+    if (!stat.exists) throw new UploadNotFinishedException();
+    if (typeof stat.contentLength !== 'number') {
+      throw new SizeUnavailableException();
+    }
+    if (stat.contentLength > R2_IMAGE_MAX_BYTES) {
+      throw new PayloadTooLargeException(
+        `A picture must be ${R2_IMAGE_MAX_BYTES / (1024 * 1024)} MB or smaller`,
+      );
+    }
+    const head = await this.r2.getObjectRange(key, 0, R2_IMAGE_HEAD_BYTES - 1);
+    if (!head) throw new UploadNotFinishedException();
+    try {
+      return await inspectImage(head);
+    } catch (error) {
+      const isWholeFile = head.length >= stat.contentLength;
+      const looksLikePicture =
+        sniffMedia(head.subarray(0, SNIFF_BYTES))?.kind === 'image';
+      if (isWholeFile || !looksLikePicture) throw error;
+    }
+    return imageWork.run(async () => {
+      const whole = await this.r2.getObject(key, R2_IMAGE_MAX_BYTES);
+      if (!whole) throw new UploadNotFinishedException();
+      return inspectImage(whole);
+    });
+  }
+
   /** Idempotent: a file that is already gone is a success. */
   async deleteFile(ref: StoredFileRef): Promise<void> {
     // `resolveStore`: an R2 URL wins over the column. The workspace / key
@@ -454,7 +541,13 @@ export class StorageObjectService {
     if (provider === 'r2') {
       const key = urlKey ?? ref.cloudinaryPublicId;
       if (!key) return;
-      if (!ref.workspaceId || !isWorkspaceR2Key(key, ref.workspaceId)) {
+      if (
+        !ref.workspaceId ||
+        !(
+          isWorkspaceR2Key(key, ref.workspaceId) ||
+          isWorkspaceR2ThumbKey(key, ref.workspaceId)
+        )
+      ) {
         this.logger.warn(
           `Refusing to delete R2 object not proven to belong to workspace ${ref.workspaceId ?? '(none)'}: ${key}`,
         );

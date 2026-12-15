@@ -4,6 +4,7 @@ import {
   HttpException,
   UnprocessableEntityException,
 } from '@nestjs/common';
+import sharp from 'sharp';
 import { AltTextService } from './alt-text.service';
 
 const WS = 'ws-1';
@@ -380,6 +381,112 @@ describe('AltTextService', () => {
     );
     await expect(svc.generate(WS, USER, ITEM)).resolves.toEqual({
       altText: 'a red bike.',
+    });
+  });
+
+  // An R2 picture has no Cloudinary transform to ask for a small JPEG, so the
+  // server makes one: long edge 1024, as `f_jpg,w_1024,c_limit` gave, which is
+  // what ai-token.service prices a description on.
+  describe('an R2 picture is shrunk by the server before the model sees it', () => {
+    const R2_URL =
+      'https://pub.r2.dev/composer/images/ws-1/user-1/1700000000000-aaaaaaaaaaaaaaaaaaaaaaaa.png';
+
+    async function picture(width: number, height: number): Promise<Buffer> {
+      return sharp({
+        create: { width, height, channels: 3, background: '#468' },
+      })
+        .png()
+        .toBuffer();
+    }
+
+    it('sends a JPEG with a 1024 long edge to Gemini, fetched unmodified', async () => {
+      const { svc, aiText } = build({ fileUrl: R2_URL });
+      const fetchSpy = mockFetch(new Uint8Array(await picture(3000, 1500)), {
+        'content-type': 'image/png',
+      });
+      await svc.generate(WS, USER, ITEM);
+      expect(fetchSpy.mock.calls[0][0]).toBe(R2_URL);
+      const sent = aiText.describeImage.mock.calls[0][2] as {
+        mimeType: string;
+        data: string;
+      };
+      expect(sent.mimeType).toBe('image/jpeg');
+      const meta = await sharp(Buffer.from(sent.data, 'base64')).metadata();
+      expect([meta.format, meta.width, meta.height]).toEqual([
+        'jpeg',
+        1024,
+        512,
+      ]);
+    });
+
+    it('sends the same small JPEG to Claude', async () => {
+      const { svc, claude } = build({});
+      claude.isReady.mockReturnValue(true);
+      mockFetch(new Uint8Array(await picture(800, 2000)), {
+        'content-type': 'image/png',
+      });
+      await svc.generateForUrl(WS, USER, R2_URL);
+      const sent = claude.describeImage.mock.calls[0][2] as {
+        mimeType: string;
+        data: string;
+      };
+      expect(sent.mimeType).toBe('image/jpeg');
+      const meta = await sharp(Buffer.from(sent.data, 'base64')).metadata();
+      expect([meta.width, meta.height]).toEqual([410, 1024]);
+    });
+
+    it('reads the bytes, not the content-type the bucket reports', async () => {
+      const { svc, aiText } = build({ fileUrl: R2_URL });
+      mockFetch(new Uint8Array(await picture(50, 50)), {
+        'content-type': 'application/octet-stream',
+      });
+      await svc.generate(WS, USER, ITEM);
+      expect(aiText.describeImage).toHaveBeenCalledTimes(1);
+    });
+
+    it('reads at most two R2 originals at once: a burst queues', async () => {
+      const png = await picture(50, 50);
+      const releases: (() => void)[] = [];
+      const fetchSpy = jest.spyOn(global, 'fetch').mockImplementation(
+        () =>
+          new Promise<Response>((resolve) =>
+            releases.push(() =>
+              resolve(
+                new Response(new Uint8Array(png), {
+                  status: 200,
+                  headers: { 'content-type': 'image/png' },
+                }),
+              ),
+            ),
+          ),
+      );
+      const runs = [1, 2, 3, 4].map(() => {
+        const { svc } = build({ fileUrl: R2_URL });
+        return svc.generate(WS, USER, ITEM);
+      });
+      for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      for (let released = 0; released < 4; ) {
+        const next = releases.shift();
+        if (next) {
+          next();
+          released += 1;
+        }
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      await Promise.all(runs);
+      expect(fetchSpy).toHaveBeenCalledTimes(4);
+    });
+
+    it('refuses R2 bytes that are not a picture with 422, without the model', async () => {
+      const { svc, aiText } = build({ fileUrl: R2_URL });
+      mockFetch(new Uint8Array(Buffer.from('<svg xmlns="x"/>')), {
+        'content-type': 'image/png',
+      });
+      const r = await failure(svc.generate(WS, USER, ITEM));
+      expect(r.status).toBe(422);
+      expect(r.body.code).toBe('NOT_AN_IMAGE');
+      expect(aiText.describeImage).not.toHaveBeenCalled();
     });
   });
 });

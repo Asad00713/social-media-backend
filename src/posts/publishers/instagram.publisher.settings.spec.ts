@@ -1,5 +1,6 @@
 import { Test } from '@nestjs/testing';
 import { InstagramPublisher } from './instagram.publisher';
+import { InstagramJpegService } from '../../media/instagram-jpeg.service';
 import { InstagramService } from '../../channels/services/instagram.service';
 
 /**
@@ -30,6 +31,11 @@ describe('InstagramPublisher — container settings from metadata', () => {
     const moduleRef = await Test.createTestingModule({
       providers: [
         InstagramPublisher,
+        // Pictures pass through untouched here; the conversion has its own spec.
+        {
+          provide: InstagramJpegService,
+          useValue: { ensureJpeg: (u: string) => Promise.resolve(u) },
+        },
         {
           provide: InstagramService,
           useValue: {
@@ -128,7 +134,9 @@ describe('InstagramPublisher — container settings from metadata', () => {
 
   describe('Show in feed', () => {
     const reel = (metadata: Record<string, any>) =>
-      publisher.publish(options({ postType: 'reel', ...metadata }, [video('a')]));
+      publisher.publish(
+        options({ postType: 'reel', ...metadata }, [video('a')]),
+      );
 
     // `false` is a real instruction - it keeps the Reel out of the feed -
     // so it must survive, and must not be invented from an absent value.
@@ -210,7 +218,9 @@ describe('InstagramPublisher — container settings from metadata', () => {
 
   describe('the Reel cover frame', () => {
     const reel = (metadata: Record<string, any>) =>
-      publisher.publish(options({ postType: 'reel', ...metadata }, [video('a')]));
+      publisher.publish(
+        options({ postType: 'reel', ...metadata }, [video('a')]),
+      );
 
     it('reaches the Reel as whole milliseconds', async () => {
       await reel({ thumbOffset: 2500.4 });
@@ -239,7 +249,9 @@ describe('InstagramPublisher — container settings from metadata', () => {
 
   describe('the Reel audio name', () => {
     const reel = (metadata: Record<string, any>) =>
-      publisher.publish(options({ postType: 'reel', ...metadata }, [video('a')]));
+      publisher.publish(
+        options({ postType: 'reel', ...metadata }, [video('a')]),
+      );
 
     it('reaches the Reel trimmed', async () => {
       await reel({ audioName: '  Morning pour ' });

@@ -1,4 +1,5 @@
 import type { ConfigService } from '@nestjs/config';
+import sharp from 'sharp';
 import { CloudinaryService } from '../../media/cloudinary.service';
 import { CloudflareR2Service } from '../../media/cloudflare-r2.service';
 import { BadRequestException } from '@nestjs/common';
@@ -7,6 +8,8 @@ import {
   cloudinaryResourceType,
   cloudinaryUploadFolder,
   cloudinaryThumbFolder,
+  R2_IMAGE_HEAD_BYTES,
+  R2_IMAGE_MAX_BYTES,
   type StoredFileRef,
 } from './storage-object.service';
 
@@ -493,6 +496,210 @@ describe('StorageObjectService', () => {
       reject(service, {
         fileUrl: `https://res.cloudinary.com/other/image/upload/v1/${pid(WS)}.png`,
         cloudinaryPublicId: pid(WS),
+      });
+    });
+  });
+
+  // Pictures and posters on R2 (Cloudinary retired for new writes).
+  describe('R2 pictures and posters', () => {
+    const img = (ws: string) =>
+      `composer/images/${ws}/user-1/1700000000000-${'c'.repeat(24)}.png`;
+    const sysImg = (ws: string) =>
+      `composer/images/${ws}/system/1700000000000-${'c'.repeat(24)}.webp`;
+    const thumb = (ws: string) =>
+      `composer/thumbs/${ws}/user-1/1700000000000-${'d'.repeat(24)}.jpg`;
+
+    it('registers a picture under composer/images for this workspace only', () => {
+      const { service } = makeMocks();
+      expect(() =>
+        service.assertWorkspaceObject(
+          { fileUrl: `${R2_BASE}/${img(WS)}`, cloudinaryPublicId: img(WS) },
+          WS,
+        ),
+      ).not.toThrow();
+      expect(() =>
+        service.assertWorkspaceObject(
+          { fileUrl: `${R2_BASE}/${sysImg(WS)}`, cloudinaryPublicId: null },
+          WS,
+        ),
+      ).not.toThrow();
+      expect(() =>
+        service.assertWorkspaceObject(
+          { fileUrl: `${R2_BASE}/${img(OTHER_WS)}`, cloudinaryPublicId: null },
+          WS,
+        ),
+      ).toThrow(BadRequestException);
+    });
+
+    it('never registers an R2 poster as a Library item', () => {
+      const { service } = makeMocks();
+      expect(() =>
+        service.assertWorkspaceObject(
+          { fileUrl: `${R2_BASE}/${thumb(WS)}`, cloudinaryPublicId: null },
+          WS,
+        ),
+      ).toThrow(BadRequestException);
+    });
+
+    it('posterRef takes an R2 poster of this workspace, as an R2 ref', () => {
+      const { service } = makeMocks();
+      expect(service.posterRef(`${R2_BASE}/${thumb(WS)}`, WS)).toEqual({
+        workspaceId: WS,
+        storageProvider: 'r2',
+        cloudinaryPublicId: thumb(WS),
+        fileUrl: `${R2_BASE}/${thumb(WS)}`,
+        type: 'image',
+        mimeType: null,
+      });
+    });
+
+    it("posterRef refuses another workspace's poster and a picture's own URL", () => {
+      const { service } = makeMocks();
+      expect(() =>
+        service.posterRef(`${R2_BASE}/${thumb(OTHER_WS)}`, WS),
+      ).toThrow(BadRequestException);
+      expect(() => service.posterRef(`${R2_BASE}/${img(WS)}`, WS)).toThrow(
+        BadRequestException,
+      );
+    });
+
+    it.each([
+      ['a picture', img],
+      ['a server-stored picture', sysImg],
+      ['a poster', thumb],
+    ])('deletes %s of this workspace from R2', async (_label, key) => {
+      const { service, r2, cloudinary } = makeMocks();
+      await service.deleteFile(
+        ref({
+          storageProvider: 'r2',
+          fileUrl: `${R2_BASE}/${key(WS)}`,
+          cloudinaryPublicId: key(WS),
+        }),
+      );
+      expect(r2.deleteObject).toHaveBeenCalledWith(key(WS));
+      expect(cloudinary.delete).not.toHaveBeenCalled();
+    });
+
+    it("never deletes another workspace's R2 picture or poster", async () => {
+      const { service, r2 } = makeMocks();
+      for (const key of [img(OTHER_WS), thumb(OTHER_WS)]) {
+        await service.deleteFile(
+          ref({ storageProvider: 'r2', fileUrl: `${R2_BASE}/${key}` }),
+        );
+      }
+      expect(r2.deleteObject).not.toHaveBeenCalled();
+    });
+
+    it('a legacy Cloudinary picture is still deleted on Cloudinary', async () => {
+      const { service, r2, cloudinary } = makeMocks();
+      await service.deleteFile(ref({ storageProvider: 'cloudinary' }));
+      expect(cloudinary.delete).toHaveBeenCalledWith(
+        'social-media/abc',
+        'image',
+      );
+      expect(r2.deleteObject).not.toHaveBeenCalled();
+    });
+
+    // The picture is read without holding it whole: HEAD for the real size
+    // (over the cap: 413, nothing read), a Range read of the head for the
+    // type and size, the whole object only when the header is not in it.
+    describe('inspectR2Image', () => {
+      const MB = 1024 * 1024;
+      const KEY = img(WS);
+      const r2ref = () =>
+        ref({ storageProvider: 'r2', fileUrl: `${R2_BASE}/${KEY}` });
+
+      function storing(bytes: Buffer | null, size = bytes?.length ?? 0) {
+        const mocks = makeMocks();
+        const r2 = mocks.r2 as unknown as Record<string, jest.Mock>;
+        r2.verifyObject = jest
+          .fn()
+          .mockResolvedValue(
+            bytes ? { exists: true, contentLength: size } : { exists: false },
+          );
+        r2.getObjectRange = jest.fn((_k: string, start: number, end: number) =>
+          Promise.resolve(bytes ? bytes.subarray(start, end + 1) : null),
+        );
+        r2.getObject = jest.fn(() => Promise.resolve(bytes));
+        return { service: mocks.service, r2 };
+      }
+
+      it('reads the type and size from a Range read of the head, never the whole object', async () => {
+        const real = await sharp({
+          create: { width: 30, height: 20, channels: 3, background: '#000' },
+        })
+          .png()
+          .toBuffer();
+        const { service, r2 } = storing(real, 60 * MB);
+        const info = await service.inspectR2Image(r2ref());
+        expect(info).toMatchObject({
+          mime: 'image/png',
+          width: 30,
+          height: 20,
+        });
+        expect(r2.getObjectRange).toHaveBeenCalledWith(
+          KEY,
+          0,
+          R2_IMAGE_HEAD_BYTES - 1,
+        );
+        expect(r2.getObject).not.toHaveBeenCalled();
+        expect(R2_IMAGE_HEAD_BYTES).toBeLessThanOrEqual(4 * MB);
+      });
+
+      it('over the cap by its real size: 413 before any byte is read', async () => {
+        const { service, r2 } = storing(
+          Buffer.alloc(10),
+          R2_IMAGE_MAX_BYTES + 1,
+        );
+        await expect(service.inspectR2Image(r2ref())).rejects.toMatchObject({
+          status: 413,
+        });
+        expect(r2.getObjectRange).not.toHaveBeenCalled();
+        expect(r2.getObject).not.toHaveBeenCalled();
+      });
+
+      it('reads the whole object, within the cap, only when the header is not in the head', async () => {
+        // A JPEG whose size marker sits after a large EXIF block.
+        const jpeg = await sharp({
+          create: { width: 40, height: 30, channels: 3, background: '#123' },
+        })
+          .withExif({ IFD0: { Copyright: 'x'.repeat(30_000) } })
+          .jpeg()
+          .toBuffer();
+        const { service, r2 } = storing(jpeg);
+        r2.getObjectRange.mockImplementation(() =>
+          Promise.resolve(jpeg.subarray(0, 100)),
+        );
+        const info = await service.inspectR2Image(r2ref());
+        expect([info.width, info.height]).toEqual([40, 30]);
+        expect(r2.getObject).toHaveBeenCalledWith(KEY, R2_IMAGE_MAX_BYTES);
+      });
+
+      it('refuses bytes that are not a picture (415), without a full read', async () => {
+        const svg = Buffer.from('<svg xmlns="x"></svg>');
+        const { service, r2 } = storing(svg, 5 * MB);
+        await expect(service.inspectR2Image(r2ref())).rejects.toMatchObject({
+          status: 415,
+        });
+        expect(r2.getObject).not.toHaveBeenCalled();
+      });
+
+      it('refuses a fake PNG that does not decode (415)', async () => {
+        const png = Buffer.concat([
+          Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+          Buffer.alloc(40),
+        ]);
+        const { service } = storing(png);
+        await expect(service.inspectR2Image(r2ref())).rejects.toMatchObject({
+          status: 415,
+        });
+      });
+
+      it('is "not uploaded yet" (400) when the object is not there', async () => {
+        const { service } = storing(null);
+        await expect(service.inspectR2Image(r2ref())).rejects.toMatchObject({
+          status: 400,
+        });
       });
     });
   });

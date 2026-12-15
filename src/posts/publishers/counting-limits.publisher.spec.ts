@@ -166,7 +166,7 @@ describe('YouTube — bytes, angle brackets, tags, Shorts', () => {
 });
 
 describe('Instagram — 30 hashtags, 20 mentions', () => {
-  const ig = new InstagramPublisher(svc);
+  const ig = new InstagramPublisher(svc, svc);
   const tags = (n: number, sign: string) =>
     Array.from({ length: n }, (_, i) => `${sign}t${i}`).join(' ');
 

@@ -111,6 +111,35 @@ describe('fetchPublicMedia', () => {
     expect(mockedFetch).toHaveBeenCalledTimes(1);
   });
 
+  describe('httpsOnly (a Library link import)', () => {
+    it('refuses a plain http URL before any request', async () => {
+      await expect(
+        fetchPublicMedia('http://cdn.example.com/a.jpg', { httpsOnly: true }),
+      ).rejects.toThrow(UnsafeMediaUrlError);
+      expect(mockedFetch).not.toHaveBeenCalled();
+    });
+
+    it('refuses a redirect down to http', async () => {
+      mockedFetch.mockResolvedValueOnce(
+        redirect('http://cdn.example.com/b.jpg'),
+      );
+      await expect(
+        fetchPublicMedia('https://cdn.example.com/a.jpg', { httpsOnly: true }),
+      ).rejects.toThrow(UnsafeMediaUrlError);
+      expect(mockedFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('follows an https redirect as usual', async () => {
+      mockedFetch
+        .mockResolvedValueOnce(redirect('https://img.example.com/b.jpg'))
+        .mockResolvedValueOnce(new Response('ok'));
+      const res = await fetchPublicMedia('https://cdn.example.com/a.jpg', {
+        httpsOnly: true,
+      });
+      expect(await res.text()).toBe('ok');
+    });
+  });
+
   it('gives up after 5 redirects', async () => {
     mockedFetch.mockImplementation(() =>
       Promise.resolve(redirect('https://cdn.example.com/loop')),

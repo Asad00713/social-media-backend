@@ -8,6 +8,7 @@ import {
   InstagramUserTag,
 } from '../../channels/services/instagram.service';
 import { MediaItem } from '../../drizzle/schema/posts.schema';
+import { InstagramJpegService } from '../../media/instagram-jpeg.service';
 import { SupportedPlatform } from '../../drizzle/schema/channels.schema';
 
 const INSTAGRAM_MAX_HASHTAGS = 30;
@@ -41,8 +42,29 @@ function imageAltText(item: MediaItem | undefined): string | undefined {
 export class InstagramPublisher extends BasePublisher {
   readonly platform: SupportedPlatform = 'instagram';
 
-  constructor(private readonly instagramService: InstagramService) {
+  constructor(
+    private readonly instagramService: InstagramService,
+    private readonly jpeg: InstagramJpegService,
+  ) {
     super();
+  }
+
+  /**
+   * Every picture as a JPEG URL ("JPEG is the only image format supported"
+   * by IG content publishing): a PNG/WebP/GIF, new on R2 or legacy on
+   * Cloudinary, goes out as a converted copy. Videos are left alone. One
+   * picture at a time, so a carousel never holds ten decodes at once.
+   */
+  private async withJpegPictures(mediaItems: MediaItem[]): Promise<MediaItem[]> {
+    const out: MediaItem[] = [];
+    for (const item of mediaItems) {
+      out.push(
+        item.type === 'video'
+          ? item
+          : { ...item, url: await this.jpeg.ensureJpeg(item.url) },
+      );
+    }
+    return out;
   }
 
   validate(options: PublishOptions): void {
@@ -219,10 +241,10 @@ export class InstagramPublisher extends BasePublisher {
   }
 
   async publish(options: PublishOptions): Promise<PublishResult> {
-    const { content, mediaItems, accessToken, platformAccountId, metadata } =
-      options;
+    const { content, accessToken, platformAccountId, metadata } = options;
 
     this.validate(options);
+    const mediaItems = await this.withJpegPictures(options.mediaItems);
 
     const postType =
       (metadata?.postType as InstagramPostType | undefined) ?? 'feed';

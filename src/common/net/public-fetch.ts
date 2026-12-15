@@ -244,6 +244,8 @@ export interface PublicMediaInit {
   signal?: AbortSignal;
   /** Body cap in bytes. Defaults to MAX_MEDIA_BYTES. */
   maxBytes?: number;
+  /** Refuse plain http, on the first URL and on every redirect hop. */
+  httpsOnly?: boolean;
 }
 
 /**
@@ -309,7 +311,10 @@ export async function fetchPublicMedia(
   let current = url;
   for (let hop = 0; hop <= MAX_MEDIA_REDIRECTS; hop++) {
     try {
-      await assertPublicUrl(current);
+      const parsed = await assertPublicUrl(current);
+      if (init.httpsOnly && parsed.protocol !== 'https:') {
+        throw new Error('Only https links can be imported');
+      }
     } catch (err) {
       throw new UnsafeMediaUrlError(
         `Refusing to fetch media from ${current}: ${

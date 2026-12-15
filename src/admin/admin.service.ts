@@ -3269,9 +3269,9 @@ export class AdminService {
    * This is the one storage figure only we can produce: R2 and Cloudinary see
    * buckets, not customers. The bytes come from `media_items.file_size`, summed
    * per workspace, with soft-deleted rows excluded so the number matches what a
-   * customer would actually see in their library. `cloudinaryPublicId` splits
-   * the total by provider — a rough proxy, since it marks where a file lives,
-   * not what it costs.
+   * customer would actually see in their library. `storage_provider` splits
+   * the total by provider (not `cloudinary_public_id`: an R2 row keeps its
+   * key there) — where a file lives, not what it costs.
    *
    * The external provider bills (R2 metrics, Cloudinary quota) are deliberately
    * absent: they need each vendor's usage API wired up, which the Storage tab
@@ -3289,7 +3289,7 @@ export class AdminService {
         workspaceId: mediaItems.workspaceId,
         bytes: sql<number>`COALESCE(SUM(${mediaItems.fileSize}), 0)`,
         objects: count(),
-        cloudinaryBytes: sql<number>`COALESCE(SUM(${mediaItems.fileSize}) FILTER (WHERE ${mediaItems.cloudinaryPublicId} IS NOT NULL), 0)`,
+        cloudinaryBytes: sql<number>`COALESCE(SUM(${mediaItems.fileSize}) FILTER (WHERE ${mediaItems.storageProvider} = 'cloudinary'), 0)`,
       })
       .from(mediaItems)
       .where(
@@ -3332,9 +3332,8 @@ export class AdminService {
         totalGb: totalBytes / BYTES_PER_GB,
         totalObjects,
         workspaceCount: perWorkspace.length,
-        // Provider split is a proxy: a file carrying a Cloudinary public id
-        // lives on Cloudinary, everything else on R2. It maps location, not
-        // cost — the actual bills come from each vendor's own usage API.
+        // Provider split by `storage_provider`. It maps location, not cost —
+        // the actual bills come from each vendor's own usage API.
         cloudinaryBytes,
         r2Bytes: totalBytes - cloudinaryBytes,
       },

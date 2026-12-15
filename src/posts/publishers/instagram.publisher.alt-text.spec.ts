@@ -2,6 +2,7 @@
 
 import { Test } from '@nestjs/testing';
 import { InstagramPublisher } from './instagram.publisher';
+import { InstagramJpegService } from '../../media/instagram-jpeg.service';
 import { InstagramService } from '../../channels/services/instagram.service';
 
 /**
@@ -30,6 +31,11 @@ describe('InstagramPublisher — alt text', () => {
     const moduleRef = await Test.createTestingModule({
       providers: [
         InstagramPublisher,
+        // Pictures pass through untouched here; the conversion has its own spec.
+        {
+          provide: InstagramJpegService,
+          useValue: { ensureJpeg: (u: string) => Promise.resolve(u) },
+        },
         { provide: InstagramService, useValue: svc },
       ],
     }).compile();

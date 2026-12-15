@@ -3,12 +3,14 @@ import {
   Logger,
   BadRequestException,
   InternalServerErrorException,
+  PayloadTooLargeException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
   S3Client,
   PutObjectCommand,
   DeleteObjectCommand,
+  GetObjectCommand,
   HeadObjectCommand,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
@@ -34,6 +36,8 @@ export type R2MediaKind =
   | 'file'
   | 'composer-video'
   | 'composer-document'
+  | 'composer-image'
+  | 'composer-thumbnail'
   | 'avatar'
   | 'workspace-logo';
 
@@ -52,6 +56,12 @@ const KIND_TO_PREFIX: Record<R2MediaKind, string> = {
   // with "Allow delivery of PDF and ZIP files" off (HTTP 401), and the
   // publisher has to fetch the file to hand it to LinkedIn.
   'composer-document': 'composer/documents',
+  // A Library picture (upload, URL import, stock, Canva, cloud import). On R2
+  // since Cloudinary was retired for new writes; older pictures stay there.
+  'composer-image': 'composer/images',
+  // A video's poster frame. Its own prefix, apart from `composer/images`, so
+  // `POST items` can never register a poster as a Library item (M6).
+  'composer-thumbnail': 'composer/thumbs',
   // Profile pictures are the one kind that belongs to a PERSON rather than a
   // workspace: the same face follows a user into every workspace they join.
   // Its own prefix keeps it out of any lifecycle rule that expires workspace
@@ -93,6 +103,10 @@ const MAX_BYTES: Record<R2MediaKind, number> = {
   // LinkedIn's Documents API: "The file size can't exceed 100MB and 300
   // pages." Nothing else publishes a document.
   'composer-document': 100 * 1024 * 1024,
+  // The 100 MB multipart cap `upload/file` had when pictures went through it.
+  'composer-image': 100 * 1024 * 1024,
+  // The poster cap `upload/file` enforced for `purpose: 'thumbnail'` (M5).
+  'composer-thumbnail': 10 * 1024 * 1024,
   // 2 MB. An avatar is never drawn larger than a thumbnail, so a bigger file
   // buys nothing visible and is paid for on every screen that lists people.
   // The DTO enforces the same number before a URL is ever signed.
@@ -119,6 +133,11 @@ const ALLOWED_MIME: Record<R2MediaKind, RegExp> = {
   'composer-video': /^video\/(mp4|webm|quicktime)(;.*)?$/i,
   // PDF, PPT, PPTX, DOC, DOCX — the Documents API's own list.
   'composer-document': DOCUMENT_MIME,
+  // The pictures the Library allowlist takes (`media-allowlist.ts`). The
+  // type is the client's claim; `POST items` checks the stored bytes.
+  'composer-image': /^image\/(jpeg|png|gif|webp|heic|heif|avif)$/i,
+  // A poster is a still frame the browser drew: JPEG, PNG or WebP.
+  'composer-thumbnail': /^image\/(jpeg|png|webp)$/i,
   // No GIF and no HEIC, unlike `image`: an avatar sits at 24-40px in a dozen
   // places at once, where an animated GIF is a dozen loops running behind a
   // list, and HEIC does not decode in Chrome or Firefox at all.
@@ -459,6 +478,118 @@ export class CloudflareR2Service {
   }
 
   /**
+   * The bytes of a stored object, or null when there is none. Refuses (413)
+   * an object over `maxBytes`, by its declared length first and by the bytes
+   * actually read after, so a wrong header cannot fill memory.
+   */
+  async getObject(key: string, maxBytes: number): Promise<Buffer | null> {
+    const client = this.getClient();
+    let res: { ContentLength?: number; Body?: unknown };
+    try {
+      res = await client.send(
+        new GetObjectCommand({ Bucket: this.bucket, Key: key }),
+      );
+    } catch (err) {
+      const name = (err as { name?: string }).name;
+      if (name === 'NoSuchKey' || name === 'NotFound') return null;
+      throw err;
+    }
+    const tooLarge = () =>
+      new PayloadTooLargeException(
+        `The stored file is over the ${maxBytes}-byte limit.`,
+      );
+    if (typeof res.ContentLength === 'number' && res.ContentLength > maxBytes) {
+      (res.Body as { destroy?: () => void } | undefined)?.destroy?.();
+      throw tooLarge();
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of res.Body as AsyncIterable<Uint8Array>) {
+      total += chunk.byteLength;
+      if (total > maxBytes) {
+        (res.Body as { destroy?: () => void }).destroy?.();
+        throw tooLarge();
+      }
+      chunks.push(Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks);
+  }
+
+  /**
+   * Bytes `start`..`end` (inclusive) of a stored object, or null when there
+   * is none: enough to read a picture's type and size without holding the
+   * whole file. Never keeps more than the range, whatever R2 sends back.
+   */
+  async getObjectRange(
+    key: string,
+    start: number,
+    end: number,
+  ): Promise<Buffer | null> {
+    const client = this.getClient();
+    let res: { Body?: unknown };
+    try {
+      res = await client.send(
+        new GetObjectCommand({
+          Bucket: this.bucket,
+          Key: key,
+          Range: `bytes=${start}-${end}`,
+        }),
+      );
+    } catch (err) {
+      const name = (err as { name?: string }).name;
+      if (name === 'NoSuchKey' || name === 'NotFound') return null;
+      throw err;
+    }
+    const want = end - start + 1;
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of res.Body as AsyncIterable<Uint8Array>) {
+      chunks.push(Buffer.from(chunk));
+      total += chunk.byteLength;
+      if (total >= want) {
+        (res.Body as { destroy?: () => void }).destroy?.();
+        break;
+      }
+    }
+    return Buffer.concat(chunks).subarray(0, want);
+  }
+
+  /**
+   * Writes bytes at a key the SERVER chose (a derived file, such as the JPEG
+   * copy of a picture Instagram needs). Never pass a client-supplied key.
+   */
+  async putObject(
+    key: string,
+    buffer: Buffer,
+    contentType: string,
+  ): Promise<{ key: string; publicUrl: string }> {
+    const client = this.getClient();
+    try {
+      await client.send(
+        new PutObjectCommand({
+          Bucket: this.bucket,
+          Key: key,
+          Body: buffer,
+          ContentType: contentType,
+        }),
+      );
+    } catch (err) {
+      this.logger.error(
+        `putObject failed — key=${key}, size=${buffer.length}: ${(err as Error).message}`,
+      );
+      throw new InternalServerErrorException(
+        'Failed to upload media to storage.',
+      );
+    }
+    return { key, publicUrl: `${this.publicUrlBase}/${key}` };
+  }
+
+  /** The public URL of a key in this bucket. */
+  publicUrlOf(key: string): string {
+    return `${this.publicUrlBase}/${key}`;
+  }
+
+  /**
    * Delete an object — used when the user cancels before send, or as part of
    * a cleanup sweep for messages that fail to send.
    */
@@ -500,6 +631,8 @@ const MIME_EXTENSIONS: Record<string, string> = {
   'image/gif': '.gif',
   'image/webp': '.webp',
   'image/heic': '.heic',
+  'image/heif': '.heif',
+  'image/avif': '.avif',
   'audio/webm': '.webm',
   'audio/ogg': '.ogg',
   'audio/mp4': '.m4a',

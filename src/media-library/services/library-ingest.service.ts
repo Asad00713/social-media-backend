@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import {
+  BadRequestException,
   Injectable,
   Logger,
   PayloadTooLargeException,
@@ -9,23 +10,32 @@ import {
   CloudinaryService,
   type UploadResult,
 } from '../../media/cloudinary.service';
+import { CloudflareR2Service } from '../../media/cloudflare-r2.service';
+import { imageWork } from '../../media/image-slots';
+import { inspectImage } from '../../media/image-tools';
+import {
+  fetchPublicMedia,
+  UnsafeMediaUrlError,
+} from '../../common/net/public-fetch';
 import { isStoredDocument, looksLikeDocument } from '../lib/document-file';
 import {
   assertAllowedMedia,
   mimeDisagrees,
   SNIFF_BYTES,
   storedFormatDisallowed,
+  type SniffedType,
 } from '../lib/media-allowlist';
 import { DocumentNeedsR2Exception } from '../lib/storage';
-import { MediaItemService, type MediaItemView } from './media-item.service';
-import { StorageQuotaService } from './storage-quota.service';
 import {
-  cloudinaryThumbFolder,
-  cloudinaryUploadFolder,
-} from './storage-object.service';
+  MediaItemService,
+  type MediaItemView,
+  type StoredUpload,
+} from './media-item.service';
+import { StorageQuotaService } from './storage-quota.service';
+import { cloudinaryUploadFolder } from './storage-object.service';
 
 export interface IngestResult {
-  upload: UploadResult;
+  upload: StoredUpload;
   libraryItem: MediaItemView | null;
 }
 
@@ -66,6 +76,16 @@ const UNTITLED = 'Untitled';
 /** The largest video poster `upload/file` takes with `purpose: 'thumbnail'` (M5). */
 export const THUMBNAIL_MAX_BYTES = 10 * 1024 * 1024;
 
+/**
+ * The most `upload/url` downloads: the 100 MB `upload/file` takes. The
+ * server now fetches the link itself (Cloudinary used to), so the cap and the
+ * time limit are ours to keep.
+ */
+export const REMOTE_MEDIA_MAX_BYTES = 100 * 1024 * 1024;
+
+/** How long `upload/url` waits for a link's bytes before giving up. */
+export const REMOTE_MEDIA_TIMEOUT_MS = 30_000;
+
 /** A file name without its extension, or 'Untitled'. */
 function itemName(fileName: string | undefined): string {
   const name = fileName?.trim() ?? '';
@@ -85,25 +105,6 @@ function nameFromUrl(url: string): string {
   }
 }
 
-/**
- * The first bytes of a base64 payload (with or without a data URI).
- *
- * Derived from `SNIFF_BYTES` rather than the 16 characters this carried
- * before. 16 characters decode to exactly 12 bytes, which happens to be
- * precisely what the longest signature reads (a RIFF type, or an ISO-BMFF
- * brand, both at offsets 8-12) — so the old width worked, with nothing to
- * spare. Deriving it means a signature that ever needs one more byte does not
- * silently start reporting every video as unrecognised.
- *
- * Base64 encodes 3 bytes per 4 characters, so the character count is 4/3 of
- * the bytes wanted, rounded up to a whole 4-character group.
- */
-function base64Head(data: string, bytes = SNIFF_BYTES): Buffer {
-  const comma = data.startsWith('data:') ? data.indexOf(',') + 1 : 0;
-  const chars = Math.ceil(bytes / 3) * 4;
-  return Buffer.from(data.slice(comma, comma + chars), 'base64');
-}
-
 /** The path of a URL, or the string itself when it does not parse. */
 function urlPath(url: string): string {
   try {
@@ -119,18 +120,11 @@ function mimeFromDataUri(data: string): string | undefined {
 }
 
 /**
- * A fresh location: `library/<ws>/<uuid>`, or `library-thumbs/<ws>/<uuid>`
- * for a poster, which `POST items` can never register as a Library item.
+ * A fresh Cloudinary location for a video: `library/<ws>/<uuid>`. Pictures
+ * no longer go to Cloudinary at all; R2 picks their keys.
  */
-function freshPublicId(
-  workspaceId: string,
-  purpose: 'library' | 'thumbnail' = 'library',
-): string {
-  const folder =
-    purpose === 'thumbnail'
-      ? cloudinaryThumbFolder(workspaceId)
-      : cloudinaryUploadFolder(workspaceId);
-  return `${folder}/${randomUUID()}`;
+function freshVideoPublicId(workspaceId: string): string {
+  return `${cloudinaryUploadFolder(workspaceId)}/${randomUUID()}`;
 }
 
 /**
@@ -139,10 +133,15 @@ function freshPublicId(
  * Library item (which re-checks under the workspace lock and deletes the
  * upload on 413).
  *
- * Every route here stores on Cloudinary, so every one refuses a document
- * (`DocumentNeedsR2Exception`): before the upload when the name, type or
- * bytes show one, and after it when only Cloudinary could tell (a URL), in
- * which case the stored copy is deleted again first.
+ * The server always holds the bytes now, so every check is made on them
+ * BEFORE anything is stored: a document is refused (`DocumentNeedsR2`), and
+ * anything that is not allowed media is refused (415).
+ *
+ * Pictures (and video posters) go to Cloudflare R2, read with sharp for their
+ * real size first. Cloudinary is no longer written for a picture: it keeps
+ * its legacy files (read + delete) and takes only the videos the server
+ * itself receives (a cloud-storage import, a video link), because Cloudinary
+ * reports their duration and R2 cannot.
  */
 @Injectable()
 export class LibraryIngestService {
@@ -150,11 +149,51 @@ export class LibraryIngestService {
 
   constructor(
     private readonly cloudinary: CloudinaryService,
+    private readonly r2: CloudflareR2Service,
     private readonly quota: StorageQuotaService,
     private readonly mediaItems: MediaItemService,
   ) {}
 
   async ingestBuffer(i: IngestBufferInput): Promise<IngestResult> {
+    return this.store(i, itemName(i.originalName));
+  }
+
+  /**
+   * Downloads a link and stores it like an upload. https only; the target
+   * must be on the public internet (checked after DNS and on every redirect,
+   * `fetchPublicMedia`); the body is capped and the wait is bounded.
+   */
+  async ingestRemoteUrl(i: IngestRemoteUrlInput): Promise<IngestResult> {
+    this.refuseDocument(i.resourceType, { name: urlPath(i.url) });
+    await this.assertFolder(i);
+    // Refuse a full workspace before downloading; `store` checks the real size.
+    await this.quota.assertCanStore(i.workspaceId, 1);
+    // The download and everything done with its bytes hold one of the
+    // process's image slots, so a burst of imports queues instead of
+    // stacking 100 MB buffers.
+    return imageWork.run(async () => {
+      const { buffer, contentType } = await this.download(i.url);
+      return this.store(
+        { ...i, buffer, mimeType: contentType, categoryId: i.categoryId },
+        nameFromUrl(i.url),
+      );
+    });
+  }
+
+  async ingestBase64(i: IngestBase64Input): Promise<IngestResult> {
+    const comma = i.data.startsWith('data:') ? i.data.indexOf(',') + 1 : 0;
+    const buffer = Buffer.from(i.data.slice(comma), 'base64');
+    return this.store(
+      { ...i, buffer, mimeType: mimeFromDataUri(i.data) },
+      UNTITLED,
+    );
+  }
+
+  /** The checks every path shares, then R2 for a picture, Cloudinary for a video. */
+  private async store(
+    i: IngestBufferInput,
+    name: string,
+  ): Promise<IngestResult> {
     const isThumbnail = i.purpose === 'thumbnail';
     // A poster is a small image whatever the client says (M5).
     if (isThumbnail && i.buffer.length > THUMBNAIL_MAX_BYTES) {
@@ -170,55 +209,119 @@ export class LibraryIngestService {
     // And then the allowlist, on the bytes themselves. `refuseDocument`
     // above answers "is this a document" - a DENYLIST, whose default is
     // allow, so an executable or a script renamed `cat.jpg` passed it.
-    this.assertMedia(i.buffer.subarray(0, SNIFF_BYTES), i.mimeType);
+    const found = this.assertMedia(
+      i.buffer.subarray(0, SNIFF_BYTES),
+      i.mimeType,
+    );
+    if (isThumbnail && found.kind !== 'image') {
+      throw new UnsupportedMediaTypeException('A thumbnail must be a picture.');
+    }
+    if (found.kind === 'image') {
+      return this.storeImage(i, name);
+    }
     await this.assertFolder(i);
     await this.quota.assertCanStore(i.workspaceId, i.buffer.length);
     const upload = await this.cloudinary.uploadFromBuffer(i.buffer, {
-      publicId: freshPublicId(i.workspaceId, i.purpose),
-      resourceType: isThumbnail ? 'image' : (i.resourceType ?? 'auto'),
+      publicId: freshVideoPublicId(i.workspaceId),
+      resourceType:
+        i.resourceType === 'image' ? 'auto' : (i.resourceType ?? 'auto'),
       tags: i.tags ?? [],
     });
     await this.refuseStoredDocument(upload);
-    if (isThumbnail) return { upload, libraryItem: null };
-    return this.save(i, upload, itemName(i.originalName), i.mimeType);
-  }
-
-  async ingestRemoteUrl(i: IngestRemoteUrlInput): Promise<IngestResult> {
-    this.refuseDocument(i.resourceType, { name: urlPath(i.url) });
-    await this.assertFolder(i);
-    // The size is unknown until Cloudinary has fetched it: refuse only a
-    // workspace that is already full; saving the item checks the real size.
-    await this.quota.assertCanStore(i.workspaceId, 1);
-    const upload = await this.cloudinary.uploadFromUrl(i.url, {
-      publicId: freshPublicId(i.workspaceId),
-      resourceType: i.resourceType,
-      tags: i.tags,
-    });
-    await this.refuseStoredDocument(upload);
-    // The bytes were never here to sniff, so the check happens after the
-    // fact on Cloudinary's own verdict - it decoded the file to store it.
     await this.refuseStoredNonMedia(upload);
-    return this.save(i, upload, nameFromUrl(i.url));
+    return this.save(i, upload, name, i.mimeType);
   }
 
-  async ingestBase64(i: IngestBase64Input): Promise<IngestResult> {
-    this.refuseDocument(i.resourceType, {
-      mimeType: mimeFromDataUri(i.data),
-      head: base64Head(i.data),
-    });
-    this.assertMedia(base64Head(i.data), mimeFromDataUri(i.data));
+  /**
+   * A picture, onto R2. sharp reads its real size and refuses (415) bytes
+   * that carry a picture's signature but do not decode, before anything is
+   * stored or any storage is counted.
+   */
+  private async storeImage(
+    i: IngestBufferInput,
+    name: string,
+  ): Promise<IngestResult> {
+    const isThumbnail = i.purpose === 'thumbnail';
+    const info = await inspectImage(i.buffer);
     await this.assertFolder(i);
-    await this.quota.assertCanStore(
-      i.workspaceId,
-      Math.floor((i.data.length * 3) / 4),
-    );
-    const upload = await this.cloudinary.uploadFromBase64(i.data, {
-      publicId: freshPublicId(i.workspaceId),
-      resourceType: i.resourceType,
-      tags: i.tags,
+    await this.quota.assertCanStore(i.workspaceId, i.buffer.length);
+    const stored = await this.r2.uploadBuffer({
+      kind: isThumbnail ? 'composer-thumbnail' : 'composer-image',
+      workspaceId: i.workspaceId,
+      buffer: i.buffer,
+      contentType: info.mime,
     });
-    await this.refuseStoredDocument(upload);
-    return this.save(i, upload, UNTITLED, mimeFromDataUri(i.data));
+    const upload: StoredUpload = {
+      storageProvider: 'r2',
+      publicId: stored.key,
+      url: stored.publicUrl,
+      secureUrl: stored.publicUrl,
+      format: info.ext,
+      resourceType: 'image',
+      bytes: i.buffer.length,
+      ...(info.width !== null ? { width: info.width } : {}),
+      ...(info.height !== null ? { height: info.height } : {}),
+    };
+    if (isThumbnail) return { upload, libraryItem: null };
+    // The type the bytes are, not the client's claim.
+    return this.save(i, upload, name, info.mime);
+  }
+
+  /** A link's bytes, or a 400/413 that says why it could not be read. */
+  private async download(
+    url: string,
+  ): Promise<{ buffer: Buffer; contentType: string | undefined }> {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw new BadRequestException('That link is not a valid URL.');
+    }
+    if (parsed.protocol !== 'https:') {
+      throw new BadRequestException('Only https:// links can be imported.');
+    }
+    try {
+      const res = await fetchPublicMedia(url, {
+        httpsOnly: true,
+        maxBytes: REMOTE_MEDIA_MAX_BYTES,
+        signal: AbortSignal.timeout(REMOTE_MEDIA_TIMEOUT_MS),
+      });
+      if (!res.ok) {
+        throw new BadRequestException(
+          `That link could not be downloaded (HTTP ${res.status}).`,
+        );
+      }
+      const buffer = Buffer.from(await res.arrayBuffer());
+      const contentType =
+        res.headers.get('content-type')?.split(';')[0].trim() || undefined;
+      return { buffer, contentType };
+    } catch (error) {
+      if (error instanceof BadRequestException) throw error;
+      if (this.isTooLarge(error)) {
+        throw new PayloadTooLargeException(
+          `That file is over the ${REMOTE_MEDIA_MAX_BYTES / (1024 * 1024)} MB limit.`,
+        );
+      }
+      // Never echo the resolved address or the network error to the client.
+      this.logger.warn(
+        `Could not download ${parsed.host}: ${
+          error instanceof Error ? error.name : String(error)
+        }`,
+      );
+      throw new BadRequestException('That link could not be downloaded.');
+    }
+  }
+
+  /** The cap fired, on the declared length or while the body streamed. */
+  private isTooLarge(error: unknown): boolean {
+    let e: unknown = error;
+    for (let depth = 0; e && depth < 3; depth++) {
+      if (e instanceof UnsafeMediaUrlError && e.reason === 'too_large') {
+        return true;
+      }
+      e = (e as { cause?: unknown }).cause;
+    }
+    return false;
   }
 
   /**
@@ -235,27 +338,13 @@ export class LibraryIngestService {
   }
 
   /**
-   * Refuses an upload Cloudinary stored whose format is not allowed media,
-   * deleting the stored copy first.
-   *
-   * For `ingestRemoteUrl`, where the server hands over a URL and never holds
-   * the bytes. Same shape as `refuseStoredDocument`, and for the same reason:
-   * the only evidence available is what Cloudinary found when it decoded the
-   * file.
+   * Refuses a video Cloudinary stored whose format is not allowed media,
+   * deleting the stored copy first. The sniffer lets any ISO-BMFF brand
+   * through as MP4; Cloudinary decodes it and reports the real format.
    */
   private async refuseStoredNonMedia(upload: UploadResult): Promise<void> {
     if (!storedFormatDisallowed(upload)) return;
-    if (!upload.existing) {
-      try {
-        await this.cloudinary.delete(upload.publicId, upload.resourceType);
-      } catch (error) {
-        this.logger.warn(
-          `Could not delete refused upload ${upload.publicId}: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-      }
-    }
+    await this.deleteRefused(upload, 'upload');
     throw new UnsupportedMediaTypeException(
       `A ${upload.format ?? upload.resourceType} file cannot be stored in the Library.`,
     );
@@ -271,35 +360,44 @@ export class LibraryIngestService {
    * decided; the mismatch is worth seeing because a deliberate one is what an
    * upload attack looks like.
    */
-  private assertMedia(head: Buffer, declaredMime: string | undefined): void {
+  private assertMedia(
+    head: Buffer,
+    declaredMime: string | undefined,
+  ): SniffedType {
     const found = assertAllowedMedia(head);
     if (mimeDisagrees(declaredMime, found)) {
       this.logger.warn(
         `Upload declared ${declaredMime} but its bytes are ${found.mime}; storing as ${found.mime}`,
       );
     }
+    return found;
   }
 
   /**
-   * Refuses a document Cloudinary has already stored (a URL whose bytes the
-   * server never saw, or a file nothing gave away): its copy is deleted, so
-   * no document is left on Cloudinary. An `existing` asset is someone else's
-   * and is left alone.
+   * Refuses a document Cloudinary stored anyway (nothing in the bytes gave
+   * it away): its copy is deleted, so no document is left on Cloudinary. An
+   * `existing` asset is someone else's and is left alone.
    */
   private async refuseStoredDocument(upload: UploadResult): Promise<void> {
     if (!isStoredDocument(upload)) return;
-    if (!upload.existing) {
-      try {
-        await this.cloudinary.delete(upload.publicId, upload.resourceType);
-      } catch (error) {
-        this.logger.warn(
-          `Could not delete refused document ${upload.publicId}: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-      }
-    }
+    await this.deleteRefused(upload, 'document');
     throw new DocumentNeedsR2Exception();
+  }
+
+  private async deleteRefused(
+    upload: UploadResult,
+    what: string,
+  ): Promise<void> {
+    if (upload.existing) return;
+    try {
+      await this.cloudinary.delete(upload.publicId, upload.resourceType);
+    } catch (error) {
+      this.logger.warn(
+        `Could not delete refused ${what} ${upload.publicId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
   }
 
   /** A bad folder fails before any bytes are stored. */
@@ -317,7 +415,7 @@ export class LibraryIngestService {
    */
   private async save(
     i: IngestBase,
-    upload: UploadResult,
+    upload: StoredUpload,
     name: string,
     mimeType?: string,
   ): Promise<IngestResult> {
