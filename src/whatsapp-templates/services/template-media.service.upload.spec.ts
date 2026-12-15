@@ -350,6 +350,168 @@ describe('TemplateMediaService (Resumable Upload)', () => {
     expect(sessions()).toHaveLength(0);
   });
 
+  describe('a meta sample only comes from Meta’s media hosts', () => {
+    /** A VIDEO header with a Meta sample, or (`onCard`) the same on card 1. */
+    const videoHeader = (url: string, onCard?: 'card') =>
+      onCard
+        ? carouselWith([
+            {
+              ...cardWith(),
+              header: {
+                format: 'VIDEO',
+                sample: { source: 'meta', url },
+                whenSending: 'template_file',
+              },
+            },
+          ])
+        : specWith({
+            header: {
+              format: 'VIDEO',
+              sample: { source: 'meta', url },
+              whenSending: 'template_file',
+            },
+          });
+    const refusedIssue = (path: string) => ({
+      path,
+      rule: 'header.sample',
+      message: 'The file was refused. Pick an MP4 or 3GPP under 16 MB.',
+    });
+    const redirectTo = (location: string) =>
+      new Response(null, { status: 302, headers: { location } });
+
+    it('a URL off Meta’s hosts is a 422 on its path; nothing is fetched', async () => {
+      const { service } = make({ tokenAppId: APP_ID });
+      const err = await errorOf(
+        service.uploadSamples({
+          workspaceId: WS,
+          wabaId: WABA,
+          accessToken: TOKEN,
+          spec: videoHeader('https://evil.example/latte.mp4'),
+        }),
+      );
+      expect(err.status).toBe(422);
+      expect(err.body).toMatchObject({
+        code: 'VALIDATION_FAILED',
+        details: { issues: [refusedIssue('header.sample')] },
+      });
+      expect(undici).not.toHaveBeenCalled();
+      expect(graphCalls).toHaveLength(0);
+    });
+
+    it('a redirect from Meta’s host to another host is a 422; the other host is never asked', async () => {
+      const { service } = make({ tokenAppId: APP_ID });
+      undici.mockResolvedValueOnce(
+        redirectTo('https://evil.example/latte.mp4'),
+      );
+      const err = await errorOf(
+        service.uploadSamples({
+          workspaceId: WS,
+          wabaId: WABA,
+          accessToken: TOKEN,
+          spec: videoHeader(META_URL),
+        }),
+      );
+      expect(err.status).toBe(422);
+      expect(err.body).toMatchObject({
+        code: 'VALIDATION_FAILED',
+        details: { issues: [refusedIssue('header.sample')] },
+      });
+      expect((undici.mock.calls as [string][]).map((c) => c[0])).toEqual([
+        META_URL,
+      ]);
+      expect(sessions()).toHaveLength(0);
+    });
+
+    it('a redirect off Meta’s hosts on a card is refused on the card’s path', async () => {
+      const { service } = make({ tokenAppId: APP_ID });
+      undici.mockResolvedValueOnce(
+        redirectTo('http://169.254.169.254/latest/meta-data/'),
+      );
+      const err = await errorOf(
+        service.uploadSamples({
+          workspaceId: WS,
+          wabaId: WABA,
+          accessToken: TOKEN,
+          spec: videoHeader(META_URL, 'card'),
+        }),
+      );
+      expect(err.status).toBe(422);
+      expect(err.body).toMatchObject({
+        details: {
+          issues: [refusedIssue('carousel.cards.0.header.sample')],
+        },
+      });
+      expect(undici).toHaveBeenCalledTimes(1);
+    });
+
+    it('a redirect between Meta’s hosts is followed', async () => {
+      const { service } = make({ tokenAppId: APP_ID });
+      undici
+        .mockResolvedValueOnce(
+          redirectTo('https://mmg.whatsapp.net/v/t62/latte.mp4'),
+        )
+        .mockResolvedValueOnce(
+          new Response(bodyOf(2_000, 1), {
+            status: 200,
+            headers: { 'content-type': 'video/mp4' },
+          }),
+        );
+      const handles = await service.uploadSamples({
+        workspaceId: WS,
+        wabaId: WABA,
+        accessToken: TOKEN,
+        spec: videoHeader(META_URL),
+      });
+      expect(handles).toEqual({ header: '4::aW1hZ2U' });
+      expect((undici.mock.calls as [string][]).map((c) => c[0])).toEqual([
+        META_URL,
+        'https://mmg.whatsapp.net/v/t62/latte.mp4',
+      ]);
+    });
+  });
+
+  it('a library sample still follows a redirect to any public host (no Meta allowlist)', async () => {
+    const { service } = make({
+      tokenAppId: APP_ID,
+      library: [
+        {
+          name: 'weekend-box.jpg',
+          fileUrl: LIBRARY_URL,
+          mimeType: 'image/jpeg',
+          fileSize: 412_000,
+        },
+      ],
+    });
+    undici
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 302,
+          headers: { location: 'https://images.example.org/weekend-box.jpg' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(bodyOf(1_000), {
+          status: 200,
+          headers: { 'content-type': 'image/jpeg' },
+        }),
+      );
+    const handles = await service.uploadSamples({
+      workspaceId: WS,
+      wabaId: WABA,
+      accessToken: TOKEN,
+      spec: imageHeader({
+        source: 'library',
+        mediaItemId: ITEM,
+        url: LIBRARY_URL,
+        name: 'weekend-box.jpg',
+        mimeType: 'image/jpeg',
+        sizeBytes: 1_000,
+      }),
+    });
+    expect(handles).toEqual({ header: '4::aW1hZ2U' });
+    expect(undici).toHaveBeenCalledTimes(2);
+  });
+
   it('a library sample: bytes by undici from media_items.file_url', async () => {
     const { service } = make({
       tokenAppId: APP_ID,

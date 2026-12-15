@@ -4,7 +4,10 @@ import type { DbType } from '../../drizzle/db';
 import { DRIZZLE } from '../../drizzle/drizzle.module';
 import { mediaItems } from '../../drizzle/schema/media-library.schema';
 import { whatsappWabaStates } from '../../drizzle/schema/whatsapp-template-records.schema';
-import { fetchPublicMedia } from '../../common/net/public-fetch';
+import {
+  fetchPublicMedia,
+  UnsafeMediaUrlError,
+} from '../../common/net/public-fetch';
 import { MetaGraphError } from '../../channels/services/meta-graph';
 import {
   CloudflareR2Service,
@@ -35,6 +38,11 @@ export type ResolvedSample =
       /** Null for a Meta URL: the type is read from the download. */
       mimeType: string | null;
       maxBytes: number;
+      /**
+       * A Meta URL: downloaded only from `META_MEDIA_HOSTS`, on the first
+       * URL and on every redirect hop.
+       */
+      metaHostsOnly: boolean;
     };
 
 interface SampleFile {
@@ -56,6 +64,26 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** A sample download gets this long; Meta's own upload has 120 s. */
 const DOWNLOAD_TIMEOUT_MS = 60_000;
+
+/**
+ * The only hosts a `meta` sample is downloaded from: Meta's media CDNs. The
+ * URL is the client's, so without this list our server would fetch any public
+ * URL for it. A host matches when it IS an entry or ends with `.` + an entry.
+ * Meta answers template header examples on `scontent.whatsapp.net` (the GET
+ * fixtures); the rest are Meta's other media hosts.
+ */
+export const META_MEDIA_HOSTS = [
+  'whatsapp.net',
+  'fbcdn.net',
+  'cdninstagram.com',
+  'lookaside.fbsbx.com',
+] as const;
+
+/** True when `host` (a `URL.hostname`) is one of `META_MEDIA_HOSTS`. */
+export function isMetaMediaHost(host: string): boolean {
+  const h = host.toLowerCase();
+  return META_MEDIA_HOSTS.some((d) => h === d || h.endsWith(`.${d}`));
+}
 
 const bareType = (mimeType: string) =>
   mimeType.split(';')[0].trim().toLowerCase();
@@ -138,14 +166,7 @@ export class TemplateMediaService {
     ref: MediaRef,
     path = 'header.sample',
   ): Promise<ResolvedSample> {
-    const refused = () =>
-      validationFailed([
-        {
-          path,
-          rule: 'header.sample',
-          message: `The file was refused. ${REFUSED_HINT[format]}`,
-        },
-      ]);
+    const refused = () => this.refusedSample(format, path);
 
     switch (ref.source) {
       case 'upload': {
@@ -207,6 +228,7 @@ export class TemplateMediaService {
           name: row.name,
           mimeType: row.mimeType,
           maxBytes: MEDIA[format].maxBytes,
+          metaHostsOnly: false,
         };
       }
       case 'meta': {
@@ -217,6 +239,7 @@ export class TemplateMediaService {
           throw refused();
         }
         if (parsed.protocol !== 'https:') throw refused();
+        if (!isMetaMediaHost(parsed.hostname)) throw refused();
         const last = parsed.pathname.split('/').filter(Boolean).pop();
         let name = 'sample';
         if (last) {
@@ -232,6 +255,7 @@ export class TemplateMediaService {
           name,
           mimeType: null,
           maxBytes: MEDIA[format].maxBytes,
+          metaHostsOnly: true,
         };
       }
       default:
@@ -285,7 +309,7 @@ export class TemplateMediaService {
 
     const handles: MediaHandles = {};
     for (const { slot, sample } of resolved) {
-      const file = await this.bytesOf(slot.format, sample);
+      const file = await this.bytesOf(slot.format, sample, slot.path);
       const handle = await this.uploadOne(i, appId, file);
       if (slot.slot === 'header') handles.header = handle;
       else (handles.cards ??= [])[slot.slot] = handle;
@@ -329,6 +353,17 @@ export class TemplateMediaService {
     );
   }
 
+  /** The 422 for a sample that is not ours to use, on its `path`. */
+  private refusedSample(format: MediaFormat, path: string): HttpException {
+    return validationFailed([
+      {
+        path,
+        rule: 'header.sample',
+        message: `The file was refused. ${REFUSED_HINT[format]}`,
+      },
+    ]);
+  }
+
   /** The media samples of a spec, header first, then cards in order. */
   private sampleSlots(spec: TemplateSpec): SampleSlot[] {
     const slots: SampleSlot[] = [];
@@ -357,10 +392,15 @@ export class TemplateMediaService {
     return slots;
   }
 
-  /** The sample's bytes, capped at its format's size. */
+  /**
+   * The sample's bytes, capped at its format's size. A Meta URL that
+   * redirects off Meta's media hosts is the same 422 as one that starts off
+   * them, and the off-list hop is never requested.
+   */
   private async bytesOf(
     format: MediaFormat,
     sample: ResolvedSample,
+    path: string,
   ): Promise<{ name: string; type: string; bytes: Buffer }> {
     if (sample.kind === 'r2') {
       let bytes: Buffer | null;
@@ -384,6 +424,7 @@ export class TemplateMediaService {
       const res = await fetchPublicMedia(sample.url, {
         maxBytes: sample.maxBytes,
         httpsOnly: true,
+        ...(sample.metaHostsOnly ? { allowHost: isMetaMediaHost } : {}),
         signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
       });
       if (!res.ok) {
@@ -394,6 +435,13 @@ export class TemplateMediaService {
       downloadedType = res.headers.get('content-type') ?? '';
     } catch (err) {
       this.logger.warn(`Sample download failed: ${(err as Error).message}`);
+      if (
+        sample.metaHostsOnly &&
+        err instanceof UnsafeMediaUrlError &&
+        err.reason === 'unsafe'
+      ) {
+        throw this.refusedSample(format, path);
+      }
       throw templateError('HEADER_UPLOAD_FAILED');
     }
     if (bytes.length === 0) throw templateError('HEADER_UPLOAD_FAILED');

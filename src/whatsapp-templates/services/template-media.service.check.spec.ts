@@ -11,6 +11,7 @@ jest.mock('undici', () => ({
   ),
 }));
 
+import { fetch as undiciFetch } from 'undici';
 import { CloudflareR2Service } from '../../media/cloudflare-r2.service';
 import { formatBytes } from '../lib/format-bytes';
 import type { MediaRef } from '../types/template-spec.types';
@@ -20,6 +21,8 @@ import { TemplateMediaService } from './template-media.service';
 const WS = '11111111-1111-4111-8111-111111111111';
 const OTHER_WS = '22222222-2222-4222-8222-222222222222';
 const ITEM = '33333333-3333-4333-8333-333333333333';
+
+const undici = undiciFetch as unknown as jest.Mock;
 
 function fakeDb(rows: unknown[] = []) {
   let where: SQL | undefined;
@@ -85,6 +88,7 @@ describe('TemplateMediaService (checks)', () => {
     jest
       .spyOn(global, 'fetch')
       .mockRejectedValue(new Error('global fetch is stubbed in this spec'));
+    undici.mockClear();
     r2 = realR2();
     verify = jest.spyOn(r2, 'verifyObject');
   });
@@ -313,6 +317,7 @@ describe('TemplateMediaService (checks)', () => {
         name: 'weekend-box.jpg',
         mimeType: 'image/jpeg',
         maxBytes: MEDIA.IMAGE.maxBytes,
+        metaHostsOnly: false,
       });
       const { sql, params } = whereSql();
       expect(sql).toContain('"workspace_id"');
@@ -372,8 +377,59 @@ describe('TemplateMediaService (checks)', () => {
         name: 'latte.mp4',
         mimeType: null,
         maxBytes: MEDIA.VIDEO.maxBytes,
+        metaHostsOnly: true,
       });
     });
+
+    it.each([
+      'https://scontent.whatsapp.net/v/t61/a.jpg',
+      'https://mmg.whatsapp.net/v/t62/a.jpg',
+      'https://scontent-lhr8-1.xx.fbcdn.net/v/t39/a.jpg',
+      'https://scontent.cdninstagram.com/v/a.jpg',
+      'https://lookaside.fbsbx.com/whatsapp_business/attachments/?mid=1',
+    ])('takes a Meta URL on Meta’s media hosts: %s', async (url) => {
+      const { service } = make();
+      await expect(
+        service.resolveSample(WS, 'IMAGE', { source: 'meta', url }),
+      ).resolves.toMatchObject({ kind: 'url', url, metaHostsOnly: true });
+    });
+
+    it.each([
+      'https://evil.example/a.jpg',
+      'https://whatsapp.net.evil.example/a.jpg',
+      'https://evilwhatsapp.net/a.jpg',
+      'https://fbsbx.com/a.jpg',
+      'https://other.fbsbx.com/a.jpg',
+      'https://graph.facebook.com/v23.0/me',
+      'https://169.254.169.254/latest/meta-data/',
+    ])(
+      'refuses a Meta URL off Meta’s media hosts, on its path: %s',
+      async (url) => {
+        const { service } = make();
+        const { status, body } = await errorOf(
+          service.resolveSample(
+            WS,
+            'IMAGE',
+            { source: 'meta', url },
+            'carousel.cards.1.header.sample',
+          ),
+        );
+        expect(status).toBe(422);
+        expect(body).toMatchObject({
+          code: 'VALIDATION_FAILED',
+          details: {
+            issues: [
+              {
+                path: 'carousel.cards.1.header.sample',
+                rule: 'header.sample',
+                message: 'The file was refused. Pick a JPG or PNG under 5 MB.',
+              },
+            ],
+          },
+        });
+        expect(undici).not.toHaveBeenCalled();
+      },
+    );
 
     it.each([
       'http://scontent.whatsapp.net/a.jpg',
