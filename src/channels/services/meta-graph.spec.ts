@@ -103,6 +103,18 @@ describe('metaNetworkError', () => {
   });
 });
 
+describe('metaNetworkError cause', () => {
+  it('keeps the original error as the cause, message unchanged', () => {
+    const original = new TypeError('fetch failed');
+    const e = metaNetworkError(original);
+    expect(e.cause).toBe(original);
+    expect(e.message).toBe('fetch failed');
+  });
+  it('has no cause entry for a Graph envelope error', () => {
+    expect(metaGraphErrorFrom(400, {}, 'x').cause).toBeUndefined();
+  });
+});
+
 describe('isMetaGraphError', () => {
   it('is true only for MetaGraphError', () => {
     expect(isMetaGraphError(metaNetworkError('x'))).toBe(true);

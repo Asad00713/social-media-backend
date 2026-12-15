@@ -46,8 +46,9 @@ export class WhatsAppApiError extends Error {
   constructor(
     message: string,
     readonly code: number | null,
+    cause?: unknown,
   ) {
-    super(message);
+    super(message, cause === undefined ? undefined : { cause });
     this.name = 'WhatsAppApiError';
   }
 }
@@ -61,6 +62,8 @@ export interface MetaGraphErrorInit {
   userTitle: string | null;
   userMessage: string | null;
   fbtraceId: string | null;
+  /** The underlying error, when the failure is not a Graph envelope. */
+  cause?: unknown;
 }
 
 /** A failed Graph call with every field Meta returns in its `error` envelope. */
@@ -73,7 +76,7 @@ export class MetaGraphError extends WhatsAppApiError {
   readonly fbtraceId: string | null;
 
   constructor(init: MetaGraphErrorInit) {
-    super(init.message, init.code);
+    super(init.message, init.code, init.cause);
     this.name = 'MetaGraphError';
     this.httpStatus = init.httpStatus;
     this.subcode = init.subcode;
@@ -123,6 +126,7 @@ export function metaNetworkError(err: unknown): MetaGraphError {
     userTitle: null,
     userMessage: null,
     fbtraceId: null,
+    cause: err,
   });
 }
 

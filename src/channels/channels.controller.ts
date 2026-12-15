@@ -32,11 +32,7 @@ import {
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
-import {
-  WhatsAppLaunch,
-  WhatsAppLaunchGuard,
-  whatsAppComingSoon,
-} from './whatsapp-launch';
+import { WhatsAppLaunchGuard } from './whatsapp-launch';
 import { RequireCapability } from '../workspace-members/require-capability.decorator';
 import { PublicChannelsInterceptor } from './lib/public-channels.interceptor';
 import { WorkspaceAccessService } from '../workspace-members/workspace-access.service';
@@ -203,23 +199,25 @@ export class ChannelsController {
     private readonly channelConnect: ChannelConnectService,
     private readonly connectLinkAccess: ConnectLinkAccessService,
     private readonly connectLinkConnect: ConnectLinkConnectService,
-    private readonly whatsAppLaunch: WhatsAppLaunch,
   ) {}
 
   /**
-   * The generic connect routes (`oauth/initiate`, `complete-oauth`,
-   * `reconnect`) take the platform from the request, so they cannot carry
-   * `WhatsAppLaunchGuard` (it would close every platform). They ask this
-   * instead: a WhatsApp request from someone WhatsApp is not open for is a 403
-   * `WHATSAPP_COMING_SOON`, before any state is stored or channel created.
-   * Any other platform passes untouched.
+   * ONE rule for the generic connect routes (`oauth/initiate`, `complete-oauth`,
+   * `reconnect`), which take the platform from the request: WhatsApp is refused
+   * for EVERYONE, testers included. It connects only through Embedded Signup or
+   * manual connect (both verify with Meta); the generic OAuth callback has no
+   * WhatsApp branch, and `complete-oauth` would store any phone-number id and
+   * token unverified, letting a caller squat a real business's number (inbound
+   * routing picks the oldest channel for a `phone_number_id`).
    */
-  private assertWhatsAppOpenFor(
-    platform: string | null | undefined,
-    email: string | null | undefined,
-  ): void {
-    if (platform === 'whatsapp' && !this.whatsAppLaunch.isEnabledFor(email)) {
-      throw whatsAppComingSoon();
+  private assertNotWhatsApp(platform: string | null | undefined): void {
+    if (platform === 'whatsapp') {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'WHATSAPP_CONNECT_ROUTE',
+        message: 'Connect WhatsApp from Channels.',
+      });
     }
   }
 
@@ -314,7 +312,7 @@ export class ChannelsController {
     @CurrentUser() user: { userId: string; email: string },
     @Body() dto: InitiateOAuthDto,
   ) {
-    this.assertWhatsAppOpenFor(dto.platform, user.email);
+    this.assertNotWhatsApp(dto.platform);
     return await this.oauthService.initiateOAuth(workspaceId, user.userId, {
       ...dto,
       additionalData: teamOAuthStateData(dto.additionalData),
@@ -1208,19 +1206,7 @@ export class ChannelsController {
     @CurrentUser() user: { userId: string; email: string },
     @Body() dto: CreateChannelDto,
   ) {
-    // WhatsApp is never created from caller-supplied account data: this route
-    // would store any phone-number id and token without asking Meta, and inbound
-    // routing picks the oldest channel for a number, so it could squat a real
-    // business's number. It connects only through Embedded Signup or the manual
-    // connect route, which verify with Meta. Refused for EVERYONE, testers too.
-    if (dto.platform === 'whatsapp') {
-      throw new BadRequestException({
-        statusCode: 400,
-        error: 'Bad Request',
-        code: 'WHATSAPP_CONNECT_ROUTE',
-        message: 'Connect WhatsApp from Channels.',
-      });
-    }
+    this.assertNotWhatsApp(dto.platform);
     return await this.channelService.createChannel(
       workspaceId,
       user.userId,
@@ -1510,7 +1496,7 @@ export class ChannelsController {
       parseInt(channelId, 10),
       workspaceId,
     );
-    this.assertWhatsAppOpenFor(channel.platform, user.email);
+    this.assertNotWhatsApp(channel.platform);
 
     return await this.oauthService.initiateOAuth(workspaceId, user.userId, {
       platform: channel.platform as SupportedPlatform,

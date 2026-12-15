@@ -1,11 +1,9 @@
 /* eslint-disable @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call -- the controller is built with Object.create and its collaborators are set by name */
 import 'reflect-metadata';
-import { ForbiddenException } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
+import { BadRequestException } from '@nestjs/common';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { ChannelsController } from './channels.controller';
-import { WHATSAPP_COMING_SOON_CODE, WhatsAppLaunch } from './whatsapp-launch';
 
 /**
  * Two layers, because there are two kinds of WhatsApp connect entry point.
@@ -16,9 +14,10 @@ import { WHATSAPP_COMING_SOON_CODE, WhatsAppLaunch } from './whatsapp-launch';
  *    would need the whole channels graph, and what can silently break is the
  *    wiring -- a guard missing, or listed BEFORE `JwtAuthGuard` so `req.user`
  *    is still empty when it runs.
- * 2. The GENERIC routes (`oauth/initiate`, `reconnect`) take
- *    the platform from the request, so a guard would close every platform. They
- *    check inside the handler instead; that is behavioural, below.
+ * 2. The GENERIC routes (`oauth/initiate`, `complete-oauth`, `reconnect`)
+ *    take the platform from the request, so a guard would close every
+ *    platform. They refuse WhatsApp for everyone inside the handler instead
+ *    (400 WHATSAPP_CONNECT_ROUTE); that is behavioural, below.
  */
 const src = readFileSync(join(__dirname, 'channels.controller.ts'), 'utf8');
 
@@ -74,7 +73,7 @@ describe('WhatsApp connect gate (dedicated routes, source level)', () => {
   });
 });
 
-describe('WhatsApp connect gate (generic routes, behavioural)', () => {
+describe('WhatsApp on the generic OAuth routes (behavioural)', () => {
   const WS = '11111111-1111-4111-8111-111111111111';
   const saved = {
     enabled: process.env.WHATSAPP_ENABLED,
@@ -109,45 +108,42 @@ describe('WhatsApp connect gate (generic routes, behavioural)', () => {
     const c: any = Object.create(ChannelsController.prototype);
     c.oauthService = { initiateOAuth };
     c.channelService = { createChannel, getChannelById };
-    c.whatsAppLaunch = new WhatsAppLaunch({
-      get: (k: string) => process.env[k],
-    } as unknown as ConfigService);
     return { c, initiateOAuth, createChannel, getChannelById };
   }
 
+  /** WhatsApp is refused for EVERYONE: one 400, its own code, no launch switch. */
   async function refusal(p: Promise<unknown>) {
     const err = await p.then(
       () => null,
       (e: unknown) => e,
     );
-    expect(err).toBeInstanceOf(ForbiddenException);
-    expect((err as ForbiddenException).getResponse()).toMatchObject({
-      statusCode: 403,
-      code: WHATSAPP_COMING_SOON_CODE,
+    expect(err).toBeInstanceOf(BadRequestException);
+    expect((err as BadRequestException).getResponse()).toEqual({
+      statusCode: 400,
+      error: 'Bad Request',
+      code: 'WHATSAPP_CONNECT_ROUTE',
+      message: 'Connect WhatsApp from Channels.',
     });
   }
 
+  const WHO: Array<[string, { userId: string; email: string }, string?]> = [
+    ['a tester', TESTER],
+    ['a non-tester', STRANGER],
+    ['anyone when WHATSAPP_ENABLED=true', STRANGER, 'true'],
+  ];
+
   describe('POST oauth/initiate', () => {
-    it('refuses a non-tester asking for whatsapp, before any state is stored', async () => {
-      const { c, initiateOAuth } = build();
-      await refusal(c.initiateOAuth(WS, STRANGER, { platform: 'whatsapp' }));
-      expect(initiateOAuth).not.toHaveBeenCalled();
-    });
+    it.each(WHO)(
+      'refuses %s, before any state is stored',
+      async (_n, user, enabled) => {
+        if (enabled) process.env.WHATSAPP_ENABLED = enabled;
+        const { c, initiateOAuth } = build();
+        await refusal(c.initiateOAuth(WS, user, { platform: 'whatsapp' }));
+        expect(initiateOAuth).not.toHaveBeenCalled();
+      },
+    );
 
-    it('lets a tester through', async () => {
-      const { c, initiateOAuth } = build();
-      await c.initiateOAuth(WS, TESTER, { platform: 'whatsapp' });
-      expect(initiateOAuth).toHaveBeenCalledTimes(1);
-    });
-
-    it('lets everyone through once WHATSAPP_ENABLED is "true"', async () => {
-      process.env.WHATSAPP_ENABLED = 'true';
-      const { c, initiateOAuth } = build();
-      await c.initiateOAuth(WS, STRANGER, { platform: 'whatsapp' });
-      expect(initiateOAuth).toHaveBeenCalledTimes(1);
-    });
-
-    it('never touches another platform', async () => {
+    it('leaves another platform unchanged', async () => {
       const { c, initiateOAuth } = build();
       await c.initiateOAuth(WS, STRANGER, { platform: 'linkedin' });
       expect(initiateOAuth).toHaveBeenCalledTimes(1);
@@ -155,22 +151,29 @@ describe('WhatsApp connect gate (generic routes, behavioural)', () => {
   });
 
   describe('POST :channelId/reconnect', () => {
-    it('refuses a non-tester reconnecting a whatsapp channel', async () => {
-      const { c, initiateOAuth } = build('whatsapp');
-      await refusal(c.reconnectChannel(WS, '7', STRANGER));
-      expect(initiateOAuth).not.toHaveBeenCalled();
-    });
+    it.each(WHO)(
+      'refuses %s reconnecting a whatsapp channel',
+      async (_n, user, enabled) => {
+        if (enabled) process.env.WHATSAPP_ENABLED = enabled;
+        const { c, initiateOAuth } = build('whatsapp');
+        await refusal(c.reconnectChannel(WS, '7', user));
+        expect(initiateOAuth).not.toHaveBeenCalled();
+      },
+    );
 
-    it('lets a tester through', async () => {
-      const { c, initiateOAuth } = build('whatsapp');
-      await c.reconnectChannel(WS, '7', TESTER);
-      expect(initiateOAuth).toHaveBeenCalledTimes(1);
-    });
-
-    it("never touches another platform's channel", async () => {
+    it("leaves another platform's channel unchanged", async () => {
       const { c, initiateOAuth } = build('linkedin');
       await c.reconnectChannel(WS, '7', STRANGER);
       expect(initiateOAuth).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('POST complete-oauth', () => {
+    it.each(WHO)('refuses %s', async (_n, user, enabled) => {
+      if (enabled) process.env.WHATSAPP_ENABLED = enabled;
+      const { c, createChannel } = build();
+      await refusal(c.completeOAuth(WS, user, { platform: 'whatsapp' }));
+      expect(createChannel).not.toHaveBeenCalled();
     });
   });
 });
