@@ -124,7 +124,7 @@ const SUB = {
 } as const;
 
 /** The frontend's `MEDIA_COPY[format].refusedHint`. */
-const REFUSED_HINT: Record<MediaFormat, string> = {
+export const REFUSED_HINT: Record<MediaFormat, string> = {
   IMAGE: 'Pick a JPG or PNG under 5 MB.',
   VIDEO: 'Pick an MP4 or 3GPP under 16 MB.',
   DOCUMENT: 'Pick a PDF under 100 MB.',

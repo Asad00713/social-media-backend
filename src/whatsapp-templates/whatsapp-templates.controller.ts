@@ -1,22 +1,32 @@
 import {
+  Body,
   Controller,
   Delete,
   Get,
   HttpCode,
   HttpStatus,
   Param,
+  ParseUUIDPipe,
   Post,
+  UseFilters,
   UseGuards,
 } from '@nestjs/common';
+import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
 import { RequireCapability } from '../workspace-members/require-capability.decorator';
 import { WhatsAppTemplatesService } from './whatsapp-templates.service';
+import { PresignTemplateMediaDto } from './dto/presign-template-media.dto';
+import { TemplateMediaService } from './services/template-media.service';
+import { TemplateValidationFilter } from './whatsapp-template-errors';
 
 @Controller('workspaces/:workspaceId/whatsapp-templates')
 @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
 export class WhatsAppTemplatesController {
-  constructor(private readonly service: WhatsAppTemplatesService) {}
+  constructor(
+    private readonly service: WhatsAppTemplatesService,
+    private readonly media: TemplateMediaService,
+  ) {}
 
   @Get()
   @RequireCapability('inbox:view')
@@ -40,5 +50,21 @@ export class WhatsAppTemplatesController {
     @Param('id') id: string,
   ) {
     await this.service.deleteTemplate(workspaceId, id);
+  }
+
+  /**
+   * A presigned R2 PUT for a header sample (spec 5.7). The builder and the
+   * inbox "Ask when sending" both use it, hence `inbox:reply`. The format's
+   * type and size caps are checked before anything is signed.
+   */
+  @Post('uploads/presign')
+  @RequireCapability('inbox:reply')
+  @UseFilters(TemplateValidationFilter)
+  async presignUpload(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @Body() dto: PresignTemplateMediaDto,
+    @CurrentUser() user: { userId: string },
+  ) {
+    return this.media.presign(workspaceId, user.userId, dto);
   }
 }

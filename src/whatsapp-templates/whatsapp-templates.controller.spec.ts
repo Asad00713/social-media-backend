@@ -9,6 +9,7 @@ import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
 import { WorkspaceRoleService } from '../workspace-members/workspace-role.service';
 import { WhatsAppTemplatesController } from './whatsapp-templates.controller';
 import { WhatsAppTemplatesService } from './whatsapp-templates.service';
+import { TemplateMediaService } from './services/template-media.service';
 
 const WS = '11111111-1111-4111-8111-111111111111';
 
@@ -19,6 +20,15 @@ describe('WhatsAppTemplatesController', () => {
     listForWorkspace: jest.fn(),
     syncWorkspace: jest.fn(),
   };
+  const PRESIGNED = {
+    key: `whatsapp/template-media/${WS}/user-1/1700000000000-${'a'.repeat(24)}.jpg`,
+    uploadUrl:
+      'https://acct.r2.cloudflarestorage.com/bucket/x?X-Amz-Signature=s',
+    publicUrl: `https://pub.r2.dev/whatsapp/template-media/${WS}/user-1/1700000000000-${'a'.repeat(24)}.jpg`,
+    requiredHeaders: {},
+    expiresIn: 300,
+  };
+  const r2 = { createPresignedUpload: jest.fn() };
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({
@@ -27,6 +37,11 @@ describe('WhatsAppTemplatesController', () => {
         WorkspaceRoleGuard,
         { provide: WorkspaceRoleService, useValue: roles },
         { provide: WhatsAppTemplatesService, useValue: service },
+        // The real checks over a stubbed R2: the route's 422s are the service's.
+        {
+          provide: TemplateMediaService,
+          useFactory: () => new TemplateMediaService({} as never, r2 as never),
+        },
       ],
     })
       .overrideGuard(JwtAuthGuard)
@@ -50,9 +65,10 @@ describe('WhatsAppTemplatesController', () => {
     roles.isPlatformSuperAdmin.mockResolvedValue(false);
     service.listForWorkspace.mockResolvedValue([]);
     service.syncWorkspace.mockResolvedValue({ synced: 1 });
+    r2.createPresignedUpload.mockResolvedValue(PRESIGNED);
   });
 
-  const capabilityOf = (name: 'list' | 'sync' | 'remove') =>
+  const capabilityOf = (name: 'list' | 'sync' | 'remove' | 'presignUpload') =>
     Reflect.getMetadata(
       REQUIRE_CAPABILITY,
       WhatsAppTemplatesController.prototype[name],
@@ -87,5 +103,76 @@ describe('WhatsAppTemplatesController', () => {
     await request(app.getHttpServer())
       .get(`/workspaces/${WS}/whatsapp-templates`)
       .expect(200, []);
+  });
+
+  describe('POST uploads/presign', () => {
+    const presign = (body: Record<string, unknown>) =>
+      request(app.getHttpServer())
+        .post(`/workspaces/${WS}/whatsapp-templates/uploads/presign`)
+        .send(body);
+
+    it('needs inbox:reply (the builder and the inbox both upload)', () => {
+      expect(capabilityOf('presignUpload')).toBe('inbox:reply');
+    });
+
+    it('refuses a GUEST and signs nothing', async () => {
+      await presign({
+        format: 'IMAGE',
+        contentType: 'image/jpeg',
+        sizeBytes: 412_000,
+        filename: 'weekend-box.jpg',
+      }).expect(403);
+      expect(r2.createPresignedUpload).not.toHaveBeenCalled();
+    });
+
+    it('refuses a MEMBER’s 22 MB MOV with 422 MEDIA_TYPE_NOT_ALLOWED, before signing', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      const res = await presign({
+        format: 'VIDEO',
+        contentType: 'video/quicktime',
+        sizeBytes: 22_000_000,
+        filename: 'latte-art.mov',
+      }).expect(422);
+      expect(res.body).toEqual({
+        statusCode: 422,
+        code: 'MEDIA_TYPE_NOT_ALLOWED',
+        message: 'latte-art.mov can’t be used: it’s a MOV file.',
+        details: { allowed: ['video/mp4', 'video/3gpp'] },
+      });
+      expect(r2.createPresignedUpload).not.toHaveBeenCalled();
+    });
+
+    it('signs a valid JPG on the template kind and returns R2’s answer unchanged', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      await presign({
+        format: 'IMAGE',
+        contentType: 'image/jpeg',
+        sizeBytes: 412_000,
+        filename: 'weekend-box.jpg',
+      }).expect(201, PRESIGNED);
+      expect(r2.createPresignedUpload).toHaveBeenCalledWith({
+        workspaceId: WS,
+        userId: 'user-1',
+        kind: 'wa-template-media',
+        contentType: 'image/jpeg',
+        sizeBytes: 412_000,
+        filename: 'weekend-box.jpg',
+      });
+    });
+
+    it('a workspace id that is not a uuid never reaches R2', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      const res = await request(app.getHttpServer())
+        .post('/workspaces/not-a-uuid/whatsapp-templates/uploads/presign')
+        .send({
+          format: 'IMAGE',
+          contentType: 'image/jpeg',
+          sizeBytes: 1,
+          filename: 'a.jpg',
+        });
+      expect(res.status).toBeGreaterThanOrEqual(400);
+      expect(res.status).toBeLessThan(500);
+      expect(r2.createPresignedUpload).not.toHaveBeenCalled();
+    });
   });
 });
