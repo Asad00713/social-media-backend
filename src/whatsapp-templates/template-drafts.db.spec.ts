@@ -148,7 +148,7 @@ describeDb('TemplateDraftsService (database)', () => {
         (won[0] as PromiseFulfilledResult<{ draftVersion: number }>).value
           .draftVersion,
       ).toBe(1);
-      expect((lost[0] as PromiseRejectedResult).reason).toMatchObject({
+      expect(lost[0].reason).toMatchObject({
         response: {
           code: 'DRAFT_CHANGED',
           details: { current: { draftVersion: 1 } },

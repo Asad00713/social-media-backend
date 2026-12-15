@@ -437,7 +437,7 @@ describe('TemplateSyncService', () => {
       synced: 0,
       skipped: false,
     });
-    expect(t.transaction).not.toHaveBeenCalled();
+    expect(t.db.transaction).not.toHaveBeenCalled();
     expect(templateWrites(t.ops)).toEqual([]);
     const [state] = statesWrite(t.ops);
     expect(state).toMatchObject({ kind: 'insert', inTx: false });
@@ -635,7 +635,7 @@ describe('TemplateSyncService', () => {
       skipped: false,
     });
 
-    expect(t.transaction).toHaveBeenCalledTimes(1);
+    expect(t.db.transaction).toHaveBeenCalledTimes(1);
     const inTx = t.ops.filter((o) => o.inTx);
     expect(inTx).toHaveLength(t.ops.length);
     expect(inTx.map((o) => `${o.kind}:${o.table}`)).toEqual([

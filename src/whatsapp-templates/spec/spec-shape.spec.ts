@@ -222,7 +222,8 @@ describe('checkSpecShape', () => {
     ).toContainEqual(expect.objectContaining({ path: 'buttons.1.url' })));
 
   it('refuses a missing required block', () => {
-    const { body: _body, ...noBody } = C1;
+    const noBody: Record<string, unknown> = { ...C1 };
+    delete noBody.body;
     expect(issuesOf(noBody)).toContainEqual(
       expect.objectContaining({ path: 'body' }),
     );

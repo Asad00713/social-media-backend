@@ -938,15 +938,13 @@ describe('failure shape', () => {
 
 describe('sendDmTemplate template lookup', () => {
   const findTemplate = () =>
-    (
-      jest.requireMock('../drizzle/db') as {
-        db: {
-          query: {
-            whatsappMessageTemplates: { findFirst: jest.Mock };
-          };
+    jest.requireMock<{
+      db: {
+        query: {
+          whatsappMessageTemplates: { findFirst: jest.Mock };
         };
-      }
-    ).db.query.whatsappMessageTemplates.findFirst;
+      };
+    }>('../drizzle/db').db.query.whatsappMessageTemplates.findFirst;
 
   it('looks the template up by workspace and the channel WABA, with the language as en_US', async () => {
     script.item = DM_ROW;

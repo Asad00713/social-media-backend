@@ -6,6 +6,7 @@ import { workspace } from '../drizzle/schema/workspace.schema';
 import {
   whatsappMessageTemplates,
   type WhatsAppMessageTemplate,
+  type WhatsAppTemplateRowStatus,
 } from '../drizzle/schema/whatsapp-templates.schema';
 import { NotificationEmitterService } from '../notifications/notification-emitter.service';
 import {
@@ -16,7 +17,11 @@ import {
 export type { TemplateNotifyEvent };
 
 /** Statuses that mean a language of the template can be sent today. */
-const ACTIVE_STATUSES = ['APPROVED', 'REINSTATED', 'UNARCHIVED'];
+const ACTIVE_STATUSES: WhatsAppTemplateRowStatus[] = [
+  'APPROVED',
+  'REINSTATED',
+  'UNARCHIVED',
+];
 
 /**
  * `name` and `code` of an error, for a log line. A pg error's code lives on

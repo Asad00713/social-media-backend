@@ -133,7 +133,7 @@ function stubDb(world: World) {
     switch (table) {
       case 'whatsapp_message_templates':
         return (world.templates ?? []).filter((r) =>
-          params.every((p) => Object.values(r).includes(p)),
+          params.every((p) => (Object.values(r) as unknown[]).includes(p)),
         );
       case 'users':
         return (world.users ?? []).filter((u) => has(u.id));

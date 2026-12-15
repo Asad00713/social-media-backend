@@ -127,14 +127,17 @@ function build(
         ? Promise.resolve(row)
         : Promise.reject(templateError('TEMPLATE_NOT_FOUND')),
     ),
-    getLanguageDetail: jest.fn((_ws: string, id: string) =>
-      Promise.resolve({
+    // The detail re-read after a write: the row a create just inserted,
+    // otherwise the stored row.
+    getLanguageDetail: jest.fn((_ws: string, id: string) => {
+      const source = calls.inserted.at(-1) ?? row;
+      return Promise.resolve({
         id,
-        status: row?.status ?? 'DRAFT',
-        draftVersion: row?.draftVersion ?? 0,
-        metaTemplateId: null,
-      }),
-    ),
+        status: source?.status ?? 'DRAFT',
+        draftVersion: source?.draftVersion ?? 0,
+        metaTemplateId: source?.metaTemplateId ?? null,
+      });
+    }),
   };
   const service = new TemplateDraftsService(
     db as never,
