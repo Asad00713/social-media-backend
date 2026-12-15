@@ -76,7 +76,7 @@ describe('TemplateMediaService (checks)', () => {
   const make = (rows: unknown[] = []) => {
     const db = fakeDb(rows);
     return {
-      service: new TemplateMediaService(db.db as never, r2),
+      service: new TemplateMediaService(db.db as never, r2, {} as never),
       ...db,
     };
   };

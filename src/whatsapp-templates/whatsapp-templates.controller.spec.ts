@@ -40,7 +40,8 @@ describe('WhatsAppTemplatesController', () => {
         // The real checks over a stubbed R2: the route's 422s are the service's.
         {
           provide: TemplateMediaService,
-          useFactory: () => new TemplateMediaService({} as never, r2 as never),
+          useFactory: () =>
+            new TemplateMediaService({} as never, r2 as never, {} as never),
         },
       ],
     })

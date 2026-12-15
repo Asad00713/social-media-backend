@@ -1,8 +1,11 @@
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { HttpException, Inject, Injectable, Logger } from '@nestjs/common';
 import { and, eq } from 'drizzle-orm';
 import type { DbType } from '../../drizzle/db';
 import { DRIZZLE } from '../../drizzle/drizzle.module';
 import { mediaItems } from '../../drizzle/schema/media-library.schema';
+import { whatsappWabaStates } from '../../drizzle/schema/whatsapp-template-records.schema';
+import { fetchPublicMedia } from '../../common/net/public-fetch';
+import { MetaGraphError } from '../../channels/services/meta-graph';
 import {
   CloudflareR2Service,
   type PresignedUploadResult,
@@ -10,7 +13,9 @@ import {
 import type { PresignTemplateMediaDto } from '../dto/presign-template-media.dto';
 import { formatBytes } from '../lib/format-bytes';
 import { REFUSED_HINT } from '../lib/whatsapp-template-rules-checklist';
-import type { MediaRef } from '../types/template-spec.types';
+import { TemplateGraphClient } from '../meta/template-graph.client';
+import type { MediaHandles } from '../spec/whatsapp-template-spec';
+import type { MediaRef, TemplateSpec } from '../types/template-spec.types';
 import { templateError, validationFailed } from '../whatsapp-template-errors';
 import { MEDIA, type MediaFormat } from '../whatsapp-template-limits';
 
@@ -38,7 +43,19 @@ interface SampleFile {
   sizeBytes: number;
 }
 
+/** One media sample of a spec, where it sits and what it must be. */
+interface SampleSlot {
+  path: string;
+  format: MediaFormat;
+  ref: MediaRef | null;
+  /** `header`, or the card index. */
+  slot: 'header' | number;
+}
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** A sample download gets this long; Meta's own upload has 120 s. */
+const DOWNLOAD_TIMEOUT_MS = 60_000;
 
 const bareType = (mimeType: string) =>
   mimeType.split(';')[0].trim().toLowerCase();
@@ -54,8 +71,9 @@ function typeLabel(file: SampleFile): string {
 }
 
 /**
- * Template header samples (spec 5.7): the presign of a new upload and the
- * checks on every sample the spec names.
+ * Template header samples (spec 5.7): the presign of a new upload, the
+ * checks on every sample the spec names, and (at submit/edit) the Resumable
+ * Upload that turns each sample into a Meta handle. Handles are never stored.
  */
 @Injectable()
 export class TemplateMediaService {
@@ -64,6 +82,7 @@ export class TemplateMediaService {
   constructor(
     @Inject(DRIZZLE) private readonly db: DbType,
     private readonly r2: CloudflareR2Service,
+    private readonly graph: TemplateGraphClient,
   ) {}
 
   // ---- checks ----
@@ -218,5 +237,226 @@ export class TemplateMediaService {
       default:
         throw refused();
     }
+  }
+
+  // ---- Resumable Upload ----
+
+  /**
+   * One handle per media sample (header, then each card in order), by
+   * Resumable Upload. Every sample is checked before the first Meta call; the
+   * uploads run one after another (Meta rate-limits per app). Any failure that
+   * is not one of our own 422s is `502 HEADER_UPLOAD_FAILED`.
+   */
+  async uploadSamples(i: {
+    workspaceId: string;
+    wabaId: string;
+    accessToken: string;
+    spec: TemplateSpec;
+  }): Promise<MediaHandles> {
+    const slots = this.sampleSlots(i.spec);
+    if (slots.length === 0) return {};
+
+    const resolved: { slot: SampleSlot; sample: ResolvedSample }[] = [];
+    for (const slot of slots) {
+      if (!slot.ref) {
+        throw validationFailed([
+          {
+            path: slot.path,
+            rule: slot.slot === 'header' ? 'header.sample' : 'cards.media',
+            message:
+              slot.slot === 'header'
+                ? `Add a sample file. ${REFUSED_HINT[slot.format]}`
+                : `Card ${slot.slot + 1} has none yet.`,
+          },
+        ]);
+      }
+      resolved.push({
+        slot,
+        sample: await this.resolveSample(
+          i.workspaceId,
+          slot.format,
+          slot.ref,
+          slot.path,
+        ),
+      });
+    }
+
+    const appId = await this.tokenAppId(i.workspaceId, i.wabaId, i.accessToken);
+
+    const handles: MediaHandles = {};
+    for (const { slot, sample } of resolved) {
+      const file = await this.bytesOf(slot.format, sample);
+      const handle = await this.uploadOne(i, appId, file);
+      if (slot.slot === 'header') handles.header = handle;
+      else (handles.cards ??= [])[slot.slot] = handle;
+    }
+    return handles;
+  }
+
+  /**
+   * The app id Resumable Upload sessions hang off: `whatsapp_waba_states.
+   * token_app_id`, filled once from `debug_token` (spec 5.7, step 2).
+   */
+  async tokenAppId(
+    workspaceId: string,
+    wabaId: string,
+    accessToken: string,
+  ): Promise<string> {
+    const [row] = await this.db
+      .select({ tokenAppId: whatsappWabaStates.tokenAppId })
+      .from(whatsappWabaStates)
+      .where(this.wabaRow(workspaceId, wabaId))
+      .limit(1);
+    if (row?.tokenAppId) return row.tokenAppId;
+
+    let appId: string;
+    try {
+      appId = await this.graph.getTokenAppId(accessToken);
+    } catch (err) {
+      throw this.uploadFailed('Token inspection', workspaceId, wabaId, err);
+    }
+    await this.db
+      .update(whatsappWabaStates)
+      .set({ tokenAppId: appId, updatedAt: new Date() })
+      .where(this.wabaRow(workspaceId, wabaId));
+    return appId;
+  }
+
+  private wabaRow(workspaceId: string, wabaId: string) {
+    return and(
+      eq(whatsappWabaStates.workspaceId, workspaceId),
+      eq(whatsappWabaStates.wabaId, wabaId),
+    );
+  }
+
+  /** The media samples of a spec, header first, then cards in order. */
+  private sampleSlots(spec: TemplateSpec): SampleSlot[] {
+    const slots: SampleSlot[] = [];
+    const header = spec.header;
+    if (
+      header &&
+      (header.format === 'IMAGE' ||
+        header.format === 'VIDEO' ||
+        header.format === 'DOCUMENT')
+    ) {
+      slots.push({
+        path: 'header.sample',
+        format: header.format,
+        ref: header.sample,
+        slot: 'header',
+      });
+    }
+    (spec.carousel?.cards ?? []).forEach((card, index) => {
+      slots.push({
+        path: `carousel.cards.${index}.header.sample`,
+        format: card.header.format,
+        ref: card.header.sample,
+        slot: index,
+      });
+    });
+    return slots;
+  }
+
+  /** The sample's bytes, capped at its format's size. */
+  private async bytesOf(
+    format: MediaFormat,
+    sample: ResolvedSample,
+  ): Promise<{ name: string; type: string; bytes: Buffer }> {
+    if (sample.kind === 'r2') {
+      let bytes: Buffer | null;
+      try {
+        bytes = await this.r2.getObject(sample.key, MEDIA[format].maxBytes);
+      } catch (err) {
+        this.logger.warn(
+          `Sample read from R2 failed: ${(err as Error).message}`,
+        );
+        throw templateError('HEADER_UPLOAD_FAILED');
+      }
+      if (!bytes || bytes.length === 0) {
+        throw templateError('HEADER_UPLOAD_FAILED');
+      }
+      return { name: sample.name, type: bareType(sample.mimeType), bytes };
+    }
+
+    let bytes: Buffer;
+    let downloadedType: string;
+    try {
+      const res = await fetchPublicMedia(sample.url, {
+        maxBytes: sample.maxBytes,
+        httpsOnly: true,
+        signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
+      });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => undefined);
+        throw new Error(`sample download answered ${res.status}`);
+      }
+      bytes = Buffer.from(await res.arrayBuffer());
+      downloadedType = res.headers.get('content-type') ?? '';
+    } catch (err) {
+      this.logger.warn(`Sample download failed: ${(err as Error).message}`);
+      throw templateError('HEADER_UPLOAD_FAILED');
+    }
+    if (bytes.length === 0) throw templateError('HEADER_UPLOAD_FAILED');
+    const type = bareType(sample.mimeType ?? downloadedType);
+    // A Meta URL (or a Library row without a type) is checked here, on what
+    // actually came down.
+    this.assertAllowed(format, {
+      name: sample.name,
+      mimeType: type,
+      sizeBytes: bytes.length,
+    });
+    return { name: sample.name, type, bytes };
+  }
+
+  /** Session, then bytes (spec 5.7, steps 3–4). A session failure forgets the app id. */
+  private async uploadOne(
+    i: { workspaceId: string; wabaId: string; accessToken: string },
+    appId: string,
+    file: { name: string; type: string; bytes: Buffer },
+  ): Promise<string> {
+    let session: string;
+    try {
+      session = await this.graph.createUploadSession(i.accessToken, appId, {
+        name: file.name,
+        length: file.bytes.length,
+        type: file.type,
+      });
+    } catch (err) {
+      // The stored app may be the wrong one (a token swapped for another
+      // app's): the next submit reads it again.
+      try {
+        await this.db
+          .update(whatsappWabaStates)
+          .set({ tokenAppId: null, updatedAt: new Date() })
+          .where(this.wabaRow(i.workspaceId, i.wabaId));
+      } catch (clearErr) {
+        this.logger.warn(
+          `Could not forget token_app_id: ${(clearErr as Error).message}`,
+        );
+      }
+      throw this.uploadFailed('Upload session', i.workspaceId, i.wabaId, err);
+    }
+    try {
+      return await this.graph.uploadBytes(i.accessToken, session, file.bytes);
+    } catch (err) {
+      throw this.uploadFailed('Upload', i.workspaceId, i.wabaId, err);
+    }
+  }
+
+  private uploadFailed(
+    step: string,
+    workspaceId: string,
+    wabaId: string,
+    err: unknown,
+  ): HttpException {
+    const message = err instanceof Error ? err.message : String(err);
+    this.logger.warn(
+      `${step} failed (workspace ${workspaceId}, WABA ${wabaId}): ${message}`,
+    );
+    const metaMessage = err instanceof MetaGraphError ? err.message : undefined;
+    return templateError(
+      'HEADER_UPLOAD_FAILED',
+      metaMessage ? { details: { metaMessage } } : {},
+    );
   }
 }
