@@ -10,13 +10,17 @@ const warnedVersions = new Set<string>();
  * The Graph API version every WhatsApp call uses. Read from the environment on
  * every call (never captured at import) so a change to `WHATSAPP_GRAPH_VERSION`
  * and a test that sets it both take effect immediately. A malformed value falls
- * back to the default and logs one warning per distinct bad value.
+ * back to the default and logs one warning per distinct bad value. An empty or
+ * whitespace-only value counts as unset (`.env.example` ships it blank), so it
+ * returns the default silently.
  */
 export function whatsappGraphVersion(
   env: NodeJS.ProcessEnv = process.env,
 ): string {
   const raw = env.WHATSAPP_GRAPH_VERSION;
-  if (raw === undefined) return WHATSAPP_GRAPH_DEFAULT_VERSION;
+  if (raw === undefined || raw.trim() === '') {
+    return WHATSAPP_GRAPH_DEFAULT_VERSION;
+  }
   if (GRAPH_VERSION_PATTERN.test(raw)) return raw;
   if (!warnedVersions.has(raw)) {
     warnedVersions.add(raw);

@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import {
   MetaGraphError,
   WhatsAppApiError,
@@ -18,9 +19,20 @@ describe('whatsappGraphVersion', () => {
     expect(whatsappGraphVersion({ WHATSAPP_GRAPH_VERSION: 'v21.0' })).toBe(
       'v21.0',
     ));
-  it.each(['', 'v21', '21.0', 'latest', ' v21.0'])('falls back on %p', (v) =>
+  it.each(['v21', '21.0', 'latest', ' v21.0'])('falls back on %p', (v) =>
     expect(whatsappGraphVersion({ WHATSAPP_GRAPH_VERSION: v })).toBe('v27.0'),
   );
+  it.each(['', '   '])('treats %p as unset: default, no warning', (v) => {
+    const warn = jest
+      .spyOn(Logger.prototype, 'warn')
+      .mockImplementation(() => undefined);
+    try {
+      expect(whatsappGraphVersion({ WHATSAPP_GRAPH_VERSION: v })).toBe('v27.0');
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
   it('builds the base URL', () =>
     expect(whatsappGraphBase({})).toBe('https://graph.facebook.com/v27.0'));
   it('reads env on every call, not at import', () => {
