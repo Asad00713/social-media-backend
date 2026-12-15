@@ -202,6 +202,26 @@ export class ChannelsController {
   ) {}
 
   /**
+   * ONE rule for the generic connect routes (`oauth/initiate`, `complete-oauth`,
+   * `reconnect`), which take the platform from the request: WhatsApp is refused
+   * for EVERYONE, testers included. It connects only through Embedded Signup or
+   * manual connect (both verify with Meta); the generic OAuth callback has no
+   * WhatsApp branch, and `complete-oauth` would store any phone-number id and
+   * token unverified, letting a caller squat a real business's number (inbound
+   * routing picks the oldest channel for a `phone_number_id`).
+   */
+  private assertNotWhatsApp(platform: string | null | undefined): void {
+    if (platform === 'whatsapp') {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'WHATSAPP_CONNECT_ROUTE',
+        message: 'Connect WhatsApp from Channels.',
+      });
+    }
+  }
+
+  /**
    * Where a callback for a connect-link state goes back to: `/c/<token>`.
    * Null when the link row is gone, or when the link is not the state's own
    * (another workspace or sender: a forged state never learns the link's
@@ -292,6 +312,7 @@ export class ChannelsController {
     @CurrentUser() user: { userId: string; email: string },
     @Body() dto: InitiateOAuthDto,
   ) {
+    this.assertNotWhatsApp(dto.platform);
     return await this.oauthService.initiateOAuth(workspaceId, user.userId, {
       ...dto,
       additionalData: teamOAuthStateData(dto.additionalData),
@@ -1185,6 +1206,7 @@ export class ChannelsController {
     @CurrentUser() user: { userId: string; email: string },
     @Body() dto: CreateChannelDto,
   ) {
+    this.assertNotWhatsApp(dto.platform);
     return await this.channelService.createChannel(
       workspaceId,
       user.userId,
@@ -1474,6 +1496,7 @@ export class ChannelsController {
       parseInt(channelId, 10),
       workspaceId,
     );
+    this.assertNotWhatsApp(channel.platform);
 
     return await this.oauthService.initiateOAuth(workspaceId, user.userId, {
       platform: channel.platform as SupportedPlatform,

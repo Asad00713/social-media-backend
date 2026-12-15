@@ -84,8 +84,9 @@ describe('metaGraphErrorFrom', () => {
     ]);
   });
   it('keeps a string code out of the numeric field', () =>
-    expect(metaGraphErrorFrom(400, { error: { code: '100' } }, 'x').code)
-      .toBeNull());
+    expect(
+      metaGraphErrorFrom(400, { error: { code: '100' } }, 'x').code,
+    ).toBeNull());
   it('survives a non-object body', () =>
     expect(metaGraphErrorFrom(500, null, 'boom').message).toBe('boom'));
 });
@@ -99,6 +100,18 @@ describe('metaNetworkError', () => {
       'NETWORK',
       null,
     ]);
+  });
+});
+
+describe('metaNetworkError cause', () => {
+  it('keeps the original error as the cause, message unchanged', () => {
+    const original = new TypeError('fetch failed');
+    const e = metaNetworkError(original);
+    expect(e.cause).toBe(original);
+    expect(e.message).toBe('fetch failed');
+  });
+  it('has no cause entry for a Graph envelope error', () => {
+    expect(metaGraphErrorFrom(400, {}, 'x').cause).toBeUndefined();
   });
 });
 

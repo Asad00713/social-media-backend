@@ -259,7 +259,7 @@ describe('WhatsAppService — Embedded Signup Graph methods', () => {
     await service.registerPhoneNumber('tok', '111', '123456');
     const [url, init] = (global.fetch as jest.Mock).mock.calls[0];
     expect(url).toBe(`${V}/111/register`);
-    expect(JSON.parse((init as any).body)).toEqual({
+    expect(JSON.parse(init.body)).toEqual({
       messaging_product: 'whatsapp',
       pin: '123456',
     });
