@@ -268,8 +268,8 @@ export class AuthService {
     const memberships = memberRows
       .filter((r) => r.workspace)
       .map((r) => ({
-        workspace: r.workspace!,
-        role: r.role as 'ADMIN' | 'MEMBER' | 'GUEST',
+        workspace: r.workspace,
+        role: r.role,
       }));
     const merged = mergeWorkspacesWithRoles(workspaces, memberships);
 

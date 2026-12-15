@@ -84,8 +84,9 @@ describe('metaGraphErrorFrom', () => {
     ]);
   });
   it('keeps a string code out of the numeric field', () =>
-    expect(metaGraphErrorFrom(400, { error: { code: '100' } }, 'x').code)
-      .toBeNull());
+    expect(
+      metaGraphErrorFrom(400, { error: { code: '100' } }, 'x').code,
+    ).toBeNull());
   it('survives a non-object body', () =>
     expect(metaGraphErrorFrom(500, null, 'boom').message).toBe('boom'));
 });
