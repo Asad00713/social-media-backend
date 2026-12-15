@@ -9,6 +9,7 @@ import { TemplateNamesService } from './template-names.service';
 import { TemplateNotifyService } from './template-notify.service';
 import { TemplateGraphClient } from './meta/template-graph.client';
 import { TemplateMediaService } from './services/template-media.service';
+import { TemplateReadinessService } from './services/template-readiness.service';
 import { CloudflareR2Service } from '../media/cloudflare-r2.service';
 
 // Task 6 (webhook routing) made this circular: WebhooksController lives in
@@ -45,6 +46,7 @@ import { CloudflareR2Service } from '../media/cloudflare-r2.service';
     // are not needed here, only the R2 client (stateless, env-configured).
     CloudflareR2Service,
     TemplateMediaService,
+    TemplateReadinessService,
   ],
   exports: [
     WhatsAppTemplatesService,

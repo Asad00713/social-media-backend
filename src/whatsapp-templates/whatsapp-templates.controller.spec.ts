@@ -10,6 +10,8 @@ import { WorkspaceRoleService } from '../workspace-members/workspace-role.servic
 import { WhatsAppTemplatesController } from './whatsapp-templates.controller';
 import { WhatsAppTemplatesService } from './whatsapp-templates.service';
 import { TemplateMediaService } from './services/template-media.service';
+import { TemplateReadinessService } from './services/template-readiness.service';
+import type { Readiness } from './types/readiness';
 
 const WS = '11111111-1111-4111-8111-111111111111';
 
@@ -29,6 +31,14 @@ describe('WhatsAppTemplatesController', () => {
     expiresIn: 300,
   };
   const r2 = { createPresignedUpload: jest.fn() };
+  const READY: Readiness = {
+    catalog: { state: 'connected', catalogId: 'c1', name: 'Daybreak beans' },
+    flows: { state: 'none', published: [] },
+    calling: [
+      { channelId: 41, displayPhoneNumber: '+1 555 0134', state: 'enabled' },
+    ],
+  };
+  const readiness = { get: jest.fn() };
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({
@@ -43,6 +53,7 @@ describe('WhatsAppTemplatesController', () => {
           useFactory: () =>
             new TemplateMediaService({} as never, r2 as never, {} as never),
         },
+        { provide: TemplateReadinessService, useValue: readiness },
       ],
     })
       .overrideGuard(JwtAuthGuard)
@@ -67,9 +78,12 @@ describe('WhatsAppTemplatesController', () => {
     service.listForWorkspace.mockResolvedValue([]);
     service.syncWorkspace.mockResolvedValue({ synced: 1 });
     r2.createPresignedUpload.mockResolvedValue(PRESIGNED);
+    readiness.get.mockResolvedValue(READY);
   });
 
-  const capabilityOf = (name: 'list' | 'sync' | 'remove' | 'presignUpload') =>
+  const capabilityOf = (
+    name: 'list' | 'sync' | 'remove' | 'presignUpload' | 'readiness',
+  ) =>
     Reflect.getMetadata(
       REQUIRE_CAPABILITY,
       WhatsAppTemplatesController.prototype[name],
@@ -104,6 +118,36 @@ describe('WhatsAppTemplatesController', () => {
     await request(app.getHttpServer())
       .get(`/workspaces/${WS}/whatsapp-templates`)
       .expect(200, []);
+  });
+
+  describe('GET readiness', () => {
+    const get = (query: string) =>
+      request(app.getHttpServer()).get(
+        `/workspaces/${WS}/whatsapp-templates/readiness${query}`,
+      );
+
+    it('needs channels:manage', () => {
+      expect(capabilityOf('readiness')).toBe('channels:manage');
+    });
+
+    it('a MEMBER reaches the readiness service, not GET /:id', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      await get('?wabaId=1234').expect(200, READY);
+      expect(readiness.get).toHaveBeenCalledWith(WS, '1234', {
+        fresh: false,
+      });
+    });
+
+    it('fresh=1 (Check) skips the cache', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      await get('?wabaId=1234&fresh=1').expect(200);
+      expect(readiness.get).toHaveBeenCalledWith(WS, '1234', { fresh: true });
+    });
+
+    it('refuses a GUEST and asks Meta nothing', async () => {
+      await get('?wabaId=1234').expect(403);
+      expect(readiness.get).not.toHaveBeenCalled();
+    });
   });
 
   describe('POST uploads/presign', () => {
