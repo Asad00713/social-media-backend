@@ -40,10 +40,10 @@ import { TemplateNamesService } from './template-names.service';
 import { TemplateReadService } from './template-read.service';
 import { TemplateSyncService } from './template-sync.service';
 import { TemplateValidationFilter } from './whatsapp-template-errors';
-import { WhatsAppTemplatesService } from './whatsapp-templates.service';
 import { PresignTemplateMediaDto } from './dto/presign-template-media.dto';
 import { ReadinessQueryDto } from './dto/readiness-query.dto';
 import { SubmitDraftDto } from './dto/submit-draft.dto';
+import { TemplateGroupOpsService } from './services/template-group-ops.service';
 import { TemplateMediaService } from './services/template-media.service';
 import { TemplateReadinessService } from './services/template-readiness.service';
 import { TemplateWritesService } from './services/template-writes.service';
@@ -84,7 +84,6 @@ function viewerOf(role: WorkspaceRole | 'SUPER_ADMIN' | undefined): Viewer {
 @UseFilters(TemplateValidationFilter)
 export class WhatsAppTemplatesController {
   constructor(
-    private readonly service: WhatsAppTemplatesService,
     private readonly templateSync: TemplateSyncService,
     private readonly reads: TemplateReadService,
     private readonly names: TemplateNamesService,
@@ -92,6 +91,7 @@ export class WhatsAppTemplatesController {
     private readonly media: TemplateMediaService,
     private readonly readinessService: TemplateReadinessService,
     private readonly writes: TemplateWritesService,
+    private readonly groupOps: TemplateGroupOpsService,
   ) {}
 
   @Get('accounts')
@@ -221,6 +221,10 @@ export class WhatsAppTemplatesController {
     return result.body;
   }
 
+  /**
+   * Deletes one language (`scope=language`, the default) or the whole
+   * template with its drafts (`scope=all`), Meta first (spec 5.6.4). 204.
+   */
   @Delete(':id')
   @RequireCapability('channels:manage')
   @HttpCode(HttpStatus.NO_CONTENT)
@@ -229,7 +233,7 @@ export class WhatsAppTemplatesController {
     @Param('id', TemplateIdPipe) id: string,
     @Query() q: DeleteTemplateQuery,
   ) {
-    await this.service.deleteTemplate(workspaceId, id, q.scope ?? 'language');
+    await this.groupOps.delete(workspaceId, id, q.scope ?? 'language');
   }
 
   /**

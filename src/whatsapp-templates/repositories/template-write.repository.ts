@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { and, eq, isNull, or, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import type { DbOrTx, DbType } from '../../drizzle/db';
 import {
   whatsappMessageTemplates,
@@ -253,6 +253,35 @@ export class TemplateWriteRepository {
       .update(t)
       .set({ lastSubmitError, updatedAt: new Date() })
       .where(eq(t.id, id));
+  }
+
+  /**
+   * Every row of one template (the group: workspace, WABA, name), drafts
+   * included, oldest first.
+   */
+  async findGroupRows(
+    dbx: DbOrTx,
+    workspaceId: string,
+    wabaId: string,
+    name: string,
+  ): Promise<WhatsAppMessageTemplate[]> {
+    return dbx
+      .select()
+      .from(t)
+      .where(
+        and(
+          eq(t.workspaceId, workspaceId),
+          eq(t.wabaId, wabaId),
+          eq(t.name, name),
+        ),
+      )
+      .orderBy(asc(t.createdAt), asc(t.id));
+  }
+
+  /** Deletes the rows (their events cascade). The ids come from a workspace-scoped read. */
+  async deleteRows(dbx: DbOrTx, ids: string[]): Promise<void> {
+    if (ids.length === 0) return;
+    await dbx.delete(t).where(inArray(t.id, ids));
   }
 
   /** The row as it stands, for the notification after commit. */

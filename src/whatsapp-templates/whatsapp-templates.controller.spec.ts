@@ -14,10 +14,10 @@ import { REQUIRE_CAPABILITY } from '../workspace-members/require-capability.deco
 import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
 import { WorkspaceRoleService } from '../workspace-members/workspace-role.service';
 import { WhatsAppTemplatesController } from './whatsapp-templates.controller';
-import { WhatsAppTemplatesService } from './whatsapp-templates.service';
 import { TemplateMediaService } from './services/template-media.service';
 import { TemplateReadinessService } from './services/template-readiness.service';
 import { TemplateWritesService } from './services/template-writes.service';
+import { TemplateGroupOpsService } from './services/template-group-ops.service';
 import type { Readiness } from './types/readiness';
 import { TemplateDraftsService } from './template-drafts.service';
 import { TemplateNamesService } from './template-names.service';
@@ -69,7 +69,7 @@ type Handler =
 describe('WhatsAppTemplatesController', () => {
   let app: INestApplication<App>;
   const roles = { getRole: jest.fn(), isPlatformSuperAdmin: jest.fn() };
-  const service = { deleteTemplate: jest.fn() };
+  const groupOps = { delete: jest.fn() };
   const templateSync = { syncWorkspace: jest.fn() };
   const reads = {
     listAccounts: jest.fn(),
@@ -105,7 +105,7 @@ describe('WhatsAppTemplatesController', () => {
       providers: [
         WorkspaceRoleGuard,
         { provide: WorkspaceRoleService, useValue: roles },
-        { provide: WhatsAppTemplatesService, useValue: service },
+        { provide: TemplateGroupOpsService, useValue: groupOps },
         // The real checks over a stubbed R2: the route's 422s are the service's.
         {
           provide: TemplateMediaService,
@@ -164,7 +164,7 @@ describe('WhatsAppTemplatesController', () => {
     reads.listGroups.mockResolvedValue({ wabaId: null, groups: [] });
     reads.getGroup.mockResolvedValue({ key: 'waba-1:weekend_box' });
     names.check.mockResolvedValue({ name: 'x', state: 'available' });
-    service.deleteTemplate.mockResolvedValue(undefined);
+    groupOps.delete.mockResolvedValue(undefined);
     templateSync.syncWorkspace.mockResolvedValue({ synced: 1 });
     drafts.create.mockResolvedValue({
       id: ID,
@@ -245,7 +245,7 @@ describe('WhatsAppTemplatesController', () => {
       .delete(`${BASE}/abc`)
       .expect(404);
     expect(res.body.code).toBe('TEMPLATE_NOT_FOUND');
-    expect(service.deleteTemplate).not.toHaveBeenCalled();
+    expect(groupOps.delete).not.toHaveBeenCalled();
   });
 
   it('a row of another workspace is 404 TEMPLATE_NOT_FOUND, never 403', async () => {
@@ -553,19 +553,52 @@ describe('WhatsAppTemplatesController', () => {
     await request(app.getHttpServer())
       .delete(`${BASE}/${ID}?scope=language`)
       .expect(204);
-    expect(service.deleteTemplate.mock.calls).toEqual([
+    expect(groupOps.delete.mock.calls).toEqual([
       [WS, ID, 'language'],
       [WS, ID, 'language'],
     ]);
   });
 
-  it('DELETE ?scope=all is 422 until BE-2', async () => {
+  it('DELETE ?scope=all reaches the service with all', async () => {
+    roles.getRole.mockResolvedValue('MEMBER');
+    await request(app.getHttpServer())
+      .delete(`${BASE}/${ID}?scope=all`)
+      .expect(204);
+    expect(groupOps.delete).toHaveBeenCalledWith(WS, ID, 'all');
+  });
+
+  it('DELETE ?scope=group (unknown) is 422 VALIDATION_FAILED and deletes nothing', async () => {
     roles.getRole.mockResolvedValue('MEMBER');
     const res = await request(app.getHttpServer())
-      .delete(`${BASE}/${ID}?scope=all`)
+      .delete(`${BASE}/${ID}?scope=group`)
       .expect(422);
     expect(res.body.code).toBe('VALIDATION_FAILED');
-    expect(service.deleteTemplate).not.toHaveBeenCalled();
+    expect(groupOps.delete).not.toHaveBeenCalled();
+  });
+
+  it('a GUEST cannot delete', async () => {
+    await request(app.getHttpServer())
+      .delete(`${BASE}/${ID}?scope=all`)
+      .expect(403);
+    expect(groupOps.delete).not.toHaveBeenCalled();
+  });
+
+  it('a Meta refusal on delete keeps its envelope', async () => {
+    roles.getRole.mockResolvedValue('MEMBER');
+    groupOps.delete.mockRejectedValue(
+      templateError('DISABLED_UNDELETABLE', {
+        details: { languages: ['en_US'] },
+      }),
+    );
+    const res = await request(app.getHttpServer())
+      .delete(`${BASE}/${ID}?scope=all`)
+      .expect(409);
+    expect(res.body).toEqual({
+      statusCode: 409,
+      code: 'DISABLED_UNDELETABLE',
+      message: 'Meta doesn’t allow deleting a disabled template.',
+      details: { languages: ['en_US'] },
+    });
   });
 
   it('never reaches the network', () => {

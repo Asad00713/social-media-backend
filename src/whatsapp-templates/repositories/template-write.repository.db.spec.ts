@@ -1,5 +1,7 @@
 import type { PoolClient } from 'pg';
 import { describeDb, withRollbackDb } from '../../planner/testing/rollback-db';
+import { TemplateGroupOpsService } from '../services/template-group-ops.service';
+import { TemplateNamesService } from '../template-names.service';
 import type { TemplateSpec } from '../types/template-spec.types';
 import {
   TemplateWriteRepository,
@@ -120,6 +122,78 @@ const claimInput = (w: World, id: string, draftVersion = 3) => ({
 });
 
 const repo = new TemplateWriteRepository();
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** One language of `weekend_box`, as `scope=all` finds it. */
+async function insertLanguage(
+  client: PoolClient,
+  w: World,
+  o: {
+    language: string;
+    status: string;
+    metaTemplateId: string | null;
+    firstApprovedAt: Date | null;
+  },
+): Promise<string> {
+  const r = await client.query<{ id: string }>(
+    `INSERT INTO whatsapp_message_templates
+       (workspace_id, channel_id, waba_id, meta_template_id, name, language,
+        category, status, spec, first_approved_at)
+     VALUES ($1, $2, $3, $4, 'weekend_box', $5, 'MARKETING', $6, $7, $8)
+     RETURNING id`,
+    [
+      w.ws,
+      w.chan,
+      w.waba,
+      o.metaTemplateId,
+      o.language,
+      o.status,
+      JSON.stringify(SPEC),
+      o.firstApprovedAt,
+    ],
+  );
+  return r.rows[0].id;
+}
+
+/**
+ * The real delete over this database: Meta (a mock that accepts) and the
+ * acting channel are the only stand-ins.
+ */
+function groupOpsOver(db: Parameters<typeof repo.findById>[0]) {
+  const graph = { deleteTemplate: jest.fn().mockResolvedValue(undefined) };
+  const service = new TemplateGroupOpsService(
+    db as never,
+    repo,
+    {
+      findRowInWorkspace: (_ws: string, id: string) => repo.findById(db, id),
+    } as never,
+    { deleteDraft: jest.fn() } as never,
+    new TemplateNamesService(db as never, {} as never),
+    {
+      resolveActing: jest.fn().mockResolvedValue({
+        channelId: 1,
+        accessToken: 'tok',
+        phoneNumberIds: [],
+      }),
+    } as never,
+    graph as never,
+  );
+  return { service, graph };
+}
+
+async function locksOf(client: PoolClient, waba: string) {
+  const r = await client.query<{
+    language: string;
+    source: string;
+    locked_until: Date;
+  }>(
+    `SELECT language, source, locked_until FROM whatsapp_template_name_locks
+      WHERE waba_id = $1 AND name = 'weekend_box' ORDER BY language`,
+    [waba],
+  );
+  return r.rows;
+}
 
 describeDb('TemplateWriteRepository (database)', () => {
   it('claims a v3 draft once: SUBMITTING with submitted_at in the same write; the second claim is not_a_draft', async () => {
@@ -366,6 +440,122 @@ describeDb('TemplateWriteRepository (database)', () => {
       const row = await rowOf(client, id);
       expect(row.status).toBe('APPROVED');
       expect(row.last_submit_error).toEqual(error);
+    });
+  });
+
+  it('findGroupRows reads every language of the name in this workspace and WABA, drafts included', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const w = await world(client);
+      const en = await insertLanguage(client, w, {
+        language: 'en_US',
+        status: 'APPROVED',
+        metaTemplateId: '1',
+        firstApprovedAt: new Date(),
+      });
+      const fr = await insertLanguage(client, w, {
+        language: 'fr',
+        status: 'DRAFT',
+        metaTemplateId: null,
+        firstApprovedAt: null,
+      });
+      // Another workspace with the same WABA and name is not this group.
+      const other = await world(client);
+      await insertLanguage(
+        client,
+        { ...other, waba: w.waba },
+        {
+          language: 'ar',
+          status: 'PENDING',
+          metaTemplateId: '2',
+          firstApprovedAt: null,
+        },
+      );
+
+      const rows = await repo.findGroupRows(db, w.ws, w.waba, 'weekend_box');
+      expect(rows.map((r) => r.id).sort()).toEqual([en, fr].sort());
+
+      await repo.deleteRows(db, [en]);
+      const left = await repo.findGroupRows(db, w.ws, w.waba, 'weekend_box');
+      expect(left.map((r) => r.id)).toEqual([fr]);
+      // An empty list deletes nothing.
+      await repo.deleteRows(db, []);
+      expect(
+        await repo.findGroupRows(db, w.ws, w.waba, 'weekend_box'),
+      ).toHaveLength(1);
+    });
+  });
+
+  it('scope=all removes APPROVED en_US, PENDING ar and DRAFT fr, and locks only en_US (deleted_here, ~30 days)', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const w = await world(client);
+      const en = await insertLanguage(client, w, {
+        language: 'en_US',
+        status: 'APPROVED',
+        metaTemplateId: '1',
+        firstApprovedAt: new Date('2026-11-01T00:00:00.000Z'),
+      });
+      await insertLanguage(client, w, {
+        language: 'ar',
+        status: 'PENDING',
+        metaTemplateId: '2',
+        firstApprovedAt: null,
+      });
+      await insertLanguage(client, w, {
+        language: 'fr',
+        status: 'DRAFT',
+        metaTemplateId: null,
+        firstApprovedAt: null,
+      });
+      const { service, graph } = groupOpsOver(db);
+      const before = Date.now();
+
+      await service.delete(w.ws, en, 'all');
+
+      expect(graph.deleteTemplate).toHaveBeenCalledWith(
+        'tok',
+        w.waba,
+        'weekend_box',
+        undefined,
+      );
+      expect(await repo.findGroupRows(db, w.ws, w.waba, 'weekend_box')).toEqual(
+        [],
+      );
+      const locks = await locksOf(client, w.waba);
+      expect(locks).toHaveLength(1);
+      expect(locks[0]).toMatchObject({
+        language: 'en_US',
+        source: 'deleted_here',
+      });
+      const until = new Date(locks[0].locked_until).getTime();
+      expect(until).toBeGreaterThanOrEqual(before + 30 * DAY_MS - 1000);
+      expect(until).toBeLessThanOrEqual(Date.now() + 30 * DAY_MS + 1000);
+    });
+  });
+
+  it('a pre-existing later lock on the language is kept', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const w = await world(client);
+      const en = await insertLanguage(client, w, {
+        language: 'en_US',
+        status: 'APPROVED',
+        metaTemplateId: '1',
+        firstApprovedAt: new Date('2026-11-01T00:00:00.000Z'),
+      });
+      const later = new Date(Date.now() + 60 * DAY_MS);
+      await client.query(
+        `INSERT INTO whatsapp_template_name_locks
+           (waba_id, name, language, locked_until, source)
+         VALUES ($1, 'weekend_box', 'en_US', $2, 'meta_refused')`,
+        [w.waba, later],
+      );
+      const { service } = groupOpsOver(db);
+
+      await service.delete(w.ws, en, 'all');
+
+      const locks = await locksOf(client, w.waba);
+      expect(locks).toHaveLength(1);
+      expect(new Date(locks[0].locked_until).getTime()).toBe(later.getTime());
+      expect(locks[0].source).toBe('meta_refused');
     });
   });
 
