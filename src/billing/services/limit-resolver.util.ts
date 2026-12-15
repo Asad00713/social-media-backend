@@ -103,3 +103,43 @@ export function canQueuePost(
   if (queuedPostsPerChannel === UNLIMITED) return true;
   return currentQueued < queuedPostsPerChannel;
 }
+
+/**
+ * The plan code nothing is billed for. The same value as FREE_PLAN_CODE in
+ * paid-only-platforms.ts, repeated so this file stays free of NestJS imports.
+ */
+const FREE_PLAN = 'FREE';
+
+/**
+ * Does `users.bonus_channels` count on this (entitled) plan? Only on FREE.
+ *
+ * The bonus is an operator's grant to one free account ("give this customer
+ * 5 channels, nothing else"). On a paid plan the customer buys channels like
+ * everyone else, so the bonus is ignored there - kept in the column, just not
+ * counted - and counts again if the account falls back to FREE.
+ */
+export function countsBonusChannels(planCode: string): boolean {
+  return planCode === FREE_PLAN;
+}
+
+/**
+ * The account's channel ceiling: plan allowance + purchased add-on channels +
+ * the operator's bonus (FREE only, see countsBonusChannels). UNLIMITED stays
+ * UNLIMITED. A negative bonus is read as 0, so it can never shrink a plan.
+ *
+ * The one formula both ceiling computations use:
+ * AccountChannelsService.limitForUser (what is enforced and shown) and
+ * SubscriptionLookupService.applyLimitsToAllWorkspaces (what a billing change
+ * locks to). If they disagreed, a reset to FREE would lock channels the
+ * connect check had just let in.
+ */
+export function accountChannelCeiling(
+  planCode: string,
+  planChannels: number,
+  extraChannels: number,
+  bonusChannels: number,
+): number {
+  if (planChannels === UNLIMITED) return UNLIMITED;
+  const bonus = countsBonusChannels(planCode) ? Math.max(0, bonusChannels) : 0;
+  return planChannels + extraChannels + bonus;
+}

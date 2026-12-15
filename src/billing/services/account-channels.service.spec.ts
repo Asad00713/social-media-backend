@@ -12,6 +12,7 @@ type Lookup = {
   findByUserId: jest.Mock;
   getPlanLimits: jest.Mock;
   getAddonQuantities: jest.Mock;
+  getBonusChannels: jest.Mock;
   getOwnerId: jest.Mock;
 };
 
@@ -37,6 +38,8 @@ function makeService(lookupOverrides: Partial<Lookup> = {}) {
       .mockResolvedValue({ id: 1, planCode: 'PRO', status: 'active' }),
     getPlanLimits: jest.fn().mockResolvedValue(PRO_LIMITS),
     getAddonQuantities: jest.fn().mockResolvedValue(NO_ADDONS),
+    // No operator bonus: account-channels.bonus.spec.ts covers it.
+    getBonusChannels: jest.fn().mockResolvedValue(0),
     getOwnerId: jest.fn().mockResolvedValue('user-1'),
     ...lookupOverrides,
   };

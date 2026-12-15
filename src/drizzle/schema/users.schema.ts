@@ -183,6 +183,12 @@ export const users = pgTable('users', {
     length: 16,
   }).$type<'user' | 'sender' | 'admin'>(),
 
+  // Extra channel slots an operator grants this account without changing its
+  // plan (migration 0108). Counted ONLY while the entitled plan is FREE: on a
+  // paid plan the ceiling is plan + add-ons and this is ignored. Never
+  // unlocks a paid-only platform (X). See accountChannelCeiling.
+  bonusChannels: integer('bonus_channels').default(0).notNull(),
+
   // Inactivity email tracking
   inactivityEmail15DaysSentAt: timestamp('inactivity_email_15_days_sent_at'),
   inactivityEmail25DaysSentAt: timestamp('inactivity_email_25_days_sent_at'),
