@@ -187,8 +187,56 @@ describe('WebhooksController — WhatsApp template fields', () => {
       { payload: payload(STATUS_CHANGE, MESSAGE_CHANGE) },
       expect.objectContaining({ attempts: 3 }),
     );
-    // ACK first, as before; the ingest still runs.
-    expect(order).toEqual(['ack', 'status', 'ingest']);
+    // ACK first, then the messages enqueue, then the template work: a
+    // stalled template write can never hold a message back after the ACK.
+    expect(order).toEqual(['ack', 'ingest', 'status']);
+  });
+
+  it('enqueues the ingest before calling the template service', async () => {
+    await deliver(payload(STATUS_CHANGE, QUALITY_CHANGE, MESSAGE_CHANGE));
+    const ingestAt = ingestQueue.add.mock.invocationCallOrder[0];
+    expect(ingestAt).toBeLessThan(
+      templates.applyStatus.mock.invocationCallOrder[0],
+    );
+    expect(ingestAt).toBeLessThan(
+      templates.applyQuality.mock.invocationCallOrder[0],
+    );
+  });
+
+  it('a message is enqueued even while the template service never answers', async () => {
+    templates.applyStatus.mockReturnValueOnce(new Promise<void>(() => {}));
+    void deliver(payload(STATUS_CHANGE, MESSAGE_CHANGE));
+    // Let the handler run up to the stalled template call.
+    await new Promise((r) => setImmediate(r));
+    expect(ingestQueue.add).toHaveBeenCalledTimes(1);
+    expect(templates.applyStatus).toHaveBeenCalledTimes(1);
+  });
+
+  it('a statuses-only messages change (no messages array) is still enqueued', async () => {
+    const statusesOnly = payload({
+      field: 'messages',
+      value: {
+        metadata: { phone_number_id: '1010' },
+        statuses: [
+          {
+            id: 'wamid.OUT',
+            status: 'delivered',
+            timestamp: '1719400001',
+            recipient_id: '15551234567',
+          },
+        ],
+      },
+    });
+    await deliver(statusesOnly);
+    expect(ingestQueue.add).toHaveBeenCalledTimes(1);
+    expect(ingestQueue.add).toHaveBeenCalledWith(
+      'whatsapp-ingest',
+      { payload: statusesOnly },
+      expect.objectContaining({ attempts: 3 }),
+    );
+    for (const fn of Object.values(templates)) {
+      expect(fn).not.toHaveBeenCalled();
+    }
   });
 
   it('one failing handler does not stop the others', async () => {
@@ -220,12 +268,15 @@ describe('WebhooksController — WhatsApp template fields', () => {
     expect(ingestQueue.add).toHaveBeenCalledTimes(1);
   });
 
-  it('the Maestro number still goes to the bridge, after the template handlers', async () => {
+  it('the Maestro number still goes to the bridge, and the template handlers still run after it', async () => {
     process.env.MAESTRO_WHATSAPP_PHONE_NUMBER_ID = '1010';
     await deliver(payload(STATUS_CHANGE, MESSAGE_CHANGE));
-    expect(templates.applyStatus).toHaveBeenCalledTimes(1);
     expect(maestroQueue.add).toHaveBeenCalledTimes(1);
     expect(ingestQueue.add).not.toHaveBeenCalled();
+    expect(templates.applyStatus).toHaveBeenCalledTimes(1);
+    expect(maestroQueue.add.mock.invocationCallOrder[0]).toBeLessThan(
+      templates.applyStatus.mock.invocationCallOrder[0],
+    );
   });
 
   it('a bad signature gets 401 and runs nothing', async () => {

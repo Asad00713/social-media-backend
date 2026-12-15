@@ -52,32 +52,72 @@ interface Update {
   where?: SQL;
 }
 
+interface LockedRead {
+  inTx: boolean;
+  mode: string;
+  where?: SQL;
+}
+
 /**
  * A db whose selects answer from a queue (in call order) and whose updates
  * are recorded with whether they ran in a transaction. `returning` answers
  * from `returningQueue` (default: one row, i.e. the write landed).
+ *
+ * A `.for(...)` read is a locked re-read of one row: it is recorded in
+ * `lockedReads` and answers with `lockedRows[id]` when given (`null` = the
+ * row no longer matches), else with the row of that id as the plain read
+ * returned it. It never consumes the `selects` queue.
  */
-function stubDb(selects: Row[][], returningQueue: Row[][] = []) {
+function stubDb(
+  selects: Row[][],
+  returningQueue: Row[][] = [],
+  lockedRows: Record<string, Row | null> = {},
+) {
   const updates: Update[] = [];
   const selectWhere: SQL[] = [];
+  const lockedReads: LockedRead[] = [];
   const timeline: string[] = [];
+  const seen = new Map<string, Row>();
   let inTx = false;
+
+  const lockedAnswer = (w: SQL | undefined): Row[] => {
+    const params = w ? new PgDialect().sqlToQuery(w).params : [];
+    for (const p of params) {
+      if (typeof p !== 'string') continue;
+      if (p in lockedRows) {
+        const row = lockedRows[p];
+        return row === null ? [] : [row];
+      }
+      const row = seen.get(p);
+      if (row) return [row];
+    }
+    return [];
+  };
 
   const select = jest.fn(() => {
     const chain: Record<string, unknown> = {};
+    let where: SQL | undefined;
+    let lock: LockedRead | undefined;
     chain.from = () => chain;
     chain.where = (w: SQL) => {
-      selectWhere.push(w);
+      where = w;
+      return chain;
+    };
+    chain.for = (mode: string) => {
+      lock = { inTx, mode, where };
+      lockedReads.push(lock);
       return chain;
     };
     chain.then = (
       resolve: (v: Row[]) => unknown,
       reject: (e: unknown) => unknown,
     ) => {
+      if (lock) return resolve(lockedAnswer(where));
+      if (where) selectWhere.push(where);
       const next = selects.shift();
-      return next === undefined
-        ? reject(new Error('unexpected select'))
-        : resolve(next);
+      if (next === undefined) return reject(new Error('unexpected select'));
+      for (const row of next) seen.set(row.id as string, row);
+      return resolve(next);
     };
     return chain;
   });
@@ -111,7 +151,7 @@ function stubDb(selects: Row[][], returningQueue: Row[][] = []) {
   const transaction = jest.fn(async (fn: (tx: unknown) => Promise<unknown>) => {
     inTx = true;
     try {
-      const out = await fn({ update });
+      const out = await fn({ update, select });
       timeline.push('commit');
       return out;
     } finally {
@@ -123,12 +163,17 @@ function stubDb(selects: Row[][], returningQueue: Row[][] = []) {
     db: { select, update, transaction },
     updates,
     selectWhere,
+    lockedReads,
     timeline,
   };
 }
 
-function build(selects: Row[][], returningQueue: Row[][] = []) {
-  const stub = stubDb(selects, returningQueue);
+function build(
+  selects: Row[][],
+  returningQueue: Row[][] = [],
+  lockedRows: Record<string, Row | null> = {},
+) {
+  const stub = stubDb(selects, returningQueue, lockedRows);
   const events = { record: jest.fn().mockResolvedValue(undefined) };
   const names = { addLock: jest.fn().mockResolvedValue(undefined) };
   const notifier = {
@@ -355,6 +400,49 @@ describe('TemplateWebhooksService · status', () => {
     expect(t.timeline).toEqual(['commit', 'notify']);
   });
 
+  it('reads each row FOR UPDATE inside its transaction, before writing it', async () => {
+    const t = build([[stored({ id: 'r1' }), stored({ id: 'r2' })]]);
+    await t.service.applyStatus([status()]);
+    expect(t.lockedReads).toHaveLength(2);
+    expect(t.lockedReads.every((r) => r.inTx && r.mode === 'update')).toBe(
+      true,
+    );
+    const where = sqlOf(t.lockedReads[0].where);
+    expect(where).toContain('"id" = $1');
+    expect(new PgDialect().sqlToQuery(t.lockedReads[0].where!).params).toEqual([
+      'r1',
+    ]);
+  });
+
+  it('plans from the locked row: a move another delivery committed first is not recorded or rung again', async () => {
+    // The plain read saw PENDING; by the time the lock is held, a concurrent
+    // delivery (or a sync) has committed APPROVED.
+    const t = build([[stored({ status: 'PENDING' })]], [], {
+      r1: stored({ status: 'APPROVED', firstApprovedAt: new Date(0) }),
+    });
+    await t.service.applyStatus([status({ status: 'APPROVED' })]);
+    expect(t.events.record).not.toHaveBeenCalled();
+    expect(t.notifier.notify).not.toHaveBeenCalled();
+    // firstApprovedAt comes from the locked row, so it is not rewritten.
+    expect(t.updates[0].set).not.toHaveProperty('firstApprovedAt');
+  });
+
+  it('an adoption re-reads the SUBMITTING row under lock; gone by then = nothing written', async () => {
+    const t = build(
+      [[], [stored({ id: 's1', metaTemplateId: null, status: 'SUBMITTING' })]],
+      [],
+      { s1: null },
+    );
+    await t.service.applyStatus([status({ status: 'PENDING' })]);
+    const where = sqlOf(t.lockedReads[0].where);
+    expect(t.lockedReads[0]).toMatchObject({ inTx: true, mode: 'update' });
+    expect(where).toContain('"status" = ');
+    expect(where).toContain('"meta_template_id" is null');
+    expect(t.updates).toHaveLength(0);
+    expect(t.events.record).not.toHaveBeenCalled();
+    expect(t.notifier.notify).not.toHaveBeenCalled();
+  });
+
   it('one failing row does not stop the next', async () => {
     quiet();
     const t = build([[stored({ id: 'r1' }), stored({ id: 'r2' })]]);
@@ -482,6 +570,28 @@ describe('TemplateWebhooksService · category', () => {
     expect(repeated.updates).toHaveLength(0);
     expect(repeated.events.record).not.toHaveBeenCalled();
     expect(repeated.notifier.notify).not.toHaveBeenCalled();
+  });
+
+  it('reads the row FOR UPDATE in the transaction; a move a concurrent delivery recorded first is not recorded or rung again', async () => {
+    const t = build(
+      [[stored({ category: 'UTILITY', status: 'APPROVED' })]],
+      [],
+      {
+        r1: stored({
+          category: 'MARKETING',
+          previousCategory: 'UTILITY',
+          categoryChangedAt: new Date(),
+          status: 'APPROVED',
+        }),
+      },
+    );
+    await t.service.applyCategory([completed]);
+    expect(t.lockedReads).toHaveLength(1);
+    expect(t.lockedReads[0]).toMatchObject({ inTx: true, mode: 'update' });
+    expect(sqlOf(t.lockedReads[0].where)).toContain('"id" = $1');
+    expect(t.updates).toHaveLength(0);
+    expect(t.events.record).not.toHaveBeenCalled();
+    expect(t.notifier.notify).not.toHaveBeenCalled();
   });
 
   it('impending sets only the pending category and its date', async () => {

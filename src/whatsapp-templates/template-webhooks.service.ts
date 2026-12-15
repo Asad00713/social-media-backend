@@ -185,8 +185,11 @@ export function applyComponentsUpdate(
  * quality, category and components. Every update fans out to each row of
  * (`waba_id`, `meta_template_id`), in whichever workspace: one WABA can be
  * connected to two workspaces. Each row is written in its own transaction
- * with its own History event; its bell rings after the commit. A template we
- * do not have is a logged no-op, and one failing row never stops the others.
+ * with its own History event; its bell rings after the commit. Status and
+ * category re-read the row `FOR UPDATE` inside that transaction and plan from
+ * it, so two deliveries (or a sync) never record the same move twice. A
+ * template we do not have is a logged no-op, and one failing row never stops
+ * the others.
  *
  * No ordering guard: Meta's template webhooks carry no event time, so a late
  * delivery is applied as it comes (the next sync corrects it).
@@ -270,47 +273,55 @@ export class TemplateWebhooksService {
 
     for (const row of rows) {
       await this.isolatedRow('status', row.id, async () => {
-        const plan = planStatusUpdate(row, update);
-        const set: Partial<NewWhatsAppMessageTemplate> = adopting
-          ? { ...plan.patch, metaTemplateId: e.metaTemplateId }
-          : plan.patch;
         const written = await this.writeStatus(
-          row,
-          set,
-          plan,
-          adopting,
+          row.id,
+          update,
+          adopting ? e.metaTemplateId : null,
           lockedUntil,
         );
-        if (written && plan.notify) {
-          await this.ring({ ...row, ...set }, plan.notify);
+        if (written?.plan.notify) {
+          await this.ring(written.row, written.plan.notify);
         }
       });
     }
   }
 
-  /** Row, History event and name lock in one transaction. False = not written. */
+  /**
+   * Reads the row `FOR UPDATE`, plans from what it holds now, and writes the
+   * row, History event and name lock, all in one transaction. A concurrent
+   * delivery or a sync waits for the commit and then plans from this write,
+   * so a move is recorded (and rings) once. Null = nothing written.
+   * `adoptAs` set = adopting a SUBMITTING row under that Meta id.
+   */
   private async writeStatus(
-    row: WhatsAppMessageTemplate,
-    set: Partial<NewWhatsAppMessageTemplate>,
-    plan: StatusPlan,
-    adopting: boolean,
+    rowId: string,
+    update: StatusUpdate,
+    adoptAs: string | null,
     lockedUntil: Date,
-  ): Promise<boolean> {
+  ): Promise<{ row: WhatsAppMessageTemplate; plan: StatusPlan } | null> {
     return this.db.transaction(async (tx) => {
-      const where = adopting
-        ? // The submit's own answer may have landed since the read.
-          and(
-            eq(t.id, row.id),
-            eq(t.status, 'SUBMITTING'),
-            isNull(t.metaTemplateId),
-          )
-        : eq(t.id, row.id);
+      const where =
+        adoptAs === null
+          ? eq(t.id, rowId)
+          : // The submit's own answer may have landed since the first read.
+            and(
+              eq(t.id, rowId),
+              eq(t.status, 'SUBMITTING'),
+              isNull(t.metaTemplateId),
+            );
+      const [row] = await tx.select().from(t).where(where).for('update');
+      if (!row) return null;
+      const plan = planStatusUpdate(row, update);
+      const set: Partial<NewWhatsAppMessageTemplate> =
+        adoptAs === null
+          ? plan.patch
+          : { ...plan.patch, metaTemplateId: adoptAs };
       const updated = await tx
         .update(t)
         .set(set)
         .where(where)
         .returning({ id: t.id });
-      if (updated.length === 0) return false;
+      if (updated.length === 0) return null;
       if (plan.event) {
         await this.events.record(tx, {
           ...plan.event,
@@ -327,7 +338,10 @@ export class TemplateWebhooksService {
           source: 'deleted_elsewhere',
         });
       }
-      return true;
+      return {
+        row: { ...row, ...set } as WhatsAppMessageTemplate,
+        plan,
+      };
     });
   }
 
@@ -400,34 +414,44 @@ export class TemplateWebhooksService {
           return;
         }
         const previousCategory = e.previousCategory;
-        // A repeated delivery of a move already recorded: nothing new.
-        if (
-          row.category === category &&
-          row.previousCategory === previousCategory &&
-          row.categoryChangedAt !== null
-        ) {
-          return;
-        }
-        const set: Partial<NewWhatsAppMessageTemplate> = {
-          previousCategory,
-          category,
-          categoryChangedAt: now,
-          pendingCategory: null,
-          pendingCategoryAt: null,
-          metaUpdatedAt: now,
-          updatedAt: now,
-        };
-        await this.db.transaction(async (tx) => {
+        // Read FOR UPDATE, checked and written in one transaction: a
+        // concurrent delivery waits, then sees this move as already recorded.
+        const moved = await this.db.transaction(async (tx) => {
+          const [locked] = await tx
+            .select()
+            .from(t)
+            .where(eq(t.id, row.id))
+            .for('update');
+          if (!locked) return null;
+          // A repeated delivery of a move already recorded: nothing new.
+          if (
+            locked.category === category &&
+            locked.previousCategory === previousCategory &&
+            locked.categoryChangedAt !== null
+          ) {
+            return null;
+          }
+          const set: Partial<NewWhatsAppMessageTemplate> = {
+            previousCategory,
+            category,
+            categoryChangedAt: now,
+            pendingCategory: null,
+            pendingCategoryAt: null,
+            metaUpdatedAt: now,
+            updatedAt: now,
+          };
           await tx.update(t).set(set).where(eq(t.id, row.id));
           await this.events.record(tx, {
             type: 'category_changed',
             templateId: row.id,
-            workspaceId: row.workspaceId,
+            workspaceId: locked.workspaceId,
             data: { previousCategory, newCategory: category },
             actorUserId: null,
           });
+          return { ...locked, ...set } as WhatsAppMessageTemplate;
         });
-        await this.ring({ ...row, ...set }, 'RECATEGORISED', {
+        if (!moved) return;
+        await this.ring(moved, 'RECATEGORISED', {
           previousCategory,
           newCategory: category,
         });

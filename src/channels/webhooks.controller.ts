@@ -261,12 +261,21 @@ export class WebhooksController {
     }
     // ACK fast, then process async.
     res.status(200).send('EVENT_RECEIVED');
-    // Template fields first; one payload can carry several fields, so this
-    // never returns early and never throws (spec 5.12).
+    // Messages first: once the ACK is out, Meta will not resend, so the
+    // enqueue must not wait behind template DB work that may stall.
+    await this.enqueueWhatsAppMessages(req.body);
+    // Then the template fields; one payload can carry several fields, so this
+    // never throws (spec 5.12).
     await this.applyWhatsAppTemplateUpdates(req.body);
-    // Only a `messages` change (inbound messages, delivery statuses) has
-    // anything for the inbox or Maestro; the ingest reads nothing else.
-    if (!hasMessagesField(req.body)) return;
+  }
+
+  /**
+   * Hands a `messages` change (inbound messages, delivery statuses) to the
+   * inbox ingest, or to the Maestro bridge for the dedicated Maestro number.
+   * Nothing else in a delivery is for them. Never throws.
+   */
+  private async enqueueWhatsAppMessages(body: unknown): Promise<void> {
+    if (!hasMessagesField(body)) return;
     try {
       // One Meta app = one webhook URL. If this payload is for the dedicated
       // Maestro number, divert it to the bridge instead of the inbox ingest so a
@@ -274,7 +283,7 @@ export class WebhooksController {
       const maestroPnid = process.env.MAESTRO_WHATSAPP_PHONE_NUMBER_ID;
       const forMaestro =
         !!maestroPnid &&
-        parseWhatsAppMessages(req.body).some(
+        parseWhatsAppMessages(body).some(
           (m) => m.phoneNumberId === maestroPnid,
         );
       if (forMaestro) {
@@ -284,13 +293,13 @@ export class WebhooksController {
         // `jobId`, so dedup has to be the TTL'd kind. See webhook-dedup.util.
         await this.maestroBridgeQueue.add(
           'whatsapp-update',
-          { channel: 'whatsapp', payload: req.body },
+          { channel: 'whatsapp', payload: body },
           {
             removeOnComplete: true,
             removeOnFail: 100,
             attempts: 2,
             ...whatsappDeliveryDedup(
-              parseWhatsAppMessages(req.body).map((m) => m.messageId),
+              parseWhatsAppMessages(body).map((m) => m.messageId),
             ),
           },
         );
@@ -301,12 +310,12 @@ export class WebhooksController {
       // profile lookups inside it.
       await this.whatsappIngestQueue.add(
         'whatsapp-ingest',
-        { payload: req.body },
+        { payload: body },
         {
           attempts: 3,
           backoff: { type: 'exponential', delay: 5000 },
           ...whatsappDeliveryDedup(
-            parseWhatsAppMessages(req.body).map((m) => m.messageId),
+            parseWhatsAppMessages(body).map((m) => m.messageId),
           ),
         },
       );
