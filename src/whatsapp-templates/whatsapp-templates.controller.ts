@@ -10,9 +10,11 @@ import {
   Patch,
   Post,
   Query,
+  Res,
   UseFilters,
   UseGuards,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { PlanFeatureGuard } from '../billing/plan/plan-feature.guard';
@@ -40,8 +42,10 @@ import { TemplateValidationFilter } from './whatsapp-template-errors';
 import { WhatsAppTemplatesService } from './whatsapp-templates.service';
 import { PresignTemplateMediaDto } from './dto/presign-template-media.dto';
 import { ReadinessQueryDto } from './dto/readiness-query.dto';
+import { SubmitDraftDto } from './dto/submit-draft.dto';
 import { TemplateMediaService } from './services/template-media.service';
 import { TemplateReadinessService } from './services/template-readiness.service';
+import { TemplateWritesService } from './services/template-writes.service';
 
 /** What JwtStrategy puts on `req.user`. */
 interface AuthUser {
@@ -86,6 +90,7 @@ export class WhatsAppTemplatesController {
     private readonly drafts: TemplateDraftsService,
     private readonly media: TemplateMediaService,
     private readonly readinessService: TemplateReadinessService,
+    private readonly writes: TemplateWritesService,
   ) {}
 
   @Get('accounts')
@@ -158,6 +163,30 @@ export class WhatsAppTemplatesController {
     @Body() dto: UpdateDraftDto,
   ) {
     return this.drafts.update(workspaceId, user.userId, id, dto);
+  }
+
+  /**
+   * Sends a draft to Meta for review (spec 5.6.2): 200 with the row once Meta
+   * answered, 202 `{ status: 'SUBMITTING' }` when it did not (the sync
+   * settles it).
+   */
+  @Post('drafts/:id/submit')
+  @RequireCapability('channels:manage')
+  async submitDraft(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @Param('id', TemplateIdPipe) id: string,
+    @CurrentUser() user: AuthUser,
+    @Body() dto: SubmitDraftDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const result = await this.writes.submit(
+      workspaceId,
+      user.userId,
+      id,
+      dto.draftVersion,
+    );
+    res.status(result.httpStatus);
+    return result.body;
   }
 
   @Get(':id')

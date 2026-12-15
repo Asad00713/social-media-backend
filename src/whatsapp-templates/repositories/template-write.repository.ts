@@ -1,0 +1,209 @@
+import { Injectable } from '@nestjs/common';
+import { and, eq, isNull, or, sql } from 'drizzle-orm';
+import type { DbOrTx, DbType } from '../../drizzle/db';
+import {
+  whatsappMessageTemplates,
+  type WhatsAppMessageTemplate,
+  type WhatsAppTemplateCategory,
+  type WhatsAppTemplateRowStatus,
+} from '../../drizzle/schema/whatsapp-templates.schema';
+import type {
+  ParameterFormat,
+  TemplateSpec,
+  TemplateType,
+} from '../types/template-spec.types';
+
+const t = whatsappMessageTemplates;
+
+/** The partial unique index that keeps one non-draft (name, language) per WABA. */
+const NAME_LANG_INDEX = 'whatsapp_templates_ws_waba_name_lang_uq';
+
+export type ClaimResult =
+  | 'claimed'
+  | 'not_a_draft'
+  | 'version_mismatch'
+  | 'name_taken'
+  | 'not_found';
+
+export interface ClaimInput {
+  id: string;
+  workspaceId: string;
+  draftVersion: number;
+  userId: string;
+  /** The acting channel, re-resolved at submit (spec 5.1). */
+  channelId: number;
+  requestedCategory: string;
+  /** Meta's `_` form; the name is never rewritten (reconcile compares raw strings). */
+  language: string;
+  /** Written in the same statement as SUBMITTING. */
+  submittedAt: Date;
+}
+
+export interface SubmitError {
+  code: string;
+  message: string;
+  metaCode: number | null;
+  metaSubcode: number | null;
+  at: string;
+}
+
+export interface SubmittedTemplate {
+  metaTemplateId: string;
+  status: string;
+  category: string;
+  parameterFormat: ParameterFormat;
+  ttlSeconds: number | null;
+  spec: TemplateSpec;
+  templateType: TemplateType;
+}
+
+/**
+ * - `stored`: the row was still SUBMITTING and now holds Meta's answer.
+ * - `adopted`: a sync adopted the row first (it carries our Meta id); only
+ *   the submit error is cleared, Meta's columns are the sync's.
+ * - `gone`: neither (the row was reverted or removed meanwhile).
+ */
+export type StoreResult = 'stored' | 'adopted' | 'gone';
+
+function isNameLangViolation(err: unknown): boolean {
+  const e = err as {
+    code?: string;
+    constraint?: string;
+    cause?: { code?: string; constraint?: string };
+  } | null;
+  const pg = e?.code === '23505' ? e : e?.cause;
+  return pg?.code === '23505' && pg.constraint === NAME_LANG_INDEX;
+}
+
+/**
+ * The row writes of submit (spec 5.6.2). Every method takes the executor, so
+ * a caller can run it inside its own transaction; the database is the only
+ * referee between a submit, an autosave and a sync.
+ */
+@Injectable()
+export class TemplateWriteRepository {
+  /**
+   * DRAFT → SUBMITTING in ONE conditional UPDATE, with `submitted_at` in the
+   * same statement: a sync that sees SUBMITTING with a null `submitted_at`
+   * reverts it at once. The UPDATE runs in its own transaction (a savepoint
+   * under a caller's), so a unique violation leaves the caller's work intact.
+   */
+  async claimForSubmit(dbx: DbOrTx, i: ClaimInput): Promise<ClaimResult> {
+    let claimed: { id: string }[];
+    try {
+      // On a transaction this opens a savepoint; both callbacks get a tx, so
+      // the narrowing is only to call one signature, not two.
+      claimed = await (dbx as DbType).transaction((tx) =>
+        tx
+          .update(t)
+          .set({
+            status: 'SUBMITTING',
+            submittedByUserId: i.userId,
+            submittedAt: i.submittedAt,
+            requestedCategory: i.requestedCategory,
+            channelId: i.channelId,
+            language: i.language,
+            updatedAt: i.submittedAt,
+          })
+          .where(
+            and(
+              eq(t.id, i.id),
+              eq(t.workspaceId, i.workspaceId),
+              eq(t.status, 'DRAFT'),
+              eq(t.draftVersion, i.draftVersion),
+            ),
+          )
+          .returning({ id: t.id }),
+      );
+    } catch (err) {
+      if (isNameLangViolation(err)) return 'name_taken';
+      throw err;
+    }
+    if (claimed.length > 0) return 'claimed';
+
+    const [row] = await dbx
+      .select({ status: t.status, draftVersion: t.draftVersion })
+      .from(t)
+      .where(and(eq(t.id, i.id), eq(t.workspaceId, i.workspaceId)))
+      .limit(1);
+    if (!row) return 'not_found';
+    if (row.status !== 'DRAFT') return 'not_a_draft';
+    return 'version_mismatch';
+  }
+
+  /**
+   * SUBMITTING → DRAFT after a definite refusal (or a failed sample upload).
+   * A row Meta already holds (adopted by a sync) is never moved back.
+   */
+  async revertToDraft(
+    dbx: DbOrTx,
+    id: string,
+    lastSubmitError: SubmitError,
+  ): Promise<void> {
+    await dbx
+      .update(t)
+      .set({ status: 'DRAFT', lastSubmitError, updatedAt: new Date() })
+      .where(
+        and(eq(t.id, id), eq(t.status, 'SUBMITTING'), isNull(t.metaTemplateId)),
+      );
+  }
+
+  /**
+   * Meta's answer to the create. `meta_updated_at = now` so a sync holding an
+   * older list defers to it. Our create body is never stored as `components`
+   * (it carries sample handles); the next sync writes Meta's own.
+   * `first_approved_at` is set when Meta answers APPROVED.
+   */
+  async storeSubmitted(
+    dbx: DbOrTx,
+    id: string,
+    s: SubmittedTemplate,
+  ): Promise<StoreResult> {
+    const now = new Date();
+    const approved = s.status === 'APPROVED';
+    const stored = await dbx
+      .update(t)
+      .set({
+        metaTemplateId: s.metaTemplateId,
+        status: s.status as WhatsAppTemplateRowStatus,
+        category: s.category as WhatsAppTemplateCategory,
+        parameterFormat: s.parameterFormat,
+        ttlSeconds: s.ttlSeconds,
+        spec: s.spec,
+        templateType: s.templateType,
+        ...(approved && {
+          firstApprovedAt: sql`COALESCE(${t.firstApprovedAt}, ${now})`,
+        }),
+        lastSubmitError: null,
+        metaUpdatedAt: now,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(t.id, id),
+          eq(t.status, 'SUBMITTING'),
+          or(isNull(t.metaTemplateId), eq(t.metaTemplateId, s.metaTemplateId)),
+        ),
+      )
+      .returning({ id: t.id });
+    if (stored.length > 0) return 'stored';
+
+    // A sync adopted it between the create and this write: its status and
+    // columns are Meta's own, so they stay. Never fail or revert it.
+    const adopted = await dbx
+      .update(t)
+      .set({ lastSubmitError: null, updatedAt: now })
+      .where(and(eq(t.id, id), eq(t.metaTemplateId, s.metaTemplateId)))
+      .returning({ id: t.id });
+    return adopted.length > 0 ? 'adopted' : 'gone';
+  }
+
+  /** The row as it stands, for the notification after commit. */
+  async findById(
+    dbx: DbOrTx,
+    id: string,
+  ): Promise<WhatsAppMessageTemplate | null> {
+    const [row] = await dbx.select().from(t).where(eq(t.id, id)).limit(1);
+    return row ?? null;
+  }
+}

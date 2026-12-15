@@ -52,7 +52,7 @@ interface SampleFile {
 }
 
 /** One media sample of a spec, where it sits and what it must be. */
-interface SampleSlot {
+export interface SampleSlot {
   path: string;
   format: MediaFormat;
   ref: MediaRef | null;
@@ -266,22 +266,18 @@ export class TemplateMediaService {
   // ---- Resumable Upload ----
 
   /**
-   * One handle per media sample (header, then each card in order), by
-   * Resumable Upload. Every sample is checked before the first Meta call; the
-   * uploads run one after another (Meta rate-limits per app). Any failure that
-   * is not one of our own 422s is `502 HEADER_UPLOAD_FAILED`.
+   * Every media sample of `spec` (header, then each card in order), checked
+   * and resolved without calling Meta: a media header or card with no sample
+   * is 422 VALIDATION_FAILED on its path, and each sample passes
+   * `resolveSample`. Submit runs this before it claims the row, so a missing
+   * or foreign sample never costs a Meta call; `uploadSamples` runs it again.
    */
-  async uploadSamples(i: {
-    workspaceId: string;
-    wabaId: string;
-    accessToken: string;
-    spec: TemplateSpec;
-  }): Promise<MediaHandles> {
-    const slots = this.sampleSlots(i.spec);
-    if (slots.length === 0) return {};
-
+  async resolveSamples(
+    workspaceId: string,
+    spec: TemplateSpec,
+  ): Promise<{ slot: SampleSlot; sample: ResolvedSample }[]> {
     const resolved: { slot: SampleSlot; sample: ResolvedSample }[] = [];
-    for (const slot of slots) {
+    for (const slot of this.sampleSlots(spec)) {
       if (!slot.ref) {
         throw validationFailed([
           {
@@ -297,13 +293,30 @@ export class TemplateMediaService {
       resolved.push({
         slot,
         sample: await this.resolveSample(
-          i.workspaceId,
+          workspaceId,
           slot.format,
           slot.ref,
           slot.path,
         ),
       });
     }
+    return resolved;
+  }
+
+  /**
+   * One handle per media sample (header, then each card in order), by
+   * Resumable Upload. Every sample is checked before the first Meta call; the
+   * uploads run one after another (Meta rate-limits per app). Any failure that
+   * is not one of our own 422s is `502 HEADER_UPLOAD_FAILED`.
+   */
+  async uploadSamples(i: {
+    workspaceId: string;
+    wabaId: string;
+    accessToken: string;
+    spec: TemplateSpec;
+  }): Promise<MediaHandles> {
+    const resolved = await this.resolveSamples(i.workspaceId, i.spec);
+    if (resolved.length === 0) return {};
 
     const appId = await this.tokenAppId(i.workspaceId, i.wabaId, i.accessToken);
 

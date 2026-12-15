@@ -11,6 +11,8 @@ import { TemplateNotifyService } from './template-notify.service';
 import { TemplateGraphClient } from './meta/template-graph.client';
 import { TemplateMediaService } from './services/template-media.service';
 import { TemplateReadinessService } from './services/template-readiness.service';
+import { TemplateWritesService } from './services/template-writes.service';
+import { TemplateWriteRepository } from './repositories/template-write.repository';
 import { CloudflareR2Service } from '../media/cloudflare-r2.service';
 import { TemplateEventsService } from './template-events.service';
 import { TemplateSyncService } from './template-sync.service';
@@ -66,6 +68,8 @@ import { TemplateDraftsService } from './template-drafts.service';
     TemplateMediaService,
     TemplateReadinessService,
     TemplateDraftsService,
+    TemplateWriteRepository,
+    TemplateWritesService,
   ],
   exports: [
     WhatsAppTemplatesService,

@@ -17,6 +17,7 @@ import { WhatsAppTemplatesController } from './whatsapp-templates.controller';
 import { WhatsAppTemplatesService } from './whatsapp-templates.service';
 import { TemplateMediaService } from './services/template-media.service';
 import { TemplateReadinessService } from './services/template-readiness.service';
+import { TemplateWritesService } from './services/template-writes.service';
 import type { Readiness } from './types/readiness';
 import { TemplateDraftsService } from './template-drafts.service';
 import { TemplateNamesService } from './template-names.service';
@@ -61,7 +62,8 @@ type Handler =
   | 'createDraft'
   | 'updateDraft'
   | 'presignUpload'
-  | 'readiness';
+  | 'readiness'
+  | 'submitDraft';
 
 describe('WhatsAppTemplatesController', () => {
   let app: INestApplication<App>;
@@ -92,6 +94,7 @@ describe('WhatsAppTemplatesController', () => {
   const readiness = { get: jest.fn() };
   const names = { check: jest.fn() };
   const drafts = { create: jest.fn(), update: jest.fn() };
+  const writes = { submit: jest.fn() };
   // The launch guard is overridden; this flag closes it for one case.
   const launch = { open: true };
 
@@ -113,6 +116,7 @@ describe('WhatsAppTemplatesController', () => {
         { provide: TemplateReadService, useValue: reads },
         { provide: TemplateNamesService, useValue: names },
         { provide: TemplateDraftsService, useValue: drafts },
+        { provide: TemplateWritesService, useValue: writes },
       ],
     })
       .overrideGuard(JwtAuthGuard)
@@ -189,6 +193,7 @@ describe('WhatsAppTemplatesController', () => {
     ['remove', 'channels:manage'],
     ['createDraft', 'channels:manage'],
     ['updateDraft', 'channels:manage'],
+    ['submitDraft', 'channels:manage'],
   ] as const)('%s requires %s', (m, cap) => {
     expect(capabilityOf(m)).toBe(cap);
   });
@@ -564,6 +569,75 @@ describe('WhatsAppTemplatesController', () => {
   it('never reaches the network', () => {
     expect(mockFetchCalls.n).toBe(0);
     expect(mockUndiciCalls.n).toBe(0);
+  });
+
+  describe('POST drafts/:id/submit', () => {
+    const submit = (id: string, body: Record<string, unknown>) =>
+      request(app.getHttpServer())
+        .post(`${BASE}/drafts/${id}/submit`)
+        .send(body);
+
+    it('is 200 with the row when Meta answered', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      writes.submit.mockResolvedValue({
+        httpStatus: 200,
+        body: { id: ID, status: 'PENDING' },
+      });
+      await submit(ID, { draftVersion: 7 }).expect(200, {
+        id: ID,
+        status: 'PENDING',
+      });
+      expect(writes.submit).toHaveBeenCalledWith(WS, 'user-1', ID, 7);
+    });
+
+    it('is 202 { status: SUBMITTING } when Meta did not answer', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      writes.submit.mockResolvedValue({
+        httpStatus: 202,
+        body: { status: 'SUBMITTING' },
+      });
+      await submit(ID, { draftVersion: 7 }).expect(202, {
+        status: 'SUBMITTING',
+      });
+    });
+
+    it('draftVersion "x" or -1 is 422 VALIDATION_FAILED and submits nothing', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      for (const draftVersion of ['x', -1]) {
+        const res = await submit(ID, { draftVersion }).expect(422);
+        expect(res.body.code).toBe('VALIDATION_FAILED');
+      }
+      expect(writes.submit).not.toHaveBeenCalled();
+    });
+
+    it('a non-uuid id is 404 TEMPLATE_NOT_FOUND', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      const res = await submit('abc', { draftVersion: 1 }).expect(404);
+      expect(res.body.code).toBe('TEMPLATE_NOT_FOUND');
+      expect(writes.submit).not.toHaveBeenCalled();
+    });
+
+    it('a GUEST cannot submit', async () => {
+      await submit(ID, { draftVersion: 1 }).expect(403);
+      expect(writes.submit).not.toHaveBeenCalled();
+    });
+
+    it('a service error keeps its envelope', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      writes.submit.mockRejectedValue(
+        templateError('NAME_TAKEN', {
+          params: { name: 'weekend_box' },
+          details: { groupKey: '1234:weekend_box' },
+        }),
+      );
+      const res = await submit(ID, { draftVersion: 1 }).expect(409);
+      expect(res.body).toEqual({
+        statusCode: 409,
+        code: 'NAME_TAKEN',
+        message: 'weekend_box already exists. Add a language to it instead.',
+        details: { groupKey: '1234:weekend_box' },
+      });
+    });
   });
 
   describe('GET readiness', () => {
