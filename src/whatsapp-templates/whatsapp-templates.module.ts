@@ -4,6 +4,7 @@ import { WorkspaceRoleModule } from '../workspace-members/workspace-role.module'
 import { WhatsAppTemplatesService } from './whatsapp-templates.service';
 import { WhatsAppTemplatesController } from './whatsapp-templates.controller';
 import { WabaResolver } from './waba-resolver.service';
+import { TemplateNamesService } from './template-names.service';
 
 // Task 6 (webhook routing) made this circular: WebhooksController lives in
 // InboxModule and now needs WhatsAppTemplatesService, so InboxModule imports
@@ -22,7 +23,7 @@ import { WabaResolver } from './waba-resolver.service';
 @Module({
   imports: [forwardRef(() => ChannelsModule), WorkspaceRoleModule],
   controllers: [WhatsAppTemplatesController],
-  providers: [WhatsAppTemplatesService, WabaResolver],
-  exports: [WhatsAppTemplatesService, WabaResolver],
+  providers: [WhatsAppTemplatesService, WabaResolver, TemplateNamesService],
+  exports: [WhatsAppTemplatesService, WabaResolver, TemplateNamesService],
 })
 export class WhatsAppTemplatesModule {}
