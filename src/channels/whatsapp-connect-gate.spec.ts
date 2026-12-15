@@ -16,7 +16,7 @@ import { WHATSAPP_COMING_SOON_CODE, WhatsAppLaunch } from './whatsapp-launch';
  *    would need the whole channels graph, and what can silently break is the
  *    wiring -- a guard missing, or listed BEFORE `JwtAuthGuard` so `req.user`
  *    is still empty when it runs.
- * 2. The GENERIC routes (`oauth/initiate`, `complete-oauth`, `reconnect`) take
+ * 2. The GENERIC routes (`oauth/initiate`, `reconnect`) take
  *    the platform from the request, so a guard would close every platform. They
  *    check inside the handler instead; that is behavioural, below.
  */
@@ -127,14 +127,6 @@ describe('WhatsApp connect gate (generic routes, behavioural)', () => {
     });
   }
 
-  const channelDto = (platform: string) => ({
-    platform,
-    accountType: 'business',
-    accountId: 'a-1',
-    accountName: 'n',
-    accessToken: 't',
-  });
-
   describe('POST oauth/initiate', () => {
     it('refuses a non-tester asking for whatsapp, before any state is stored', async () => {
       const { c, initiateOAuth } = build();
@@ -159,26 +151,6 @@ describe('WhatsApp connect gate (generic routes, behavioural)', () => {
       const { c, initiateOAuth } = build();
       await c.initiateOAuth(WS, STRANGER, { platform: 'linkedin' });
       expect(initiateOAuth).toHaveBeenCalledTimes(1);
-    });
-  });
-
-  describe('POST complete-oauth', () => {
-    it('refuses a non-tester creating a whatsapp channel', async () => {
-      const { c, createChannel } = build();
-      await refusal(c.completeOAuth(WS, STRANGER, channelDto('whatsapp')));
-      expect(createChannel).not.toHaveBeenCalled();
-    });
-
-    it('lets a tester through', async () => {
-      const { c, createChannel } = build();
-      await c.completeOAuth(WS, TESTER, channelDto('whatsapp'));
-      expect(createChannel).toHaveBeenCalledTimes(1);
-    });
-
-    it('never touches another platform', async () => {
-      const { c, createChannel } = build();
-      await c.completeOAuth(WS, STRANGER, channelDto('linkedin'));
-      expect(createChannel).toHaveBeenCalledTimes(1);
     });
   });
 

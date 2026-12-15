@@ -1208,7 +1208,19 @@ export class ChannelsController {
     @CurrentUser() user: { userId: string; email: string },
     @Body() dto: CreateChannelDto,
   ) {
-    this.assertWhatsAppOpenFor(dto.platform, user.email);
+    // WhatsApp is never created from caller-supplied account data: this route
+    // would store any phone-number id and token without asking Meta, and inbound
+    // routing picks the oldest channel for a number, so it could squat a real
+    // business's number. It connects only through Embedded Signup or the manual
+    // connect route, which verify with Meta. Refused for EVERYONE, testers too.
+    if (dto.platform === 'whatsapp') {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'WHATSAPP_CONNECT_ROUTE',
+        message: 'Connect WhatsApp from Channels.',
+      });
+    }
     return await this.channelService.createChannel(
       workspaceId,
       user.userId,
