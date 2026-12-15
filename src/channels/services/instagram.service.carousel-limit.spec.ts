@@ -5,6 +5,7 @@ import {
   InstagramService,
 } from './instagram.service';
 import { InstagramPublisher } from '../../posts/publishers/instagram.publisher';
+import { InstagramJpegService } from '../../media/instagram-jpeg.service';
 
 /**
  * Instagram's carousel limit is 20, not 10.
@@ -53,7 +54,9 @@ describe('Instagram carousel limit', () => {
     it('publishes 20 items, one child container each', async () => {
       await expect(
         service.createCarouselPostWithUserToken('user', 'token', items(20)),
-      ).resolves.toEqual(expect.objectContaining({ postId: expect.anything() }));
+      ).resolves.toEqual(
+        expect.objectContaining({ postId: expect.anything() }),
+      );
 
       expect(childPosts()).toHaveLength(20);
     });
@@ -73,6 +76,11 @@ describe('Instagram carousel limit', () => {
       const moduleRef = await Test.createTestingModule({
         providers: [
           InstagramPublisher,
+          // Pictures pass through untouched here; the conversion has its own spec.
+          {
+            provide: InstagramJpegService,
+            useValue: { ensureJpeg: (u: string) => Promise.resolve(u) },
+          },
           { provide: InstagramService, useValue: {} },
         ],
       }).compile();
@@ -90,7 +98,9 @@ describe('Instagram carousel limit', () => {
     });
 
     it.each(['carousel', 'feed'])('takes 20 items on a %s', (postType) => {
-      expect(() => publisher.validate(options(postType, 20) as any)).not.toThrow();
+      expect(() =>
+        publisher.validate(options(postType, 20) as any),
+      ).not.toThrow();
     });
 
     it.each(['carousel', 'feed'])('refuses 21 items on a %s', (postType) => {

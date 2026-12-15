@@ -5,6 +5,7 @@ import { CloudinaryService } from './cloudinary.service';
 import { TikTokMediaProxyService } from './tiktok-media-proxy.service';
 import { BunnyCDNService } from './bunnycdn.service';
 import { CloudflareR2Service } from './cloudflare-r2.service';
+import { InstagramJpegService } from './instagram-jpeg.service';
 import { MediaController } from './media.controller';
 import { TikTokMediaProxyController } from './tiktok-media-proxy.controller';
 
@@ -16,12 +17,14 @@ import { TikTokMediaProxyController } from './tiktok-media-proxy.controller';
     TikTokMediaProxyService,
     BunnyCDNService,
     CloudflareR2Service,
+    InstagramJpegService,
   ],
   exports: [
     CloudinaryService,
     TikTokMediaProxyService,
     BunnyCDNService,
     CloudflareR2Service,
+    InstagramJpegService,
   ],
 })
 export class MediaModule {}

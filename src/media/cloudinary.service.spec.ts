@@ -42,29 +42,14 @@ afterEach(() => {
 });
 
 describe('CloudinaryService', () => {
-  describe('generateSignedUploadParams', () => {
-    it('signs an explicit public id with overwrite off, and returns both', () => {
-      const params = service().generateSignedUploadParams('library/ws/abc');
-      expect(params).toMatchObject({
-        publicId: 'library/ws/abc',
-        overwrite: false,
-        cloudName: 'acme',
-        apiKey: 'key',
-      });
-      // The client sends these unchanged; the signature must cover them all.
-      expect(params.signature).toBe(
-        cloudinary.utils.api_sign_request(
-          {
-            timestamp: params.timestamp,
-            public_id: 'library/ws/abc',
-            overwrite: false,
-          },
-          SECRET,
-        ),
-      );
-      // A folder the signature does not cover would fail the upload.
-      expect(params).not.toHaveProperty('folder');
-    });
+  // New pictures go to R2. Cloudinary keeps its legacy files (read and
+  // delete) and takes only a video the server itself received: no upload by
+  // URL, by base64 or by a browser signature is left to call.
+  it('offers no URL, base64 or browser-signed upload any more', () => {
+    const svc = service() as unknown as Record<string, unknown>;
+    expect(svc.uploadFromUrl).toBeUndefined();
+    expect(svc.uploadFromBase64).toBeUndefined();
+    expect(svc.generateSignedUploadParams).toBeUndefined();
   });
 
   describe('getResourceBytes', () => {
@@ -115,32 +100,38 @@ describe('CloudinaryService', () => {
   });
 
   describe('uploads', () => {
+    /** upload_stream answering `response` once the bytes are written. */
+    function streamAnswering(response: UploadApiResponse) {
+      return jest
+        .spyOn(cloudinary.uploader, 'upload_stream')
+        .mockImplementation(((
+          _opts: unknown,
+          cb: (e: undefined, r: UploadApiResponse) => void,
+        ) => ({ end: () => cb(undefined, response) })) as never);
+    }
+
     it("reports Cloudinary's existing flag", async () => {
-      jest
-        .spyOn(cloudinary.uploader, 'upload')
-        .mockResolvedValue(apiResponse({ existing: true }));
-      const res = await service().uploadFromUrl('https://i.test/a.png', {
+      streamAnswering(apiResponse({ existing: true }));
+      const res = await service().uploadFromBuffer(Buffer.from('x'), {
         publicId: 'library/ws/abc',
       });
       expect(res.existing).toBe(true);
     });
 
     it('a fresh upload is not existing', async () => {
-      jest
-        .spyOn(cloudinary.uploader, 'upload')
-        .mockResolvedValue(apiResponse());
-      const res = await service().uploadFromUrl('https://i.test/a.png', {
+      streamAnswering(apiResponse());
+      const res = await service().uploadFromBuffer(Buffer.from('x'), {
         publicId: 'library/ws/abc',
       });
       expect(res.existing).toBe(false);
     });
 
     it('an explicit public id gets no default folder in front of it', async () => {
-      const upload = jest
-        .spyOn(cloudinary.uploader, 'upload')
-        .mockResolvedValue(apiResponse());
-      await service().uploadFromBase64('aGk=', { publicId: 'library/ws/abc' });
-      const opts = upload.mock.calls[0][1] as unknown as Record<
+      const upload = streamAnswering(apiResponse());
+      await service().uploadFromBuffer(Buffer.from('x'), {
+        publicId: 'library/ws/abc',
+      });
+      const opts = upload.mock.calls[0][0] as unknown as Record<
         string,
         unknown
       >;
@@ -150,11 +141,9 @@ describe('CloudinaryService', () => {
     });
 
     it('without a public id the default folder still applies', async () => {
-      const upload = jest
-        .spyOn(cloudinary.uploader, 'upload')
-        .mockResolvedValue(apiResponse());
-      await service().uploadFromUrl('https://i.test/a.png');
-      const opts = upload.mock.calls[0][1] as unknown as Record<
+      const upload = streamAnswering(apiResponse());
+      await service().uploadFromBuffer(Buffer.from('x'));
+      const opts = upload.mock.calls[0][0] as unknown as Record<
         string,
         unknown
       >;
