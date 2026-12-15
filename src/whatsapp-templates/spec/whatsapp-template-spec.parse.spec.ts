@@ -104,10 +104,16 @@ describe('parseComponents', () => {
       expect(parseComponents(g.meta)).toEqual({ type: g.type, spec: g.spec }),
   );
 
-  it('reads lower-case enums the same', () =>
-    expect(parseComponents(lowercased(C1.meta) as MetaTemplateInput)).toEqual(
-      parseComponents(C1.meta),
-    ));
+  it.each(
+    GOLDEN_TEMPLATES.filter((g) => g.spec !== null).map(
+      (g) => [g.id, g] as const,
+    ),
+  )('%s reads lower-case enums the same', (_id, g) =>
+    expect(parseComponents(lowercased(g.meta) as MetaTemplateInput)).toEqual({
+      type: g.type,
+      spec: g.spec,
+    }),
+  );
 
   it('reads lower-case enums the same for an OTP sent back as OTP', () => {
     const meta = lowercased({
@@ -272,7 +278,7 @@ describe('parseComponents', () => {
     ]);
   });
 
-  it('a URL example given as the suffix alone is the sample as it is', () => {
+  it('a URL example that does not start with the fixed part leaves the sample empty', () => {
     const spec = marketing([
       { type: 'BODY', text: 'Track it here, Sara.' },
       {
@@ -292,7 +298,7 @@ describe('parseComponents', () => {
         component: 'BUTTON',
         key: '1',
         buttonIndex: 0,
-        sample: '1042',
+        sample: '',
         fillFrom: { kind: 'ask' },
       },
     ]);
@@ -443,6 +449,54 @@ describe('parseComponents', () => {
     ]);
   });
 
+  it('a positional header variable takes its sample from header_text[0]', () =>
+    expect(
+      marketing([
+        {
+          type: 'HEADER',
+          format: 'TEXT',
+          text: 'Your order {{1}} is confirmed',
+          example: { header_text: ['#1042'] },
+        },
+        {
+          type: 'BODY',
+          text: 'Hi {{1}}, we’ll message you when it’s ready.',
+          example: { body_text: [['Sara']] },
+        },
+      ]).spec!.variables,
+    ).toEqual([
+      {
+        component: 'HEADER',
+        key: '1',
+        sample: '#1042',
+        fillFrom: { kind: 'ask' },
+      },
+      {
+        component: 'BODY',
+        key: '1',
+        sample: 'Sara',
+        fillFrom: { kind: 'ask' },
+      },
+    ]));
+
+  it.each([
+    ['a DATA_EXCHANGE Flow', { flow_action: 'data_exchange' }],
+    [
+      'a Flow with a navigate_screen',
+      { flow_action: 'NAVIGATE', navigate_screen: 'BOOKING' },
+    ],
+  ])('%s is OTHER (compile would change how it opens)', (_label, extra) =>
+    expect(
+      marketing([
+        { type: 'BODY', text: 'Book a table in a few taps.' },
+        {
+          type: 'BUTTONS',
+          buttons: [{ type: 'FLOW', text: 'Book', flow_id: '42', ...extra }],
+        },
+      ]),
+    ).toEqual({ type: 'OTHER', spec: null }),
+  );
+
   it('reads flow_name when Meta returns it', () => {
     const button = marketing([
       { type: 'BODY', text: 'Book a table in a few taps.' },
@@ -586,6 +640,91 @@ describe('mergeLocalFields', () => {
       whenSending: 'ask',
     });
     expect(merged[1].header).toEqual(cards[1].header);
+  });
+
+  it('replaces a stored Meta sample URL with the fresh one (signed URLs expire)', () => {
+    const stale: MediaRef = {
+      source: 'meta',
+      url: 'https://scontent.whatsapp.net/v/old.jpg?oe=expired',
+    };
+    const prev = withFill(
+      C1c.spec!,
+      { component: 'BODY', key: '1', fillFrom: { kind: 'ask' } },
+      { whenSending: 'ask', sample: stale },
+      'hash1',
+    );
+    expect(mergeLocalFields(C1c.spec!, prev).header).toEqual({
+      ...C1c.spec!.header,
+      whenSending: 'ask',
+    });
+
+    const parsedCards = C5.spec!;
+    const cards = parsedCards.carousel!.cards;
+    const prevCards: TemplateSpec = {
+      ...parsedCards,
+      carousel: {
+        cards: cards.map((card) => ({
+          ...card,
+          header: { ...card.header, sample: stale },
+        })),
+      },
+    };
+    expect(
+      mergeLocalFields(parsedCards, prevCards).carousel!.cards.map(
+        (card) => card.header.sample,
+      ),
+    ).toEqual(cards.map((card) => card.header.sample));
+  });
+
+  it.each([
+    ['a library', LIB_REF],
+    [
+      'an upload',
+      {
+        source: 'upload',
+        r2Key: 'wa/samples/weekend-box.jpg',
+        url: 'https://r2.example/wa/samples/weekend-box.jpg',
+        name: 'weekend-box.jpg',
+        mimeType: 'image/jpeg',
+        sizeBytes: 412_000,
+      } satisfies MediaRef,
+    ],
+  ])('keeps %s sample over the fresh Meta URL', (_label, sample: MediaRef) => {
+    const prev = withFill(
+      C1c.spec!,
+      { component: 'BODY', key: '1', fillFrom: { kind: 'ask' } },
+      { whenSending: 'template_file', sample },
+      'hash1',
+    );
+    expect(mergeLocalFields(C1c.spec!, prev).header).toMatchObject({
+      sample,
+    });
+
+    const parsedCards = C5.spec!;
+    const prevCards: TemplateSpec = {
+      ...parsedCards,
+      carousel: {
+        cards: parsedCards.carousel!.cards.map((card) => ({
+          ...card,
+          header: { ...card.header, sample },
+        })),
+      },
+    };
+    expect(
+      mergeLocalFields(parsedCards, prevCards).carousel!.cards.map(
+        (card) => card.header.sample,
+      ),
+    ).toEqual([sample, sample]);
+  });
+
+  it('a stored spec without a sample takes the fresh Meta URL', () => {
+    const prev = withFill(
+      C1c.spec!,
+      { component: 'BODY', key: '1', fillFrom: { kind: 'ask' } },
+      { whenSending: 'template_file', sample: null },
+      'hash1',
+    );
+    expect(mergeLocalFields(C1c.spec!, prev).header).toEqual(C1c.spec!.header);
   });
 
   it('mergeLocalFields keeps the copy-code "Ask when sending" choice', () => {

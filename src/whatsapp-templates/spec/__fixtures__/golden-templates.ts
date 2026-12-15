@@ -50,6 +50,20 @@ const CARD_1_URL =
 const CARD_2_URL =
   'https://scontent.whatsapp.net/v/t61.29466-34/iced-chai.jpg?ccb=1-7';
 const OTP_URL = 'https://www.whatsapp.com/otp/code/';
+/** Meta's GET adds the code slot to the OTP URL, with the sample code as its example. */
+const OTP_CODE_SLOT = '&code=otp{{1}}';
+const OTP_CODE_SAMPLE = '&code=otp123456';
+
+/** The OTP button as Meta returns it on GET: a URL with the code slot at the end. */
+function otpUrlButton(query: string): Record<string, unknown> {
+  const url = `${OTP_URL}?${query}`;
+  return {
+    type: 'URL',
+    text: 'Copy code',
+    url: `${url}${OTP_CODE_SLOT}`,
+    example: [`${url}${OTP_CODE_SAMPLE}`],
+  };
+}
 const APP = { packageName: 'co.daybreak.app', signatureHash: 'K8a/AZ3cl2r' };
 const APP_QUERY =
   'cta_display_name=Autofill&package_name=co.daybreak.app&signature_hash=K8a%2FAZ3cl2r';
@@ -692,11 +706,7 @@ function otpSpec(otp: Partial<NonNullable<TemplateSpec['otp']>>): TemplateSpec {
 
 const C9_ZERO_TAP: GoldenTemplate = {
   id: 'C9_ZERO_TAP',
-  meta: otpMeta({
-    type: 'URL',
-    text: 'Copy code',
-    url: `${OTP_URL}?otp_type=ZERO_TAP&${APP_QUERY}`,
-  }),
+  meta: otpMeta(otpUrlButton(`otp_type=ZERO_TAP&${APP_QUERY}`)),
   type: 'OTP',
   spec: otpSpec({
     deliveryType: 'ZERO_TAP',
@@ -708,11 +718,7 @@ const C9_ZERO_TAP: GoldenTemplate = {
 
 const C9_ONE_TAP: GoldenTemplate = {
   id: 'C9_ONE_TAP',
-  meta: otpMeta({
-    type: 'URL',
-    text: 'Copy code',
-    url: `${OTP_URL}?otp_type=ONE_TAP&${APP_QUERY}`,
-  }),
+  meta: otpMeta(otpUrlButton(`otp_type=ONE_TAP&${APP_QUERY}`)),
   type: 'OTP',
   spec: otpSpec({
     deliveryType: 'ONE_TAP',
@@ -723,11 +729,7 @@ const C9_ONE_TAP: GoldenTemplate = {
 
 const C9_COPY_CODE: GoldenTemplate = {
   id: 'C9_COPY_CODE',
-  meta: otpMeta({
-    type: 'URL',
-    text: 'Copy code',
-    url: `${OTP_URL}?otp_type=COPY_CODE`,
-  }),
+  meta: otpMeta(otpUrlButton('otp_type=COPY_CODE')),
   type: 'OTP',
   spec: otpSpec({}),
 };

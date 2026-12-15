@@ -229,13 +229,17 @@ function parseHeader(part: Obj | undefined): {
   }
 }
 
-/** The sample suffix of a dynamic URL. Meta may return the whole example URL; keep only what follows the fixed part. */
+/**
+ * The sample suffix of a dynamic URL. Meta returns the whole example URL; keep
+ * only what follows the fixed part. An example that doesn't start with it can't
+ * be split reliably, so the sample is left empty for the editor to ask for.
+ */
 function urlSuffixSample(url: string, example: unknown): string {
   const raw = sampleText(Array.isArray(example) ? example[0] : example);
   const prefix = url.trimEnd().slice(0, -DYNAMIC_URL_SUFFIX.length);
   return prefix !== '' && raw.startsWith(prefix)
     ? raw.slice(prefix.length)
-    : raw;
+    : '';
 }
 
 function parseButton(
@@ -272,6 +276,15 @@ function parseButton(
     case 'VOICE_CALL':
       return { button: { type, text, activeForDays: null }, variables: [] };
     case 'FLOW': {
+      // Compile (§5.9) always sends flow_action NAVIGATE and no navigate_screen.
+      // A Flow made otherwise in WhatsApp Manager stays read-only, or the first
+      // edit would silently change how it opens.
+      const action = upperEnum(raw.flow_action);
+      if (
+        (action !== '' && action !== 'NAVIGATE') ||
+        (raw.navigate_screen !== undefined && raw.navigate_screen !== null)
+      )
+        return unrepresentable();
       const icon = upperEnum(raw.icon);
       return {
         button: {
@@ -620,6 +633,17 @@ function sameVariable(a: VariableSpec, b: VariableSpec): boolean {
   );
 }
 
+/**
+ * A library or upload sample is our own file and stays. A stored Meta URL is
+ * signed and expires, and a missing one has nothing to keep: the fresh parse wins.
+ */
+function keptSample(
+  previous: MediaRef | null,
+  parsed: MediaRef | null,
+): MediaRef | null {
+  return previous !== null && previous.source !== 'meta' ? previous : parsed;
+}
+
 function mergeHeader(
   parsed: HeaderSpec | null,
   previous: HeaderSpec | null,
@@ -637,8 +661,7 @@ function mergeHeader(
     return {
       ...parsed,
       whenSending: previous.whenSending,
-      // A previous spec without a sample keeps Meta's URL rather than losing it.
-      sample: previous.sample ?? parsed.sample,
+      sample: keptSample(previous.sample, parsed.sample),
     };
   return parsed;
 }
@@ -658,7 +681,7 @@ function mergeCards(
         header: {
           ...card.header,
           whenSending: before.whenSending,
-          sample: before.sample ?? card.header.sample,
+          sample: keptSample(before.sample, card.header.sample),
         },
       };
     }),
