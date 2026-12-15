@@ -32,6 +32,7 @@ import {
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
+import { WhatsAppLaunchGuard } from './whatsapp-launch';
 import { RequireCapability } from '../workspace-members/require-capability.decorator';
 import { PublicChannelsInterceptor } from './lib/public-channels.interceptor';
 import { WorkspaceAccessService } from '../workspace-members/workspace-access.service';
@@ -6260,7 +6261,7 @@ export class ChannelsController {
   }
 
   @Post('workspaces/:workspaceId/whatsapp/connect')
-  @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
+  @UseGuards(JwtAuthGuard, WhatsAppLaunchGuard, WorkspaceRoleGuard)
   @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.OK)
   async connectWhatsApp(
@@ -6344,7 +6345,7 @@ export class ChannelsController {
   // ==========================================================================
 
   @Post('workspaces/:workspaceId/whatsapp/embedded-signup')
-  @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
+  @UseGuards(JwtAuthGuard, WhatsAppLaunchGuard, WorkspaceRoleGuard)
   @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.OK)
   async connectWhatsAppEmbeddedSignup(

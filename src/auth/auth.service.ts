@@ -45,6 +45,7 @@ import { isEmailAllowlisted } from './allowlist';
 // A pure function, not MaestroModule: AuthModule must not import the agent's
 // module graph just to answer one boolean.
 import { isMaestroOpenForEnv } from '../maestro/maestro-launch';
+import { isWhatsAppOpenForEnv } from '../channels/whatsapp-launch';
 import {
   MAX_CODE_ATTEMPTS,
   verificationCodeError,
@@ -92,6 +93,12 @@ export interface MeResponse {
    * (`MAESTRO_TESTER_EMAILS`). The list itself is never sent.
    */
   maestroEnabled: boolean;
+  /**
+   * Whether WhatsApp is open for THIS user: on for everyone
+   * (`WHATSAPP_ENABLED`), or this user is a listed tester
+   * (`WHATSAPP_TESTER_EMAILS`). The list itself is never sent.
+   */
+  whatsappEnabled: boolean;
 }
 
 @Injectable()
@@ -285,6 +292,7 @@ export class AuthService {
       lastAccessedWorkspace,
       isAllowlisted: isEmailAllowlisted(user.email, user.role),
       maestroEnabled: isMaestroOpenForEnv(user.email),
+      whatsappEnabled: isWhatsAppOpenForEnv(user.email),
     };
   }
 
