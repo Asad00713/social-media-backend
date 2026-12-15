@@ -58,7 +58,7 @@ import { messageEntryOf } from './conversations/lib/timeline-entry';
 import { isContentRedacted } from './conversations/lib/content-redaction';
 import type { SyncIntent } from './conversations/lib/lifecycle';
 import { computeLegacyCounts } from './legacy-counts';
-import { whatsappMessageTemplates } from '../drizzle/schema/whatsapp-templates.schema';
+import { findMetaTemplateByName } from '../whatsapp-templates/whatsapp-template-lookup';
 import type { ResolvedChannel } from './adapters/inbox-adapter.interface';
 import { InboxFolder, InboxSort } from './dto/list-comments.dto';
 import { InjectQueue } from '@nestjs/bullmq';
@@ -3611,14 +3611,15 @@ export class InboxService {
 
     // Guard against sending an unapproved template — Meta rejects these
     // anyway, but failing early here beats a raw Graph API error surfacing.
-    const template = await db.query.whatsappMessageTemplates.findFirst({
-      where: and(
-        eq(whatsappMessageTemplates.workspaceId, workspaceId),
-        eq(whatsappMessageTemplates.channelId, channelId),
-        eq(whatsappMessageTemplates.name, name),
-        eq(whatsappMessageTemplates.language, language),
-      ),
-    });
+    // Templates are stored once per WABA, not per number, so the lookup keys
+    // on the channel's WABA and never matches a draft.
+    const wabaId =
+      typeof channelRow.metadata?.wabaId === 'string'
+        ? channelRow.metadata.wabaId
+        : null;
+    const template = wabaId
+      ? await findMetaTemplateByName({ workspaceId, wabaId, name, language })
+      : undefined;
     if (!template) {
       throw new BadRequestException(
         `Template '${name}' (${language}) not found for this channel`,
