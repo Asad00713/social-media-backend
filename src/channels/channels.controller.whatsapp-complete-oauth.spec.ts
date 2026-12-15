@@ -32,11 +32,7 @@ describe('ChannelsController.completeOAuth refuses WhatsApp', () => {
   it('refuses whatsapp with 400 WHATSAPP_CONNECT_ROUTE and creates nothing', async () => {
     const { c, createChannel } = build();
     const err = await c
-      .completeOAuth(
-        WS,
-        { userId: 'u-1', email: 'a@b.test' },
-        dto('whatsapp'),
-      )
+      .completeOAuth(WS, { userId: 'u-1', email: 'a@b.test' }, dto('whatsapp'))
       .then(
         () => null,
         (e: unknown) => e,
