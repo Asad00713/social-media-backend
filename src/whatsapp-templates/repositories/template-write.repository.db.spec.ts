@@ -640,7 +640,7 @@ describeDb('TemplateWriteRepository (database)', () => {
     });
   });
 
-  it('storeLocalEdit writes the spec and the editor only: status, meta_updated_at and last_submit_error stay', async () => {
+  it('storeLocalEdit writes the spec and the editor only: status, meta_updated_at and last_submit_error stay; a hidden row is not written', async () => {
     await withRollbackDb(MIGRATIONS, async (db, client) => {
       const w = await world(client);
       const id = await insertRow(client, w, {
@@ -679,6 +679,26 @@ describeDb('TemplateWriteRepository (database)', () => {
       expect(new Date(r.rows[0].meta_updated_at).toISOString()).toBe(
         metaAt.toISOString(),
       );
+
+      // Hidden meanwhile (a delete in flight, or done): not written.
+      for (const hidden of ['PENDING_DELETION', 'DELETED']) {
+        await client.query(
+          `UPDATE whatsapp_message_templates SET status = $2 WHERE id = $1`,
+          [id, hidden],
+        );
+        await expect(
+          repo.storeLocalEdit(db, id, {
+            spec: { ...SPEC, categoryHintDismissedFor: 'h:other' },
+            userId: w.userId,
+            at,
+          }),
+        ).resolves.toBe(false);
+      }
+      const kept = await client.query<Record<string, any>>(
+        `SELECT spec FROM whatsapp_message_templates WHERE id = $1`,
+        [id],
+      );
+      expect(kept.rows[0].spec).toEqual(local);
 
       await repo.deleteRows(db, [id]);
       await expect(

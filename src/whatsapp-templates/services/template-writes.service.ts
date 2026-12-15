@@ -15,6 +15,7 @@ import { formatTemplateDate } from '../lib/template-dates';
 import { toMetaLanguage } from '../lib/template-language';
 import type { Viewer } from '../lib/template-presenter';
 import { computeEditQuota } from '../lib/template-quota';
+import { HIDDEN_STATUSES } from '../lib/template-status';
 import { planStatusUpdate, type StatusPlan } from '../lib/template-transitions';
 import { validateTemplateSpec } from '../lib/whatsapp-template-rules';
 import { FIELD_MESSAGE } from '../lib/whatsapp-template-rules-fields';
@@ -88,8 +89,17 @@ export interface EditInput {
   ttlSeconds: number | null;
 }
 
-/** Meta rows that can be edited (spec 5.6.3); APPROVED has a quota. */
+/**
+ * Meta rows whose Meta body can be edited (spec 5.6.3); APPROVED has a quota.
+ * A local-only save (Meta's body unchanged) is allowed on any visible status.
+ */
 const EDITABLE_STATUSES = ['APPROVED', 'REJECTED', 'PAUSED', 'DISABLED'];
+
+/** Never edited, not even locally: hidden rows. */
+const HIDDEN: readonly string[] = HIDDEN_STATUSES;
+
+/** No Meta template yet: drafts are saved by `PATCH /drafts/:id`. */
+const NOT_AT_META = ['DRAFT', 'SUBMITTING'];
 
 /** NEW copy (spec 5.6.3): a row we cannot rebuild as a TemplateSpec. */
 const EDIT_IN_MANAGER =
@@ -316,11 +326,13 @@ export class TemplateWritesService {
   }
 
   /**
-   * `POST /:id/edit` (spec 5.6.3). Checks, in order: the row can be edited,
-   * the spec's shape, its category and type, then:
+   * `POST /:id/edit` (spec 5.6.3). Checks, in order: the row is visible and
+   * held by Meta, the spec's shape, its category and type, then:
    * - nothing Meta receives changed (`metaBodyUnchanged`): the §6 rules,
-   *   then a local save only. No Meta call, no quota, no status change.
-   * - otherwise the APPROVED edit quota, the §6 rules, a sample for every
+   *   then a local save only, on any visible status (PENDING and IN_APPEAL
+   *   included). No Meta call, no quota, no status change.
+   * - otherwise the status must be one Meta edits (else 409 NOT_EDITABLE),
+   *   then the APPROVED edit quota, the §6 rules, a sample for every
    *   media slot; then every sample is uploaded again (`components` is a
    *   full replace, L4), the spec compiled and Meta called. Nothing local
    *   changes before Meta accepts the edit.
@@ -333,15 +345,23 @@ export class TemplateWritesService {
   ): Promise<EditResult> {
     const row = await this.reads.findRowInWorkspace(workspaceId, id);
     const status = row.status.toUpperCase();
-    if (!EDITABLE_STATUSES.includes(status)) {
-      throw templateError('NOT_EDITABLE', { details: { status } });
+    const notEditable = () =>
+      templateError('NOT_EDITABLE', { details: { status } });
+    // Hidden rows, and rows Meta does not hold yet, take no edit at all.
+    if (HIDDEN.includes(status) || NOT_AT_META.includes(status)) {
+      throw notEditable();
     }
+    // Meta takes an edit only in these; any other visible status (PENDING,
+    // IN_APPEAL, …) can still save Schedura's own fields locally, below.
+    const editableAtMeta = EDITABLE_STATUSES.includes(status);
     const metaTemplateId = row.metaTemplateId;
     if (row.templateType === 'OTHER' || row.spec === null || !metaTemplateId) {
-      throw templateError('NOT_EDITABLE', {
-        message: EDIT_IN_MANAGER,
-        details: { status },
-      });
+      throw editableAtMeta
+        ? templateError('NOT_EDITABLE', {
+            message: EDIT_IN_MANAGER,
+            details: { status },
+          })
+        : notEditable();
     }
 
     const shape = checkSpecShape({
@@ -364,9 +384,12 @@ export class TemplateWritesService {
     // Only Schedura's own fields changed (fill-from, when-sending, …): Meta
     // already holds this body, so asking it again would spend a review and
     // the quota for nothing.
+    // Checked before the status gate: a template in review can still save
+    // them (controller ruling).
     if (metaBodyUnchanged(row.spec, spec)) {
       return this.saveLocally(workspaceId, userId, row.id, spec);
     }
+    if (!editableAtMeta) throw notEditable();
 
     // Meta: an edit of only the free passcode fields needs no review and
     // costs no quota. Only APPROVED templates have a quota (§2.1).

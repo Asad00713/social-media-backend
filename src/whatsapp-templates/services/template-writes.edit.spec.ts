@@ -274,11 +274,11 @@ describe('TemplateWritesService.edit', () => {
 
   // ------------------------------------------------------- not editable
 
-  it.each(['PENDING', 'IN_APPEAL', 'DRAFT', 'SUBMITTING'])(
-    '%s → 409 NOT_EDITABLE with details.status',
+  it.each(['PENDING', 'IN_APPEAL'])(
+    '%s with a change Meta would receive → 409 NOT_EDITABLE with details.status',
     async (status) => {
       const s = setup({ row: metaRow(specWith(), { status }) });
-      const r = await refusal(s.edit(specWith()));
+      const r = await refusal(s.edit(specWith({ body: { text: SUNDAY } })));
       expect(r.status).toBe(409);
       expect(r.body).toEqual({
         statusCode: 409,
@@ -287,6 +287,26 @@ describe('TemplateWritesService.edit', () => {
         details: { status },
       });
       expect(fetchSpy).not.toHaveBeenCalled();
+      expect(s.repo.storeLocalEdit).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['DRAFT', 'SUBMITTING', 'DELETED', 'PENDING_DELETION'])(
+    '%s → 409 NOT_EDITABLE even for a local-only change: nothing saved',
+    async (status) => {
+      const s = setup({ row: metaRow(specWith(), { status }) });
+      const r = await refusal(
+        s.edit(specWith({ categoryHintDismissedFor: 'h:5f1c' })),
+      );
+      expect(r.status).toBe(409);
+      expect(r.body).toEqual({
+        statusCode: 409,
+        code: 'NOT_EDITABLE',
+        message: 'Can’t edit while Meta reviews it.',
+        details: { status },
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(s.repo.storeLocalEdit).not.toHaveBeenCalled();
     },
   );
 
@@ -639,6 +659,61 @@ describe('TemplateWritesService.edit', () => {
       at: NOW,
     });
     expect(s.events.record).not.toHaveBeenCalled();
+  });
+
+  it.each(['PENDING', 'IN_APPEAL'])(
+    'a %s row saves a local-only change (fill-from): no Meta call, no quota, status unchanged, no event',
+    async (status) => {
+      const before = specWith({
+        category: 'UTILITY',
+        body: { text: 'Hi {{1}}, your order is on its way.' },
+        variables: [
+          {
+            component: 'BODY',
+            key: '1',
+            sample: 'Pablo',
+            fillFrom: { kind: 'ask' },
+          },
+        ],
+      });
+      const s = setup({ row: metaRow(before, { status }) });
+      // Only where {{1}} is filled from changes: Meta's body is identical.
+      const after: TemplateSpec = {
+        ...before,
+        variables: [
+          { ...before.variables[0], fillFrom: { kind: 'contact.first_name' } },
+        ],
+      };
+
+      await expect(s.edit(after)).resolves.toEqual({
+        httpStatus: 200,
+        body: DETAIL,
+      });
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(undici).not.toHaveBeenCalled();
+      expect(s.events.editTimes).not.toHaveBeenCalled();
+      expect(s.wabas.resolveActing).not.toHaveBeenCalled();
+      expect(s.media.uploadSamples).not.toHaveBeenCalled();
+      expect(s.repo.storeEdited).not.toHaveBeenCalled();
+      expect(s.repo.storeLocalEdit).toHaveBeenCalledWith(s.db, ID, {
+        spec: after,
+        userId: USER,
+        at: NOW,
+      });
+      expect(s.events.record).not.toHaveBeenCalled();
+    },
+  );
+
+  it('a PENDING row’s local-only save still runs the §6 rules (Marketing with a TTL → 422 ttl.range), nothing saved', async () => {
+    const s = setup({ row: metaRow(specWith(), { status: 'PENDING' }) });
+    const r = await refusal(
+      s.edit(specWith({ categoryHintDismissedFor: 'h:5f1c' }), 600),
+    );
+    expect(r.status).toBe(422);
+    expect(r.body.code).toBe('VALIDATION_FAILED');
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(s.repo.storeLocalEdit).not.toHaveBeenCalled();
   });
 
   it('a media header’s when-sending choice alone is local; swapping its sample is not (a new example goes to Meta)', async () => {

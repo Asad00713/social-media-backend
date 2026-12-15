@@ -1,5 +1,14 @@
 import { Injectable } from '@nestjs/common';
-import { and, asc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
+import {
+  and,
+  asc,
+  eq,
+  inArray,
+  isNull,
+  notInArray,
+  or,
+  sql,
+} from 'drizzle-orm';
 import type { DbOrTx, DbType } from '../../drizzle/db';
 import {
   whatsappMessageTemplates,
@@ -8,6 +17,7 @@ import {
   type WhatsAppTemplateCategory,
   type WhatsAppTemplateRowStatus,
 } from '../../drizzle/schema/whatsapp-templates.schema';
+import { HIDDEN_STATUSES } from '../lib/template-status';
 import type {
   ParameterFormat,
   TemplateSpec,
@@ -285,7 +295,7 @@ export class TemplateWriteRepository {
   /**
    * A local-only edit: the spec and who edited it. The status,
    * `meta_updated_at` and `last_submit_error` stay as they are (Meta was not
-   * asked). False when the row is gone.
+   * asked). False when the row is gone, or was hidden (deleted) meanwhile.
    */
   async storeLocalEdit(
     dbx: DbOrTx,
@@ -300,7 +310,7 @@ export class TemplateWriteRepository {
         lastEditedByUserId: e.userId,
         updatedAt: e.at,
       })
-      .where(eq(t.id, id))
+      .where(and(eq(t.id, id), notInArray(t.status, [...HIDDEN_STATUSES])))
       .returning({ id: t.id });
     return stored.length > 0;
   }
