@@ -17,7 +17,8 @@ import {
 
 export interface ExistingRow {
   id: string;
-  metaTemplateId: string;
+  /** Null for a DRAFT / SUBMITTING row (migration 0109). */
+  metaTemplateId: string | null;
   status: string;
 }
 
@@ -291,16 +292,20 @@ export class WhatsAppTemplatesService {
       throw new NotFoundException('Template not found');
     }
 
-    const accessToken = await this.channels.getAccessToken(
-      row.channelId,
-      workspaceId,
-    );
-    await this.whatsapp.deleteMessageTemplate(
-      accessToken,
-      row.wabaId,
-      row.name,
-      row.metaTemplateId,
-    );
+    // A draft was never sent to Meta (no Meta id): there is nothing to delete
+    // there, only the local row.
+    if (row.metaTemplateId) {
+      const accessToken = await this.channels.getAccessToken(
+        row.channelId,
+        workspaceId,
+      );
+      await this.whatsapp.deleteMessageTemplate(
+        accessToken,
+        row.wabaId,
+        row.name,
+        row.metaTemplateId,
+      );
+    }
 
     await db
       .delete(whatsappMessageTemplates)
