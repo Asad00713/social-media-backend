@@ -233,6 +233,41 @@ describe('compileSpec — rules', () => {
     ]);
   });
 
+  it('orders positional samples by key number, not by where the text uses them', () => {
+    // Meta maps body_text[0][i] to {{i+1}}: {{1}}'s sample goes first.
+    const body = compileSpec(
+      marketingSpec({
+        body: { text: 'Your {{2}} is ready, {{1}}.' },
+        variables: [
+          variable('BODY', '2', 'order 1042'),
+          variable('BODY', '1', 'Sara'),
+        ],
+      }),
+      {},
+    );
+    expect(componentsOf(body, 'BODY')[0].example).toEqual({
+      body_text: [['Sara', 'order 1042']],
+    });
+  });
+
+  it('orders by number, not by string: {{10}} comes after {{2}}', () => {
+    const keys = Array.from({ length: 10 }, (_, i) => String(i + 1));
+    const text = `Hi ${[...keys]
+      .reverse()
+      .map((k) => `{{${k}}}`)
+      .join(' and ')} there.`;
+    const body = compileSpec(
+      marketingSpec({
+        body: { text },
+        variables: keys.map((k) => variable('BODY', k, `s${k}`)),
+      }),
+      {},
+    );
+    expect(componentsOf(body, 'BODY')[0].example).toEqual({
+      body_text: [keys.map((k) => `s${k}`)],
+    });
+  });
+
   it('a variable without a sample sends an empty example, never a missing one', () => {
     const body = compileSpec(
       marketingSpec({ body: { text: 'Hi {{1}}, welcome in.' } }),

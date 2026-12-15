@@ -163,8 +163,8 @@ describe('mapMetaWriteError (spec 5.11)', () => {
       );
     });
 
-    it('never matches a still-unknown (null) subcode', () => {
-      // Subcodes the live test L2 has not filled yet fall through to a rejection.
+    it('an unknown subcode falls through to code rules', () => {
+      // 1234567 matches no subcode rule, so code 100 decides: a rejection.
       const mapped = mapMetaWriteError(
         graph(400, { code: 100, subcode: 1234567, userMsg: 'Nope' }),
         CTX,
@@ -235,6 +235,7 @@ describe('mapMetaWriteError (spec 5.11)', () => {
       expect(day.code).toBe('EDIT_QUOTA_DAY');
       expect(month.code).toBe('EDIT_QUOTA_MONTH');
       expect(day.error.getStatus()).toBe(429);
+      expect(month.error.getStatus()).toBe(429);
       expect(bodyOf(day).message).not.toMatch(/\{\w+\}/);
       expect(bodyOf(month).message).not.toMatch(/\{\w+\}/);
     });

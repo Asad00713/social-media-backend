@@ -774,9 +774,11 @@ function samplesOf(
 }
 
 /**
- * Meta's `example` for a body or header text: one sample per variable, in the
- * order the keys first appear. No variables, no example: a `variables` entry
- * the text no longer holds is never sent.
+ * Meta's `example` for a body or header text: one sample per variable. NAMED
+ * samples go in the order the keys first appear (each carries its name);
+ * POSITIONAL samples go in key order, because Meta maps `body_text[0][i]` to
+ * `{{i+1}}` whatever order the text uses them in. No variables, no example: a
+ * `variables` entry the text no longer holds is never sent.
  */
 function textExample(
   text: string,
@@ -794,7 +796,7 @@ function textExample(
         example: sample(key),
       })),
     };
-  const samples = keys.map(sample);
+  const samples = [...keys].sort((a, b) => Number(a) - Number(b)).map(sample);
   return part === 'body' ? { body_text: [samples] } : { header_text: samples };
 }
 

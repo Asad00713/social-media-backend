@@ -144,6 +144,37 @@ describe('TemplateGraphClient', () => {
         client.createTemplate('tok', '1234', body),
       ).rejects.toBeInstanceOf(MetaNoAnswerError);
     });
+
+    it('rejects with MetaNoAnswerError, never a refusal, when a 2xx body read is cut off', async () => {
+      // The timeout covers the body read too: Meta has created the template,
+      // so this must not become a 422 that sends the row back to DRAFT.
+      const cutOff = {
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.reject(
+            new DOMException('The operation timed out.', 'TimeoutError'),
+          ),
+      } as unknown as Response;
+      fetchSpy.mockResolvedValueOnce(cutOff);
+      const err: unknown = await client
+        .createTemplate('tok', '1234', body)
+        .catch((e) => e);
+      expect(err).toBeInstanceOf(MetaNoAnswerError);
+      expect(err).not.toBeInstanceOf(MetaGraphError);
+    });
+
+    it('rejects with MetaNoAnswerError when the signal aborted by the time the 2xx body was read', async () => {
+      jest
+        .spyOn(AbortSignal, 'timeout')
+        .mockReturnValueOnce(
+          AbortSignal.abort(new DOMException('timed out', 'TimeoutError')),
+        );
+      fetchSpy.mockResolvedValueOnce(reply({}));
+      await expect(
+        client.createTemplate('tok', '1234', body),
+      ).rejects.toBeInstanceOf(MetaNoAnswerError);
+    });
   });
 
   it('createFromLibrary POSTs the library body to the same endpoint', async () => {
@@ -203,13 +234,14 @@ describe('TemplateGraphClient', () => {
         status: 'APPROVED',
         category: 'MARKETING',
         parameter_format: 'POSITIONAL',
+        message_send_ttl_seconds: 3600,
         components: [{ type: 'BODY' }],
       }),
     );
     const out = await client.getTemplate('tok', '555');
     const { url, init, headers } = lastCall();
     expect(url).toBe(
-      `${BASE}/555?fields=${encodeURIComponent('id,name,language,status,category,parameter_format,components')}`,
+      `${BASE}/555?fields=${encodeURIComponent('id,name,language,status,category,parameter_format,message_send_ttl_seconds,components')}`,
     );
     expect(init.method ?? 'GET').toBe('GET');
     expect(headers.Authorization).toBe('Bearer tok');
@@ -220,8 +252,24 @@ describe('TemplateGraphClient', () => {
       status: 'APPROVED',
       category: 'MARKETING',
       parameter_format: 'POSITIONAL',
+      message_send_ttl_seconds: 3600,
       components: [{ type: 'BODY' }],
     });
+  });
+
+  it('getTemplate leaves message_send_ttl_seconds out when Meta sends none', async () => {
+    fetchSpy.mockResolvedValueOnce(
+      reply({
+        id: '556',
+        name: 'promo',
+        language: 'en_US',
+        status: 'APPROVED',
+        category: 'MARKETING',
+        components: [],
+      }),
+    );
+    const out = await client.getTemplate('tok', '556');
+    expect(out).not.toHaveProperty('message_send_ttl_seconds');
   });
 
   describe('deleteTemplate', () => {

@@ -53,24 +53,42 @@ export class TemplateGraphClient {
     init: RequestInit & { timeoutMs?: number } = {},
   ): Promise<Json> {
     const { timeoutMs = META_WRITE_TIMEOUT_MS, ...rest } = init;
+    const signal = AbortSignal.timeout(timeoutMs);
     let res: Response;
     try {
-      res = await fetch(url, {
-        ...rest,
-        signal: AbortSignal.timeout(timeoutMs),
-      });
+      res = await fetch(url, { ...rest, signal });
     } catch (err) {
       throw new MetaNoAnswerError(
         `${operation}: ${err instanceof Error ? err.message : String(err)}`,
         err,
       );
     }
-    const body: Json = await res.json().catch(() => ({}));
     if (!res.ok) {
+      // A refusal whose body cannot be read is still a refusal.
+      const errorBody: Json = await res.json().catch(() => ({}));
       throw metaGraphErrorFrom(
         res.status,
-        body,
+        errorBody,
         `${operation} failed (${res.status})`,
+      );
+    }
+    // The timeout also covers the body read. A 2xx whose body never arrived
+    // is no answer, not a refusal: Meta may already have done the write.
+    let body: Json;
+    try {
+      body = (await res.json()) as Json;
+    } catch (err) {
+      throw new MetaNoAnswerError(
+        `${operation}: the answer could not be read (${
+          err instanceof Error ? err.message : String(err)
+        })`,
+        err,
+      );
+    }
+    if (signal.aborted) {
+      throw new MetaNoAnswerError(
+        `${operation}: the answer was cut off`,
+        signal.reason,
       );
     }
     return body;
@@ -165,12 +183,14 @@ export class TemplateGraphClient {
     status: string;
     category: string;
     parameter_format?: string;
+    message_send_ttl_seconds?: number;
     components: unknown[];
   }> {
     const data = await this.call(
       'Template read',
       `${whatsappGraphBase()}/${metaTemplateId}${query({
-        fields: 'id,name,language,status,category,parameter_format,components',
+        fields:
+          'id,name,language,status,category,parameter_format,message_send_ttl_seconds,components',
       })}`,
       { headers: this.bearer(token) },
     );
@@ -182,6 +202,9 @@ export class TemplateGraphClient {
       category: String(data.category),
       ...(typeof data.parameter_format === 'string'
         ? { parameter_format: data.parameter_format }
+        : {}),
+      ...(typeof data.message_send_ttl_seconds === 'number'
+        ? { message_send_ttl_seconds: data.message_send_ttl_seconds }
         : {}),
       components: Array.isArray(data.components) ? data.components : [],
     };
