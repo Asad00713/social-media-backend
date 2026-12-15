@@ -280,6 +280,95 @@ describeDb('TemplateWriteRepository (database)', () => {
     });
   });
 
+  it('storeEdited writes the spec, the editor, the status move and meta_updated_at; clears last_submit_error; leaves components and an unsent TTL', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const w = await world(client);
+      const id = await insertRow(client, w, {
+        status: 'PAUSED',
+        metaTemplateId: '546151681022936',
+      });
+      await client.query(
+        `UPDATE whatsapp_message_templates
+            SET last_submit_error = '{"code":"X"}', ttl_seconds = 900,
+                components = '[{"type":"BODY","text":"old"}]',
+                pause_reason = 'FIRST_PAUSE'
+          WHERE id = $1`,
+        [id],
+      );
+      const at = new Date('2026-12-15T10:00:00.000Z');
+      const edited = {
+        ...SPEC,
+        body: { text: 'Fresh beans every Sunday. Reply STOP to opt out.' },
+      };
+
+      await expect(
+        repo.storeEdited(db, id, {
+          spec: edited,
+          parameterFormat: 'POSITIONAL',
+          templateType: 'DEFAULT',
+          userId: w.userId,
+          at,
+          statusPatch: { status: 'PENDING', pauseReason: null },
+        }),
+      ).resolves.toBe(true);
+
+      const r = await client.query<Record<string, any>>(
+        `SELECT status, spec, components, ttl_seconds, last_edited_at,
+                last_edited_by_user_id, last_submit_error, meta_updated_at,
+                pause_reason
+           FROM whatsapp_message_templates WHERE id = $1`,
+        [id],
+      );
+      const row = r.rows[0];
+      expect(row).toMatchObject({
+        status: 'PENDING',
+        spec: edited,
+        // Never our edit body: the sync writes Meta's components.
+        components: [{ type: 'BODY', text: 'old' }],
+        ttl_seconds: 900,
+        last_edited_by_user_id: w.userId,
+        last_submit_error: null,
+        pause_reason: null,
+      });
+      expect(new Date(row.last_edited_at).toISOString()).toBe(at.toISOString());
+      expect(new Date(row.meta_updated_at).toISOString()).toBe(
+        at.toISOString(),
+      );
+    });
+  });
+
+  it('storeEdited without a status patch keeps the status; setLastSubmitError changes only that column', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const w = await world(client);
+      const id = await insertRow(client, w, {
+        status: 'APPROVED',
+        metaTemplateId: '546151681022936',
+      });
+      await repo.storeEdited(db, id, {
+        spec: SPEC,
+        parameterFormat: 'POSITIONAL',
+        templateType: 'DEFAULT',
+        ttlSeconds: 600,
+        userId: w.userId,
+        at: new Date(),
+        statusPatch: null,
+      });
+      expect((await rowOf(client, id)).status).toBe('APPROVED');
+
+      const error: SubmitError = {
+        code: 'META_REJECTED_REQUEST',
+        message: 'Meta didn’t accept this template: Too many variables.',
+        metaCode: 100,
+        metaSubcode: null,
+        at: '2026-12-15T10:00:05.000Z',
+      };
+      await repo.setLastSubmitError(db, id, error);
+      const row = await rowOf(client, id);
+      expect(row.status).toBe('APPROVED');
+      expect(row.last_submit_error).toEqual(error);
+    });
+  });
+
   it('storeSubmitted on a row that is neither ours nor SUBMITTING is gone', async () => {
     await withRollbackDb(MIGRATIONS, async (db, client) => {
       const w = await world(client);

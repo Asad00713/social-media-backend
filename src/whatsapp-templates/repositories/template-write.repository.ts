@@ -3,6 +3,7 @@ import { and, eq, isNull, or, sql } from 'drizzle-orm';
 import type { DbOrTx, DbType } from '../../drizzle/db';
 import {
   whatsappMessageTemplates,
+  type NewWhatsAppMessageTemplate,
   type WhatsAppMessageTemplate,
   type WhatsAppTemplateCategory,
   type WhatsAppTemplateRowStatus,
@@ -55,6 +56,19 @@ export interface SubmittedTemplate {
   ttlSeconds: number | null;
   spec: TemplateSpec;
   templateType: TemplateType;
+}
+
+/** What an accepted edit writes (spec 5.6.3). */
+export interface EditedTemplate {
+  spec: TemplateSpec;
+  parameterFormat: ParameterFormat;
+  templateType: TemplateType;
+  /** Only when Meta was sent one; `undefined` leaves the column as it is. */
+  ttlSeconds?: number;
+  userId: string;
+  at: Date;
+  /** `planStatusUpdate`'s patch when the edit went to review; null keeps the status. */
+  statusPatch: Partial<NewWhatsAppMessageTemplate> | null;
 }
 
 /**
@@ -196,6 +210,49 @@ export class TemplateWriteRepository {
       .where(and(eq(t.id, id), eq(t.metaTemplateId, s.metaTemplateId)))
       .returning({ id: t.id });
     return adopted.length > 0 ? 'adopted' : 'gone';
+  }
+
+  /**
+   * Meta accepted an edit: the new spec, who edited it and when, the status
+   * move (if any) and `meta_updated_at = now`, so a sync holding an older
+   * list defers to it. `last_submit_error` is cleared. Our edit body is never
+   * stored as `components` (it carries sample handles); the next sync writes
+   * Meta's own. False when the row is gone.
+   */
+  async storeEdited(
+    dbx: DbOrTx,
+    id: string,
+    e: EditedTemplate,
+  ): Promise<boolean> {
+    const stored = await dbx
+      .update(t)
+      .set({
+        spec: e.spec,
+        parameterFormat: e.parameterFormat,
+        templateType: e.templateType,
+        ...(e.ttlSeconds !== undefined && { ttlSeconds: e.ttlSeconds }),
+        lastEditedAt: e.at,
+        lastEditedByUserId: e.userId,
+        lastSubmitError: null,
+        ...e.statusPatch,
+        metaUpdatedAt: e.at,
+        updatedAt: e.at,
+      })
+      .where(eq(t.id, id))
+      .returning({ id: t.id });
+    return stored.length > 0;
+  }
+
+  /** A refused edit: the row stays as it was, only `last_submit_error` changes. */
+  async setLastSubmitError(
+    dbx: DbOrTx,
+    id: string,
+    lastSubmitError: SubmitError,
+  ): Promise<void> {
+    await dbx
+      .update(t)
+      .set({ lastSubmitError, updatedAt: new Date() })
+      .where(eq(t.id, id));
   }
 
   /** The row as it stands, for the notification after commit. */

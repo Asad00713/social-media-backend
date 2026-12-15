@@ -63,7 +63,8 @@ type Handler =
   | 'updateDraft'
   | 'presignUpload'
   | 'readiness'
-  | 'submitDraft';
+  | 'submitDraft'
+  | 'edit';
 
 describe('WhatsAppTemplatesController', () => {
   let app: INestApplication<App>;
@@ -94,7 +95,7 @@ describe('WhatsAppTemplatesController', () => {
   const readiness = { get: jest.fn() };
   const names = { check: jest.fn() };
   const drafts = { create: jest.fn(), update: jest.fn() };
-  const writes = { submit: jest.fn() };
+  const writes = { submit: jest.fn(), edit: jest.fn() };
   // The launch guard is overridden; this flag closes it for one case.
   const launch = { open: true };
 
@@ -194,6 +195,7 @@ describe('WhatsAppTemplatesController', () => {
     ['createDraft', 'channels:manage'],
     ['updateDraft', 'channels:manage'],
     ['submitDraft', 'channels:manage'],
+    ['edit', 'channels:manage'],
   ] as const)('%s requires %s', (m, cap) => {
     expect(capabilityOf(m)).toBe(cap);
   });
@@ -636,6 +638,88 @@ describe('WhatsAppTemplatesController', () => {
         code: 'NAME_TAKEN',
         message: 'weekend_box already exists. Add a language to it instead.',
         details: { groupKey: '1234:weekend_box' },
+      });
+    });
+  });
+
+  describe('POST :id/edit', () => {
+    const SPEC = { version: 1, category: 'MARKETING' };
+    const edit = (id: string, body: Record<string, unknown>) =>
+      request(app.getHttpServer()).post(`${BASE}/${id}/edit`).send(body);
+
+    it('is 200 with the row once Meta accepted the edit, as the caller', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      writes.edit.mockResolvedValue({
+        httpStatus: 200,
+        body: { id: ID, status: 'PENDING' },
+      });
+      await edit(ID, { spec: SPEC, ttlSeconds: null }).expect(200, {
+        id: ID,
+        status: 'PENDING',
+      });
+      expect(writes.edit).toHaveBeenCalledWith(WS, 'user-1', ID, {
+        spec: SPEC,
+        ttlSeconds: null,
+      });
+      expect(reads.getGroup).not.toHaveBeenCalled();
+    });
+
+    it('is 202 with the row as it stands when Meta did not answer', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      writes.edit.mockResolvedValue({
+        httpStatus: 202,
+        body: { id: ID, status: 'APPROVED' },
+      });
+      await edit(ID, { spec: SPEC, ttlSeconds: 3600 }).expect(202, {
+        id: ID,
+        status: 'APPROVED',
+      });
+      expect(writes.edit.mock.calls[0][3].ttlSeconds).toBe(3600);
+    });
+
+    it('a missing or non-integer ttlSeconds, or a spec that is not an object, is 422 VALIDATION_FAILED', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      for (const body of [
+        { spec: SPEC },
+        { spec: SPEC, ttlSeconds: 'x' },
+        { spec: SPEC, ttlSeconds: 1.5 },
+        { spec: 'x', ttlSeconds: null },
+      ]) {
+        const res = await edit(ID, body).expect(422);
+        expect(res.body.code).toBe('VALIDATION_FAILED');
+      }
+      expect(writes.edit).not.toHaveBeenCalled();
+    });
+
+    it('a non-uuid id is 404 TEMPLATE_NOT_FOUND', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      const res = await edit('abc', { spec: SPEC, ttlSeconds: null }).expect(
+        404,
+      );
+      expect(res.body.code).toBe('TEMPLATE_NOT_FOUND');
+      expect(writes.edit).not.toHaveBeenCalled();
+    });
+
+    it('a GUEST cannot edit', async () => {
+      await edit(ID, { spec: SPEC, ttlSeconds: null }).expect(403);
+      expect(writes.edit).not.toHaveBeenCalled();
+    });
+
+    it('a quota refusal keeps its envelope', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      writes.edit.mockRejectedValue(
+        templateError('EDIT_QUOTA_DAY', {
+          params: { time: 'Dec 16, 7:00 AM' },
+          details: { nextEditAt: '2026-12-16T07:00:00.000Z' },
+        }),
+      );
+      const res = await edit(ID, { spec: SPEC, ttlSeconds: null }).expect(429);
+      expect(res.body).toEqual({
+        statusCode: 429,
+        code: 'EDIT_QUOTA_DAY',
+        message:
+          'Approved templates can be edited once a day. Try again after Dec 16, 7:00 AM.',
+        details: { nextEditAt: '2026-12-16T07:00:00.000Z' },
       });
     });
   });

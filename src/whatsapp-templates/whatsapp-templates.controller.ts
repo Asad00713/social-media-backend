@@ -29,6 +29,7 @@ import {
 import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
 import { CreateDraftDto } from './dto/create-draft.dto';
 import { DeleteTemplateQuery } from './dto/delete-template.query';
+import { EditTemplateDto } from './dto/edit-template.dto';
 import { ListTemplatesQuery } from './dto/list-templates.query';
 import { NameAvailabilityQuery } from './dto/name-availability.query';
 import { UpdateDraftDto } from './dto/update-draft.dto';
@@ -197,6 +198,27 @@ export class WhatsAppTemplatesController {
     @CurrentWorkspaceRole() role: WorkspaceRole | 'SUPER_ADMIN' | undefined,
   ) {
     return this.reads.getGroup(workspaceId, id, viewerOf(role));
+  }
+
+  /**
+   * Edits a template Meta holds (spec 5.6.3): 200 with the row once Meta
+   * accepted it, 202 with the row as it stands when Meta did not answer.
+   */
+  @Post(':id/edit')
+  @RequireCapability('channels:manage')
+  async edit(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @Param('id', TemplateIdPipe) id: string,
+    @CurrentUser() user: AuthUser,
+    @Body() dto: EditTemplateDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const result = await this.writes.edit(workspaceId, user.userId, id, {
+      spec: dto.spec,
+      ttlSeconds: dto.ttlSeconds,
+    });
+    res.status(result.httpStatus);
+    return result.body;
   }
 
   @Delete(':id')

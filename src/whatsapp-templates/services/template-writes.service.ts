@@ -10,9 +10,11 @@ import {
   MetaNoAnswerError,
   type MappedWriteError,
 } from '../lib/meta-write-error';
+import { editCountsTowardQuota } from '../lib/edit-diff';
 import { formatTemplateDate } from '../lib/template-dates';
 import { toMetaLanguage } from '../lib/template-language';
 import type { Viewer } from '../lib/template-presenter';
+import { computeEditQuota } from '../lib/template-quota';
 import { planStatusUpdate, type StatusPlan } from '../lib/template-transitions';
 import { validateTemplateSpec } from '../lib/whatsapp-template-rules';
 import { FIELD_MESSAGE } from '../lib/whatsapp-template-rules-fields';
@@ -32,6 +34,7 @@ import { TemplateNamesService } from '../template-names.service';
 import { TemplateNotifyService } from '../template-notify.service';
 import { TemplateReadService } from '../template-read.service';
 import type {
+  EditQuota,
   TemplateIssue,
   TemplateLanguageDetail,
 } from '../types/template-api.types';
@@ -65,6 +68,32 @@ const NEEDS_READINESS: readonly TemplateType[] = [
 
 /** NEW copy: an Authentication template whose passcode settings are missing. */
 const OTP_MISSING = 'Set up the one-time passcode before submitting.';
+
+/**
+ * `POST /:id/edit`: 200 once Meta accepted the edit; 202 with the row as it
+ * stands when Meta did not answer (the edit may have applied; the sync and
+ * the webhooks settle it).
+ */
+export interface EditResult {
+  httpStatus: 200 | 202;
+  body: TemplateLanguageDetail;
+}
+
+export interface EditInput {
+  /** Shape-checked here (`checkSpecShape`), as drafts are. */
+  spec: object;
+  ttlSeconds: number | null;
+}
+
+/** Meta rows that can be edited (spec 5.6.3); APPROVED has a quota. */
+const EDITABLE_STATUSES = ['APPROVED', 'REJECTED', 'PAUSED', 'DISABLED'];
+
+/** NEW copy (spec 5.6.3): a row we cannot rebuild as a TemplateSpec. */
+const EDIT_IN_MANAGER =
+  'This kind of template can only be edited in WhatsApp Manager.';
+
+/** NEW copy: the category is locked once submitted (spec 5.6.3). */
+const CATEGORY_LOCKED = 'The category can’t be changed after submitting.';
 
 const SUBMITTING: SubmitResult = {
   httpStatus: 202,
@@ -257,6 +286,224 @@ export class TemplateWritesService {
       // What was sent: Marketing never carries a TTL (compileSpec drops it).
       ttlSeconds: body.message_send_ttl_seconds ?? null,
     });
+  }
+
+  /**
+   * `POST /:id/edit` (spec 5.6.3). Checks, in order: the row can be edited,
+   * the spec's shape, its category, the APPROVED edit quota, the §6 rules,
+   * a sample for every media slot; then every sample is uploaded again
+   * (`components` is a full replace, L4), the spec compiled and Meta called.
+   * Nothing local changes before Meta accepts the edit.
+   */
+  async edit(
+    workspaceId: string,
+    userId: string,
+    id: string,
+    input: EditInput,
+  ): Promise<EditResult> {
+    const row = await this.reads.findRowInWorkspace(workspaceId, id);
+    const status = row.status.toUpperCase();
+    if (!EDITABLE_STATUSES.includes(status)) {
+      throw templateError('NOT_EDITABLE', { details: { status } });
+    }
+    const metaTemplateId = row.metaTemplateId;
+    if (row.templateType === 'OTHER' || row.spec === null || !metaTemplateId) {
+      throw templateError('NOT_EDITABLE', {
+        message: EDIT_IN_MANAGER,
+        details: { status },
+      });
+    }
+
+    const shape = checkSpecShape({
+      ...input.spec,
+      ttlSeconds: input.ttlSeconds,
+    });
+    if (!shape.ok) throw validationFailed(shape.issues);
+    const spec = shape.spec;
+    if (spec.category !== row.category) {
+      throw validationFailed([
+        { path: 'category', rule: 'type.pair', message: CATEGORY_LOCKED },
+      ]);
+    }
+
+    // Meta: an edit of only the free passcode fields needs no review and
+    // costs no quota. Only APPROVED templates have a quota (§2.1).
+    const needsReview = editCountsTowardQuota(row.spec, spec);
+    const countsTowardQuota = status === 'APPROVED' && needsReview;
+    const now = new Date();
+    if (countsTowardQuota) {
+      const quota = computeEditQuota(await this.events.editTimes(row.id), now);
+      await this.refuseSpentQuota(workspaceId, quota, now);
+    }
+
+    const readiness = NEEDS_READINESS.includes(spec.type)
+      ? await this.readiness.get(workspaceId, row.wabaId)
+      : null;
+    const issues: TemplateIssue[] = validateTemplateSpec(spec, { readiness });
+    if (issues.length > 0) throw validationFailed(issues);
+    if (spec.category === 'AUTHENTICATION' && spec.otp === null) {
+      throw validationFailed([
+        { path: 'otp', rule: 'shape', message: OTP_MISSING },
+      ]);
+    }
+
+    // Every media header and card has a sample of ours, before any Meta call.
+    await this.media.resolveSamples(workspaceId, spec);
+
+    const acting = await this.wabas.resolveActing(workspaceId, row.wabaId);
+    let handles: MediaHandles;
+    try {
+      handles = await this.media.uploadSamples({
+        workspaceId,
+        wabaId: row.wabaId,
+        accessToken: acting.accessToken,
+        spec,
+      });
+    } catch (err) {
+      throw err instanceof HttpException
+        ? err
+        : templateError('HEADER_UPLOAD_FAILED');
+    }
+
+    let body: MetaCreateBody;
+    try {
+      body = compileSpec(spec, handles);
+    } catch (err) {
+      this.logger.warn(
+        `Template ${id} could not be compiled for edit: ${(err as Error).message}`,
+      );
+      throw validationFailed([
+        { path: 'otp', rule: 'shape', message: OTP_MISSING },
+      ]);
+    }
+    // compileSpec only carries a TTL when the category takes one and it is
+    // set; a null never clears Meta's value.
+    const ttl =
+      typeof body.message_send_ttl_seconds === 'number'
+        ? body.message_send_ttl_seconds
+        : undefined;
+
+    try {
+      await this.graph.editTemplate(acting.accessToken, metaTemplateId, {
+        components: body.components,
+        parameter_format: body.parameter_format,
+        ...(ttl !== undefined && { message_send_ttl_seconds: ttl }),
+      });
+    } catch (err) {
+      return this.editFailed(workspaceId, row.id, row.name, err);
+    }
+
+    const at = new Date();
+    await this.db.transaction(async (tx) => {
+      // Meta answers an edit with `success` only: in review again, unless
+      // nothing Meta reviews changed.
+      const plan = needsReview
+        ? planStatusUpdate(row, { status: 'PENDING', at })
+        : null;
+      await this.repo.storeEdited(tx, row.id, {
+        spec,
+        parameterFormat: spec.parameterFormat,
+        templateType: spec.type,
+        ttlSeconds: ttl,
+        userId,
+        at,
+        statusPatch: plan?.patch ?? null,
+      });
+      await this.events.record(tx, {
+        templateId: row.id,
+        workspaceId,
+        type: 'edited',
+        fromStatus: row.status,
+        toStatus: plan ? 'PENDING' : row.status,
+        data: { countsTowardQuota },
+        actorUserId: userId,
+      });
+      if (plan?.event) {
+        await this.events.record(tx, {
+          ...plan.event,
+          templateId: row.id,
+          workspaceId,
+          actorUserId: userId,
+        });
+      }
+    });
+
+    return {
+      httpStatus: 200,
+      body: await this.reads.getLanguageDetail(workspaceId, id, MANAGER),
+    };
+  }
+
+  /** `EDIT_QUOTA_MONTH` first, then `EDIT_QUOTA_DAY`, with the §5.0 copy. */
+  private async refuseSpentQuota(
+    workspaceId: string,
+    quota: EditQuota,
+    now: Date,
+  ): Promise<void> {
+    if (quota.monthLeft > 0 && quota.dayLeft > 0) return;
+    const nextEditAt = quota.nextEditAt ?? now.toISOString();
+    const at = new Date(nextEditAt);
+    const tz = await this.timeZoneOf(workspaceId);
+    const sameDay = formatTemplateDate(at, tz, 'date', now) === 'Today';
+    if (quota.monthLeft === 0) {
+      throw templateError('EDIT_QUOTA_MONTH', {
+        // "after Today." reads wrong: the time, when it is today.
+        params: {
+          date: formatTemplateDate(at, tz, sameDay ? 'time' : 'date', now),
+        },
+        details: { nextEditAt },
+      });
+    }
+    throw templateError('EDIT_QUOTA_DAY', {
+      // Up to 24 h ahead: tomorrow's time carries its day.
+      params: {
+        time: formatTemplateDate(at, tz, sameDay ? 'time' : 'datetime', now),
+      },
+      details: { nextEditAt },
+    });
+  }
+
+  /**
+   * The edit call failed. No answer, or Meta unavailable: the edit may have
+   * applied, so nothing is recorded and the answer is 202 with the row as it
+   * stands (the webhook and the sync settle it). A definite refusal: only
+   * `last_submit_error` changes, and the mapped error is thrown.
+   */
+  private async editFailed(
+    workspaceId: string,
+    id: string,
+    name: string,
+    err: unknown,
+  ): Promise<EditResult> {
+    const mapped =
+      err instanceof MetaNoAnswerError
+        ? null
+        : mapMetaWriteError(err, { name });
+    if (mapped === null || mapped.code === 'META_UNAVAILABLE') {
+      this.logger.warn(
+        `Template ${id}: no answer to the edit ${mapped ? JSON.stringify(mapped.log) : ''}; left as it was`,
+      );
+      return {
+        httpStatus: 202,
+        body: await this.reads.getLanguageDetail(workspaceId, id, MANAGER),
+      };
+    }
+
+    const body = mapped.error.getResponse() as TemplateErrorBody;
+    try {
+      await this.repo.setLastSubmitError(this.db, id, {
+        code: body.code,
+        message: body.message,
+        metaCode: mapped.log.metaCode,
+        metaSubcode: mapped.log.subcode,
+        at: new Date().toISOString(),
+      });
+    } catch (e) {
+      this.logger.error(
+        `Template ${id}: could not record the refused edit ${body.code}: ${(e as Error).name}`,
+      );
+    }
+    throw mapped.error;
   }
 
   // ------------------------------------------------------------ outcomes
