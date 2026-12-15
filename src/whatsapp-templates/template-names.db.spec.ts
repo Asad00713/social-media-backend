@@ -258,6 +258,30 @@ describeDb('TemplateNamesService.addLock (database)', () => {
     });
   });
 
+  it('an APPROVED row with a different name in the same workspace and WABA leaves it available', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const w = await world(client);
+      // Same workspace, WABA and language: only the name differs.
+      await template(client, {
+        workspaceId: w.wsA,
+        channelId: w.chanA,
+        wabaId: w.wabaA,
+        language: 'en_US',
+        status: 'APPROVED',
+        name: 'order_update',
+      });
+      const service = new TemplateNamesService(db, resolverFor(w.wabaA));
+
+      const r = await service.check(w.wsA, {
+        wabaId: w.wabaA,
+        name: 'weekend_box',
+        language: 'en_US',
+      });
+      expect(r.state).toBe('available');
+      expect(r.taken).toBeNull();
+    });
+  });
+
   it('the same name in another workspace is available', async () => {
     await withRollbackDb(MIGRATIONS, async (db, client) => {
       const w = await world(client);

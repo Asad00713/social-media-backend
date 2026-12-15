@@ -540,6 +540,13 @@ describe('parseComponents', () => {
     GOLDEN_TEMPLATES.filter((g) => g.spec).forEach((g) =>
       expect(checkSpecShape(g.spec).ok).toBe(true),
     ));
+
+  it('the shape check’s rebuilt copy of every golden spec keeps every key', () =>
+    GOLDEN_TEMPLATES.filter((g) => g.spec).forEach((g) => {
+      const shape = checkSpecShape(g.spec);
+      expect(shape.ok && shape.spec).toEqual(g.spec);
+      expect(shape.ok && shape.spec).not.toBe(g.spec);
+    }));
 });
 
 describe('mergeLocalFields', () => {

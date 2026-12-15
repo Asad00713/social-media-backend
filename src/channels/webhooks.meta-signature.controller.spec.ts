@@ -8,7 +8,7 @@ import { InboxService } from '../inbox/inbox.service';
 import { FacebookService } from './services/facebook.service';
 import { InstagramService } from './services/instagram.service';
 import { ChannelService } from './services/channel.service';
-import { WhatsAppTemplatesService } from '../whatsapp-templates/whatsapp-templates.service';
+import { TemplateWebhooksService } from '../whatsapp-templates/template-webhooks.service';
 import { QUEUES } from '../queue/queue.module';
 
 const ENV_KEYS = [
@@ -44,7 +44,7 @@ describe('WebhooksController — Meta signature + verify token', () => {
         { provide: FacebookService, useValue: {} },
         { provide: InstagramService, useValue: {} },
         { provide: ChannelService, useValue: {} },
-        { provide: WhatsAppTemplatesService, useValue: {} },
+        { provide: TemplateWebhooksService, useValue: {} },
         ...queueNames.map((q) => ({
           provide: getQueueToken(q),
           useValue: { add: jest.fn() },

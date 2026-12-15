@@ -1,0 +1,34 @@
+import { and, eq, isNotNull } from 'drizzle-orm';
+import { db, type DbType } from '../drizzle/db';
+import {
+  whatsappMessageTemplates,
+  type WhatsAppMessageTemplate,
+} from '../drizzle/schema/whatsapp-templates.schema';
+import { toMetaLanguage } from './lib/template-language';
+
+/**
+ * The Meta template a send resolves by name, within one workspace and WABA.
+ *
+ * Rows are kept once per WABA (on its lowest channel), so the sending channel's
+ * own id is the wrong key: a second number on the same WABA would miss them.
+ * Drafts may share a name with a real template, so only rows Meta has given an
+ * id are candidates. The language is matched in the stored `en_US` form even
+ * when the caller passes `en-US`.
+ *
+ * `executor` defaults to the app db; a caller already inside a transaction (or
+ * a DB spec) passes its own handle.
+ */
+export function findMetaTemplateByName(
+  args: { workspaceId: string; wabaId: string; name: string; language: string },
+  executor: DbType = db,
+): Promise<WhatsAppMessageTemplate | undefined> {
+  return executor.query.whatsappMessageTemplates.findFirst({
+    where: and(
+      eq(whatsappMessageTemplates.workspaceId, args.workspaceId),
+      eq(whatsappMessageTemplates.wabaId, args.wabaId),
+      eq(whatsappMessageTemplates.name, args.name),
+      eq(whatsappMessageTemplates.language, toMetaLanguage(args.language)),
+      isNotNull(whatsappMessageTemplates.metaTemplateId),
+    ),
+  });
+}

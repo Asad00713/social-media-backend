@@ -158,7 +158,11 @@ import { InboxService } from './inbox.service';
 import type { SendOptions } from './inbox.service';
 import { FakeSendLockRedis } from './testing/fake-send-lock-redis';
 import { SendLockService } from './conversations/services/send-lock.service';
-import { ConflictException, ForbiddenException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+} from '@nestjs/common';
 import {
   ChannelNotConnectedError,
   InboxSendError,
@@ -398,6 +402,8 @@ beforeEach(() => {
     platformAccountId: 'acct',
     username: 'me',
     accountName: 'Me',
+    // The template send looks templates up by the channel's WABA.
+    metadata: { wabaId: 'waba-1' },
   };
   script.updated = [
     {
@@ -927,6 +933,53 @@ describe('failure shape', () => {
     const err = await failureOf(c.service.sendDm(WS, USER, `${CH}:conv`, 'hi'));
     expect(err).toBeInstanceOf(ForbiddenException);
     expect(err).not.toBeInstanceOf(InboxSendError);
+  });
+});
+
+describe('sendDmTemplate template lookup', () => {
+  const findTemplate = () =>
+    (
+      jest.requireMock('../drizzle/db') as {
+        db: {
+          query: {
+            whatsappMessageTemplates: { findFirst: jest.Mock };
+          };
+        };
+      }
+    ).db.query.whatsappMessageTemplates.findFirst;
+
+  it('looks the template up by workspace and the channel WABA, with the language as en_US', async () => {
+    script.item = DM_ROW;
+    script.channel = { ...script.channel, platform: 'whatsapp' };
+    findTemplate().mockClear();
+    const c = build();
+    await c.service.sendDmTemplate(WS, USER, `${CH}:conv`, 'tpl', 'en-US');
+    expect(findTemplate()).toHaveBeenCalledTimes(1);
+    const q = new PgDialect().sqlToQuery(
+      (findTemplate().mock.calls[0][0] as { where: SQL }).where,
+    );
+    expect(q.params).toEqual(
+      expect.arrayContaining([WS, 'waba-1', 'tpl', 'en_US']),
+    );
+    expect(q.params).not.toContain('en-US');
+    expect(q.params).not.toContain(CH);
+    expect(q.sql).toMatch(/meta_template_id/);
+  });
+
+  it('a channel with no WABA is "not found for this channel", without a lookup', async () => {
+    script.item = DM_ROW;
+    script.channel = { ...script.channel, platform: 'whatsapp', metadata: {} };
+    findTemplate().mockClear();
+    const c = build();
+    const err = await failureOf(
+      c.service.sendDmTemplate(WS, USER, `${CH}:conv`, 'tpl', 'en-US'),
+    );
+    expect(err).toBeInstanceOf(BadRequestException);
+    expect((err as Error).message).toBe(
+      "Template 'tpl' (en-US) not found for this channel",
+    );
+    expect(findTemplate()).not.toHaveBeenCalled();
+    expect(c.adapter.sendTemplateDm).not.toHaveBeenCalled();
   });
 });
 

@@ -316,6 +316,112 @@ describe('checkSpecShape', () => {
     );
   });
 
+  it('returns a copy with unknown keys dropped at every depth', () => {
+    const header = C1.header as Extract<
+      TemplateSpec['header'],
+      { format: 'IMAGE' | 'VIDEO' | 'DOCUMENT' }
+    >;
+    const dirty = {
+      ...C1,
+      junk: { deep: 'x'.repeat(10_000) },
+      header: {
+        ...header,
+        extra: 1,
+        sample: { ...header.sample, evil: true },
+      },
+      body: { ...C1.body, html: '<b>' },
+      footer: { ...C1.footer, x: 1 },
+      buttons: C1.buttons.map((b) => ({ ...b, onClick: 'x' })),
+      variables: C1.variables.map((v) => ({
+        ...v,
+        y: 2,
+        fillFrom: { ...v.fillFrom, z: 3 },
+      })),
+    };
+    const r = checkSpecShape(dirty);
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.spec).toStrictEqual(C1);
+    expect(r.spec).not.toBe(dirty);
+  });
+
+  it('keeps the carousel, OTP and location shapes whole and drops their extras', () => {
+    const carousel: TemplateSpec = {
+      ...C1_MIN,
+      type: 'CAROUSEL',
+      carousel: {
+        cards: [
+          {
+            header: {
+              format: 'VIDEO',
+              sample: {
+                source: 'upload',
+                r2Key: 'k',
+                url: 'https://cdn.example/v.mp4',
+                name: 'v.mp4',
+                mimeType: 'video/mp4',
+                sizeBytes: 9,
+                durationSec: 3,
+              },
+              whenSending: 'ask',
+            },
+            body: null,
+            buttons: [{ type: 'QUICK_REPLY', text: 'Yes' }],
+          },
+        ],
+      },
+    };
+    const withExtras = {
+      ...carousel,
+      carousel: {
+        extra: 1,
+        cards: carousel.carousel!.cards.map((c) => ({ ...c, extra: 1 })),
+      },
+    };
+    const c = checkSpecShape(withExtras);
+    expect(c.ok && c.spec).toStrictEqual(carousel);
+
+    const otp: TemplateSpec = {
+      ...C1_MIN,
+      category: 'AUTHENTICATION',
+      type: 'OTP',
+      otp: {
+        deliveryType: 'ONE_TAP',
+        supportedApps: [{ packageName: 'com.x', signatureHash: 'abcdefghijk' }],
+        zeroTapTermsAccepted: false,
+        addSecurityRecommendation: true,
+        codeExpirationMinutes: null,
+        buttonText: 'Autofill',
+      },
+      ttlSeconds: 600,
+    };
+    const o = checkSpecShape({
+      ...otp,
+      otp: {
+        ...otp.otp,
+        extra: 1,
+        supportedApps: [{ ...otp.otp!.supportedApps[0], extra: 1 }],
+      },
+    });
+    expect(o.ok && o.spec).toStrictEqual(otp);
+
+    const location: TemplateSpec = {
+      ...C1_MIN,
+      header: {
+        format: 'LOCATION',
+        whenSending: { kind: 'place', placeId: 'p1' },
+      },
+    };
+    const l = checkSpecShape({
+      ...location,
+      header: {
+        format: 'LOCATION',
+        whenSending: { kind: 'place', placeId: 'p1', lat: 1 },
+      },
+    });
+    expect(l.ok && l.spec).toStrictEqual(location);
+  });
+
   it('refuses a non-object', () => {
     for (const bad of ['x', null, undefined, 3, [], [C1]])
       expect(checkSpecShape(bad).ok).toBe(false);

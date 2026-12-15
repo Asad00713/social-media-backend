@@ -309,8 +309,28 @@ describe('TemplateNotifyService.notify', () => {
     expect(warn).toHaveBeenCalledTimes(1);
     const line = String(warn.mock.calls[0][0]);
     expect(line).toContain('row1');
-    expect(line).toContain('socket down');
+    expect(line).toContain('ws');
+    expect(line).toContain('Error');
+    expect(line).not.toContain('socket down');
     expect(line).not.toContain('weekend_box');
+  });
+
+  it('a query failure logs the error class and code, never its message', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    const t = build();
+    // A Drizzle failure embeds the query and its parameters in the message.
+    const pg = Object.assign(new Error('duplicate key'), { code: '23505' });
+    const drizzleErr = Object.assign(
+      new Error('Failed query: select ... params: ws,waba1,weekend_box,en_US'),
+      { name: 'DrizzleQueryError', cause: pg },
+    );
+    t.emitter.whatsappTemplateUpdate.mockRejectedValue(drizzleErr);
+    await t.service.notify(row({ createdByUserId: 'u' }), 'DISABLED');
+    const line = String(warn.mock.calls[0][0]);
+    expect(line).toContain('DrizzleQueryError');
+    expect(line).toContain('23505');
+    expect(line).not.toContain('weekend_box');
+    expect(line).not.toContain('Failed query');
   });
 
   it('a database failure is logged, not thrown', async () => {
