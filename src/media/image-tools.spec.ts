@@ -33,8 +33,9 @@ function make(
 }
 
 describe('sharp is configured for a small container', () => {
-  it('runs one thread and keeps no cache', () => {
-    // Importing image-tools configures sharp once, process-wide.
+  it('runs one thread and keeps no cache', async () => {
+    // The first image operation loads and configures sharp, process-wide.
+    await inspectImage(await make('png'));
     expect(sharp.concurrency()).toBe(1);
     const cache = sharp.cache();
     expect(cache.memory.max).toBe(0);
@@ -127,6 +128,58 @@ describe('inspectImage', () => {
     ]);
     const info = await inspectImage(png);
     expect([info.width, info.height]).toEqual([20_000, 20_000]);
+  });
+});
+
+// A phone photo is stored sideways with an EXIF orientation that says how
+// to turn it. Its size is the size people SEE, which is what every platform
+// check (aspect ratio, minimum width) must use.
+describe('inspectImage reads the size as shown (EXIF orientation)', () => {
+  async function jpegWithOrientation(orientation: number): Promise<Buffer> {
+    return sharp({
+      create: { width: 400, height: 300, channels: 3, background: '#246' },
+    })
+      .jpeg()
+      .withMetadata({ orientation })
+      .toBuffer();
+  }
+
+  it.each([5, 6, 7, 8])(
+    'orientation %i (a quarter turn) swaps width and height',
+    async (orientation) => {
+      const info = await inspectImage(await jpegWithOrientation(orientation));
+      expect([info.width, info.height]).toEqual([300, 400]);
+    },
+  );
+
+  it.each([1, 2, 3, 4])(
+    'orientation %i keeps width and height',
+    async (orientation) => {
+      const info = await inspectImage(await jpegWithOrientation(orientation));
+      expect([info.width, info.height]).toEqual([400, 300]);
+    },
+  );
+});
+
+describe('sharp is loaded on first use, never at import', () => {
+  it('importing image-tools does not load sharp, and a broken sharp fails only the operation', async () => {
+    let loaded = false;
+    let tools: typeof import('./image-tools') | undefined;
+    jest.isolateModules(() => {
+      jest.doMock('sharp', () => {
+        loaded = true;
+        throw new Error('Could not load the "sharp" module using the linux-x64 runtime');
+      });
+      // Importing must neither load sharp nor throw.
+      tools = jest.requireActual<typeof import('./image-tools')>('./image-tools');
+    });
+    expect(tools).toBeDefined();
+    expect(loaded).toBe(false);
+    await expect(tools!.inspectImage(await make('png'))).rejects.toThrow(
+      /image processing is unavailable/i,
+    );
+    expect(loaded).toBe(true);
+    jest.dontMock('sharp');
   });
 });
 

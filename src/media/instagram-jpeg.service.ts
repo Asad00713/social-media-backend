@@ -1,11 +1,9 @@
 import { createHash } from 'crypto';
 import { Injectable, Logger } from '@nestjs/common';
-import {
-  fetchPublicMedia,
-  MAX_IMAGE_BYTES,
-} from '../common/net/public-fetch';
+import { fetchPublicMedia, MAX_IMAGE_BYTES } from '../common/net/public-fetch';
 import { SNIFF_BYTES } from '../media-library/lib/media-allowlist';
 import { CloudflareR2Service } from './cloudflare-r2.service';
+import { imageWork } from './image-slots';
 import { inspectImage, isJpeg, toInstagramJpeg } from './image-tools';
 
 /**
@@ -45,6 +43,12 @@ export class InstagramJpegService {
     const existing = await this.r2.verifyObject(key);
     if (existing.exists) return this.r2.publicUrlOf(key);
 
+    // The full download, the decode and the upload hold an image slot: a
+    // ten-picture carousel converts two at a time, not ten buffers at once.
+    return imageWork.run(() => this.convert(url, key));
+  }
+
+  private async convert(url: string, key: string): Promise<string> {
     const original = await this.download(url);
     try {
       // The allowlist first: never decode an SVG or anything else.

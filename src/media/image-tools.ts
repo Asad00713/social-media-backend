@@ -1,21 +1,49 @@
-import { UnsupportedMediaTypeException } from '@nestjs/common';
-import sharp from 'sharp';
 import {
-  SNIFF_BYTES,
-  sniffMedia,
-} from '../media-library/lib/media-allowlist';
+  ServiceUnavailableException,
+  UnsupportedMediaTypeException,
+} from '@nestjs/common';
+import type SharpModule from 'sharp';
+import { imageWork } from './image-slots';
+import { SNIFF_BYTES, sniffMedia } from '../media-library/lib/media-allowlist';
 
 /**
  * The image work Cloudinary used to do for us, done with sharp: read an
  * upload's real size, turn a picture into the JPEG Instagram requires, and
  * shrink one for a vision model.
  *
+ * sharp is a native module, loaded on FIRST USE, never at import: web and
+ * worker both import this file, and a native binary that fails to load (a
+ * wrong libc, a missing prebuilt) must fail one image operation with a 503,
+ * not crash both services at boot.
+ *
  * Configured for a small Railway container: one libvips thread and no
  * operation cache, so two images in flight never hold more than their own
  * pixels, and a decode is refused past `SHARP_PIXEL_LIMIT`.
  */
-sharp.concurrency(1);
-sharp.cache(false);
+type Sharp = typeof SharpModule;
+
+let loadedSharp: Sharp | undefined;
+
+/** sharp, loaded and configured once; 503 when the native module will not load. */
+function sharp(): Sharp {
+  if (loadedSharp) return loadedSharp;
+  let mod: Sharp;
+  try {
+    // A require inside the function, so importing this file never loads it.
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    mod = require('sharp') as Sharp;
+  } catch (error) {
+    throw new ServiceUnavailableException(
+      `Image processing is unavailable on this server: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+  mod.concurrency(1);
+  mod.cache(false);
+  loadedSharp = mod;
+  return mod;
+}
 
 /**
  * The most pixels any decode here takes: 100 MP, far above a 48 MP phone
@@ -56,23 +84,34 @@ interface PixelOptions {
  * The allowlist goes FIRST: sharp would happily read an SVG, which carries
  * script and is the one image format the Library refuses.
  */
-export async function inspectImage(buffer: Buffer): Promise<ImageInfo> {
+export function inspectImage(buffer: Buffer): Promise<ImageInfo> {
+  return imageWork.run(() => readImageInfo(buffer));
+}
+
+async function readImageInfo(buffer: Buffer): Promise<ImageInfo> {
   const found = sniffMedia(buffer.subarray(0, SNIFF_BYTES));
   if (!found || found.kind !== 'image') {
     throw new UnsupportedMediaTypeException(
       'This file is not a picture. Allowed: JPEG, PNG, GIF, WebP, HEIC, AVIF.',
     );
   }
+  const load = sharp();
   try {
     // metadata() reads the header without decoding, so no pixel cap applies
     // here: a big photo is still sized. Every DECODE below is capped.
-    const meta = await sharp(buffer, { limitInputPixels: false }).metadata();
+    const meta = await load(buffer, { limitInputPixels: false }).metadata();
+    // An animated GIF/WebP reports one frame's height as `pageHeight`.
+    const storedWidth = meta.width ?? null;
+    const storedHeight = meta.pageHeight ?? meta.height ?? null;
+    // EXIF orientations 5-8 are a quarter turn: the picture people SEE is
+    // the stored one on its side, so its width is the stored height. Every
+    // platform check (aspect ratio, minimum width) needs the size as shown.
+    const quarterTurn = (meta.orientation ?? 1) >= 5;
     return {
       mime: found.mime,
       ext: found.ext,
-      width: meta.width ?? null,
-      // An animated GIF/WebP reports one frame's height here.
-      height: meta.pageHeight ?? meta.height ?? null,
+      width: quarterTurn ? storedHeight : storedWidth,
+      height: quarterTurn ? storedWidth : storedHeight,
     };
   } catch {
     if (UNDECODABLE_IMAGE_MIME.has(found.mime)) {
@@ -102,12 +141,19 @@ interface JpegOptions extends PixelOptions {
  * Same pixels when that fits in 8 MB; otherwise scaled to Instagram's own
  * 1440 px width, then lower quality, before giving up.
  */
-export async function toInstagramJpeg(
+export function toInstagramJpeg(
+  buffer: Buffer,
+  options: JpegOptions = {},
+): Promise<Buffer> {
+  return imageWork.run(() => encodeInstagramJpeg(buffer, options));
+}
+
+async function encodeInstagramJpeg(
   buffer: Buffer,
   {
     maxBytes = IG_MAX_IMAGE_BYTES,
     pixelLimit = SHARP_PIXEL_LIMIT,
-  }: JpegOptions = {},
+  }: JpegOptions,
 ): Promise<Buffer> {
   const attempts: { width?: number; quality: number }[] = [
     { quality: 90 },
@@ -117,7 +163,7 @@ export async function toInstagramJpeg(
     { width: 320, quality: 50 },
   ];
   for (const { width, quality } of attempts) {
-    let pipeline = sharp(buffer, { limitInputPixels: pixelLimit })
+    let pipeline = sharp()(buffer, { limitInputPixels: pixelLimit })
       .rotate()
       .flatten({ background: '#ffffff' });
     if (width) {
@@ -136,19 +182,21 @@ export async function toInstagramJpeg(
  * What Cloudinary's `f_jpg,w_1024,c_limit` returned, so the model's token
  * price (`ai-token.service.ts`) holds for an R2 picture too.
  */
-export async function toVisionJpeg(
+export function toVisionJpeg(
   buffer: Buffer,
   { pixelLimit = SHARP_PIXEL_LIMIT }: PixelOptions = {},
 ): Promise<Buffer> {
-  return sharp(buffer, { limitInputPixels: pixelLimit })
-    .rotate()
-    .flatten({ background: '#ffffff' })
-    .resize({
-      width: VISION_LONG_EDGE,
-      height: VISION_LONG_EDGE,
-      fit: 'inside',
-      withoutEnlargement: true,
-    })
-    .jpeg({ quality: 85 })
-    .toBuffer();
+  return imageWork.run(() =>
+    sharp()(buffer, { limitInputPixels: pixelLimit })
+      .rotate()
+      .flatten({ background: '#ffffff' })
+      .resize({
+        width: VISION_LONG_EDGE,
+        height: VISION_LONG_EDGE,
+        fit: 'inside',
+        withoutEnlargement: true,
+      })
+      .jpeg({ quality: 85 })
+      .toBuffer(),
+  );
 }

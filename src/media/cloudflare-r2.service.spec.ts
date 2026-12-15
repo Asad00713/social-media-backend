@@ -471,7 +471,9 @@ describe('CloudflareR2Service composer-image and composer-thumbnail', () => {
       (r2 as unknown as { client: { send: jest.Mock } }).client.send = jest
         .fn()
         .mockResolvedValue({ ContentLength: 101, Body: stream([]) });
-      await expect(r2.getObject('k', 100)).rejects.toThrow(/limit/);
+      await expect(r2.getObject('k', 100)).rejects.toMatchObject({
+        status: 413,
+      });
     });
 
     it('stops reading once the bytes pass the cap, whatever was declared', async () => {
@@ -481,7 +483,9 @@ describe('CloudflareR2Service composer-image and composer-thumbnail', () => {
         .mockResolvedValue({
           Body: stream([Buffer.alloc(60), Buffer.alloc(60)]),
         });
-      await expect(r2.getObject('k', 100)).rejects.toThrow(/limit/);
+      await expect(r2.getObject('k', 100)).rejects.toMatchObject({
+        status: 413,
+      });
     });
 
     it('is null for a missing object', async () => {
@@ -492,6 +496,57 @@ describe('CloudflareR2Service composer-image and composer-thumbnail', () => {
           Object.assign(new Error('nope'), { name: 'NoSuchKey' }),
         );
       await expect(r2.getObject('k', 100)).resolves.toBeNull();
+    });
+  });
+
+  describe('getObjectRange', () => {
+    it('asks R2 for just the byte range and returns those bytes', async () => {
+      const r2 = make();
+      const send = jest.fn().mockResolvedValue({
+        Body: {
+          async *[Symbol.asyncIterator]() {
+            yield Buffer.from('head');
+          },
+        },
+      });
+      (r2 as unknown as { client: { send: jest.Mock } }).client.send = send;
+      await expect(r2.getObjectRange('k', 0, 1023)).resolves.toEqual(
+        Buffer.from('head'),
+      );
+      const input = (
+        send.mock.calls[0][0] as { input: Record<string, unknown> }
+      ).input;
+      expect(input).toMatchObject({
+        Bucket: 'bucket',
+        Key: 'k',
+        Range: 'bytes=0-1023',
+      });
+    });
+
+    it('never keeps more than the range asked for, whatever R2 sends', async () => {
+      const r2 = make();
+      (r2 as unknown as { client: { send: jest.Mock } }).client.send = jest
+        .fn()
+        .mockResolvedValue({
+          Body: {
+            async *[Symbol.asyncIterator]() {
+              yield Buffer.alloc(600);
+              yield Buffer.alloc(600);
+            },
+          },
+        });
+      const out = await r2.getObjectRange('k', 0, 99);
+      expect(out?.length).toBe(100);
+    });
+
+    it('is null for a missing object', async () => {
+      const r2 = make();
+      (r2 as unknown as { client: { send: jest.Mock } }).client.send = jest
+        .fn()
+        .mockRejectedValue(
+          Object.assign(new Error('x'), { name: 'NoSuchKey' }),
+        );
+      await expect(r2.getObjectRange('k', 0, 9)).resolves.toBeNull();
     });
   });
 

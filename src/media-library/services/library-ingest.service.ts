@@ -11,6 +11,7 @@ import {
   type UploadResult,
 } from '../../media/cloudinary.service';
 import { CloudflareR2Service } from '../../media/cloudflare-r2.service';
+import { imageWork } from '../../media/image-slots';
 import { inspectImage } from '../../media/image-tools';
 import {
   fetchPublicMedia,
@@ -167,11 +168,16 @@ export class LibraryIngestService {
     await this.assertFolder(i);
     // Refuse a full workspace before downloading; `store` checks the real size.
     await this.quota.assertCanStore(i.workspaceId, 1);
-    const { buffer, contentType } = await this.download(i.url);
-    return this.store(
-      { ...i, buffer, mimeType: contentType, categoryId: i.categoryId },
-      nameFromUrl(i.url),
-    );
+    // The download and everything done with its bytes hold one of the
+    // process's image slots, so a burst of imports queues instead of
+    // stacking 100 MB buffers.
+    return imageWork.run(async () => {
+      const { buffer, contentType } = await this.download(i.url);
+      return this.store(
+        { ...i, buffer, mimeType: contentType, categoryId: i.categoryId },
+        nameFromUrl(i.url),
+      );
+    });
   }
 
   async ingestBase64(i: IngestBase64Input): Promise<IngestResult> {
@@ -203,7 +209,10 @@ export class LibraryIngestService {
     // And then the allowlist, on the bytes themselves. `refuseDocument`
     // above answers "is this a document" - a DENYLIST, whose default is
     // allow, so an executable or a script renamed `cat.jpg` passed it.
-    const found = this.assertMedia(i.buffer.subarray(0, SNIFF_BYTES), i.mimeType);
+    const found = this.assertMedia(
+      i.buffer.subarray(0, SNIFF_BYTES),
+      i.mimeType,
+    );
     if (isThumbnail && found.kind !== 'image') {
       throw new UnsupportedMediaTypeException('A thumbnail must be a picture.');
     }
@@ -214,7 +223,8 @@ export class LibraryIngestService {
     await this.quota.assertCanStore(i.workspaceId, i.buffer.length);
     const upload = await this.cloudinary.uploadFromBuffer(i.buffer, {
       publicId: freshVideoPublicId(i.workspaceId),
-      resourceType: i.resourceType === 'image' ? 'auto' : (i.resourceType ?? 'auto'),
+      resourceType:
+        i.resourceType === 'image' ? 'auto' : (i.resourceType ?? 'auto'),
       tags: i.tags ?? [],
     });
     await this.refuseStoredDocument(upload);

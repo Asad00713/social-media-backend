@@ -122,10 +122,47 @@ describe('InstagramJpegService.ensureJpeg', () => {
     const bytes = await picture('png');
     mockedFetch.mockImplementation(() => Promise.resolve(answer(bytes)));
     await service.ensureJpeg('https://cdn.example.com/a.png');
-    for (const call of mockedFetch.mock.calls as [string, { maxBytes?: number }][]) {
+    for (const call of mockedFetch.mock.calls as [
+      string,
+      { maxBytes?: number },
+    ][]) {
       expect(call[0]).toBe('https://cdn.example.com/a.png');
       expect(call[1].maxBytes).toBeGreaterThan(0);
     }
+  });
+
+  it('converts at most two pictures at once: a carousel burst queues', async () => {
+    const { service } = make();
+    const png = await picture('png');
+    const releases: (() => void)[] = [];
+    let fullDownloads = 0;
+    mockedFetch.mockImplementation(
+      (_url: string, init: { headers?: Record<string, string> }) => {
+        // The first-bytes read (a Range request) is small and not held.
+        if (init.headers?.Range) return Promise.resolve(answer(png));
+        fullDownloads += 1;
+        return new Promise<Response>((resolve) =>
+          releases.push(() => resolve(answer(png))),
+        );
+      },
+    );
+    const runs = [1, 2, 3, 4].map((n) =>
+      service.ensureJpeg(`https://cdn.example.com/${n}.png`),
+    );
+    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+    expect(fullDownloads).toBe(2);
+    // Release each download as it is asked for, until all four have run
+    // (a slot frees only once sharp has finished with the picture before).
+    for (let released = 0; released < 4; ) {
+      const next = releases.shift();
+      if (next) {
+        next();
+        released += 1;
+      }
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    await Promise.all(runs);
+    expect(fullDownloads).toBe(4);
   });
 
   it('fails the publish with a reason when the picture cannot be read', async () => {

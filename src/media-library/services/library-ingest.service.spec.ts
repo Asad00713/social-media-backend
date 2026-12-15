@@ -423,6 +423,38 @@ describe('LibraryIngestService', () => {
       expect(cloudinary.uploadFromBuffer).not.toHaveBeenCalled();
     });
 
+    it('downloads at most two links at once: a burst queues, it does not stack 100 MB buffers', async () => {
+      const { service } = make();
+      const releases: (() => void)[] = [];
+      mockedFetch.mockImplementation(
+        () =>
+          new Promise<Response>((resolve) =>
+            releases.push(() => resolve(answer(buffer))),
+          ),
+      );
+      const runs = [1, 2, 3, 4].map((n) =>
+        service.ingestRemoteUrl({
+          workspaceId: WS,
+          userId: USER,
+          url: `https://images.test/${n}.png`,
+        }),
+      );
+      for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+      expect(mockedFetch).toHaveBeenCalledTimes(2);
+      // Release each download as it is asked for, until all four have run
+      // (a slot frees only once sharp has finished with the picture before).
+      for (let released = 0; released < 4; ) {
+        const next = releases.shift();
+        if (next) {
+          next();
+          released += 1;
+        }
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      await Promise.all(runs);
+      expect(mockedFetch).toHaveBeenCalledTimes(4);
+    });
+
     it('checks the real downloaded size against storage', async () => {
       const { service, quota } = make();
       mockedFetch.mockResolvedValue(answer(buffer));
@@ -482,7 +514,10 @@ describe('LibraryIngestService', () => {
 
     it('each video gets a fresh location; caller folder and public id ignored', async () => {
       const { service, cloudinary } = make();
-      const stray = { folder: 'social-media', publicId: 'library/other/victim' };
+      const stray = {
+        folder: 'social-media',
+        publicId: 'library/other/victim',
+      };
       const run = () =>
         service.ingestBuffer({
           workspaceId: WS,

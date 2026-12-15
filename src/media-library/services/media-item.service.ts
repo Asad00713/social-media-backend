@@ -5,6 +5,7 @@ import {
   NotFoundException,
   BadRequestException,
   BadGatewayException,
+  PayloadTooLargeException,
   UnsupportedMediaTypeException,
 } from '@nestjs/common';
 import {
@@ -199,7 +200,9 @@ export class MediaItemService {
       name: dto.name,
       description: dto.description,
       fileUrl: dto.fileUrl,
-      thumbnailUrl: dto.thumbnailUrl,
+      // A picture is its own thumbnail, as one stored through upload/file is
+      // (`createFromUpload`).
+      thumbnailUrl: picture ? dto.fileUrl : dto.thumbnailUrl,
       mimeType: picture?.mimeType ?? dto.mimeType,
       width: picture ? (picture.width ?? dto.width) : dto.width,
       height: picture ? (picture.height ?? dto.height) : dto.height,
@@ -260,7 +263,12 @@ export class MediaItemService {
     try {
       info = await this.storageObjects.inspectR2Image(ref);
     } catch (error) {
-      if (error instanceof UnsupportedMediaTypeException) {
+      // Refused for good (not a picture, or over the cap): the object goes,
+      // so the client's retry starts over instead of re-registering it.
+      if (
+        error instanceof UnsupportedMediaTypeException ||
+        error instanceof PayloadTooLargeException
+      ) {
         await this.discardUnusedFile(ref, 'refused');
       }
       throw error;

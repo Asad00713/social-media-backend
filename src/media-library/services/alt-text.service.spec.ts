@@ -444,6 +444,40 @@ describe('AltTextService', () => {
       expect(aiText.describeImage).toHaveBeenCalledTimes(1);
     });
 
+    it('reads at most two R2 originals at once: a burst queues', async () => {
+      const png = await picture(50, 50);
+      const releases: (() => void)[] = [];
+      const fetchSpy = jest.spyOn(global, 'fetch').mockImplementation(
+        () =>
+          new Promise<Response>((resolve) =>
+            releases.push(() =>
+              resolve(
+                new Response(new Uint8Array(png), {
+                  status: 200,
+                  headers: { 'content-type': 'image/png' },
+                }),
+              ),
+            ),
+          ),
+      );
+      const runs = [1, 2, 3, 4].map(() => {
+        const { svc } = build({ fileUrl: R2_URL });
+        return svc.generate(WS, USER, ITEM);
+      });
+      for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      for (let released = 0; released < 4; ) {
+        const next = releases.shift();
+        if (next) {
+          next();
+          released += 1;
+        }
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      await Promise.all(runs);
+      expect(fetchSpy).toHaveBeenCalledTimes(4);
+    });
+
     it('refuses R2 bytes that are not a picture with 422, without the model', async () => {
       const { svc, aiText } = build({ fileUrl: R2_URL });
       mockFetch(new Uint8Array(Buffer.from('<svg xmlns="x"/>')), {

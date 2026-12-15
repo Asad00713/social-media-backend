@@ -24,6 +24,7 @@ import {
   isCloudinaryImageUrl,
   visionImageUrl,
 } from '../lib/vision';
+import { imageWork } from '../../media/image-slots';
 import { inspectImage, toVisionJpeg } from '../../media/image-tools';
 import type { AiTokensExhaustedError, NotAnImageError } from '../dto/contract';
 import { MediaItemService } from './media-item.service';
@@ -257,7 +258,8 @@ export class AltTextService {
   ): Promise<Image> {
     return isCloudinaryImageUrl(fileUrl)
       ? this.fetchImage(visionImageUrl(fileUrl), allowed, formats)
-      : this.fetchAndShrink(fileUrl);
+      : // The original (up to 50 MB) and its decode hold an image slot.
+        imageWork.run(() => this.fetchAndShrink(fileUrl));
   }
 
   private async fetchAndShrink(url: string): Promise<Image> {

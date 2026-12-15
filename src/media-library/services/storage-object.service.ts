@@ -3,6 +3,7 @@ import {
   Inject,
   Injectable,
   Logger,
+  PayloadTooLargeException,
 } from '@nestjs/common';
 import { and, eq, inArray, notInArray, or, sql } from 'drizzle-orm';
 import type { DbType } from '../../drizzle/db';
@@ -17,8 +18,13 @@ import {
   type StoredSize,
 } from '../../media/cloudinary.service';
 import { CloudflareR2Service } from '../../media/cloudflare-r2.service';
+import { imageWork } from '../../media/image-slots';
 import { inspectImage, type ImageInfo } from '../../media/image-tools';
-import { UploadNotFinishedException } from '../lib/storage';
+import { SNIFF_BYTES, sniffMedia } from '../lib/media-allowlist';
+import {
+  SizeUnavailableException,
+  UploadNotFinishedException,
+} from '../lib/storage';
 import { itemBytesKeptSql } from '../lib/usage-sql';
 
 /**
@@ -95,8 +101,15 @@ export function isWorkspaceR2ThumbKey(
   return matchesR2Layout(key, workspaceId, R2_THUMB_FOLDERS);
 }
 
-/** The largest stored picture `inspectR2Image` reads: the presign cap. */
+/** The largest stored picture `inspectR2Image` accepts: the presign cap. */
 export const R2_IMAGE_MAX_BYTES = 100 * 1024 * 1024;
+
+/**
+ * How much of a stored picture is read to learn its type and size: the
+ * header of every format sits in the first few KB, and a JPEG's even after
+ * a large EXIF/XMP block. The whole file is read only when it does not.
+ */
+export const R2_IMAGE_HEAD_BYTES = 2 * 1024 * 1024;
 
 /**
  * The Cloudinary folder a workspace's direct uploads go to. The signed upload
@@ -478,16 +491,45 @@ export class StorageObjectService {
 
   /**
    * What an R2 picture really is, read from its stored bytes: the browser
-   * PUT whatever it liked to the presigned URL, so its claimed type and size
-   * are not evidence. 400 (not uploaded yet) when the object is not there,
+   * PUT whatever it liked to the presigned URL (its Content-Length is not
+   * signed), so neither its claimed type nor its size is evidence.
+   *
+   * Without holding the file: HEAD gives the real size, and a picture over
+   * the cap is refused (413) before a byte is read. Then a Range read of the
+   * head gives the type and size; the whole object is read (within the cap,
+   * in an image slot) only when a picture's header is not in that head.
+   *
+   * 400 (not uploaded yet) when the object is not there, 413 over the cap,
    * 415 when the bytes are not an allowed, decodable picture.
    */
   async inspectR2Image(ref: StoredFileRef): Promise<ImageInfo> {
     const key = this.r2.keyFromPublicUrl(ref.fileUrl) ?? ref.cloudinaryPublicId;
     if (!key) throw new UploadNotFinishedException();
-    const bytes = await this.r2.getObject(key, R2_IMAGE_MAX_BYTES);
-    if (!bytes) throw new UploadNotFinishedException();
-    return inspectImage(bytes);
+    const stat = await this.r2.verifyObject(key);
+    if (!stat.exists) throw new UploadNotFinishedException();
+    if (typeof stat.contentLength !== 'number') {
+      throw new SizeUnavailableException();
+    }
+    if (stat.contentLength > R2_IMAGE_MAX_BYTES) {
+      throw new PayloadTooLargeException(
+        `A picture must be ${R2_IMAGE_MAX_BYTES / (1024 * 1024)} MB or smaller`,
+      );
+    }
+    const head = await this.r2.getObjectRange(key, 0, R2_IMAGE_HEAD_BYTES - 1);
+    if (!head) throw new UploadNotFinishedException();
+    try {
+      return await inspectImage(head);
+    } catch (error) {
+      const isWholeFile = head.length >= stat.contentLength;
+      const looksLikePicture =
+        sniffMedia(head.subarray(0, SNIFF_BYTES))?.kind === 'image';
+      if (isWholeFile || !looksLikePicture) throw error;
+    }
+    return imageWork.run(async () => {
+      const whole = await this.r2.getObject(key, R2_IMAGE_MAX_BYTES);
+      if (!whole) throw new UploadNotFinishedException();
+      return inspectImage(whole);
+    });
   }
 
   /** Idempotent: a file that is already gone is a success. */

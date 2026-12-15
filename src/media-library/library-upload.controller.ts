@@ -11,6 +11,7 @@ import {
   UseInterceptors,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
+import { Throttle, ThrottlerGuard } from '@nestjs/throttler';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { WorkspaceAccessService } from '../workspace-members/workspace-access.service';
@@ -26,6 +27,10 @@ import {
 } from '../media/dto/media.dto';
 import { LibraryIngestService } from './services/library-ingest.service';
 import { StorageQuotaService } from './services/storage-quota.service';
+import {
+  MEDIA_LINK_THROTTLE,
+  MEDIA_UPLOAD_THROTTLE,
+} from './lib/upload-throttle';
 
 interface AuthUser {
   userId: string;
@@ -52,7 +57,8 @@ export class LibraryUploadController {
   ) {}
 
   @Post('upload/url')
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, ThrottlerGuard)
+  @Throttle(MEDIA_LINK_THROTTLE)
   @HttpCode(HttpStatus.CREATED)
   async uploadFromUrl(
     @Body() dto: UploadFromUrlDto,
@@ -71,7 +77,8 @@ export class LibraryUploadController {
   }
 
   @Post('upload/base64')
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, ThrottlerGuard)
+  @Throttle(MEDIA_UPLOAD_THROTTLE)
   @HttpCode(HttpStatus.CREATED)
   async uploadFromBase64(
     @Body() dto: UploadFromBase64Dto,
@@ -97,7 +104,8 @@ export class LibraryUploadController {
    * through `r2/presign-composer-document`.
    */
   @Post('upload/file')
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, ThrottlerGuard)
+  @Throttle(MEDIA_UPLOAD_THROTTLE)
   @HttpCode(HttpStatus.CREATED)
   @UseInterceptors(
     FileInterceptor('file', {
@@ -179,7 +187,8 @@ export class LibraryUploadController {
    * the width and height from the file, not from the client.
    */
   @Post('r2/presign-composer-image')
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, ThrottlerGuard)
+  @Throttle(MEDIA_UPLOAD_THROTTLE)
   @HttpCode(HttpStatus.OK)
   async presignComposerImage(
     @Body() dto: PresignComposerImageDto,
@@ -211,7 +220,8 @@ export class LibraryUploadController {
    * foreign workspace's prefix.
    */
   @Post('r2/presign-composer-video')
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, ThrottlerGuard)
+  @Throttle(MEDIA_UPLOAD_THROTTLE)
   @HttpCode(HttpStatus.OK)
   async presignComposerVideo(
     @Body() dto: PresignComposerVideoDto,
@@ -242,7 +252,8 @@ export class LibraryUploadController {
    * as it does a composer video.
    */
   @Post('r2/presign-composer-document')
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, ThrottlerGuard)
+  @Throttle(MEDIA_UPLOAD_THROTTLE)
   @HttpCode(HttpStatus.OK)
   async presignComposerDocument(
     @Body() dto: PresignComposerDocumentDto,

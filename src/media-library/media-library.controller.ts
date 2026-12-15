@@ -14,6 +14,8 @@ import {
   Logger,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { Throttle, ThrottlerGuard } from '@nestjs/throttler';
+import { MEDIA_UPLOAD_THROTTLE } from './lib/upload-throttle';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { CategoryService } from './services/category.service';
@@ -208,6 +210,8 @@ export class MediaLibraryController {
 
   @Post('items')
   @RequireCapability('posts:draft')
+  @UseGuards(ThrottlerGuard)
+  @Throttle(MEDIA_UPLOAD_THROTTLE)
   @HttpCode(HttpStatus.CREATED)
   async createMediaItem(
     @Param('workspaceId') workspaceId: string,

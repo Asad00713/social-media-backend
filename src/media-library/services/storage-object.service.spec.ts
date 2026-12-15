@@ -8,6 +8,8 @@ import {
   cloudinaryResourceType,
   cloudinaryUploadFolder,
   cloudinaryThumbFolder,
+  R2_IMAGE_HEAD_BYTES,
+  R2_IMAGE_MAX_BYTES,
   type StoredFileRef,
 } from './storage-object.service';
 
@@ -591,69 +593,113 @@ describe('StorageObjectService', () => {
     it('a legacy Cloudinary picture is still deleted on Cloudinary', async () => {
       const { service, r2, cloudinary } = makeMocks();
       await service.deleteFile(ref({ storageProvider: 'cloudinary' }));
-      expect(cloudinary.delete).toHaveBeenCalledWith('social-media/abc', 'image');
+      expect(cloudinary.delete).toHaveBeenCalledWith(
+        'social-media/abc',
+        'image',
+      );
       expect(r2.deleteObject).not.toHaveBeenCalled();
     });
 
+    // The picture is read without holding it whole: HEAD for the real size
+    // (over the cap: 413, nothing read), a Range read of the head for the
+    // type and size, the whole object only when the header is not in it.
     describe('inspectR2Image', () => {
-      const png = Buffer.concat([
-        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-        Buffer.alloc(40),
-      ]);
+      const MB = 1024 * 1024;
+      const KEY = img(WS);
+      const r2ref = () =>
+        ref({ storageProvider: 'r2', fileUrl: `${R2_BASE}/${KEY}` });
 
-      it('reads the stored bytes by key, capped at the picture limit', async () => {
-        const { service, r2 } = makeMocks();
+      function storing(bytes: Buffer | null, size = bytes?.length ?? 0) {
+        const mocks = makeMocks();
+        const r2 = mocks.r2 as unknown as Record<string, jest.Mock>;
+        r2.verifyObject = jest
+          .fn()
+          .mockResolvedValue(
+            bytes ? { exists: true, contentLength: size } : { exists: false },
+          );
+        r2.getObjectRange = jest.fn((_k: string, start: number, end: number) =>
+          Promise.resolve(bytes ? bytes.subarray(start, end + 1) : null),
+        );
+        r2.getObject = jest.fn(() => Promise.resolve(bytes));
+        return { service: mocks.service, r2 };
+      }
+
+      it('reads the type and size from a Range read of the head, never the whole object', async () => {
         const real = await sharp({
           create: { width: 30, height: 20, channels: 3, background: '#000' },
         })
           .png()
           .toBuffer();
-        (r2 as Record<string, jest.Mock>).getObject = jest
-          .fn()
-          .mockResolvedValue(real);
-        const info = await service.inspectR2Image(
-          ref({ storageProvider: 'r2', fileUrl: `${R2_BASE}/${img(WS)}` }),
+        const { service, r2 } = storing(real, 60 * MB);
+        const info = await service.inspectR2Image(r2ref());
+        expect(info).toMatchObject({
+          mime: 'image/png',
+          width: 30,
+          height: 20,
+        });
+        expect(r2.getObjectRange).toHaveBeenCalledWith(
+          KEY,
+          0,
+          R2_IMAGE_HEAD_BYTES - 1,
         );
-        expect(info).toMatchObject({ mime: 'image/png', width: 30, height: 20 });
-        expect(
-          (r2 as Record<string, jest.Mock>).getObject,
-        ).toHaveBeenCalledWith(img(WS), 100 * 1024 * 1024);
+        expect(r2.getObject).not.toHaveBeenCalled();
+        expect(R2_IMAGE_HEAD_BYTES).toBeLessThanOrEqual(4 * MB);
       });
 
-      it('refuses bytes that are not a picture (415)', async () => {
-        const { service, r2 } = makeMocks();
-        (r2 as Record<string, jest.Mock>).getObject = jest
-          .fn()
-          .mockResolvedValue(Buffer.from('<svg xmlns="x"></svg>'));
-        await expect(
-          service.inspectR2Image(
-            ref({ storageProvider: 'r2', fileUrl: `${R2_BASE}/${img(WS)}` }),
-          ),
-        ).rejects.toMatchObject({ status: 415 });
+      it('over the cap by its real size: 413 before any byte is read', async () => {
+        const { service, r2 } = storing(
+          Buffer.alloc(10),
+          R2_IMAGE_MAX_BYTES + 1,
+        );
+        await expect(service.inspectR2Image(r2ref())).rejects.toMatchObject({
+          status: 413,
+        });
+        expect(r2.getObjectRange).not.toHaveBeenCalled();
+        expect(r2.getObject).not.toHaveBeenCalled();
+      });
+
+      it('reads the whole object, within the cap, only when the header is not in the head', async () => {
+        // A JPEG whose size marker sits after a large EXIF block.
+        const jpeg = await sharp({
+          create: { width: 40, height: 30, channels: 3, background: '#123' },
+        })
+          .withExif({ IFD0: { Copyright: 'x'.repeat(30_000) } })
+          .jpeg()
+          .toBuffer();
+        const { service, r2 } = storing(jpeg);
+        r2.getObjectRange.mockImplementation(() =>
+          Promise.resolve(jpeg.subarray(0, 100)),
+        );
+        const info = await service.inspectR2Image(r2ref());
+        expect([info.width, info.height]).toEqual([40, 30]);
+        expect(r2.getObject).toHaveBeenCalledWith(KEY, R2_IMAGE_MAX_BYTES);
+      });
+
+      it('refuses bytes that are not a picture (415), without a full read', async () => {
+        const svg = Buffer.from('<svg xmlns="x"></svg>');
+        const { service, r2 } = storing(svg, 5 * MB);
+        await expect(service.inspectR2Image(r2ref())).rejects.toMatchObject({
+          status: 415,
+        });
+        expect(r2.getObject).not.toHaveBeenCalled();
       });
 
       it('refuses a fake PNG that does not decode (415)', async () => {
-        const { service, r2 } = makeMocks();
-        (r2 as Record<string, jest.Mock>).getObject = jest
-          .fn()
-          .mockResolvedValue(png);
-        await expect(
-          service.inspectR2Image(
-            ref({ storageProvider: 'r2', fileUrl: `${R2_BASE}/${img(WS)}` }),
-          ),
-        ).rejects.toMatchObject({ status: 415 });
+        const png = Buffer.concat([
+          Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+          Buffer.alloc(40),
+        ]);
+        const { service } = storing(png);
+        await expect(service.inspectR2Image(r2ref())).rejects.toMatchObject({
+          status: 415,
+        });
       });
 
       it('is "not uploaded yet" (400) when the object is not there', async () => {
-        const { service, r2 } = makeMocks();
-        (r2 as Record<string, jest.Mock>).getObject = jest
-          .fn()
-          .mockResolvedValue(null);
-        await expect(
-          service.inspectR2Image(
-            ref({ storageProvider: 'r2', fileUrl: `${R2_BASE}/${img(WS)}` }),
-          ),
-        ).rejects.toMatchObject({ status: 400 });
+        const { service } = storing(null);
+        await expect(service.inspectR2Image(r2ref())).rejects.toMatchObject({
+          status: 400,
+        });
       });
     });
   });

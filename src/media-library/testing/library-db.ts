@@ -119,6 +119,7 @@ export function makeStorageMocks() {
       .mockResolvedValue({ exists: true, contentLength: 1 }),
     // An R2 picture's stored bytes, read by `POST items`: a real 2x1 PNG.
     getObject: jest.fn().mockResolvedValue(TEST_PNG),
+    getObjectRange: jest.fn().mockResolvedValue(TEST_PNG),
   };
   return { cloudinary, r2 };
 }

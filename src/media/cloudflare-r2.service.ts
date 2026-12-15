@@ -3,6 +3,7 @@ import {
   Logger,
   BadRequestException,
   InternalServerErrorException,
+  PayloadTooLargeException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
@@ -477,7 +478,7 @@ export class CloudflareR2Service {
   }
 
   /**
-   * The bytes of a stored object, or null when there is none. Refuses (throws)
+   * The bytes of a stored object, or null when there is none. Refuses (413)
    * an object over `maxBytes`, by its declared length first and by the bytes
    * actually read after, so a wrong header cannot fill memory.
    */
@@ -494,8 +495,8 @@ export class CloudflareR2Service {
       throw err;
     }
     const tooLarge = () =>
-      new BadRequestException(
-        `Stored object is over the ${maxBytes}-byte limit.`,
+      new PayloadTooLargeException(
+        `The stored file is over the ${maxBytes}-byte limit.`,
       );
     if (typeof res.ContentLength === 'number' && res.ContentLength > maxBytes) {
       (res.Body as { destroy?: () => void } | undefined)?.destroy?.();
@@ -512,6 +513,45 @@ export class CloudflareR2Service {
       chunks.push(Buffer.from(chunk));
     }
     return Buffer.concat(chunks);
+  }
+
+  /**
+   * Bytes `start`..`end` (inclusive) of a stored object, or null when there
+   * is none: enough to read a picture's type and size without holding the
+   * whole file. Never keeps more than the range, whatever R2 sends back.
+   */
+  async getObjectRange(
+    key: string,
+    start: number,
+    end: number,
+  ): Promise<Buffer | null> {
+    const client = this.getClient();
+    let res: { Body?: unknown };
+    try {
+      res = await client.send(
+        new GetObjectCommand({
+          Bucket: this.bucket,
+          Key: key,
+          Range: `bytes=${start}-${end}`,
+        }),
+      );
+    } catch (err) {
+      const name = (err as { name?: string }).name;
+      if (name === 'NoSuchKey' || name === 'NotFound') return null;
+      throw err;
+    }
+    const want = end - start + 1;
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of res.Body as AsyncIterable<Uint8Array>) {
+      chunks.push(Buffer.from(chunk));
+      total += chunk.byteLength;
+      if (total >= want) {
+        (res.Body as { destroy?: () => void }).destroy?.();
+        break;
+      }
+    }
+    return Buffer.concat(chunks).subarray(0, want);
   }
 
   /**
