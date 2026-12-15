@@ -136,7 +136,7 @@ describe('parseWhatsAppTemplateEvents', () => {
 });
 
 describe('mapMetaTemplateRow', () => {
-  it('maps a Meta list row', () => {
+  it('maps a Phase 1 list row; the fields it lacks are null', () => {
     const row = {
       id: '1689556908129832',
       name: 'order_confirmation',
@@ -151,8 +151,54 @@ describe('mapMetaTemplateRow', () => {
       language: 'en_US',
       category: 'UTILITY',
       status: 'APPROVED',
+      subCategory: null,
+      parameterFormat: null,
       components: [{ type: 'BODY', text: 'Your order {{1}} shipped.' }],
+      qualityScore: null,
+      qualityAt: null,
+      rejectedReason: null,
+      ttlSeconds: null,
+      previousCategory: null,
     });
+  });
+
+  it('maps every field of the full list request', () => {
+    const row = {
+      id: 1689556908129832,
+      name: 'weekend_box',
+      language: 'en-US',
+      category: 'marketing',
+      status: 'rejected',
+      sub_category: 'CUSTOM',
+      parameter_format: 'named',
+      components: [],
+      quality_score: { score: 'yellow', date: 1765800000 },
+      rejected_reason: 'INVALID_FORMAT',
+      message_send_ttl_seconds: 600,
+      previous_category: 'utility',
+    };
+    expect(mapMetaTemplateRow(row)).toEqual({
+      metaTemplateId: '1689556908129832',
+      name: 'weekend_box',
+      language: 'en_US',
+      category: 'MARKETING',
+      status: 'REJECTED',
+      subCategory: 'CUSTOM',
+      parameterFormat: 'NAMED',
+      components: [],
+      qualityScore: 'YELLOW',
+      qualityAt: new Date(1765800000 * 1000),
+      rejectedReason: 'INVALID_FORMAT',
+      ttlSeconds: 600,
+      previousCategory: 'UTILITY',
+    });
+  });
+
+  it('reads an unknown parameter format as null', () => {
+    expect(
+      mapMetaTemplateRow({ id: '1', parameter_format: 'MIXED' })
+        .parameterFormat,
+    ).toBeNull();
   });
 
   it('defaults components to [] when Meta omits them', () => {

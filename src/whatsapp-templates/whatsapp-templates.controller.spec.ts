@@ -9,16 +9,32 @@ import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
 import { WorkspaceRoleService } from '../workspace-members/workspace-role.service';
 import { WhatsAppTemplatesController } from './whatsapp-templates.controller';
 import { WhatsAppTemplatesService } from './whatsapp-templates.service';
+import { TemplateSyncService } from './template-sync.service';
+
+// Nothing here reaches the network (the services are mocks). Both fetches are
+// stubbed anyway so a stray import that tries fails loudly.
+jest.mock('undici', () => ({
+  ...jest.requireActual<typeof import('undici')>('undici'),
+  fetch: () =>
+    Promise.reject(new Error('undici fetch is stubbed in this spec')),
+}));
+const originalFetch = global.fetch;
+beforeAll(() => {
+  global.fetch = jest
+    .fn()
+    .mockRejectedValue(new Error('fetch is stubbed in this spec')) as never;
+});
+afterAll(() => {
+  global.fetch = originalFetch;
+});
 
 const WS = '11111111-1111-4111-8111-111111111111';
 
 describe('WhatsAppTemplatesController', () => {
   let app: INestApplication<App>;
   const roles = { getRole: jest.fn(), isPlatformSuperAdmin: jest.fn() };
-  const service = {
-    listForWorkspace: jest.fn(),
-    syncWorkspace: jest.fn(),
-  };
+  const service = { listForWorkspace: jest.fn() };
+  const templateSync = { syncWorkspace: jest.fn() };
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({
@@ -27,6 +43,7 @@ describe('WhatsAppTemplatesController', () => {
         WorkspaceRoleGuard,
         { provide: WorkspaceRoleService, useValue: roles },
         { provide: WhatsAppTemplatesService, useValue: service },
+        { provide: TemplateSyncService, useValue: templateSync },
       ],
     })
       .overrideGuard(JwtAuthGuard)
@@ -49,7 +66,7 @@ describe('WhatsAppTemplatesController', () => {
     roles.getRole.mockResolvedValue('GUEST');
     roles.isPlatformSuperAdmin.mockResolvedValue(false);
     service.listForWorkspace.mockResolvedValue([]);
-    service.syncWorkspace.mockResolvedValue({ synced: 1 });
+    templateSync.syncWorkspace.mockResolvedValue({ synced: 1 });
   });
 
   const capabilityOf = (name: 'list' | 'sync' | 'remove') =>
@@ -74,13 +91,15 @@ describe('WhatsAppTemplatesController', () => {
 
   it('refuses a GUEST a forced sync and never calls Meta', async () => {
     await sync().expect(403);
-    expect(service.syncWorkspace).not.toHaveBeenCalled();
+    expect(templateSync.syncWorkspace).not.toHaveBeenCalled();
   });
 
-  it('lets a MEMBER force a sync', async () => {
+  it('lets a MEMBER force a sync of every WABA', async () => {
     roles.getRole.mockResolvedValue('MEMBER');
     await sync().expect(200, { synced: 1 });
-    expect(service.syncWorkspace).toHaveBeenCalledWith(WS, { force: true });
+    expect(templateSync.syncWorkspace).toHaveBeenCalledWith(WS, {
+      force: true,
+    });
   });
 
   it('still lets a GUEST read the template list', async () => {

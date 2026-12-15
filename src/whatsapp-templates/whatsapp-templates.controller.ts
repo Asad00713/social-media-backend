@@ -12,11 +12,15 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
 import { RequireCapability } from '../workspace-members/require-capability.decorator';
 import { WhatsAppTemplatesService } from './whatsapp-templates.service';
+import { TemplateSyncService } from './template-sync.service';
 
 @Controller('workspaces/:workspaceId/whatsapp-templates')
 @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
 export class WhatsAppTemplatesController {
-  constructor(private readonly service: WhatsAppTemplatesService) {}
+  constructor(
+    private readonly service: WhatsAppTemplatesService,
+    private readonly templateSync: TemplateSyncService,
+  ) {}
 
   @Get()
   @RequireCapability('inbox:view')
@@ -28,8 +32,8 @@ export class WhatsAppTemplatesController {
   @RequireCapability('inbox:reply')
   @HttpCode(HttpStatus.OK)
   async sync(@Param('workspaceId') workspaceId: string) {
-    // Explicit user action — bypass the per-channel throttle.
-    return this.service.syncWorkspace(workspaceId, { force: true });
+    // Explicit user action: bypass the per-WABA throttle.
+    return this.templateSync.syncWorkspace(workspaceId, { force: true });
   }
 
   @Delete(':id')

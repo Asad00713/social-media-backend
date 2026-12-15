@@ -7,6 +7,8 @@ import { WhatsAppTemplatesController } from './whatsapp-templates.controller';
 import { WabaResolver } from './waba-resolver.service';
 import { TemplateNamesService } from './template-names.service';
 import { TemplateNotifyService } from './template-notify.service';
+import { TemplateEventsService } from './template-events.service';
+import { TemplateSyncService } from './template-sync.service';
 
 // Task 6 (webhook routing) made this circular: WebhooksController lives in
 // InboxModule and now needs WhatsAppTemplatesService, so InboxModule imports
@@ -37,12 +39,16 @@ import { TemplateNotifyService } from './template-notify.service';
     WabaResolver,
     TemplateNamesService,
     TemplateNotifyService,
+    TemplateEventsService,
+    TemplateSyncService,
   ],
   exports: [
     WhatsAppTemplatesService,
     WabaResolver,
     TemplateNamesService,
     TemplateNotifyService,
+    TemplateEventsService,
+    TemplateSyncService,
   ],
 })
 export class WhatsAppTemplatesModule {}
