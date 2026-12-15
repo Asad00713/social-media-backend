@@ -8,7 +8,6 @@
 // prefixed `spec.`. The name rules (`name.*`) run only when a name is given:
 // the submit path checks the name through TemplateNamesService.
 
-import { isPhoneNumber } from 'class-validator';
 import type { ButtonSpec, TemplateSpec } from '../types/template-spec.types';
 import {
   BODY_MAX,
@@ -21,11 +20,11 @@ import {
   NAME_MAX,
   NAME_PATTERN,
   OTP,
-  PHONE_MAX,
   TTL,
   URL_MAX,
 } from '../whatsapp-template-limits';
 import { isDynamicUrl, tokensIn, VAR_TOKEN } from './rule-variables';
+import { isTemplatePhone } from './template-phone';
 import { ALLOWED_TYPES } from './template-status';
 
 /** The §6.2 field rules: inline errors, every one blocks Submit. */
@@ -163,16 +162,11 @@ export const isValidApp = (app: {
 
 /**
  * A WhatsApp button number: "+" and the country code, at most `PHONE_MAX` as
- * E.164. Mirrors the frontend's `parseWhatsAppNumber(...).ok` (no default
- * country), with class-validator's `isPhoneNumber` for the number itself.
+ * E.164. The frontend's `parseWhatsAppNumber(...).ok` (no default country),
+ * through the shared `template-phone.ts` (libphonenumber-js `min` metadata).
  */
 export function isWhatsAppNumber(input: string): boolean {
-  const trimmed = input.trim();
-  if (trimmed === '') return false;
-  const digitCount = trimmed.replace(/\D/g, '').length;
-  if (digitCount === 0 || digitCount + 1 > PHONE_MAX) return false;
-  if (!trimmed.startsWith('+')) return false;
-  return isPhoneNumber(trimmed);
+  return isTemplatePhone(input);
 }
 
 function isAllowedPair(spec: TemplateSpec): boolean {
