@@ -9,7 +9,8 @@ import { ChannelsController } from './channels.controller';
  * inbound routing picks the oldest channel for a `phone_number_id`, so anyone
  * could squat a real business's number and receive its messages. WhatsApp
  * connects only through Embedded Signup / manual connect (both verify with
- * Meta), so this route refuses it for EVERYONE, testers included.
+ * Meta), so this route refuses it unconditionally, for everyone, testers
+ * included.
  *
  * Deliberately independent of any launch switch (no WhatsAppLaunch here), so
  * the same change applies to a branch that does not have one.
@@ -57,6 +58,18 @@ describe('ChannelsController.completeOAuth refuses WhatsApp', () => {
     });
   }
 
+  it('refuses whatsapp with 400 WHATSAPP_CONNECT_ROUTE and creates nothing', async () => {
+    const { c, createChannel } = build();
+    await refusal(
+      c.completeOAuth(
+        WS,
+        { userId: 'u-1', email: 'a@b.test' },
+        dto('whatsapp'),
+      ),
+    );
+    expect(createChannel).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['a tester', 'tester@b.test', { WHATSAPP_TESTER_EMAILS: 'tester@b.test' }],
     ['a non-tester', 'stranger@b.test', {}],
@@ -78,11 +91,14 @@ describe('ChannelsController.completeOAuth refuses WhatsApp', () => {
 
   it('leaves every other platform unchanged', async () => {
     const { c, createChannel } = build();
-    await c.completeOAuth(
+    const body = dto('linkedin');
+    const res = await c.completeOAuth(
       WS,
       { userId: 'u-1', email: 'a@b.test' },
-      dto('linkedin'),
+      body,
     );
     expect(createChannel).toHaveBeenCalledTimes(1);
+    expect(createChannel).toHaveBeenCalledWith(WS, 'u-1', body);
+    expect(res).toEqual({ id: 1 });
   });
 });
