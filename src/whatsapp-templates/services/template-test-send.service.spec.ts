@@ -347,9 +347,43 @@ describe('TemplateTestSendService', () => {
         message: 'Test sends are unavailable right now. Try again in a minute.',
       });
       expect(JSON.stringify(body(e))).not.toContain('ECONNREFUSED');
-      expect(channels.getAccessToken).not.toHaveBeenCalled();
       expect(whatsapp.sendTemplate).not.toHaveBeenCalled();
       expect(events.record).not.toHaveBeenCalled();
+    });
+
+    it('a limiter that never answers (Redis down, command queued) is 503 after the timeout', async () => {
+      jest.useFakeTimers();
+      try {
+        redis.eval.mockReturnValue(new Promise(() => undefined));
+        const pending = failure(send());
+        // The timer starts once send() reaches the limiter; step past it.
+        for (let i = 0; i < 3; i++) {
+          await jest.advanceTimersByTimeAsync(1000);
+        }
+        const e = await pending;
+        expect(e.getStatus()).toBe(503);
+        expect(body(e)).toEqual({
+          statusCode: 503,
+          code: 'META_UNAVAILABLE',
+          message: 'Test sends are unavailable right now. Try again in a minute.',
+        });
+        expect(whatsapp.sendTemplate).not.toHaveBeenCalled();
+        expect(events.record).not.toHaveBeenCalled();
+        // The race left no timer behind.
+        expect(jest.getTimerCount()).toBe(0);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('a limiter that answers in time leaves no timer behind', async () => {
+      jest.useFakeTimers();
+      try {
+        await send();
+        expect(jest.getTimerCount()).toBe(0);
+      } finally {
+        jest.useRealTimers();
+      }
     });
 
     it('a limiter that answers lets the send proceed', async () => {
@@ -399,12 +433,18 @@ describe('TemplateTestSendService', () => {
       expect(body(e).details.detail).toContain('after 9:20 PM');
     });
 
-    it('an unknown code is 502 PLATFORM_ERROR and never shows Meta’s raw text in the message', async () => {
+    it('an unknown code is 502 PLATFORM_ERROR: the message is ours, Meta’s own words only in details.detail', async () => {
       whatsapp.sendTemplate.mockRejectedValue(metaError(999999));
       const e = await failure(send());
       expect(e.getStatus()).toBe(502);
       expect(body(e).code).toBe('PLATFORM_ERROR');
       expect(body(e).message).toBe('Not sent: WhatsApp refused it.');
+      expect(body(e).message).not.toContain('raw meta text');
+      // The shared Inbox mapping puts Meta's text (with its code) in `detail`.
+      expect(body(e).details).toEqual({
+        detail: 'Meta error 999999: raw meta text.',
+        metaCode: 999999,
+      });
     });
 
     it('a network drop is 503 META_UNAVAILABLE without the runtime’s text', async () => {
@@ -471,6 +511,19 @@ describe('TemplateTestSendService', () => {
       expect(events.record.mock.calls[0][1].data.result).toBe(
         'INTERNAL_ERROR',
       );
+    });
+
+    it('a token failure still leaves an audit event, burns no slot and never calls Meta', async () => {
+      const boom = new Error('token store down');
+      channels.getAccessToken.mockRejectedValue(boom);
+      await expect(send()).rejects.toBe(boom);
+      expect(redis.eval).not.toHaveBeenCalled();
+      expect(whatsapp.sendTemplate).not.toHaveBeenCalled();
+      expect(events.record.mock.calls[0][1]).toMatchObject({
+        type: 'test_sent',
+        actorUserId: USER,
+        data: { channelId: 41, result: 'INTERNAL_ERROR' },
+      });
     });
 
     it('a refusal before the Meta call writes no event', async () => {

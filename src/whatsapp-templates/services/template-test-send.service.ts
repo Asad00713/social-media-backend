@@ -28,6 +28,13 @@ import { templateError, validationFailed } from '../whatsapp-template-errors';
 export const TEST_SEND_LIMIT = 10;
 const HOUR_MS = 3_600_000;
 const HOUR_SECONDS = 3600;
+/**
+ * ioredis (maxRetriesPerRequest: null) queues a command for as long as Redis
+ * is down, so the limiter is raced against this timer; the same pattern as
+ * `contact-ack-limiter.ts` and `email-once.service.ts` (neither exports its
+ * helper). A timeout takes the fail-closed 503 path.
+ */
+export const LIMITER_TIMEOUT_MS = 2000;
 
 /**
  * INCR, and start the hour's expiry on the first hit, in one step: a crash
@@ -40,7 +47,7 @@ return n
 `;
 
 /**
- * `+14155550134` -> `+1•••••••0134`: the country code and the last 4 digits,
+ * `+14155550134` -> `+1••••••0134`: the country code and the last 4 digits,
  * nothing else. A number whose country code can't be read keeps only its last
  * 4 digits.
  */
@@ -153,12 +160,18 @@ export class TemplateTestSendService {
     const compiled = compileSendComponents(row, dto.values);
     if (compiled.issues.length > 0) throw validationFailed(compiled.issues);
 
+    // The token first, so a failure here does not burn one of the user's
+    // tests; it still leaves an audit event, with the error as the outcome.
+    let accessToken: string;
+    try {
+      accessToken = await this.channels.getAccessToken(channel.id, workspaceId);
+    } catch (err) {
+      await this.audit(row, workspaceId, userId, channel.id, to, resultOf(err));
+      throw err;
+    }
+
     await this.takeSlot(userId);
 
-    const accessToken = await this.channels.getAccessToken(
-      channel.id,
-      workspaceId,
-    );
     let messageId = '';
     let failure: unknown = null;
     try {
@@ -174,18 +187,38 @@ export class TemplateTestSendService {
       failure = await this.sendFailure(err, workspaceId, row, to, toWaId);
     }
 
-    // Audit after the Meta call, on accept and on refusal. Best effort: it
-    // must never change what the caller is told.
+    // Audit after the Meta call, on accept and on refusal.
+    await this.audit(
+      row,
+      workspaceId,
+      userId,
+      channel.id,
+      to,
+      failure === null ? 'sent' : resultOf(failure),
+    );
+    if (failure !== null) throw failure;
+    return { messageId };
+  }
+
+  /**
+   * The `test_sent` History event: who, which number sent it, the masked
+   * recipient and the outcome. Best effort: it must never change what the
+   * caller is told.
+   */
+  private async audit(
+    row: WhatsAppMessageTemplate,
+    workspaceId: string,
+    userId: string,
+    channelId: number,
+    to: string,
+    result: string,
+  ): Promise<void> {
     try {
       await this.events.record(this.db, {
         templateId: row.id,
         workspaceId,
         type: 'test_sent',
-        data: {
-          channelId: channel.id,
-          recipient: maskRecipient(to),
-          result: failure === null ? 'sent' : resultOf(failure),
-        },
+        data: { channelId, recipient: maskRecipient(to), result },
         actorUserId: userId,
       });
     } catch (err) {
@@ -193,8 +226,6 @@ export class TemplateTestSendService {
         `test_sent event write failed: ${err instanceof Error ? err.name : typeof err}`,
       );
     }
-    if (failure !== null) throw failure;
-    return { messageId };
   }
 
   /**
@@ -205,9 +236,20 @@ export class TemplateTestSendService {
    */
   private async takeSlot(userId: string): Promise<void> {
     let count: number;
+    let timer: NodeJS.Timeout | undefined;
     try {
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () =>
+            reject(new Error(`redis timeout after ${LIMITER_TIMEOUT_MS} ms`)),
+          LIMITER_TIMEOUT_MS,
+        );
+      });
       count = Number(
-        await this.redis.eval(COUNT_SCRIPT, 1, testSendKey(userId), HOUR_SECONDS),
+        await Promise.race([
+          this.redis.eval(COUNT_SCRIPT, 1, testSendKey(userId), HOUR_SECONDS),
+          timeout,
+        ]),
       );
     } catch (err) {
       this.logger.warn(
@@ -223,6 +265,8 @@ export class TemplateTestSendService {
         },
         503,
       );
+    } finally {
+      clearTimeout(timer);
     }
     if (count > TEST_SEND_LIMIT) throw templateError('RATE_LIMITED');
   }

@@ -1,3 +1,4 @@
+import { PgDialect } from 'drizzle-orm/pg-core';
 import type { WhatsAppMessageTemplate } from '../../drizzle/schema/whatsapp-templates.schema';
 import type { TemplateSpec } from '../types/template-spec.types';
 import type { PresentCtx } from '../lib/template-presenter';
@@ -256,13 +257,12 @@ describe('TemplatePickerService', () => {
     expect(shown).not.toContain('rejected_one');
     expect(out.libraryCounts).toEqual({ drafts: 2, rejected: 1 });
     // The template query is the 4th select: workspace and WABA, never a channel.
-    const templatesWhere = JSON.stringify(
-      where.mock.calls[3][0],
-      (_k, v) => (typeof v === 'bigint' ? String(v) : v),
-    );
-    expect(templatesWhere).toContain('workspace_id');
-    expect(templatesWhere).toContain('waba_id');
-    expect(templatesWhere).not.toContain('channel_id');
+    // (A drizzle clause is circular: render it with the dialect, don't stringify.)
+    const query = new PgDialect().sqlToQuery(where.mock.calls[3][0]);
+    expect(query.sql).toContain('"workspace_id"');
+    expect(query.sql).toContain('"waba_id"');
+    expect(query.sql).not.toContain('"channel_id"');
+    expect(query.params).toEqual([WS, WABA]);
   });
 
   it('does not repeat a used template under ready', async () => {
