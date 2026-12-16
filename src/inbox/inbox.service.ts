@@ -3973,7 +3973,11 @@ export class InboxService {
           authorAvatarUrl: sql`COALESCE(${inboxItems.authorAvatarUrl}, EXCLUDED.author_avatar_url)`,
           fromMe: sql`${inboxItems.fromMe} OR EXCLUDED.from_me`,
           authoredByUserId: sql`COALESCE(${inboxItems.authoredByUserId}, EXCLUDED.authored_by_user_id)`,
-          metadata: sql`${inboxItems.metadata} || EXCLUDED.metadata`,
+          // The stored `delivery` (a WhatsApp receipt) wins over the incoming
+          // one: re-upserting a sent message must not reset `read` to `sent`.
+          // Only the conditional UPDATE in delivery-status.repository may
+          // change it. coalesce: a NULL metadata would swallow the whole merge.
+          metadata: sql`coalesce(${inboxItems.metadata}, '{}'::jsonb) || EXCLUDED.metadata || CASE WHEN ${inboxItems.metadata}->'delivery' IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('delivery', ${inboxItems.metadata}->'delivery') END`,
           updatedAt: new Date(),
         },
       })

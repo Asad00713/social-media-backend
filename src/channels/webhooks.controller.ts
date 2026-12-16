@@ -28,7 +28,10 @@ import {
 } from './utils/meta-webhook-secrets';
 import { verifyTelegramWebhookSecret } from './utils/telegram-webhook-secret.util';
 import { secureCompare } from '../common/utils/encryption.util';
-import { parseWhatsAppMessages } from './services/whatsapp-webhook.util';
+import {
+  parseWhatsAppMessages,
+  parseWhatsAppStatuses,
+} from './services/whatsapp-webhook.util';
 import {
   dedupById,
   telegramUpdateDedup,
@@ -40,6 +43,7 @@ import {
 } from './services/whatsapp-template.util';
 import { InboxService } from '../inbox/inbox.service';
 import { TemplateWebhooksService } from '../whatsapp-templates/template-webhooks.service';
+import { WhatsAppDeliveryStatusService } from '../inbox/services/whatsapp-delivery-status.service';
 import { FacebookService } from './services/facebook.service';
 import { InstagramService } from './services/instagram.service';
 import { ChannelService } from './services/channel.service';
@@ -88,6 +92,7 @@ export class WebhooksController {
     // and this controller lives in InboxModule -> forwardRef on both sides.
     @Inject(forwardRef(() => TemplateWebhooksService))
     private readonly templateWebhooks: TemplateWebhooksService,
+    private readonly deliveryStatuses: WhatsAppDeliveryStatusService,
   ) {}
 
   // ==========================================================================
@@ -267,6 +272,11 @@ export class WebhooksController {
     // Then the template fields; one payload can carry several fields, so this
     // never throws (spec 5.12).
     await this.applyWhatsAppTemplateUpdates(req.body);
+    // Last: delivery receipts (sent/delivered/read/failed of OUR messages).
+    // They ride on the `messages` field but are neither messages nor template
+    // updates, and no branch above returns for them, so a statuses-only
+    // payload always gets here. Never throws.
+    await this.applyWhatsAppDeliveryStatuses(req.body);
   }
 
   /**
@@ -322,6 +332,21 @@ export class WebhooksController {
     } catch (err) {
       this.logger.error(
         `WhatsApp webhook enqueue failed: ${(err as Error).message}`,
+      );
+    }
+  }
+
+  /**
+   * Delivery receipts of a WhatsApp delivery. Its own try/catch: a parse or
+   * database failure is logged and never leaves the webhook.
+   */
+  private async applyWhatsAppDeliveryStatuses(payload: unknown): Promise<void> {
+    try {
+      const statuses = parseWhatsAppStatuses(payload);
+      if (statuses.length > 0) await this.deliveryStatuses.apply(statuses);
+    } catch (err) {
+      this.logger.error(
+        `WhatsApp delivery status update failed: ${err instanceof Error ? err.name : typeof err}`,
       );
     }
   }
