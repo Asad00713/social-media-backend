@@ -15,6 +15,7 @@ import type {
   TemplateMessageMeta,
   TemplateSendValues,
 } from '../types/send-contract';
+import type { TemplateSpec } from '../types/template-spec.types';
 import { COPY_CODE_MAX, LTO_COPY_CODE_MAX } from '../whatsapp-template-limits';
 import { toMetaLanguage } from './template-language';
 
@@ -105,6 +106,22 @@ function partsOf(row: SendableRow): Parts {
 function hasExpiration(lto: Obj): boolean {
   const inner = isObj(lto.limited_time_offer) ? lto.limited_time_offer : lto;
   return inner.has_expiration === true;
+}
+
+/** The template's own code: the example of the stored COPY_CODE button, or ''. */
+function storedCopyCode(button: Obj): string {
+  const raw: unknown = Array.isArray(button.example)
+    ? button.example[0]
+    : button.example;
+  if (typeof raw === 'string') return raw.trim();
+  return typeof raw === 'number' && Number.isFinite(raw) ? String(raw) : '';
+}
+
+/** §6.4: the template says the agent types the code each time. */
+function copyCodeAsks(row: SendableRow): boolean {
+  return (row.spec?.buttons ?? []).some(
+    (b) => b.type === 'COPY_CODE' && b.whenSending === 'ask',
+  );
 }
 
 function isAuthentication(row: SendableRow): boolean {
@@ -375,10 +392,18 @@ function buildButtons(
         return;
       case 'COPY_CODE': {
         if (inCard) return;
+        // No code sent: "This code every time" (§6.4) uses the template's own
+        // code; a template that asks for it each time has no such fallback.
+        const given =
+          typeof values.copyCode === 'string' && values.copyCode.trim() !== '';
+        const raw =
+          given || copyCodeAsks(ctx.row)
+            ? values.copyCode
+            : storedCopyCode(button);
         const code = issues.text(
           'copyCode',
           'the code',
-          values.copyCode,
+          raw,
           scope.isLto ? LTO_COPY_CODE_MAX : COPY_CODE_MAX,
         );
         if (code === null) return;
@@ -607,6 +632,13 @@ export function sendSupport(row: SendableRow): SendSupport {
   return 'ok';
 }
 
+function hasCopyCode(spec: TemplateSpec, parts: Parts): boolean {
+  return (
+    spec.buttons.some((b) => b.type === 'COPY_CODE') ||
+    parts.buttons.some((b) => upperEnum(b.type) === 'COPY_CODE')
+  );
+}
+
 /** How many values the agent must fill by hand before Send (the picker's `needsInput`). */
 export function countAskInputs(row: SendableRow): number {
   const parts = partsOf(row);
@@ -626,8 +658,12 @@ export function countAskInputs(row: SendableRow): number {
     count += (spec.carousel?.cards ?? []).filter(
       (card) => card.header.whenSending === 'ask',
     ).length;
-    // Absent `whenSending` is "This code every time" (§6.4): nothing to ask.
-    if (spec.buttons.some((b) => b.type === 'COPY_CODE' && b.whenSending === 'ask'))
+    // Absent `whenSending` is "This code every time" (§6.4): nothing to ask,
+    // as long as the stored button has a code to send.
+    const storedCode = parts.buttons.some(
+      (b) => upperEnum(b.type) === 'COPY_CODE' && storedCopyCode(b) !== '',
+    );
+    if (copyCodeAsks(row) || (!storedCode && hasCopyCode(spec, parts)))
       count += 1;
     return count + lto;
   }
@@ -646,8 +682,8 @@ export function countAskInputs(row: SendableRow): number {
     const type = upperEnum(button.type);
     if (type === 'URL')
       count += extractVariables(str(button.url), 'BUTTON').length;
-    // The send needs a coupon code and nothing here says where it comes from.
-    else if (type === 'COPY_CODE') count += 1;
+    // No spec says "ask": the template's own code is sent when it has one.
+    else if (type === 'COPY_CODE' && storedCopyCode(button) === '') count += 1;
   }
   return count;
 }

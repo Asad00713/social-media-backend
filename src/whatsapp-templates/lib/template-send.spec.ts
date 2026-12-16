@@ -585,16 +585,68 @@ describe('compileSendComponents', () => {
   });
 
   describe('copy code outside an offer', () => {
-    const row = rowOf(
-      [
-        { type: 'BODY', text: 'Your code' },
-        { type: 'BUTTONS', buttons: [{ type: 'COPY_CODE', example: 'SAVE' }] },
-      ],
-      { category: 'MARKETING' },
-    );
+    const withButton = (button: Record<string, unknown>, over = {}) =>
+      rowOf(
+        [
+          { type: 'BODY', text: 'Your code' },
+          { type: 'BUTTONS', buttons: [button] },
+        ],
+        { category: 'MARKETING', ...over },
+      );
+    const row = withButton({ type: 'COPY_CODE', example: 'SAVE' });
+    const copyCodeButton = (code: string) => ({
+      type: 'button',
+      sub_type: 'copy_code',
+      index: '0',
+      parameters: [{ type: 'coupon_code', coupon_code: code }],
+    });
+    const asking = specOf({
+      buttons: [{ type: 'COPY_CODE', example: 'SAVE', whenSending: 'ask' }],
+    });
 
-    it('requires the code', () => {
-      expect(compileSendComponents(row, valuesOf([])).issues).toEqual([
+    it('sends the template’s own code when none is given', () => {
+      const out = compileSendComponents(row, valuesOf([]));
+      expect(out.issues).toEqual([]);
+      expect(out.components).toEqual([copyCodeButton('SAVE')]);
+    });
+
+    it('sends the template’s own code when the given one is blank', () => {
+      const out = compileSendComponents(row, valuesOf([], { copyCode: '  ' }));
+      expect(out.components).toEqual([copyCodeButton('SAVE')]);
+    });
+
+    it('reads the example of a stored array form too', () => {
+      const out = compileSendComponents(
+        withButton({ type: 'COPY_CODE', example: ['SAVE5'] }),
+        valuesOf([]),
+      );
+      expect(out.components).toEqual([copyCodeButton('SAVE5')]);
+    });
+
+    it('lets an explicit code win over the template’s own', () => {
+      const out = compileSendComponents(
+        row,
+        valuesOf([], { copyCode: 'OTHER1' }),
+      );
+      expect(out.components).toEqual([copyCodeButton('OTHER1')]);
+    });
+
+    it('requires the code when the template asks for it each time', () => {
+      const out = compileSendComponents(
+        withButton({ type: 'COPY_CODE', example: 'SAVE' }, { spec: asking }),
+        valuesOf([]),
+      );
+      expect(out.issues).toEqual([
+        expect.objectContaining({ path: 'copyCode', rule: 'value.required' }),
+      ]);
+    });
+
+    it('requires the code when the stored button has no example', () => {
+      const out = compileSendComponents(
+        withButton({ type: 'COPY_CODE' }),
+        valuesOf([]),
+      );
+      expect(out.issues).toEqual([
         expect.objectContaining({ path: 'copyCode', rule: 'value.required' }),
       ]);
     });
@@ -867,7 +919,17 @@ describe('countAskInputs', () => {
     expect(countAskInputs(rowOf([], { spec }))).toBe(2);
   });
 
-  it('counts a COPY_CODE that asks, not one that sends the template’s code', () => {
+  it('counts a COPY_CODE only when it asks or has no stored code', () => {
+    const stored = (example?: string) => [
+      {
+        type: 'BUTTONS',
+        buttons: [
+          example === undefined
+            ? { type: 'COPY_CODE' }
+            : { type: 'COPY_CODE', example },
+        ],
+      },
+    ];
     const asks = specOf({
       buttons: [{ type: 'COPY_CODE', example: 'X', whenSending: 'ask' }],
     });
@@ -877,9 +939,29 @@ describe('countAskInputs', () => {
       ],
     });
     const unset = specOf({ buttons: [{ type: 'COPY_CODE', example: 'X' }] });
-    expect(countAskInputs(rowOf([], { spec: asks }))).toBe(1);
-    expect(countAskInputs(rowOf([], { spec: fixed }))).toBe(0);
-    expect(countAskInputs(rowOf([], { spec: unset }))).toBe(0);
+    expect(countAskInputs(rowOf(stored('X'), { spec: asks }))).toBe(1);
+    expect(countAskInputs(rowOf(stored('X'), { spec: fixed }))).toBe(0);
+    expect(countAskInputs(rowOf(stored('X'), { spec: unset }))).toBe(0);
+    // Nothing stored to send: the agent has to type it.
+    expect(countAskInputs(rowOf(stored(), { spec: unset }))).toBe(1);
+  });
+
+  it('without a spec, a COPY_CODE counts only when no code is stored', () => {
+    const buttons = (button: Record<string, unknown>) => [
+      { type: 'BUTTONS', buttons: [button] },
+    ];
+    expect(
+      countAskInputs(
+        rowOf(buttons({ type: 'COPY_CODE', example: 'SAVE' }), {
+          templateType: 'OTHER',
+        }),
+      ),
+    ).toBe(0);
+    expect(
+      countAskInputs(
+        rowOf(buttons({ type: 'COPY_CODE' }), { templateType: 'OTHER' }),
+      ),
+    ).toBe(1);
   });
 
   it('without a spec, counts every variable, a media header, and the offer', () => {
