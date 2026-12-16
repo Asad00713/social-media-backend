@@ -733,7 +733,7 @@ describe('TemplateSyncService', () => {
       w ? new PgDialect().sqlToQuery(w) : { sql: '', params: [] };
     const old = () => new Date(Date.now() - 11 * MINUTE);
 
-    it('a library claim is deleted with its name lock, not reverted to a spec-less DRAFT', async () => {
+    it('a library claim is deleted and every name lock is left alone, not reverted to a spec-less DRAFT', async () => {
       const t = build({
         submitting: [
           stored({
@@ -748,7 +748,6 @@ describe('TemplateSyncService', () => {
           }),
         ],
       });
-      t.returning.push([{ name: 'order_update', language: 'en_US' }]);
       await t.service.syncWaba(WS, WABA);
 
       const writes = t.ops.filter((o) => o.inTx);
@@ -769,39 +768,12 @@ describe('TemplateSyncService', () => {
       expect(claimSql.sql).toMatch(/"meta_template_id" is null/);
       expect(claimSql.sql).toMatch(/"spec" is null/);
       expect(claimSql.sql).toMatch(/"library_template_name" is not null/);
-      expect(dropClaim.returning).toBe(true);
 
-      // Its name lock goes in the same transaction, for that triple only.
-      const [dropLock] = writes.filter(
-        (o) => o.kind === 'delete' && o.table === LOCKS,
-      );
-      expect(dropLock).toBeDefined();
-      expect(queryOf(dropLock.where).params).toEqual([
-        WABA,
-        'order_update',
-        'en_US',
-      ]);
+      // A lock on that name (Meta's, or another workspace's on the WABA)
+      // survives: nothing writes the locks table, and no lock helper runs.
+      expect(t.ops.filter((o) => o.table === LOCKS)).toEqual([]);
+      expect(t.names.addLock).not.toHaveBeenCalled();
       expect(t.db.transaction).toHaveBeenCalledTimes(1);
-    });
-
-    it('a claim a late answer already adopted keeps its row and its lock', async () => {
-      const t = build({
-        submitting: [
-          stored({
-            id: 'claim',
-            metaTemplateId: null,
-            status: 'SUBMITTING',
-            spec: null,
-            libraryTemplateName: 'lib_order_update',
-            submittedAt: old(),
-          }),
-        ],
-      });
-      t.returning.push([]); // the guarded delete matched nothing
-      await t.service.syncWaba(WS, WABA);
-      expect(
-        t.ops.filter((o) => o.kind === 'delete' && o.table === LOCKS),
-      ).toEqual([]);
     });
 
     it('an ordinary SUBMITTING draft is still reverted to a DRAFT, nothing deleted', async () => {
@@ -854,7 +826,6 @@ describe('TemplateSyncService', () => {
           }),
         ],
       });
-      t.returning.push([{ name: 'lib_one', language: 'en_US' }]);
       await t.service.syncWaba(WS, WABA);
 
       const revert = templateWrites(t.ops).filter((o) => o.kind === 'update');
@@ -866,6 +837,7 @@ describe('TemplateSyncService', () => {
       );
       expect(dropClaim).toHaveLength(1);
       expect(queryOf(dropClaim[0].where).params).toContain('claim');
+      expect(t.ops.filter((o) => o.table === LOCKS)).toEqual([]);
     });
   });
 
