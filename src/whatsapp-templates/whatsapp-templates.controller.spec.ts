@@ -14,6 +14,7 @@ import { REQUIRE_CAPABILITY } from '../workspace-members/require-capability.deco
 import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
 import { WorkspaceRoleService } from '../workspace-members/workspace-role.service';
 import { WhatsAppTemplatesController } from './whatsapp-templates.controller';
+import { TemplateTestSendService } from './services/template-test-send.service';
 import { TemplateMediaService } from './services/template-media.service';
 import { TemplateReadinessService } from './services/template-readiness.service';
 import { TemplateWritesService } from './services/template-writes.service';
@@ -63,6 +64,7 @@ type Handler =
   | 'remove'
   | 'createDraft'
   | 'updateDraft'
+  | 'sendTest'
   | 'presignUpload'
   | 'readiness'
   | 'submitDraft'
@@ -107,6 +109,7 @@ describe('WhatsAppTemplatesController', () => {
   const readiness = { get: jest.fn() };
   const names = { check: jest.fn() };
   const drafts = { create: jest.fn(), update: jest.fn() };
+  const testSend = { send: jest.fn() };
   const writes = { submit: jest.fn(), edit: jest.fn() };
   const library = { browse: jest.fn(), use: jest.fn() };
   const places = { list: jest.fn(), create: jest.fn() };
@@ -131,6 +134,7 @@ describe('WhatsAppTemplatesController', () => {
         { provide: TemplateReadService, useValue: reads },
         { provide: TemplateNamesService, useValue: names },
         { provide: TemplateDraftsService, useValue: drafts },
+        { provide: TemplateTestSendService, useValue: testSend },
         { provide: TemplateWritesService, useValue: writes },
         { provide: TemplateLibraryService, useValue: library },
         { provide: SavedPlacesService, useValue: places },
@@ -187,6 +191,7 @@ describe('WhatsAppTemplatesController', () => {
       status: 'DRAFT',
       draftVersion: 0,
     });
+    testSend.send.mockResolvedValue({ messageId: 'wamid.1' });
     drafts.update.mockResolvedValue({
       draftVersion: 4,
       lastEditedAt: '2026-12-15T10:00:00.000Z',
@@ -210,6 +215,7 @@ describe('WhatsAppTemplatesController', () => {
     ['remove', 'channels:manage'],
     ['createDraft', 'channels:manage'],
     ['updateDraft', 'channels:manage'],
+    ['sendTest', 'inbox:reply'],
     ['submitDraft', 'channels:manage'],
     ['edit', 'channels:manage'],
     ['addLanguage', 'channels:manage'],
@@ -623,9 +629,98 @@ describe('WhatsAppTemplatesController', () => {
     });
   });
 
-  it('never reaches the network', () => {
-    expect(mockFetchCalls.n).toBe(0);
-    expect(mockUndiciCalls.n).toBe(0);
+  // ------------------------------------------------------------- :id/test
+
+  describe('POST :id/test', () => {
+    const TEST_BODY = {
+      channelId: 41,
+      to: '+12133734253',
+      values: {
+        variables: [{ component: 'BODY', key: '1', value: 'Amy' }],
+      },
+    };
+
+    it('a GUEST cannot send a test (inbox:reply)', async () => {
+      await request(app.getHttpServer())
+        .post(`${BASE}/${ID}/test`)
+        .send(TEST_BODY)
+        .expect(403);
+      expect(testSend.send).not.toHaveBeenCalled();
+    });
+
+    it('a non-tester MEMBER is 403 WHATSAPP_COMING_SOON, before anything runs', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      launch.open = false;
+      const res = await request(app.getHttpServer())
+        .post(`${BASE}/${ID}/test`)
+        .send(TEST_BODY)
+        .expect(403);
+      expect(res.body).toMatchObject({
+        statusCode: 403,
+        code: 'WHATSAPP_COMING_SOON',
+      });
+      expect(testSend.send).not.toHaveBeenCalled();
+    });
+
+    it('a tester MEMBER gets 200 with the message id', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      const res = await request(app.getHttpServer())
+        .post(`${BASE}/${ID}/test`)
+        .send(TEST_BODY)
+        .expect(200);
+      expect(res.body).toEqual({ messageId: 'wamid.1' });
+      expect(testSend.send).toHaveBeenCalledWith(
+        WS,
+        'user-1',
+        ID,
+        expect.objectContaining({ channelId: 41, to: '+12133734253' }),
+      );
+    });
+
+    it('a non-uuid :id is 404 TEMPLATE_NOT_FOUND', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      const res = await request(app.getHttpServer())
+        .post(`${BASE}/abc/test`)
+        .send(TEST_BODY)
+        .expect(404);
+      expect(res.body.code).toBe('TEMPLATE_NOT_FOUND');
+      expect(testSend.send).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['channelId is not a number', { ...TEST_BODY, channelId: 'x' }],
+      ['channelId is below 1', { ...TEST_BODY, channelId: 0 }],
+      ['to is over 20 characters', { ...TEST_BODY, to: '+'.padEnd(21, '1') }],
+      ['values is missing', { channelId: 41, to: '+12133734253' }],
+    ])(
+      'a body where %s is 422 VALIDATION_FAILED, not 400',
+      async (_n, body) => {
+        roles.getRole.mockResolvedValue('MEMBER');
+        const res = await request(app.getHttpServer())
+          .post(`${BASE}/${ID}/test`)
+          .send(body)
+          .expect(422);
+        expect(res.body).toMatchObject({
+          statusCode: 422,
+          code: 'VALIDATION_FAILED',
+        });
+        expect(testSend.send).not.toHaveBeenCalled();
+      },
+    );
+
+    it('a 429 from the service reaches the client in the template envelope', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      testSend.send.mockRejectedValue(templateError('RATE_LIMITED'));
+      const res = await request(app.getHttpServer())
+        .post(`${BASE}/${ID}/test`)
+        .send(TEST_BODY)
+        .expect(429);
+      expect(res.body).toEqual({
+        statusCode: 429,
+        code: 'RATE_LIMITED',
+        message: 'You can send 10 tests an hour. Try again later.',
+      });
+    });
   });
 
   describe('POST drafts/:id/submit', () => {
@@ -1238,5 +1333,10 @@ describe('WhatsAppTemplatesController', () => {
       expect(places.list).not.toHaveBeenCalled();
       expect(places.create).not.toHaveBeenCalled();
     });
+  });
+
+  it('never reaches the network', () => {
+    expect(mockFetchCalls.n).toBe(0);
+    expect(mockUndiciCalls.n).toBe(0);
   });
 });

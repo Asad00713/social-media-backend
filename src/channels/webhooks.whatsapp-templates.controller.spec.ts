@@ -8,6 +8,7 @@ import { FacebookService } from './services/facebook.service';
 import { InstagramService } from './services/instagram.service';
 import { ChannelService } from './services/channel.service';
 import { TemplateWebhooksService } from '../whatsapp-templates/template-webhooks.service';
+import { WhatsAppDeliveryStatusService } from '../inbox/services/whatsapp-delivery-status.service';
 import { QUEUES } from '../queue/queue.module';
 
 // Every collaborator is a mock; both fetches are stubbed so a stray call fails
@@ -73,6 +74,21 @@ const MESSAGE_CHANGE = {
   },
 };
 
+const STATUSES_CHANGE = {
+  field: 'messages',
+  value: {
+    metadata: { phone_number_id: '1010' },
+    statuses: [
+      {
+        id: 'wamid.OUT',
+        status: 'read',
+        timestamp: '1719400060',
+        recipient_id: '15551234567',
+      },
+    ],
+  },
+};
+
 const payload = (...changes: object[]) => ({
   object: 'whatsapp_business_account',
   entry: [{ id: 'waba-1', changes }],
@@ -87,6 +103,7 @@ describe('WebhooksController — WhatsApp template fields', () => {
     'applyStatus' | 'applyQuality' | 'applyCategory' | 'applyComponents',
     jest.Mock
   >;
+  let deliveries: { apply: jest.Mock };
   let order: string[];
 
   beforeEach(async () => {
@@ -107,6 +124,12 @@ describe('WebhooksController — WhatsApp template fields', () => {
       applyQuality: handler('quality'),
       applyCategory: handler('category'),
       applyComponents: handler('components'),
+    };
+    deliveries = {
+      apply: jest.fn(() => {
+        order.push('deliveries');
+        return Promise.resolve();
+      }),
     };
     ingestQueue = {
       add: jest.fn(() => {
@@ -130,6 +153,7 @@ describe('WebhooksController — WhatsApp template fields', () => {
         { provide: InstagramService, useValue: {} },
         { provide: ChannelService, useValue: {} },
         { provide: TemplateWebhooksService, useValue: templates },
+        { provide: WhatsAppDeliveryStatusService, useValue: deliveries },
         ...Object.entries(queues).map(([name, useValue]) => ({
           provide: getQueueToken(name),
           useValue,
@@ -237,6 +261,52 @@ describe('WebhooksController — WhatsApp template fields', () => {
     for (const fn of Object.values(templates)) {
       expect(fn).not.toHaveBeenCalled();
     }
+  });
+
+  it('a statuses-only change reaches the delivery ingest, after the ACK and the enqueue', async () => {
+    await deliver(payload(STATUSES_CHANGE));
+    expect(deliveries.apply).toHaveBeenCalledTimes(1);
+    expect(deliveries.apply).toHaveBeenCalledWith([
+      expect.objectContaining({
+        phoneNumberId: '1010',
+        messageId: 'wamid.OUT',
+        status: 'read',
+      }),
+    ]);
+    expect(order).toEqual(['ack', 'ingest', 'deliveries']);
+  });
+
+  it('runs after BE-1’s template blocks when one payload carries both', async () => {
+    await deliver(payload(STATUS_CHANGE, QUALITY_CHANGE, STATUSES_CHANGE));
+    expect(order).toEqual(['ack', 'ingest', 'status', 'quality', 'deliveries']);
+  });
+
+  it('a payload with messages and no statuses never calls the delivery ingest', async () => {
+    await deliver(payload(MESSAGE_CHANGE));
+    await deliver(payload(STATUS_CHANGE));
+    expect(deliveries.apply).not.toHaveBeenCalled();
+  });
+
+  it('a delivery ingest that throws is logged and the webhook still resolves', async () => {
+    const error = jest.spyOn(Logger.prototype, 'error').mockImplementation();
+    deliveries.apply.mockRejectedValueOnce(new Error('db down'));
+    await expect(deliver(payload(STATUSES_CHANGE))).resolves.toBeDefined();
+    expect(error).toHaveBeenCalledWith(
+      expect.stringContaining('WhatsApp delivery status update failed'),
+    );
+  });
+
+  it('a throwing template block does not stop the delivery ingest', async () => {
+    jest.spyOn(Logger.prototype, 'error').mockImplementation();
+    templates.applyStatus.mockRejectedValueOnce(new Error('boom'));
+    await deliver(payload(STATUS_CHANGE, STATUSES_CHANGE));
+    expect(deliveries.apply).toHaveBeenCalledTimes(1);
+  });
+
+  it('a bad signature never reaches the delivery ingest', async () => {
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    await deliver(payload(STATUSES_CHANGE), 'sha256=00');
+    expect(deliveries.apply).not.toHaveBeenCalled();
   });
 
   it('one failing handler does not stop the others', async () => {

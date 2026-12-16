@@ -34,8 +34,10 @@ import { DeleteTemplateQuery } from './dto/delete-template.query';
 import { EditTemplateDto } from './dto/edit-template.dto';
 import { ListTemplatesQuery } from './dto/list-templates.query';
 import { NameAvailabilityQuery } from './dto/name-availability.query';
+import { TestSendDto } from './dto/test-send.dto';
 import { UpdateDraftDto } from './dto/update-draft.dto';
 import type { Viewer } from './lib/template-presenter';
+import { TemplateTestSendService } from './services/template-test-send.service';
 import { TemplateDraftsService } from './template-drafts.service';
 import { TemplateIdPipe } from './template-id.pipe';
 import { TemplateNamesService } from './template-names.service';
@@ -95,6 +97,7 @@ export class WhatsAppTemplatesController {
     private readonly reads: TemplateReadService,
     private readonly names: TemplateNamesService,
     private readonly drafts: TemplateDraftsService,
+    private readonly testSend: TemplateTestSendService,
     private readonly media: TemplateMediaService,
     private readonly readinessService: TemplateReadinessService,
     private readonly writes: TemplateWritesService,
@@ -226,6 +229,19 @@ export class WhatsAppTemplatesController {
     @Body() dto: UpdateDraftDto,
   ) {
     return this.drafts.update(workspaceId, user.userId, id, dto);
+  }
+
+  /** A test of an approved template to the caller's own number (spec 5.10). */
+  @Post(':id/test')
+  @RequireCapability('inbox:reply')
+  @HttpCode(HttpStatus.OK)
+  async sendTest(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @Param('id', TemplateIdPipe) id: string,
+    @CurrentUser() user: AuthUser,
+    @Body() dto: TestSendDto,
+  ) {
+    return this.testSend.send(workspaceId, user.userId, id, dto);
   }
 
   /**

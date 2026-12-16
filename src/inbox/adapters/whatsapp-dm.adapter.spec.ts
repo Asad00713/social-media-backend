@@ -15,10 +15,17 @@ const channel = (): ResolvedChannel => ({
 
 describe('WhatsAppDmAdapter', () => {
   it('sends to the wa_id parsed from conversationId', async () => {
-    const wa = { sendText: jest.fn().mockResolvedValue({ messageId: 'wamid.X' }) } as any;
+    const wa = {
+      sendText: jest.fn().mockResolvedValue({ messageId: 'wamid.X' }),
+    } as any;
     const adapter = new WhatsAppDmAdapter(wa);
     const res = await adapter.sendDm(channel(), '1010:15551234567', 'hello');
-    expect(wa.sendText).toHaveBeenCalledWith('tok', '1010', '15551234567', 'hello');
+    expect(wa.sendText).toHaveBeenCalledWith(
+      'tok',
+      '1010',
+      '15551234567',
+      'hello',
+    );
     expect(res.conversationId).toBe('1010:15551234567');
     expect(res.platformItemId).toBe('wamid.X');
   });
@@ -33,26 +40,41 @@ describe('WhatsAppDmAdapter', () => {
   it('reports the window open within 24h', async () => {
     const adapter = new WhatsAppDmAdapter({} as any);
     const recent = new Date(Date.now() - 1000);
-    const state = await adapter.getReplyWindowState(channel(), '1010:999', recent);
+    const state = await adapter.getReplyWindowState(
+      channel(),
+      '1010:999',
+      recent,
+    );
     expect(state.canReply).toBe(true);
   });
 
   it('has no readable history (push-only)', async () => {
     const adapter = new WhatsAppDmAdapter({} as any);
     expect(await adapter.listConversations(channel())).toEqual([]);
-    expect(await adapter.fetchConversationMessages(channel(), '1010:999')).toEqual([]);
+    expect(
+      await adapter.fetchConversationMessages(channel(), '1010:999'),
+    ).toEqual([]);
   });
 });
 
 describe('WhatsAppDmAdapter.sendDmWithAttachments', () => {
   it('sends an image carrying the text as caption', async () => {
-    const wa = { sendMedia: jest.fn().mockResolvedValue({ messageId: 'wamid.IMG' }), sendText: jest.fn() } as any;
+    const wa = {
+      sendMedia: jest.fn().mockResolvedValue({ messageId: 'wamid.IMG' }),
+      sendText: jest.fn(),
+    } as any;
     const adapter = new WhatsAppDmAdapter(wa);
-    const res = await adapter.sendDmWithAttachments(channel(), '1010:15551234567', 'caption!', [
-      { kind: 'image', url: 'https://r2/x.jpg', contentType: 'image/jpeg' },
-    ]);
+    const res = await adapter.sendDmWithAttachments(
+      channel(),
+      '1010:15551234567',
+      'caption!',
+      [{ kind: 'image', url: 'https://r2/x.jpg', contentType: 'image/jpeg' }],
+    );
     expect(wa.sendMedia).toHaveBeenCalledWith('tok', '1010', '15551234567', {
-      type: 'image', link: 'https://r2/x.jpg', caption: 'caption!', filename: undefined,
+      type: 'image',
+      link: 'https://r2/x.jpg',
+      caption: 'caption!',
+      filename: undefined,
     });
     expect(wa.sendText).not.toHaveBeenCalled();
     expect(res.platformItemId).toBe('wamid.IMG');
@@ -64,21 +86,79 @@ describe('WhatsAppDmAdapter.sendDmWithAttachments', () => {
       sendText: jest.fn().mockResolvedValue({ messageId: 'wamid.TXT' }),
     } as any;
     const adapter = new WhatsAppDmAdapter(wa);
-    const res = await adapter.sendDmWithAttachments(channel(), '1010:15551234567', 'hello', [
-      { kind: 'voice', url: 'https://r2/v.ogg', contentType: 'audio/ogg' },
-    ]);
+    const res = await adapter.sendDmWithAttachments(
+      channel(),
+      '1010:15551234567',
+      'hello',
+      [{ kind: 'voice', url: 'https://r2/v.ogg', contentType: 'audio/ogg' }],
+    );
     expect(wa.sendMedia).toHaveBeenCalledWith('tok', '1010', '15551234567', {
-      type: 'audio', link: 'https://r2/v.ogg', caption: undefined, filename: undefined,
+      type: 'audio',
+      link: 'https://r2/v.ogg',
+      caption: undefined,
+      filename: undefined,
     });
-    expect(wa.sendText).toHaveBeenCalledWith('tok', '1010', '15551234567', 'hello');
+    expect(wa.sendText).toHaveBeenCalledWith(
+      'tok',
+      '1010',
+      '15551234567',
+      'hello',
+    );
     expect(res.platformItemId).toBe('wamid.TXT');
   });
 
   it('falls back to sendDm when there are no attachments', async () => {
-    const wa = { sendText: jest.fn().mockResolvedValue({ messageId: 'wamid.X' }), sendMedia: jest.fn() } as any;
+    const wa = {
+      sendText: jest.fn().mockResolvedValue({ messageId: 'wamid.X' }),
+      sendMedia: jest.fn(),
+    } as any;
     const adapter = new WhatsAppDmAdapter(wa);
     await adapter.sendDmWithAttachments(channel(), '1010:999', 'hi', []);
     expect(wa.sendText).toHaveBeenCalled();
     expect(wa.sendMedia).not.toHaveBeenCalled();
+  });
+});
+
+describe('WhatsAppDmAdapter.sendTemplateDm', () => {
+  const run = (renderedText?: string) => {
+    const wa = {
+      sendTemplate: jest.fn().mockResolvedValue({ messageId: 'wamid.T' }),
+    } as any;
+    const adapter = new WhatsAppDmAdapter(wa);
+    const components = [
+      { type: 'body', parameters: [{ type: 'text', text: 'Amy' }] },
+    ];
+    return {
+      wa,
+      components,
+      result: adapter.sendTemplateDm(
+        channel(),
+        '1010:15551234567',
+        'order_confirmation',
+        'en_US',
+        components,
+        renderedText,
+      ),
+    };
+  };
+
+  it('stores the rendered text as the message text', async () => {
+    const { wa, components, result } = run('Hi Amy, your order is ready');
+    const res = await result;
+    expect(wa.sendTemplate).toHaveBeenCalledWith(
+      'tok',
+      '1010',
+      '15551234567',
+      'order_confirmation',
+      'en_US',
+      components,
+    );
+    expect(res.text).toBe('Hi Amy, your order is ready');
+    expect(res.platformItemId).toBe('wamid.T');
+  });
+
+  it('falls back to [template] name when no text is given', async () => {
+    const { result } = run();
+    expect((await result).text).toBe('[template] order_confirmation');
   });
 });

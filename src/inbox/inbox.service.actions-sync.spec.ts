@@ -149,7 +149,14 @@ jest.mock('../drizzle/db', () => ({
       users: { findFirst: jest.fn(() => Promise.resolve(script.user)) },
       whatsappMessageTemplates: {
         findFirst: jest.fn(() =>
-          Promise.resolve({ status: 'APPROVED', language: 'en_US' }),
+          Promise.resolve({
+            id: 'tpl-1',
+            name: 'tpl',
+            status: 'APPROVED',
+            language: 'en_US',
+            category: 'UTILITY',
+            components: [],
+          }),
         ),
       },
     },
@@ -161,9 +168,9 @@ import type { SendOptions } from './inbox.service';
 import { FakeSendLockRedis } from './testing/fake-send-lock-redis';
 import { SendLockService } from './conversations/services/send-lock.service';
 import {
-  BadRequestException,
   ConflictException,
   ForbiddenException,
+  HttpException,
 } from '@nestjs/common';
 import {
   ChannelNotConnectedError,
@@ -339,7 +346,11 @@ const ROWS: Row[] = [
     name: 'sendDmTemplate',
     platform: 'whatsapp',
     item: DM_ROW,
-    run: (c) => c.service.sendDmTemplate(WS, USER, `${CH}:conv`, 'tpl', 'en'),
+    run: (c) =>
+      c.service.sendDmTemplate(WS, USER, `${CH}:conv`, {
+        name: 'tpl',
+        language: 'en',
+      }),
     key: `${CH}:conv`,
     // No per-send markDone: the sender's setting (default true here) decides.
     intent: outbound(true),
@@ -890,7 +901,10 @@ describe('failure shape', () => {
       new Error('Error validating access token: Session has expired'),
     );
     const err = await failureOf(
-      c.service.sendDmTemplate(WS, USER, `${CH}:conv`, 'tpl', 'en'),
+      c.service.sendDmTemplate(WS, USER, `${CH}:conv`, {
+        name: 'tpl',
+        language: 'en',
+      }),
     );
     expect(sendError(err).body).toMatchObject({ code: 'CHANNEL_DISCONNECTED' });
   });
@@ -953,7 +967,10 @@ describe('sendDmTemplate template lookup', () => {
     script.channel = { ...script.channel, platform: 'whatsapp' };
     findTemplate().mockClear();
     const c = build();
-    await c.service.sendDmTemplate(WS, USER, `${CH}:conv`, 'tpl', 'en-US');
+    await c.service.sendDmTemplate(WS, USER, `${CH}:conv`, {
+      name: 'tpl',
+      language: 'en-US',
+    });
     expect(findTemplate()).toHaveBeenCalledTimes(1);
     const q = new PgDialect().sqlToQuery(
       (findTemplate().mock.calls[0][0] as { where: SQL }).where,
@@ -972,26 +989,36 @@ describe('sendDmTemplate template lookup', () => {
     findTemplate().mockResolvedValueOnce({
       status: 'APPROVED',
       language: 'en_US',
+      category: 'UTILITY',
+      templateType: 'DEFAULT',
+      components: [{ type: 'BODY', text: 'Hello' }],
     });
     const c = build();
-    await c.service.sendDmTemplate(WS, USER, `${CH}:conv`, 'tpl', 'en-US');
+    await c.service.sendDmTemplate(WS, USER, `${CH}:conv`, {
+      name: 'tpl',
+      language: 'en-US',
+    });
     expect(c.adapter.sendTemplateDm).toHaveBeenCalledTimes(1);
     const args = c.adapter.sendTemplateDm.mock.calls[0] as unknown[];
     expect(args[3]).toBe('en_US');
   });
 
-  it('a channel with no WABA is "not found for this channel", without a lookup', async () => {
+  it('a channel with no WABA is 404 TEMPLATE_NOT_FOUND, without a lookup', async () => {
     script.item = DM_ROW;
     script.channel = { ...script.channel, platform: 'whatsapp', metadata: {} };
     findTemplate().mockClear();
     const c = build();
     const err = await failureOf(
-      c.service.sendDmTemplate(WS, USER, `${CH}:conv`, 'tpl', 'en-US'),
+      c.service.sendDmTemplate(WS, USER, `${CH}:conv`, {
+        name: 'tpl',
+        language: 'en-US',
+      }),
     );
-    expect(err).toBeInstanceOf(BadRequestException);
-    expect((err as Error).message).toBe(
-      "Template 'tpl' (en-US) not found for this channel",
-    );
+    expect(err).toBeInstanceOf(HttpException);
+    expect((err as HttpException).getStatus()).toBe(404);
+    expect((err as HttpException).getResponse()).toMatchObject({
+      code: 'TEMPLATE_NOT_FOUND',
+    });
     expect(findTemplate()).not.toHaveBeenCalled();
     expect(c.adapter.sendTemplateDm).not.toHaveBeenCalled();
   });
@@ -1002,9 +1029,15 @@ describe('sendDmTemplate markDone', () => {
     script.item = DM_ROW;
     script.channel = { ...script.channel, platform: 'whatsapp' };
     const c = build({ markDoneOnReply: false });
-    await c.service.sendDmTemplate(WS, USER, `${CH}:conv`, 'tpl', 'en', {
-      markDone: true,
-    });
+    await c.service.sendDmTemplate(
+      WS,
+      USER,
+      `${CH}:conv`,
+      { name: 'tpl', language: 'en' },
+      {
+        markDone: true,
+      },
+    );
     expect(c.sync.syncThread).toHaveBeenCalledWith(
       WS,
       `${CH}:conv`,
@@ -1017,7 +1050,10 @@ describe('sendDmTemplate markDone', () => {
     script.item = DM_ROW;
     script.channel = { ...script.channel, platform: 'whatsapp' };
     const c = build({ markDoneOnReply: false });
-    await c.service.sendDmTemplate(WS, USER, `${CH}:conv`, 'tpl', 'en');
+    await c.service.sendDmTemplate(WS, USER, `${CH}:conv`, {
+      name: 'tpl',
+      language: 'en',
+    });
     expect(c.sync.syncThread).toHaveBeenCalledWith(
       WS,
       `${CH}:conv`,
@@ -1181,7 +1217,11 @@ describe('a delivered send never fails (I1)', () => {
       platform: 'whatsapp',
       breakIt: (i) => (i.upsertDm = jest.fn(fail)),
       readsParent: false,
-      run: (c) => c.service.sendDmTemplate(WS, USER, `${CH}:conv`, 'tpl', 'en'),
+      run: (c) =>
+        c.service.sendDmTemplate(WS, USER, `${CH}:conv`, {
+          name: 'tpl',
+          language: 'en',
+        }),
       sent: (c) => c.adapter.sendTemplateDm,
       key: `${CH}:conv`,
       intent: outbound(true),
