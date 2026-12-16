@@ -416,6 +416,61 @@ describe('TemplatePickerService', () => {
       ]);
     });
 
+    describe('a row from before migration 0109 (template_type NULL)', () => {
+      const legacy = (name: string, components: unknown[]) =>
+        row(name, {
+          templateType: null,
+          spec: null,
+          category: 'MARKETING',
+          components: components as WhatsAppMessageTemplate['components'],
+        });
+
+      it('a legacy multi-product template is cannot-send, never ready', async () => {
+        const mpm = legacy('legacy_catalog_list', [
+          { type: 'BODY', text: 'Our picks' },
+          { type: 'BUTTONS', buttons: [{ type: 'MPM', text: 'View items' }] },
+        ]);
+        const { service } = build({ templates: [mpm] });
+        const out = await service.forThread(WS, THREAD, 'MEMBER', NOW);
+        expect(out.groups.ready).toEqual([]);
+        expect(out.groups.cantSend).toHaveLength(1);
+        expect(out.groups.cantSend[0]).toMatchObject({
+          type: 'CATALOG',
+          line: 'Multi-product messages can’t be sent from Inbox yet',
+        });
+      });
+
+      it('a legacy product carousel is cannot-send, never ready', async () => {
+        const carousel = legacy('legacy_product_carousel', [
+          { type: 'BODY', text: 'Products' },
+          {
+            type: 'CAROUSEL',
+            cards: [
+              { components: [{ type: 'HEADER', format: 'PRODUCT' }] },
+              { components: [{ type: 'HEADER', format: 'PRODUCT' }] },
+            ],
+          },
+        ]);
+        const { service } = build({ templates: [carousel] });
+        const out = await service.forThread(WS, THREAD, 'MEMBER', NOW);
+        expect(out.groups.ready).toEqual([]);
+        expect(lines(out.groups.cantSend)).toEqual([
+          'Made in WhatsApp Manager in a form Schedura can’t send',
+        ]);
+      });
+
+      it('a legacy plain text template is ready, and says DEFAULT, not OTHER', async () => {
+        const plain = legacy('legacy_plain', [
+          { type: 'BODY', text: 'Hello there' },
+        ]);
+        const { service } = build({ templates: [plain] });
+        const out = await service.forThread(WS, THREAD, 'MEMBER', NOW);
+        expect(out.groups.cantSend).toEqual([]);
+        expect(out.groups.ready).toHaveLength(1);
+        expect(out.groups.ready[0]).toMatchObject({ type: 'DEFAULT' });
+      });
+    });
+
     it('a pause with no end time reads "Paused · quality low"', async () => {
       const { service } = build({
         templates: [row('new_menu', { status: 'PAUSED', pausedUntil: null })],

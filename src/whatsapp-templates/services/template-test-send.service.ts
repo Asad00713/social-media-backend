@@ -213,12 +213,26 @@ export class TemplateTestSendService {
     to: string,
     result: string,
   ): Promise<void> {
+    const recipient = maskRecipient(to);
+    // The History event goes with the template row when it is deleted (ON
+    // DELETE CASCADE). This line stays: who sent which template to which
+    // (masked) number, and how it ended. Never the full number.
+    this.logger.log(
+      `test_sent ${JSON.stringify({
+        userId,
+        workspaceId,
+        templateId: row.id,
+        channelId,
+        recipient,
+        result,
+      })}`,
+    );
     try {
       await this.events.record(this.db, {
         templateId: row.id,
         workspaceId,
         type: 'test_sent',
-        data: { channelId, recipient: maskRecipient(to), result },
+        data: { channelId, recipient, result },
         actorUserId: userId,
       });
     } catch (err) {
@@ -238,6 +252,9 @@ export class TemplateTestSendService {
     let count: number;
     let timer: NodeJS.Timeout | undefined;
     try {
+      // Fail-closed is intended. A timed-out eval is only abandoned, not
+      // cancelled: ioredis keeps it queued and it may still INCR once Redis is
+      // back, so a test refused with 503 can still use up one of the 10.
       const timeout = new Promise<never>((_, reject) => {
         timer = setTimeout(
           () =>

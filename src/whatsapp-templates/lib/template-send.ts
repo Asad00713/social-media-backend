@@ -10,13 +10,18 @@
 
 import type { WhatsAppMessageTemplate } from '../../drizzle/schema/whatsapp-templates.schema';
 import type { TemplateHeaderMeta } from '../../inbox/conversations/dto/contract';
-import { extractVariables, upperEnum } from '../spec/whatsapp-template-spec';
+import {
+  extractVariables,
+  parseComponents,
+  upperEnum,
+} from '../spec/whatsapp-template-spec';
 import type {
   TemplateMessageMeta,
   TemplateSendValues,
 } from '../types/send-contract';
-import type { TemplateSpec } from '../types/template-spec.types';
+import type { TemplateSpec, TemplateType } from '../types/template-spec.types';
 import { COPY_CODE_MAX, LTO_COPY_CODE_MAX } from '../whatsapp-template-limits';
+import { SAVED_PLACE_TEXT_MAX } from '../dto/create-saved-place.dto';
 import { publicHttpsHref, safeFilename } from './media-link';
 import { toMetaLanguage } from './template-language';
 
@@ -47,6 +52,8 @@ type VariableEntry = TemplateSendValues['variables'][number];
 
 /** Meta's limit for the code of an Authentication template. */
 const AUTH_CODE_MAX = 15;
+/** Longest name or address of a location header; it is stored with the message. */
+const LOCATION_TEXT_MAX = SAVED_PLACE_TEXT_MAX;
 const COPY_CODE_BUTTON_TEXT = 'Copy code';
 const LINK_MESSAGE = 'The file link must be a public https link.';
 const DIGITS = /^\d+$/;
@@ -296,6 +303,14 @@ function buildHeader(ctx: BuildCtx, part: Obj | undefined): BuiltHeader {
       Number.isFinite(place.longitude) &&
       Math.abs(place.latitude) <= 90 &&
       Math.abs(place.longitude) <= 180;
+    if (name.length > LOCATION_TEXT_MAX || address.length > LOCATION_TEXT_MAX) {
+      issues.add(
+        'header',
+        'value.format',
+        `The name and address of the header place must be ${LOCATION_TEXT_MAX} characters or fewer.`,
+      );
+      return none;
+    }
     if (!valid || name === '' || address === '') {
       issues.add(
         'header',
@@ -655,6 +670,23 @@ export function renderTemplateMessage(
 }
 
 /**
+ * The type of the row. A row from before migration 0109 has no stored
+ * `template_type`: it is worked out from the stored components with the same
+ * `parseComponents` the template sync uses, so the send gate, the picker and
+ * the next sync all agree. NULL is never read as "sendable by default".
+ */
+export function effectiveTemplateType(row: SendableRow): TemplateType {
+  if (row.templateType !== null && row.templateType !== undefined)
+    return row.templateType;
+  if (row.spec) return row.spec.type;
+  return parseComponents({
+    category: row.category,
+    parameter_format: row.parameterFormat,
+    components: Array.isArray(row.components) ? row.components : [],
+  }).type;
+}
+
+/**
  * Whether Inbox can send this template. `mpm`: a catalog template with a
  * multi-product button (needs product picking, §10-D8). `unsupported`: a
  * template of a kind we can't build values for (product carousel, SPM, order
@@ -662,13 +694,13 @@ export function renderTemplateMessage(
  */
 export function sendSupport(row: SendableRow): SendSupport {
   const parts = partsOf(row);
+  const type = effectiveTemplateType(row);
   if (
-    row.templateType === 'CATALOG' &&
+    type === 'CATALOG' &&
     parts.buttons.some((b) => upperEnum(b.type) === 'MPM')
   )
     return 'mpm';
-  if (row.templateType === 'OTHER' && parts.lto === undefined)
-    return 'unsupported';
+  if (type === 'OTHER' && parts.lto === undefined) return 'unsupported';
   return 'ok';
 }
 

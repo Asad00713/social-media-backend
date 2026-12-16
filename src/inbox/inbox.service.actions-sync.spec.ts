@@ -989,6 +989,9 @@ describe('sendDmTemplate template lookup', () => {
     findTemplate().mockResolvedValueOnce({
       status: 'APPROVED',
       language: 'en_US',
+      category: 'UTILITY',
+      templateType: 'DEFAULT',
+      components: [{ type: 'BODY', text: 'Hello' }],
     });
     const c = build();
     await c.service.sendDmTemplate(WS, USER, `${CH}:conv`, {

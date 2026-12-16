@@ -11,12 +11,15 @@ import { isIP } from 'net';
 import { isPrivateAddress } from '../../common/net/public-fetch';
 
 const FILENAME_MAX = 240;
+/** Longest link kept: it is stored in the inbox row's metadata. */
+export const MEDIA_LINK_MAX = 2000;
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/g;
 
 /** The normalised `href` of a public https link, or null when it isn't one. */
 export function publicHttpsHref(raw: unknown): string | null {
   if (typeof raw !== 'string' || raw.trim() === '') return null;
+  if (raw.trim().length > MEDIA_LINK_MAX) return null;
   let url: URL;
   try {
     url = new URL(raw.trim());
@@ -34,6 +37,8 @@ export function publicHttpsHref(raw: unknown): string | null {
   if (host === '' || host === 'localhost' || host.endsWith('.localhost'))
     return null;
   if (isIP(host) !== 0 && isPrivateAddress(host)) return null;
+  // The normalised form can be longer than the text typed (percent-encoding).
+  if (url.href.length > MEDIA_LINK_MAX) return null;
   return url.href;
 }
 

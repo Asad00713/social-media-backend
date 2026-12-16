@@ -49,9 +49,12 @@ export function decodeDmThreadKey(threadKey: string): {
   if (idx <= 0) {
     throw new BadRequestException('Invalid DM thread key');
   }
-  const channelId = Number(threadKey.slice(0, idx));
+  // Digits only: `1.5`, `1e3`, `0x10` and ` 7` are numbers to `Number()` but
+  // not channel ids, and would reach Postgres as an invalid integer (a 500).
+  const head = threadKey.slice(0, idx);
+  const channelId = /^\d+$/.test(head) ? Number(head) : NaN;
   const conversationId = threadKey.slice(idx + 1);
-  if (!Number.isFinite(channelId) || !conversationId) {
+  if (!Number.isSafeInteger(channelId) || !conversationId) {
     throw new BadRequestException('Invalid DM thread key');
   }
   return { channelId, conversationId };

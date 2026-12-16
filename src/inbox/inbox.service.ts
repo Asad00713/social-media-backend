@@ -3687,59 +3687,68 @@ export class InboxService {
     const channel = await this.sendStep(() =>
       this.resolveChannel(channelId, workspaceId, true),
     );
-    const created = await this.sendStep(async () => {
-      try {
-        // The stored row's language: Meta matches `en_US`, never `en-US`.
-        return await adapter.sendTemplateDm!(
-          channel,
-          conversationId,
-          template.name,
-          template.language,
-          compiled.components,
-          rendered.text,
-        );
-      } catch (err) {
-        throw (
-          (await this.templateSendFailure(err, {
+    // One send at a time per conversation, the same lock `sendDm` takes: a
+    // double click on "Send right away" must not send two billed messages.
+    const { created, newRow, myIdentity } = await this.sendLock.withSendLock(
+      `${channelId}:${conversationId}`,
+      userId,
+      async () => {
+        const created = await this.sendStep(async () => {
+          try {
+            // The stored row's language: Meta matches `en_US`, never `en-US`.
+            return await adapter.sendTemplateDm!(
+              channel,
+              conversationId,
+              template.name,
+              template.language,
+              compiled.components,
+              rendered.text,
+            );
+          } catch (err) {
+            throw (
+              (await this.templateSendFailure(err, {
+                workspaceId,
+                channelId,
+                conversationId,
+                template,
+              })) ?? err
+            );
+          }
+        });
+        // From here on the template is delivered (I1): no step below may fail
+        // the call.
+        const myIdentity =
+          (await this.afterDelivery('DM identity read', () =>
+            this.loadMyDmIdentity(channelId),
+          )) ?? dmIdentityOfChannel(channel);
+
+        const newRow = await this.afterDelivery('DM row write', () =>
+          this.upsertDm({
             workspaceId,
             channelId,
-            conversationId,
-            template,
-          })) ?? err
+            platform,
+            conversationId: created.conversationId,
+            platformItemId: created.platformItemId,
+            authorPlatformId: myIdentity.platformId,
+            authorHandle: myIdentity.handle,
+            authorDisplayName: myIdentity.displayName,
+            authorAvatarUrl: myIdentity.avatarUrl,
+            text: rendered.text,
+            fromMe: true,
+            platformCreatedAt: created.platformCreatedAt,
+            authoredByUserId: userId,
+            metadata: {
+              template: rendered.meta,
+              delivery: {
+                state: 'sent',
+                at: created.platformCreatedAt.toISOString(),
+                error: null,
+              },
+            },
+          }),
         );
-      }
-    });
-    // From here on the template is delivered (I1): no step below may fail
-    // the call.
-    const myIdentity =
-      (await this.afterDelivery('DM identity read', () =>
-        this.loadMyDmIdentity(channelId),
-      )) ?? dmIdentityOfChannel(channel);
-
-    const newRow = await this.afterDelivery('DM row write', () =>
-      this.upsertDm({
-        workspaceId,
-        channelId,
-        platform,
-        conversationId: created.conversationId,
-        platformItemId: created.platformItemId,
-        authorPlatformId: myIdentity.platformId,
-        authorHandle: myIdentity.handle,
-        authorDisplayName: myIdentity.displayName,
-        authorAvatarUrl: myIdentity.avatarUrl,
-        text: rendered.text,
-        fromMe: true,
-        platformCreatedAt: created.platformCreatedAt,
-        authoredByUserId: userId,
-        metadata: {
-          template: rendered.meta,
-          delivery: {
-            state: 'sent',
-            at: created.platformCreatedAt.toISOString(),
-            error: null,
-          },
-        },
-      }),
+        return { created, newRow, myIdentity };
+      },
     );
 
     await this.afterDelivery('template last sent', () =>

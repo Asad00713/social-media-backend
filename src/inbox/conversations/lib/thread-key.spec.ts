@@ -75,6 +75,25 @@ describe('decodeDmThreadKey', () => {
     });
   });
 
+  it.each([
+    '1.5:abc',
+    '1e3:abc',
+    '0x10:abc',
+    ' 7:abc',
+    '-7:abc',
+    '+7:abc',
+    '9007199254740993:abc',
+  ])('%j (not a whole channel id) is a 400', (key) => {
+    expect(() => decodeDmThreadKey(key)).toThrow(BadRequestException);
+  });
+
+  it('keeps a leading zero as the same channel', () => {
+    expect(decodeDmThreadKey('07:c')).toEqual({
+      channelId: 7,
+      conversationId: 'c',
+    });
+  });
+
   it.each(['x', ':abc', '7:', 'abc:def', ''])('%j is a 400', (key) => {
     expect(() => decodeDmThreadKey(key)).toThrow(BadRequestException);
     expect(() => decodeDmThreadKey(key)).toThrow('Invalid DM thread key');

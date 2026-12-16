@@ -3,6 +3,7 @@ import type { TemplateSpec } from '../types/template-spec.types';
 import {
   compileSendComponents,
   countAskInputs,
+  effectiveTemplateType,
   renderTemplateMessage,
   sendSupport,
   type SendableRow,
@@ -329,6 +330,65 @@ describe('compileSendComponents', () => {
         address: '12 Elm St',
       });
     });
+
+    it('refuses a header link over 2000 characters, in the existing issue shape', () => {
+      const row = rowOf([
+        { type: 'HEADER', format: 'IMAGE' },
+        { type: 'BODY', text: 'Look' },
+      ]);
+      const long = `https://cdn.x/${'a'.repeat(2000)}.png`;
+      const out = compileSendComponents(
+        row,
+        valuesOf([], { header: { media: { link: long } } }),
+      );
+      expect(out.components).toEqual([]);
+      expect(out.issues).toEqual([
+        {
+          path: 'header',
+          rule: 'value.format',
+          message: 'The file link must be a public https link.',
+        },
+      ]);
+      const ok = `https://cdn.x/${'a'.repeat(1980)}.png`;
+      expect(
+        compileSendComponents(
+          row,
+          valuesOf([], { header: { media: { link: ok } } }),
+        ).issues,
+      ).toEqual([]);
+    });
+
+    it.each(['name', 'address'] as const)(
+      'refuses a header place whose %s is over 1024 characters',
+      (field) => {
+        const row = rowOf([
+          { type: 'HEADER', format: 'LOCATION' },
+          { type: 'BODY', text: 'Visit us' },
+        ]);
+        const location = {
+          latitude: 51.5,
+          longitude: -0.12,
+          name: 'Daybreak Coffee',
+          address: '12 Elm St',
+          [field]: 'x'.repeat(1025),
+        };
+        const out = compileSendComponents(
+          row,
+          valuesOf([], { header: { location } }),
+        );
+        expect(out.components).toEqual([]);
+        expect(out.issues).toEqual([
+          expect.objectContaining({ path: 'header', rule: 'value.format' }),
+        ]);
+        const fits = { ...location, [field]: 'x'.repeat(1024) };
+        expect(
+          compileSendComponents(
+            row,
+            valuesOf([], { header: { location: fits } }),
+          ).issues,
+        ).toEqual([]);
+      },
+    );
 
     it('requires the place of a location header', () => {
       const out = compileSendComponents(
@@ -877,6 +937,66 @@ describe('sendSupport', () => {
 
   it('is ok for a plain template', () => {
     expect(sendSupport(rowOf(ORDER_COMPONENTS))).toBe('ok');
+  });
+
+  describe('a row from before migration 0109 (template_type NULL)', () => {
+    const legacy = (components: unknown[], over: Partial<SendableRow> = {}) =>
+      rowOf(components, { templateType: null, spec: null, ...over });
+
+    it('reads a plain text template as DEFAULT and ok', () => {
+      const row = legacy(ORDER_COMPONENTS);
+      expect(effectiveTemplateType(row)).toBe('DEFAULT');
+      expect(sendSupport(row)).toBe('ok');
+    });
+
+    it('says mpm for a multi-product catalog template', () => {
+      const row = legacy(
+        [
+          { type: 'HEADER', format: 'TEXT', text: 'Picks' },
+          { type: 'BODY', text: 'Our picks' },
+          { type: 'BUTTONS', buttons: [{ type: 'MPM', text: 'View items' }] },
+        ],
+        { category: 'MARKETING' },
+      );
+      expect(effectiveTemplateType(row)).toBe('CATALOG');
+      expect(sendSupport(row)).toBe('mpm');
+    });
+
+    it('is unsupported for a product carousel', () => {
+      const row = legacy([
+        { type: 'BODY', text: 'Products' },
+        {
+          type: 'CAROUSEL',
+          cards: [
+            { components: [{ type: 'HEADER', format: 'PRODUCT' }] },
+            { components: [{ type: 'HEADER', format: 'PRODUCT' }] },
+          ],
+        },
+      ]);
+      expect(effectiveTemplateType(row)).toBe('OTHER');
+      expect(sendSupport(row)).toBe('unsupported');
+    });
+
+    it('keeps a limited-time offer sendable', () => {
+      expect(
+        sendSupport(
+          legacy([
+            {
+              type: 'LIMITED_TIME_OFFER',
+              limited_time_offer: { text: 'Soon', has_expiration: true },
+            },
+            { type: 'BODY', text: 'Deal' },
+          ]),
+        ),
+      ).toBe('ok');
+    });
+
+    it('prefers a stored spec type over parsing', () => {
+      const row = legacy(ORDER_COMPONENTS, {
+        spec: specOf({ type: 'CAROUSEL' }),
+      });
+      expect(effectiveTemplateType(row)).toBe('CAROUSEL');
+    });
   });
 });
 

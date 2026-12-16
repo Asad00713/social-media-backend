@@ -180,6 +180,42 @@ describe('TemplateTestSendService', () => {
     expect(mockFetchCalls.n + mockUndiciCalls.n).toBe(0);
   });
 
+  it('also logs one structured line, with the masked number and never the full one', async () => {
+    const log = jest
+      .spyOn((service as any).logger, 'log')
+      .mockImplementation(() => undefined);
+    await send();
+    expect(log).toHaveBeenCalledTimes(1);
+    const line = String(log.mock.calls[0][0]);
+    expect(line.startsWith('test_sent ')).toBe(true);
+    expect(JSON.parse(line.slice('test_sent '.length))).toEqual({
+      userId: USER,
+      workspaceId: WS,
+      templateId: ID,
+      channelId: 41,
+      recipient: '+1••••••4253',
+      result: 'sent',
+    });
+    expect(line).not.toContain('2133734253');
+  });
+
+  it('logs the line for a refusal too, and still when the History write fails', async () => {
+    const log = jest
+      .spyOn((service as any).logger, 'log')
+      .mockImplementation(() => undefined);
+    jest
+      .spyOn((service as any).logger, 'error')
+      .mockImplementation(() => undefined);
+    events.record.mockRejectedValue(new Error('db down'));
+    whatsapp.sendTemplate.mockRejectedValue(metaError(131026));
+    await failure(send());
+    expect(log).toHaveBeenCalledTimes(1);
+    const line = String(log.mock.calls[0][0]);
+    expect(line).toContain('"recipient":"+1••••••4253"');
+    expect(line).not.toContain('2133734253');
+    expect(line).not.toContain('"result":"sent"');
+  });
+
   it('strips spaces and dashes from the number before it reaches Meta', async () => {
     await send({ to: '+1 213-373-4253' });
     expect(whatsapp.sendTemplate.mock.calls[0][2]).toBe(TO_WA_ID);
@@ -265,6 +301,29 @@ describe('TemplateTestSendService', () => {
         status: 'APPROVED',
         reason: 'UNSUPPORTED_TYPE',
       });
+    });
+
+    it('a legacy row with no template_type is judged by its components', async () => {
+      reads.findRowInWorkspace.mockResolvedValue(
+        rowOf({
+          templateType: null,
+          category: 'MARKETING',
+          components: [
+            { type: 'BODY', text: 'Our picks' },
+            {
+              type: 'BUTTONS',
+              buttons: [{ type: 'MPM', text: 'View items' }],
+            },
+          ],
+        } as never),
+      );
+      const e = await failure(send());
+      expect(e.getStatus()).toBe(409);
+      expect(body(e).details).toEqual({
+        status: 'APPROVED',
+        reason: 'UNSUPPORTED_TYPE',
+      });
+      expect(whatsapp.sendTemplate).not.toHaveBeenCalled();
     });
 
     it.each(['5550101', '12133734253', '+12', '+abc'])(

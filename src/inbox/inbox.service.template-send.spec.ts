@@ -487,6 +487,46 @@ describe('sendDmTemplate: a delivered send', () => {
     });
   });
 
+  it('takes the per-conversation send lock around the send, with the decoded ids', async () => {
+    const events: string[] = [];
+    const lock = jest
+      .spyOn(SendLockService.prototype, 'withSendLock')
+      .mockImplementation(async (_key, _user, fn) => {
+        events.push('lock:enter');
+        try {
+          return await fn();
+        } finally {
+          events.push('lock:exit');
+        }
+      });
+    const c = build();
+    c.adapter.sendTemplateDm.mockImplementation(() => {
+      events.push('adapter');
+      return Promise.resolve(CREATED);
+    });
+    await c.service.sendDmTemplate(WS, USER, THREAD, {
+      templateId: TPL,
+      values: VALUES,
+    });
+    expect(lock).toHaveBeenCalledTimes(1);
+    expect(lock.mock.calls[0][0]).toBe(`${CH}:1010:15550177`);
+    expect(lock.mock.calls[0][1]).toBe(USER);
+    expect(events).toEqual(['lock:enter', 'adapter', 'lock:exit']);
+  });
+
+  it('a send refused before the adapter never takes the lock', async () => {
+    const lock = jest.spyOn(SendLockService.prototype, 'withSendLock');
+    byId.mockResolvedValue({ ...ORDER, status: 'PAUSED' });
+    const c = build();
+    await expect(
+      c.service.sendDmTemplate(WS, USER, THREAD, {
+        templateId: TPL,
+        values: VALUES,
+      }),
+    ).rejects.toBeInstanceOf(HttpException);
+    expect(lock).not.toHaveBeenCalled();
+  });
+
   it('stamps last_sent_at and last_sent_by_user_id on the template row', async () => {
     const c = build();
     await c.service.sendDmTemplate(WS, USER, THREAD, {

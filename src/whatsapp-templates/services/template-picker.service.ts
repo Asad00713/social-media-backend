@@ -16,12 +16,12 @@ import {
 import { formatTemplateDate } from '../lib/template-dates';
 import {
   toTemplateLanguage,
-  typeOf,
   type PresentCtx,
   type Viewer,
 } from '../lib/template-presenter';
 import {
   countAskInputs,
+  effectiveTemplateType,
   sendSupport,
   type SendSupport,
 } from '../lib/template-send';
@@ -106,7 +106,7 @@ function variableCount(row: WhatsAppMessageTemplate): number {
 
 /** "2 variables", "1 variable", "no variables" or "asks to call". */
 function describe(row: WhatsAppMessageTemplate): string {
-  if (typeOf(row) === 'CALL_PERMISSION') return 'asks to call';
+  if (effectiveTemplateType(row) === 'CALL_PERMISSION') return 'asks to call';
   const n = variableCount(row);
   return n === 0 ? 'no variables' : plural(n, 'variable');
 }
@@ -196,7 +196,7 @@ export class TemplatePickerService {
     const item = (row: WhatsAppMessageTemplate, line: string): PickerItem => ({
       ...toTemplateLanguage(row, ctx),
       name: row.name,
-      type: typeOf(row),
+      type: effectiveTemplateType(row),
       spec: row.spec ?? null,
       preview: previewOf(row, ctx),
       needsInput: countAskInputs(row),
