@@ -162,6 +162,10 @@ export type TimelineEntry =
       attachments: Attachment[];
       sentBy: UserRef | null;
       canDelete: boolean;
+      /** WhatsApp template messages: what was sent (spec 5.10). */
+      template?: TimelineTemplate;
+      /** WhatsApp outbound messages: what WhatsApp said about it (spec 5.10). */
+      delivery?: DeliveryInfo;
     }
   | {
       kind: 'note';

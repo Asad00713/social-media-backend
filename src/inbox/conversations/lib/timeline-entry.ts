@@ -1,7 +1,15 @@
 import type { InboxItem } from '../../../drizzle/schema/inbox.schema';
 import type { InboxNote } from '../../../drizzle/schema/inbox-notes.schema';
 import type { ScheduledInboxMessage } from '../../../drizzle/schema/scheduled-inbox-messages.schema';
-import type { Attachment, TimelineEntry, UserRef } from '../dto/contract';
+import type {
+  Attachment,
+  DeliveryInfo,
+  SendErrorCode,
+  TemplateHeaderMeta,
+  TimelineEntry,
+  TimelineTemplate,
+  UserRef,
+} from '../dto/contract';
 
 type MessageEntry = Extract<TimelineEntry, { kind: 'message' }>;
 
@@ -35,13 +43,141 @@ function attachmentsOf(metadata: InboxItem['metadata']): Attachment[] {
   return out;
 }
 
+const TEMPLATE_CATEGORIES: ReadonlySet<string> = new Set([
+  'MARKETING',
+  'UTILITY',
+  'AUTHENTICATION',
+]);
+const DELIVERY_STATES: ReadonlySet<string> = new Set([
+  'sent',
+  'delivered',
+  'read',
+  'failed',
+]);
+const SEND_ERROR_CODES: ReadonlySet<string> = new Set([
+  'MARKETING_LIMIT',
+  'US_MARKETING',
+  'MARKETING_OPTED_OUT',
+  'TEMPLATE_PAUSED',
+  'TEMPLATE_DISABLED',
+  'TEMPLATE_NOT_FOUND',
+  'TEMPLATE_VALUES_INVALID',
+  'UNDELIVERABLE',
+  'RATE_LIMITED',
+  'PLATFORM_ERROR',
+]);
+
+type Obj = Record<string, unknown>;
+
+function isObj(v: unknown): v is Obj {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+const isStr = (v: unknown): v is string => typeof v === 'string';
+
+function metadataKey(metadata: InboxItem['metadata'], key: string): unknown {
+  return isObj(metadata) ? metadata[key] : undefined;
+}
+
+/** `undefined` = malformed; `null` = no header. */
+function headerOf(raw: unknown): TemplateHeaderMeta | null | undefined {
+  if (raw === null || raw === undefined) return null;
+  if (!isObj(raw)) return undefined;
+  switch (raw.kind) {
+    case 'text':
+      return isStr(raw.text) ? { kind: 'text', text: raw.text } : undefined;
+    case 'image':
+    case 'video':
+    case 'document': {
+      if (!isStr(raw.url)) return undefined;
+      return isStr(raw.filename)
+        ? { kind: raw.kind, url: raw.url, filename: raw.filename }
+        : { kind: raw.kind, url: raw.url };
+    }
+    case 'location':
+      return isStr(raw.name) && isStr(raw.address)
+        ? { kind: 'location', name: raw.name, address: raw.address }
+        : undefined;
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * `metadata.template` of a sent WhatsApp template, as the timeline shows it
+ * (`language` stays behind). Absent when missing or malformed.
+ */
+export function templateOf(
+  metadata: InboxItem['metadata'],
+): TimelineTemplate | undefined {
+  const raw = metadataKey(metadata, 'template');
+  if (!isObj(raw)) return undefined;
+  if (!isStr(raw.name) || !isStr(raw.body)) return undefined;
+  if (!isStr(raw.category) || !TEMPLATE_CATEGORIES.has(raw.category))
+    return undefined;
+  const header = headerOf(raw.header);
+  if (header === undefined) return undefined;
+  if (raw.footer !== null && raw.footer !== undefined && !isStr(raw.footer))
+    return undefined;
+  if (!Array.isArray(raw.buttons)) return undefined;
+  const buttons: { type: string; text: string }[] = [];
+  for (const b of raw.buttons) {
+    if (!isObj(b) || !isStr(b.type) || !isStr(b.text)) return undefined;
+    buttons.push({ type: b.type, text: b.text });
+  }
+  return {
+    templateId: isStr(raw.templateId) ? raw.templateId : null,
+    name: raw.name,
+    category: raw.category as TimelineTemplate['category'],
+    header,
+    body: raw.body,
+    footer: isStr(raw.footer) ? raw.footer : null,
+    buttons,
+  };
+}
+
+/** `metadata.delivery` of an outbound WhatsApp message. Absent when missing or malformed. */
+export function deliveryOf(
+  metadata: InboxItem['metadata'],
+): DeliveryInfo | undefined {
+  const raw = metadataKey(metadata, 'delivery');
+  if (!isObj(raw)) return undefined;
+  if (!isStr(raw.state) || !DELIVERY_STATES.has(raw.state)) return undefined;
+  if (!isStr(raw.at)) return undefined;
+  const state = raw.state as DeliveryInfo['state'];
+  if (raw.error === null || raw.error === undefined)
+    return { state, at: raw.at, error: null };
+  const e = raw.error;
+  if (
+    !isObj(e) ||
+    !isStr(e.code) ||
+    !SEND_ERROR_CODES.has(e.code) ||
+    typeof e.metaCode !== 'number' ||
+    !isStr(e.title) ||
+    !isStr(e.detail)
+  )
+    return undefined;
+  return {
+    state,
+    at: raw.at,
+    error: {
+      code: e.code as SendErrorCode,
+      metaCode: e.metaCode,
+      title: e.title,
+      detail: e.detail,
+    },
+  };
+}
+
 /** One dm row as a conversation-timeline message entry (contract shape). */
 export function messageEntryOf(
   item: InboxItem,
   sentBy: UserRef | null,
   canDelete: boolean,
 ): MessageEntry {
-  return {
+  const template = templateOf(item.metadata);
+  const delivery = deliveryOf(item.metadata);
+  const entry: MessageEntry = {
     kind: 'message',
     id: item.id,
     from: item.fromMe ? 'me' : 'them',
@@ -56,6 +192,10 @@ export function messageEntryOf(
     sentBy,
     canDelete,
   };
+  // Keys appear only when there is something to show.
+  if (template) entry.template = template;
+  if (delivery) entry.delivery = delivery;
+  return entry;
 }
 
 /** One internal note as a timeline entry; only its author may delete it. */

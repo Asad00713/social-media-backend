@@ -2,7 +2,9 @@ import type { InboxItem } from '../../../drizzle/schema/inbox.schema';
 import type { InboxNote } from '../../../drizzle/schema/inbox-notes.schema';
 import type { ScheduledInboxMessage } from '../../../drizzle/schema/scheduled-inbox-messages.schema';
 import {
+  deliveryOf,
   messageEntryOf,
+  templateOf,
   noteEntryOf,
   scheduledEntryOf,
 } from './timeline-entry';
@@ -192,5 +194,127 @@ describe('scheduledEntryOf', () => {
     expect(scheduledEntryOf(sched({ attachments: [a] }), null)).toMatchObject({
       attachments: [a],
     });
+  });
+});
+
+describe('template and delivery on a message entry', () => {
+  const template = {
+    templateId: 'tpl-1',
+    name: 'order_confirmation',
+    language: 'en_US',
+    category: 'UTILITY',
+    header: { kind: 'text', text: 'Your order is confirmed' },
+    body: 'Hi Amy, thanks for your order #1042.',
+    footer: 'Daybreak Coffee · Elm St',
+    buttons: [{ type: 'URL', text: 'Track order' }],
+  };
+  const delivery = {
+    state: 'read',
+    at: '2026-12-16T10:05:00.000Z',
+    error: null,
+  };
+
+  it('carries metadata.template (without language) and metadata.delivery', () => {
+    const e = messageEntryOf(
+      row({ fromMe: true, metadata: { template, delivery } }),
+      null,
+      false,
+    );
+    if (e.kind !== 'message') throw new Error('expected a message entry');
+    expect(e.template).toEqual({
+      templateId: 'tpl-1',
+      name: 'order_confirmation',
+      category: 'UTILITY',
+      header: { kind: 'text', text: 'Your order is confirmed' },
+      body: 'Hi Amy, thanks for your order #1042.',
+      footer: 'Daybreak Coffee · Elm St',
+      buttons: [{ type: 'URL', text: 'Track order' }],
+    });
+    expect('language' in (e.template ?? {})).toBe(false);
+    expect(e.delivery).toEqual(delivery);
+  });
+
+  it('leaves both keys out when the row has neither', () => {
+    const e = messageEntryOf(row(), null, false);
+    expect('template' in e).toBe(false);
+    expect('delivery' in e).toBe(false);
+  });
+
+  it('drops a delivery with an unknown state', () => {
+    const e = messageEntryOf(
+      row({ metadata: { delivery: { ...delivery, state: 'bogus' } } }),
+      null,
+      false,
+    );
+    expect('delivery' in e).toBe(false);
+  });
+
+  it('drops a template without a name', () => {
+    const { name: _name, ...nameless } = template;
+    const e = messageEntryOf(
+      row({ metadata: { template: nameless } }),
+      null,
+      false,
+    );
+    expect('template' in e).toBe(false);
+  });
+
+  it('keeps a failed delivery with its error', () => {
+    const failed = {
+      state: 'failed',
+      at: '2026-12-16T10:05:00.000Z',
+      error: {
+        code: 'UNDELIVERABLE',
+        metaCode: 131026,
+        title: 'Not delivered: this number can’t receive WhatsApp messages.',
+        detail: 'Meta error 131026.',
+      },
+    };
+    expect(deliveryOf({ delivery: failed })).toEqual(failed);
+  });
+
+  it('drops a delivery whose error is malformed', () => {
+    expect(
+      deliveryOf({
+        delivery: { ...delivery, state: 'failed', error: { code: 'NOPE' } },
+      }),
+    ).toBeUndefined();
+  });
+
+  it('reads a media header, a location header, and no header', () => {
+    expect(
+      templateOf({
+        template: {
+          ...template,
+          header: { kind: 'document', url: 'https://cdn.x/i.pdf', filename: 'i.pdf' },
+        },
+      })?.header,
+    ).toEqual({ kind: 'document', url: 'https://cdn.x/i.pdf', filename: 'i.pdf' });
+    expect(
+      templateOf({
+        template: {
+          ...template,
+          header: { kind: 'location', name: 'Daybreak', address: '12 Elm St' },
+        },
+      })?.header,
+    ).toEqual({ kind: 'location', name: 'Daybreak', address: '12 Elm St' });
+    const bare = templateOf({
+      template: { ...template, header: null, footer: null },
+    });
+    expect(bare).toMatchObject({ header: null, footer: null });
+  });
+
+  it('drops a template with a malformed header or button', () => {
+    expect(
+      templateOf({ template: { ...template, header: { kind: 'image' } } }),
+    ).toBeUndefined();
+    expect(
+      templateOf({ template: { ...template, buttons: [{ type: 'URL' }] } }),
+    ).toBeUndefined();
+  });
+
+  it('reads nothing from empty or non-object metadata', () => {
+    expect(templateOf(null)).toBeUndefined();
+    expect(deliveryOf(null)).toBeUndefined();
   });
 });
