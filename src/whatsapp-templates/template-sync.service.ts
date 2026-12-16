@@ -78,15 +78,25 @@ interface PreparedWrite {
   plan: StatusPlan;
 }
 
-/** `name` and code of an error, for a log line. Never a non-Meta message:
- *  a Drizzle message embeds query parameters (template names, text). */
+/** `name` and codes of an error, for a log line. Never `err.message`: a
+ *  Drizzle message embeds query parameters (template names, text), and a
+ *  Meta message can echo the template back. A pg code wrapped by Drizzle
+ *  sits on `cause`. */
 function describeError(err: unknown): string {
   if (isMetaGraphError(err)) {
-    return `${err.name} (http ${err.httpStatus}, code ${err.code ?? '-'}, subcode ${err.subcode ?? '-'}): ${err.message}`;
+    return `${err.name} (http ${err.httpStatus}, code ${err.code ?? '-'}, subcode ${err.subcode ?? '-'})`;
   }
-  if (err instanceof HttpException) return `${err.name}: ${err.message}`;
+  if (err instanceof HttpException) {
+    return `${err.name} (http ${err.getStatus()})`;
+  }
   if (!(err instanceof Error)) return typeof err;
-  const code = (err as { code?: unknown }).code;
+  const own = (err as { code?: unknown }).code;
+  const cause = (err as { cause?: unknown }).cause;
+  const code =
+    own ??
+    (cause && typeof cause === 'object'
+      ? (cause as { code?: unknown }).code
+      : undefined);
   return typeof code === 'string' || typeof code === 'number'
     ? `${err.name} (code ${code})`
     : err.name;

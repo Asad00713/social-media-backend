@@ -53,10 +53,17 @@ function stubDb(queues: Record<string, Rows[]>) {
 }
 
 const WORKSPACE = 'workspace';
+const INVITES = 'workspace_invitations';
 const TEMPLATES = 'whatsapp_message_templates';
 
+/** By default the owner is 'own' and 'u' is an accepted member; a case
+ *  overrides either queue. */
 function build(queues: Record<string, Rows[]> = {}) {
-  const { db, asked } = stubDb(queues);
+  const { db, asked } = stubDb({
+    [WORKSPACE]: [[{ ownerId: 'own' }]],
+    [INVITES]: [[{ userId: 'u' }]],
+    ...queues,
+  });
   const emitter = {
     whatsappTemplateUpdate: jest.fn().mockResolvedValue({ id: 'n1' }),
   };
@@ -101,26 +108,58 @@ afterEach(() => jest.restoreAllMocks());
 
 describe('TemplateNotifyService.notify', () => {
   it('goes to the submitter, else the creator, else the workspace owner: one notification', async () => {
-    const submitter = build();
+    const submitter = build({
+      [INVITES]: [[{ userId: 'sub' }, { userId: 'cre' }]],
+    });
     await submitter.service.notify(
       row({ submittedByUserId: 'sub', createdByUserId: 'cre' }),
       'DISABLED',
     );
     expect(submitter.emitter.whatsappTemplateUpdate).toHaveBeenCalledTimes(1);
     expect(submitter.sent()[0]).toBe('sub');
-    expect(submitter.asked).toEqual([]);
+    expect(submitter.asked).toEqual([WORKSPACE, INVITES]);
 
-    const creator = build();
+    const creator = build({ [INVITES]: [[{ userId: 'cre' }]] });
     await creator.service.notify(row({ createdByUserId: 'cre' }), 'DISABLED');
     expect(creator.emitter.whatsappTemplateUpdate).toHaveBeenCalledTimes(1);
     expect(creator.sent()[0]).toBe('cre');
-    expect(creator.asked).toEqual([]);
 
-    const owner = build({ [WORKSPACE]: [[{ ownerId: 'own' }]] });
+    const owner = build();
     await owner.service.notify(row(), 'DISABLED');
     expect(owner.emitter.whatsappTemplateUpdate).toHaveBeenCalledTimes(1);
     expect(owner.sent()[0]).toBe('own');
     expect(owner.asked).toEqual([WORKSPACE]);
+  });
+
+  it('a submitter who left the workspace is skipped for the creator', async () => {
+    // Only 'cre' still holds an ACCEPTED invitation.
+    const t = build({ [INVITES]: [[{ userId: 'cre' }]] });
+    await t.service.notify(
+      row({ submittedByUserId: 'gone', createdByUserId: 'cre' }),
+      'DISABLED',
+    );
+    expect(t.emitter.whatsappTemplateUpdate).toHaveBeenCalledTimes(1);
+    expect(t.sent()[0]).toBe('cre');
+  });
+
+  it('when neither the submitter nor the creator is still a member, the owner is told', async () => {
+    const t = build({ [INVITES]: [[]] });
+    await t.service.notify(
+      row({ submittedByUserId: 'gone', createdByUserId: 'left' }),
+      'DISABLED',
+    );
+    expect(t.emitter.whatsappTemplateUpdate).toHaveBeenCalledTimes(1);
+    expect(t.sent()[0]).toBe('own');
+  });
+
+  it('the owner as submitter needs no invitation (owner is always a member)', async () => {
+    const t = build();
+    await t.service.notify(
+      row({ submittedByUserId: 'own', createdByUserId: 'own' }),
+      'DISABLED',
+    );
+    expect(t.sent()[0]).toBe('own');
+    expect(t.asked).toEqual([WORKSPACE]);
   });
 
   it('sends nothing, and does not throw, when there is nobody to tell', async () => {
@@ -180,7 +219,7 @@ describe('TemplateNotifyService.notify', () => {
       row({ createdByUserId: 'u', language: 'ar' }),
       'APPROVED',
     );
-    expect(approved.asked).toEqual([TEMPLATES]);
+    expect(approved.asked).toEqual([WORKSPACE, INVITES, TEMPLATES]);
     expect(approved.sent()[1]).toBe('weekend_box · ar is approved');
     expect(approved.sent()[2]).toBe('en_US was already active');
     expect(approved.sent()[3].metadata.otherActiveLanguage).toBe('en_US');
@@ -190,7 +229,7 @@ describe('TemplateNotifyService.notify', () => {
       row({ createdByUserId: 'u', pauseReason: 'FIRST_PAUSE' }),
       'PAUSED',
     );
-    expect(paused.asked).toEqual([]);
+    expect(paused.asked).not.toContain(TEMPLATES);
     expect(paused.sent()[3].metadata.otherActiveLanguage).toBeNull();
   });
 
@@ -335,7 +374,8 @@ describe('TemplateNotifyService.notify', () => {
 
   it('a database failure is logged, not thrown', async () => {
     const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
-    const t = build({});
+    // An empty queue makes the workspace query reject.
+    const t = build({ [WORKSPACE]: [] });
     await expect(t.service.notify(row(), 'DISABLED')).resolves.toBeUndefined();
     expect(t.emitter.whatsappTemplateUpdate).not.toHaveBeenCalled();
     expect(warn).toHaveBeenCalledTimes(1);

@@ -148,7 +148,9 @@ jest.mock('../drizzle/db', () => ({
       },
       users: { findFirst: jest.fn(() => Promise.resolve(script.user)) },
       whatsappMessageTemplates: {
-        findFirst: jest.fn(() => Promise.resolve({ status: 'APPROVED' })),
+        findFirst: jest.fn(() =>
+          Promise.resolve({ status: 'APPROVED', language: 'en_US' }),
+        ),
       },
     },
   },
@@ -962,6 +964,20 @@ describe('sendDmTemplate template lookup', () => {
     expect(q.params).not.toContain('en-US');
     expect(q.params).not.toContain(CH);
     expect(q.sql).toMatch(/meta_template_id/);
+  });
+
+  it("sends the stored row's normalised language, never the raw input", async () => {
+    script.item = DM_ROW;
+    script.channel = { ...script.channel, platform: 'whatsapp' };
+    findTemplate().mockResolvedValueOnce({
+      status: 'APPROVED',
+      language: 'en_US',
+    });
+    const c = build();
+    await c.service.sendDmTemplate(WS, USER, `${CH}:conv`, 'tpl', 'en-US');
+    expect(c.adapter.sendTemplateDm).toHaveBeenCalledTimes(1);
+    const args = c.adapter.sendTemplateDm.mock.calls[0] as unknown[];
+    expect(args[3]).toBe('en_US');
   });
 
   it('a channel with no WABA is "not found for this channel", without a lookup', async () => {

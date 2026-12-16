@@ -3635,7 +3635,8 @@ export class InboxService {
       this.resolveChannel(channelId, workspaceId, true),
     );
     const created = await this.sendStep(() =>
-      adapter.sendTemplateDm!(channel, conversationId, name, language),
+      // The stored row's language: Meta matches `en_US`, never `en-US`.
+      adapter.sendTemplateDm!(channel, conversationId, name, template.language),
     );
     // From here on the template is delivered (I1): no step below may fail
     // the call.

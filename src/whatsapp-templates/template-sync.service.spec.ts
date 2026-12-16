@@ -448,6 +448,12 @@ describe('TemplateSyncService', () => {
     // The success clock is not moved by a failure.
     expect(state.set).not.toHaveProperty('lastSyncedAt');
     expect(warn).toHaveBeenCalled();
+    // The log line names the error and its codes, never its message.
+    const logged = warn.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(logged).toContain('MetaGraphError');
+    expect(logged).toContain('code 190');
+    expect(logged).toContain('subcode 463');
+    expect(logged).not.toContain('Error validating access token');
   });
 
   it('a failed transaction records a plain message, never the raw database text', async () => {

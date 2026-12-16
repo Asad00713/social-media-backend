@@ -1,5 +1,5 @@
 import { and, eq, isNotNull } from 'drizzle-orm';
-import { db, type DbType } from '../drizzle/db';
+import { db, type DbOrTx } from '../drizzle/db';
 import {
   whatsappMessageTemplates,
   type WhatsAppMessageTemplate,
@@ -20,7 +20,7 @@ import { toMetaLanguage } from './lib/template-language';
  */
 export function findMetaTemplateByName(
   args: { workspaceId: string; wabaId: string; name: string; language: string },
-  executor: DbType = db,
+  executor: DbOrTx = db,
 ): Promise<WhatsAppMessageTemplate | undefined> {
   return executor.query.whatsappMessageTemplates.findFirst({
     where: and(

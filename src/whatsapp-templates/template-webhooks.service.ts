@@ -1,5 +1,5 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, isNull, or, sql } from 'drizzle-orm';
 import { isDeepStrictEqual } from 'node:util';
 import type { DbType } from '../drizzle/db';
 import { DRIZZLE } from '../drizzle/drizzle.module';
@@ -233,23 +233,7 @@ export class TemplateWebhooksService {
   // ---------------------------------------------------------------- status
 
   private async applyOneStatus(e: ParsedTemplateEvent): Promise<void> {
-    let rows = await this.rowsOf(e);
-    // Our submit may not have its answer yet: adopt the SUBMITTING row(s).
-    const adopting = rows.length === 0;
-    if (adopting) {
-      rows = await this.db
-        .select()
-        .from(t)
-        .where(
-          and(
-            eq(t.wabaId, e.wabaId),
-            eq(t.name, e.name),
-            eq(t.language, e.language),
-            eq(t.status, 'SUBMITTING'),
-            isNull(t.metaTemplateId),
-          ),
-        );
-    }
+    const rows = await this.statusRowsOf(e);
     if (rows.length === 0) {
       this.unknown('status', e);
       return;
@@ -273,11 +257,13 @@ export class TemplateWebhooksService {
     const lockedUntil = new Date(at.getTime() + NAME_LOCK_DAYS * DAY_MS);
 
     for (const row of rows) {
+      // A row with no Meta id yet is a SUBMITTING row being adopted.
+      const adoptAs = row.metaTemplateId === null ? e.metaTemplateId : null;
       await this.isolatedRow('status', row.id, async () => {
         const written = await this.writeStatus(
           row.id,
           update,
-          adopting ? e.metaTemplateId : null,
+          adoptAs,
           lockedUntil,
         );
         if (written?.plan.notify) {
@@ -569,6 +555,41 @@ export class TemplateWebhooksService {
       .from(t)
       .where(
         and(eq(t.wabaId, e.wabaId), eq(t.metaTemplateId, e.metaTemplateId)),
+      );
+  }
+
+  /**
+   * The rows a status update applies to: every row of (WABA, Meta id), in
+   * every workspace, plus the SUBMITTING row a workspace adopts when our
+   * submit has no answer yet. Adoption is per workspace: a workspace that
+   * already holds the Meta id adopts nothing, one that does not adopts its
+   * own row, even when another workspace of the WABA already has one.
+   */
+  private statusRowsOf(
+    e: ParsedTemplateEvent,
+  ): Promise<WhatsAppMessageTemplate[]> {
+    return this.db
+      .select()
+      .from(t)
+      .where(
+        and(
+          eq(t.wabaId, e.wabaId),
+          or(
+            eq(t.metaTemplateId, e.metaTemplateId),
+            and(
+              eq(t.name, e.name),
+              eq(t.language, e.language),
+              eq(t.status, 'SUBMITTING'),
+              isNull(t.metaTemplateId),
+              sql`NOT EXISTS (
+                SELECT 1 FROM whatsapp_message_templates AS own
+                 WHERE own.workspace_id = ${t.workspaceId}
+                   AND own.waba_id = ${e.wabaId}
+                   AND own.meta_template_id = ${e.metaTemplateId}
+              )`,
+            ),
+          ),
+        ),
       );
   }
 

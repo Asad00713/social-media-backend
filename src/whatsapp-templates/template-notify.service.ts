@@ -3,6 +3,7 @@ import { and, asc, eq, inArray, ne } from 'drizzle-orm';
 import type { DbType } from '../drizzle/db';
 import { DRIZZLE } from '../drizzle/drizzle.module';
 import { workspace } from '../drizzle/schema/workspace.schema';
+import { workspaceInvitation } from '../drizzle/schema/workspace-invitation.schema';
 import {
   whatsappMessageTemplates,
   type WhatsAppMessageTemplate,
@@ -44,8 +45,8 @@ function describeError(err: unknown): string {
 /**
  * Tells one person when Meta changes a template (spec 5.15): the submitter,
  * else the creator, else the workspace owner (a template made in WhatsApp
- * Manager has neither). Never throws: a failed bell must not fail the webhook
- * or sync that caused it.
+ * Manager has neither), skipping anyone no longer in the workspace. Never
+ * throws: a failed bell must not fail the webhook or sync that caused it.
  */
 @Injectable()
 export class TemplateNotifyService {
@@ -146,17 +147,45 @@ export class TemplateNotifyService {
     }
   }
 
+  /**
+   * The submitter, else the creator, else the owner: the first of them who
+   * is still in the workspace (its owner, or an ACCEPTED invitation). A
+   * removed member never hears about a workspace they left.
+   */
   private async recipient(
     row: WhatsAppMessageTemplate,
   ): Promise<string | null> {
-    const direct = row.submittedByUserId ?? row.createdByUserId;
-    if (direct) return direct;
-    const [owner] = await this.db
+    const candidates = [
+      ...new Set(
+        [row.submittedByUserId, row.createdByUserId].filter(
+          (id): id is string => !!id,
+        ),
+      ),
+    ];
+    const [ws] = await this.db
       .select({ ownerId: workspace.ownerId })
       .from(workspace)
       .where(eq(workspace.id, row.workspaceId))
       .limit(1);
-    return owner?.ownerId ?? null;
+    const ownerId = ws?.ownerId ?? null;
+    const others = candidates.filter((id) => id !== ownerId);
+    const members = new Set<string>();
+    if (others.length > 0) {
+      const accepted = await this.db
+        .select({ userId: workspaceInvitation.userId })
+        .from(workspaceInvitation)
+        .where(
+          and(
+            eq(workspaceInvitation.workspaceId, row.workspaceId),
+            eq(workspaceInvitation.status, 'ACCEPTED'),
+            inArray(workspaceInvitation.userId, others),
+          ),
+        );
+      for (const m of accepted) if (m.userId) members.add(m.userId);
+    }
+    return (
+      candidates.find((id) => id === ownerId || members.has(id)) ?? ownerId
+    );
   }
 
   /** The earliest-created other language of (workspace, WABA, name) that is already active. */

@@ -53,6 +53,7 @@ import { isExpiringWithin } from '../lib/channel-health';
 import { loadPeople } from '../lib/people';
 import { toChannelResponse } from '../lib/channel-response';
 import { isDisconnected, liveChannel } from '../lib/live-channel';
+import { rehomeWhatsAppTemplates } from '../lib/rehome-whatsapp-templates';
 import {
   expiryFrom,
   isLongLivedPlatform,
@@ -1013,17 +1014,30 @@ export class ChannelService {
       }
     }
 
-    await db
-      .delete(socialMediaChannels)
-      .where(
-        expected
-          ? and(
-              eq(socialMediaChannels.id, channelId),
-              eq(socialMediaChannels.connectionStatus, 'disconnected'),
-              eq(socialMediaChannels.disconnectedAt, expected),
-            )
-          : eq(socialMediaChannels.id, channelId),
-      );
+    await db.transaction(async (tx) => {
+      // Lock the row under the same guard first: a finalize that lost the
+      // race to a reconnect must neither delete nor move anything.
+      const target = await tx
+        .select({ id: socialMediaChannels.id })
+        .from(socialMediaChannels)
+        .where(
+          expected
+            ? and(
+                eq(socialMediaChannels.id, channelId),
+                eq(socialMediaChannels.connectionStatus, 'disconnected'),
+                eq(socialMediaChannels.disconnectedAt, expected),
+              )
+            : eq(socialMediaChannels.id, channelId),
+        )
+        .for('update');
+      if (target.length === 0) return;
+      // A WABA's template rows live on its lowest channel and cascade with
+      // it: move them to the WABA's next number first, in this transaction.
+      await rehomeWhatsAppTemplates(tx, channelId);
+      await tx
+        .delete(socialMediaChannels)
+        .where(eq(socialMediaChannels.id, channelId));
+    });
 
     // Only billable channels moved the counter up, so only they move it down
     // - and a disconnected one already did.

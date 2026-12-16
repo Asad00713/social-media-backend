@@ -314,3 +314,114 @@ describeDb('TemplateNotifyService other active language (database)', () => {
     });
   });
 });
+
+describeDb('TemplateNotifyService recipient membership (database)', () => {
+  const rand = () => Math.random().toString(36).slice(2, 10);
+
+  async function user(client: PoolClient): Promise<string> {
+    const u = await client.query<{ id: string }>(
+      `INSERT INTO users (email, name) VALUES ($1, 'U') RETURNING id`,
+      [`u-${rand()}@example.com`],
+    );
+    return u.rows[0].id;
+  }
+
+  async function invite(
+    client: PoolClient,
+    workspaceId: string,
+    userId: string,
+    status: 'ACCEPTED' | 'REMOVED',
+  ): Promise<void> {
+    await client.query(
+      `INSERT INTO workspace_invitations
+         (workspace_id, email, user_id, role, status, token, expires_at)
+       VALUES ($1, $2, $3, 'MEMBER', $4, $5, now() + interval '7 days')`,
+      [workspaceId, `i-${rand()}@example.com`, userId, status, `tok-${rand()}`],
+    );
+  }
+
+  /** Owner, a workspace, its channel and one REJECTED row by `submittedBy`. */
+  async function setup(
+    client: PoolClient,
+    submittedBy: (ws: string) => Promise<string>,
+  ) {
+    const owner = await user(client);
+    const w = await client.query<{ id: string }>(
+      `INSERT INTO workspace (name, slug, owner_id) VALUES ('w', $1, $2) RETURNING id`,
+      [`w-${rand()}`, owner],
+    );
+    const ws = w.rows[0].id;
+    const c = await client.query<{ id: string }>(
+      `INSERT INTO social_media_channels
+         (workspace_id, platform, account_type, platform_account_id, account_name, access_token, connected_by_user_id)
+       VALUES ($1, 'whatsapp', 'business', $2, $2, 'x', $3) RETURNING id`,
+      [ws, `wa-${rand()}`, owner],
+    );
+    const sub = await submittedBy(ws);
+    const r = await client.query<{ id: string }>(
+      `INSERT INTO whatsapp_message_templates
+         (workspace_id, channel_id, waba_id, meta_template_id, name, language,
+          category, status, submitted_by_user_id)
+       VALUES ($1, $2, $3, $4, 'weekend_box', 'en_US', 'UTILITY', 'REJECTED', $5)
+       RETURNING id`,
+      [ws, c.rows[0].id, `waba-${rand()}`, `meta-${rand()}`, sub],
+    );
+    return { owner, sub, id: r.rows[0].id };
+  }
+
+  async function recipientOf(db: DbType, id: string): Promise<string> {
+    const emitter = {
+      whatsappTemplateUpdate: jest.fn().mockResolvedValue({ id: 'n1' }),
+    };
+    const service = new TemplateNotifyService(
+      db,
+      emitter as unknown as NotificationEmitterService,
+    );
+    const [row] = await db
+      .select()
+      .from(whatsappMessageTemplates)
+      .where(eq(whatsappMessageTemplates.id, id));
+    await service.notify(row, 'REJECTED');
+    expect(emitter.whatsappTemplateUpdate).toHaveBeenCalledTimes(1);
+    const args = emitter.whatsappTemplateUpdate.mock.calls[0] as unknown[];
+    return args[0] as string;
+  }
+
+  it('an ACCEPTED member who submitted is told', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const s = await setup(client, async (ws) => {
+        const u = await user(client);
+        await invite(client, ws, u, 'ACCEPTED');
+        return u;
+      });
+      expect(await recipientOf(db, s.id)).toBe(s.sub);
+    });
+  });
+
+  it('a REMOVED member is skipped for the owner (status filter)', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const s = await setup(client, async (ws) => {
+        const u = await user(client);
+        await invite(client, ws, u, 'REMOVED');
+        return u;
+      });
+      expect(await recipientOf(db, s.id)).toBe(s.owner);
+    });
+  });
+
+  it('membership of another workspace does not count (workspace scoping)', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const s = await setup(client, async () => {
+        const u = await user(client);
+        const other = await client.query<{ id: string }>(
+          `INSERT INTO workspace (name, slug, owner_id) VALUES ('o', $1, $2) RETURNING id`,
+          [`o-${rand()}`, u],
+        );
+        const stranger = await user(client);
+        await invite(client, other.rows[0].id, stranger, 'ACCEPTED');
+        return stranger;
+      });
+      expect(await recipientOf(db, s.id)).toBe(s.owner);
+    });
+  });
+});
