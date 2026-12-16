@@ -19,6 +19,7 @@ import { TemplateReadinessService } from './services/template-readiness.service'
 import { TemplateWritesService } from './services/template-writes.service';
 import { TemplateGroupOpsService } from './services/template-group-ops.service';
 import { TemplateLibraryService } from './services/template-library.service';
+import { SavedPlacesService } from './services/saved-places.service';
 import type { Readiness } from './types/readiness';
 import { TemplateDraftsService } from './template-drafts.service';
 import { TemplateNamesService } from './template-names.service';
@@ -69,7 +70,9 @@ type Handler =
   | 'addLanguage'
   | 'duplicate'
   | 'libraryPage'
-  | 'useLibraryTemplate';
+  | 'useLibraryTemplate'
+  | 'savedPlaces'
+  | 'createSavedPlace';
 
 describe('WhatsAppTemplatesController', () => {
   let app: INestApplication<App>;
@@ -106,6 +109,7 @@ describe('WhatsAppTemplatesController', () => {
   const drafts = { create: jest.fn(), update: jest.fn() };
   const writes = { submit: jest.fn(), edit: jest.fn() };
   const library = { browse: jest.fn(), use: jest.fn() };
+  const places = { list: jest.fn(), create: jest.fn() };
   // The launch guard is overridden; this flag closes it for one case.
   const launch = { open: true };
 
@@ -129,6 +133,7 @@ describe('WhatsAppTemplatesController', () => {
         { provide: TemplateDraftsService, useValue: drafts },
         { provide: TemplateWritesService, useValue: writes },
         { provide: TemplateLibraryService, useValue: library },
+        { provide: SavedPlacesService, useValue: places },
       ],
     })
       .overrideGuard(JwtAuthGuard)
@@ -211,6 +216,8 @@ describe('WhatsAppTemplatesController', () => {
     ['duplicate', 'channels:manage'],
     ['libraryPage', 'channels:manage'],
     ['useLibraryTemplate', 'channels:manage'],
+    ['savedPlaces', 'inbox:reply'],
+    ['createSavedPlace', 'channels:manage'],
   ] as const)('%s requires %s', (m, cap) => {
     expect(capabilityOf(m)).toBe(cap);
   });
@@ -1160,6 +1167,76 @@ describe('WhatsAppTemplatesController', () => {
         message: 'account_ready already exists. Add a language to it instead.',
         details: { groupKey: '1234:account_ready' },
       });
+    });
+  });
+
+  describe('saved places', () => {
+    const PLACE = {
+      id: '44444444-4444-4444-8444-444444444444',
+      name: 'Daybreak Roasters',
+      address: '12 Mott St, New York',
+      latitude: 40.7128,
+      longitude: -74.006,
+    };
+    const BODY = {
+      name: 'Daybreak Roasters',
+      address: '12 Mott St, New York',
+      latitude: 40.7128,
+      longitude: -74.006,
+    };
+    const list = () => request(app.getHttpServer()).get(`${BASE}/saved-places`);
+    const create = (body: Record<string, unknown>) =>
+      request(app.getHttpServer()).post(`${BASE}/saved-places`).send(body);
+
+    it('a MEMBER lists the workspace’s places (never read as a template id)', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      places.list.mockResolvedValue({ places: [PLACE] });
+      await list().expect(200, { places: [PLACE] });
+      expect(places.list).toHaveBeenCalledWith(WS);
+      expect(reads.getGroup).not.toHaveBeenCalled();
+    });
+
+    it('a MEMBER saves a place: 201, trimmed, as the caller', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      places.create.mockResolvedValue(PLACE);
+      await create({
+        ...BODY,
+        name: '  Daybreak Roasters ',
+        address: ' 12 Mott St, New York  ',
+      }).expect(201, PLACE);
+      expect(places.create).toHaveBeenCalledWith(WS, 'user-1', BODY);
+    });
+
+    it('longitude -180 and latitude 90 are accepted', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      places.create.mockResolvedValue(PLACE);
+      await create({ ...BODY, latitude: 90, longitude: -180 }).expect(201);
+      expect(places.create.mock.calls[0][2]).toMatchObject({
+        latitude: 90,
+        longitude: -180,
+      });
+    });
+
+    it.each([
+      ['latitude 91', { latitude: 91 }],
+      ['latitude -90.5', { latitude: -90.5 }],
+      ['longitude 180.1', { longitude: 180.1 }],
+      ['a latitude sent as text', { latitude: '40.7' }],
+      ['a blank name', { name: '   ' }],
+      ['an address over 1024 characters', { address: 'a'.repeat(1025) }],
+      ['no address', { address: undefined }],
+    ])('%s is 422 VALIDATION_FAILED and saves nothing', async (_, patch) => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      const res = await create({ ...BODY, ...patch }).expect(422);
+      expect(res.body.code).toBe('VALIDATION_FAILED');
+      expect(places.create).not.toHaveBeenCalled();
+    });
+
+    it('a GUEST can neither list nor save places', async () => {
+      await list().expect(403);
+      await create(BODY).expect(403);
+      expect(places.list).not.toHaveBeenCalled();
+      expect(places.create).not.toHaveBeenCalled();
     });
   });
 });

@@ -28,6 +28,7 @@ import {
 } from '../workspace-members/role-capabilities';
 import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
 import { AddLanguageDto } from './dto/add-language.dto';
+import { CreateSavedPlaceDto } from './dto/create-saved-place.dto';
 import { CreateDraftDto } from './dto/create-draft.dto';
 import { DeleteTemplateQuery } from './dto/delete-template.query';
 import { EditTemplateDto } from './dto/edit-template.dto';
@@ -50,6 +51,7 @@ import { TemplateGroupOpsService } from './services/template-group-ops.service';
 import { TemplateLibraryService } from './services/template-library.service';
 import { TemplateMediaService } from './services/template-media.service';
 import { TemplateReadinessService } from './services/template-readiness.service';
+import { SavedPlacesService } from './services/saved-places.service';
 import { TemplateWritesService } from './services/template-writes.service';
 
 /** What JwtStrategy puts on `req.user`. */
@@ -74,8 +76,8 @@ function viewerOf(role: WorkspaceRole | 'SUPER_ADMIN' | undefined): Viewer {
  * and the Inbox plan feature. Guard order matters: the launch guard reads
  * `req.user` (JwtAuthGuard first); the role guard resolves the caller's role
  * before the plan guard runs. Static paths are declared before `:id` so
- * `accounts`, `name-availability`, `readiness`, `library` and `drafts` are
- * never read as an id.
+ * `accounts`, `name-availability`, `readiness`, `library`, `saved-places` and
+ * `drafts` are never read as an id.
  * Webhooks live on the webhooks controller and are never gated.
  */
 @Controller('workspaces/:workspaceId/whatsapp-templates')
@@ -98,6 +100,7 @@ export class WhatsAppTemplatesController {
     private readonly writes: TemplateWritesService,
     private readonly groupOps: TemplateGroupOpsService,
     private readonly library: TemplateLibraryService,
+    private readonly places: SavedPlacesService,
   ) {}
 
   @Get('accounts')
@@ -170,6 +173,28 @@ export class WhatsAppTemplatesController {
     const result = await this.library.use(workspaceId, user.userId, dto);
     res.status(result.httpStatus);
     return result.body;
+  }
+
+  /**
+   * This workspace's saved places for location headers (spec 5.13), by name.
+   * Declared above `@Get(':id')` so `saved-places` is never read as an id.
+   */
+  @Get('saved-places')
+  @RequireCapability('inbox:reply')
+  async savedPlaces(@Param('workspaceId', ParseUUIDPipe) workspaceId: string) {
+    return this.places.list(workspaceId);
+  }
+
+  /** Saves a place for location headers (spec 5.13): 201 with the place. */
+  @Post('saved-places')
+  @RequireCapability('channels:manage')
+  @HttpCode(HttpStatus.CREATED)
+  async createSavedPlace(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @CurrentUser() user: AuthUser,
+    @Body() dto: CreateSavedPlaceDto,
+  ) {
+    return this.places.create(workspaceId, user.userId, dto);
   }
 
   @Post('sync')
