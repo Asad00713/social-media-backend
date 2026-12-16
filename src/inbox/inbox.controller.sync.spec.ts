@@ -20,6 +20,7 @@ import { CloudflareR2Service } from '../media/cloudflare-r2.service';
 import { REQUIRE_CAPABILITY } from '../workspace-members/require-capability.decorator';
 import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
 import { WorkspaceRoleService } from '../workspace-members/workspace-role.service';
+import { WhatsAppLaunch } from '../channels/whatsapp-launch';
 import { InboxController } from './inbox.controller';
 import { InboxService } from './inbox.service';
 import { CommentActionsService } from './conversations/services/comment-actions.service';
@@ -46,13 +47,17 @@ describe('POST /inbox/workspaces/:id/sync over HTTP', () => {
         PlanFeatureGuard,
         {
           provide: SubscriptionLookupService,
-          useValue: { findByWorkspaceId: () => Promise.resolve({ planCode: 'MAX' }) },
+          useValue: {
+            findByWorkspaceId: () => Promise.resolve({ planCode: 'MAX' }),
+          },
         },
         WorkspaceRoleGuard,
         { provide: WorkspaceRoleService, useValue: roles },
         { provide: InboxService, useValue: inbox },
         { provide: CommentActionsService, useValue: {} },
         { provide: ReplyResponseBuilder, useValue: {} },
+        // R1: the template send asks the launch switch; none of these specs send one.
+        { provide: WhatsAppLaunch, useValue: { isEnabledFor: () => true } },
         { provide: ScheduledMessagesService, useValue: {} },
         { provide: CloudflareR2Service, useValue: {} },
       ],

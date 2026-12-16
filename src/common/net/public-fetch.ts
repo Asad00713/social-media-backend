@@ -246,6 +246,12 @@ export interface PublicMediaInit {
   maxBytes?: number;
   /** Refuse plain http, on the first URL and on every redirect hop. */
   httpsOnly?: boolean;
+  /**
+   * Refuse a host this returns false for, on the first URL and on every
+   * redirect hop, before the request is made. Given `URL.hostname`
+   * (lowercase). Omitted: every public host is allowed.
+   */
+  allowHost?: (host: string) => boolean;
 }
 
 /**
@@ -296,7 +302,8 @@ function capBody(response: Response, maxBytes: number): Response {
  *   metadata are refused before any request is made;
  * - hostnames are resolved, checked and pinned at connect time (no DNS
  *   rebinding);
- * - redirects are followed by hand, at most 5 hops, each hop re-checked;
+ * - redirects are followed by hand, at most 5 hops, each hop re-checked
+ *   (scheme, private literal, `httpsOnly`, `allowHost`);
  * - the body is capped at `maxBytes` (default 4 GB) without breaking streaming.
  *
  * Throws UnsafeMediaUrlError (or the connect-time lookup's error, wrapped by
@@ -314,6 +321,9 @@ export async function fetchPublicMedia(
       const parsed = await assertPublicUrl(current);
       if (init.httpsOnly && parsed.protocol !== 'https:') {
         throw new Error('Only https links can be imported');
+      }
+      if (init.allowHost && !init.allowHost(parsed.hostname)) {
+        throw new Error('Host is not allowed');
       }
     } catch (err) {
       throw new UnsafeMediaUrlError(

@@ -739,6 +739,61 @@ describe('AuthService.whoAmI maestroEnabled', () => {
   });
 });
 
+describe('AuthService.whoAmI whatsappEnabled', () => {
+  const saved = {
+    enabled: process.env.WHATSAPP_ENABLED,
+    testers: process.env.WHATSAPP_TESTER_EMAILS,
+  };
+  beforeEach(() => {
+    delete process.env.WHATSAPP_ENABLED;
+    delete process.env.WHATSAPP_TESTER_EMAILS;
+  });
+  afterEach(() => {
+    if (saved.enabled === undefined) delete process.env.WHATSAPP_ENABLED;
+    else process.env.WHATSAPP_ENABLED = saved.enabled;
+    if (saved.testers === undefined) delete process.env.WHATSAPP_TESTER_EMAILS;
+    else process.env.WHATSAPP_TESTER_EMAILS = saved.testers;
+  });
+
+  function meFor(email: string) {
+    const db = {
+      query: {
+        workspace: {
+          findMany: jest.fn().mockResolvedValue([]),
+          findFirst: jest.fn(),
+        },
+        workspaceInvitation: { findMany: jest.fn().mockResolvedValue([]) },
+      },
+    };
+    const usersService = {
+      findOne: jest.fn().mockResolvedValue({ id: 'u-1', email, role: 'USER' }),
+    };
+    return makeAuthService({ db, usersService }).service.whoAmI('u-1');
+  }
+
+  it('is false by default', async () => {
+    expect((await meFor('a@b.test')).whatsappEnabled).toBe(false);
+  });
+
+  it('is true for everyone when WHATSAPP_ENABLED is "true"', async () => {
+    process.env.WHATSAPP_ENABLED = 'true';
+    expect((await meFor('a@b.test')).whatsappEnabled).toBe(true);
+  });
+
+  it('is true only for a listed tester (case/whitespace ignored)', async () => {
+    process.env.WHATSAPP_TESTER_EMAILS = ' other@b.test , A@B.Test ';
+    expect((await meFor('a@b.test')).whatsappEnabled).toBe(true);
+    expect((await meFor('nope@b.test')).whatsappEnabled).toBe(false);
+  });
+
+  it('never sends the tester list', async () => {
+    process.env.WHATSAPP_TESTER_EMAILS = 'secret-tester@b.test,a@b.test';
+    const me = await meFor('a@b.test');
+    expect(JSON.stringify(me)).not.toContain('secret-tester');
+    expect(JSON.stringify(me)).not.toContain('WHATSAPP_TESTER');
+  });
+});
+
 describe('AuthService.whoAmI discordEnabled', () => {
   const saved = {
     enabled: process.env.DISCORD_ENABLED,

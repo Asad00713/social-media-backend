@@ -52,6 +52,7 @@ import { DiscordGatewayService } from './services/discord-gateway.service';
 import { TelegramConnectService } from './services/telegram-connect.service';
 import { WhatsAppService } from './services/whatsapp.service';
 import { WhatsAppOnboardingService } from './services/whatsapp-onboarding.service';
+import { WhatsAppLaunch, WhatsAppLaunchGuard } from './whatsapp-launch';
 import { MetaAdsClient } from '../ads/services/meta-ads.client';
 import { AdAccountsService } from '../ads/services/ad-accounts.service';
 import { BoostPostService } from '../ads/services/boost-post.service';
@@ -157,6 +158,8 @@ import { YoutubeAuthorizationCheckScheduler } from './schedulers/youtube-authori
     TelegramConnectService,
     WhatsAppService,
     WhatsAppOnboardingService,
+    WhatsAppLaunch,
+    WhatsAppLaunchGuard,
     DiscordService,
     DiscordGatewayService,
     TokenRefreshProcessor,
@@ -201,6 +204,8 @@ import { YoutubeAuthorizationCheckScheduler } from './schedulers/youtube-authori
     SlackService,
     TelegramService,
     WhatsAppService,
+    WhatsAppLaunch,
+    WhatsAppLaunchGuard,
     DiscordService,
     MetaAdsClient,
     AdAccountsService,

@@ -10,6 +10,7 @@ import { CloudflareR2Service } from '../../media/cloudflare-r2.service';
 import { REQUIRE_CAPABILITY } from '../../workspace-members/require-capability.decorator';
 import { WorkspaceRoleGuard } from '../../workspace-members/workspace-role.guard';
 import { WorkspaceRoleService } from '../../workspace-members/workspace-role.service';
+import { WhatsAppLaunch } from '../../channels/whatsapp-launch';
 import { InboxController } from '../inbox.controller';
 import { InboxService } from '../inbox.service';
 import { ScheduledMessagesService } from '../services/scheduled-messages.service';
@@ -38,19 +39,23 @@ async function build(
   const moduleRef = await Test.createTestingModule({
     controllers,
     providers: [
-        // The controller carries @RequiresFeature, so its guard is a real
-        // dependency now. A stub plan that passes keeps these tests about
-        // what they were written for (roles, validation) rather than
-        // plans; plan-feature.guard.spec.ts covers the gate itself.
-        PlanFeatureGuard,
-        {
-          provide: SubscriptionLookupService,
-          useValue: { findByWorkspaceId: () => Promise.resolve({ planCode: 'MAX' }) },
+      // The controller carries @RequiresFeature, so its guard is a real
+      // dependency now. A stub plan that passes keeps these tests about
+      // what they were written for (roles, validation) rather than
+      // plans; plan-feature.guard.spec.ts covers the gate itself.
+      PlanFeatureGuard,
+      {
+        provide: SubscriptionLookupService,
+        useValue: {
+          findByWorkspaceId: () => Promise.resolve({ planCode: 'MAX' }),
         },
+      },
       WorkspaceRoleGuard,
       { provide: WorkspaceRoleService, useValue: roles },
       { provide: CommentActionsService, useValue: actions },
       { provide: ReplyResponseBuilder, useValue: {} },
+      // R1: the template send asks the launch switch; none of these specs send one.
+      { provide: WhatsAppLaunch, useValue: { isEnabledFor: () => true } },
       { provide: InboxService, useValue: inbox },
       { provide: ScheduledMessagesService, useValue: {} },
       { provide: CloudflareR2Service, useValue: {} },

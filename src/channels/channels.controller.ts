@@ -32,6 +32,7 @@ import {
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
+import { WhatsAppLaunchGuard } from './whatsapp-launch';
 import { RequireCapability } from '../workspace-members/require-capability.decorator';
 import { PublicChannelsInterceptor } from './lib/public-channels.interceptor';
 import { WorkspaceAccessService } from '../workspace-members/workspace-access.service';
@@ -110,6 +111,7 @@ import { TelegramService } from './services/telegram.service';
 import { ConnectTelegramBotDto } from './dto/telegram-connect.dto';
 import { ConnectWhatsAppDto } from './dto/connect-whatsapp.dto';
 import { WhatsAppService } from './services/whatsapp.service';
+import { whatsappGraphBase } from './services/meta-graph';
 import { EmbeddedSignupWhatsAppDto } from './dto/embedded-signup-whatsapp.dto';
 import { WhatsAppOnboardingService } from './services/whatsapp-onboarding.service';
 import {
@@ -198,6 +200,26 @@ export class ChannelsController {
     private readonly connectLinkAccess: ConnectLinkAccessService,
     private readonly connectLinkConnect: ConnectLinkConnectService,
   ) {}
+
+  /**
+   * ONE rule for the generic connect routes (`oauth/initiate`, `complete-oauth`,
+   * `reconnect`), which take the platform from the request: WhatsApp is refused
+   * for EVERYONE, testers included. It connects only through Embedded Signup or
+   * manual connect (both verify with Meta); the generic OAuth callback has no
+   * WhatsApp branch, and `complete-oauth` would store any phone-number id and
+   * token unverified, letting a caller squat a real business's number (inbound
+   * routing picks the oldest channel for a `phone_number_id`).
+   */
+  private assertNotWhatsApp(platform: string | null | undefined): void {
+    if (platform === 'whatsapp') {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'WHATSAPP_CONNECT_ROUTE',
+        message: 'Connect WhatsApp from Channels.',
+      });
+    }
+  }
 
   /**
    * Where a callback for a connect-link state goes back to: `/c/<token>`.
@@ -290,6 +312,7 @@ export class ChannelsController {
     @CurrentUser() user: { userId: string; email: string },
     @Body() dto: InitiateOAuthDto,
   ) {
+    this.assertNotWhatsApp(dto.platform);
     return await this.oauthService.initiateOAuth(workspaceId, user.userId, {
       ...dto,
       additionalData: teamOAuthStateData(dto.additionalData),
@@ -1188,14 +1211,7 @@ export class ChannelsController {
     // routing picks the oldest channel for a number, so it could squat a real
     // business's number. It connects only through Embedded Signup or the manual
     // connect route, which verify with Meta. Refused for EVERYONE, testers too.
-    if (dto.platform === 'whatsapp') {
-      throw new BadRequestException({
-        statusCode: 400,
-        error: 'Bad Request',
-        code: 'WHATSAPP_CONNECT_ROUTE',
-        message: 'Connect WhatsApp from Channels.',
-      });
-    }
+    this.assertNotWhatsApp(dto.platform);
     return await this.channelService.createChannel(
       workspaceId,
       user.userId,
@@ -1485,6 +1501,7 @@ export class ChannelsController {
       parseInt(channelId, 10),
       workspaceId,
     );
+    this.assertNotWhatsApp(channel.platform);
 
     return await this.oauthService.initiateOAuth(workspaceId, user.userId, {
       platform: channel.platform as SupportedPlatform,
@@ -6272,7 +6289,7 @@ export class ChannelsController {
   }
 
   @Post('workspaces/:workspaceId/whatsapp/connect')
-  @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
+  @UseGuards(JwtAuthGuard, WhatsAppLaunchGuard, WorkspaceRoleGuard)
   @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.OK)
   async connectWhatsApp(
@@ -6287,7 +6304,7 @@ export class ChannelsController {
     );
 
     // Validate the token + phone number id against Meta before persisting.
-    const metaUrl = `https://graph.facebook.com/v21.0/${dto.phoneNumberId}?fields=display_phone_number,verified_name`;
+    const metaUrl = `${whatsappGraphBase()}/${dto.phoneNumberId}?fields=display_phone_number,verified_name`;
     let verifiedName: string | undefined;
     let displayPhoneNumber: string | undefined;
 
@@ -6356,7 +6373,7 @@ export class ChannelsController {
   // ==========================================================================
 
   @Post('workspaces/:workspaceId/whatsapp/embedded-signup')
-  @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
+  @UseGuards(JwtAuthGuard, WhatsAppLaunchGuard, WorkspaceRoleGuard)
   @RequireCapability('channels:connect')
   @HttpCode(HttpStatus.OK)
   async connectWhatsAppEmbeddedSignup(

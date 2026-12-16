@@ -28,15 +28,22 @@ import {
 } from './utils/meta-webhook-secrets';
 import { verifyTelegramWebhookSecret } from './utils/telegram-webhook-secret.util';
 import { secureCompare } from '../common/utils/encryption.util';
-import { parseWhatsAppMessages } from './services/whatsapp-webhook.util';
+import {
+  parseWhatsAppMessages,
+  parseWhatsAppStatuses,
+} from './services/whatsapp-webhook.util';
 import {
   dedupById,
   telegramUpdateDedup,
   whatsappDeliveryDedup,
 } from './utils/webhook-dedup.util';
-import { parseWhatsAppTemplateEvents } from './services/whatsapp-template.util';
+import {
+  hasMessagesField,
+  parseWhatsAppTemplateWebhook,
+} from './services/whatsapp-template.util';
 import { InboxService } from '../inbox/inbox.service';
-import { WhatsAppTemplatesService } from '../whatsapp-templates/whatsapp-templates.service';
+import { TemplateWebhooksService } from '../whatsapp-templates/template-webhooks.service';
+import { WhatsAppDeliveryStatusService } from '../inbox/services/whatsapp-delivery-status.service';
 import { FacebookService } from './services/facebook.service';
 import { InstagramService } from './services/instagram.service';
 import { ChannelService } from './services/channel.service';
@@ -83,8 +90,9 @@ export class WebhooksController {
     private readonly maestroBridgeQueue: Queue,
     // WhatsAppTemplatesModule -> ChannelsModule -> (forwardRef) InboxModule,
     // and this controller lives in InboxModule -> forwardRef on both sides.
-    @Inject(forwardRef(() => WhatsAppTemplatesService))
-    private readonly whatsappTemplates: WhatsAppTemplatesService,
+    @Inject(forwardRef(() => TemplateWebhooksService))
+    private readonly templateWebhooks: TemplateWebhooksService,
+    private readonly deliveryStatuses: WhatsAppDeliveryStatusService,
   ) {}
 
   // ==========================================================================
@@ -258,27 +266,34 @@ export class WebhooksController {
     }
     // ACK fast, then process async.
     res.status(200).send('EVENT_RECEIVED');
+    // Messages first: once the ACK is out, Meta will not resend, so the
+    // enqueue must not wait behind template DB work that may stall.
+    await this.enqueueWhatsAppMessages(req.body);
+    // Then the template fields; one payload can carry several fields, so this
+    // never throws (spec 5.12).
+    await this.applyWhatsAppTemplateUpdates(req.body);
+    // Last: delivery receipts (sent/delivered/read/failed of OUR messages).
+    // They ride on the `messages` field but are neither messages nor template
+    // updates, and no branch above returns for them, so a statuses-only
+    // payload always gets here. Never throws.
+    await this.applyWhatsAppDeliveryStatuses(req.body);
+  }
+
+  /**
+   * Hands a `messages` change (inbound messages, delivery statuses) to the
+   * inbox ingest, or to the Maestro bridge for the dedicated Maestro number.
+   * Nothing else in a delivery is for them. Never throws.
+   */
+  private async enqueueWhatsAppMessages(body: unknown): Promise<void> {
+    if (!hasMessagesField(body)) return;
     try {
-      // Template status updates carry no `messages`, so they would fall
-      // through to inbox ingest and vanish. Handle them first and return.
-      const templateEvents = parseWhatsAppTemplateEvents(req.body);
-      if (templateEvents.length > 0) {
-        try {
-          await this.whatsappTemplates.applyStatusEvents(templateEvents);
-        } catch (err) {
-          this.logger.error(
-            `WhatsApp template status update failed: ${(err as Error).message}`,
-          );
-        }
-        return;
-      }
       // One Meta app = one webhook URL. If this payload is for the dedicated
       // Maestro number, divert it to the bridge instead of the inbox ingest so a
       // single callback URL can serve both.
       const maestroPnid = process.env.MAESTRO_WHATSAPP_PHONE_NUMBER_ID;
       const forMaestro =
         !!maestroPnid &&
-        parseWhatsAppMessages(req.body).some(
+        parseWhatsAppMessages(body).some(
           (m) => m.phoneNumberId === maestroPnid,
         );
       if (forMaestro) {
@@ -288,13 +303,13 @@ export class WebhooksController {
         // `jobId`, so dedup has to be the TTL'd kind. See webhook-dedup.util.
         await this.maestroBridgeQueue.add(
           'whatsapp-update',
-          { channel: 'whatsapp', payload: req.body },
+          { channel: 'whatsapp', payload: body },
           {
             removeOnComplete: true,
             removeOnFail: 100,
             attempts: 2,
             ...whatsappDeliveryDedup(
-              parseWhatsAppMessages(req.body).map((m) => m.messageId),
+              parseWhatsAppMessages(body).map((m) => m.messageId),
             ),
           },
         );
@@ -305,12 +320,12 @@ export class WebhooksController {
       // profile lookups inside it.
       await this.whatsappIngestQueue.add(
         'whatsapp-ingest',
-        { payload: req.body },
+        { payload: body },
         {
           attempts: 3,
           backoff: { type: 'exponential', delay: 5000 },
           ...whatsappDeliveryDedup(
-            parseWhatsAppMessages(req.body).map((m) => m.messageId),
+            parseWhatsAppMessages(body).map((m) => m.messageId),
           ),
         },
       );
@@ -318,6 +333,69 @@ export class WebhooksController {
       this.logger.error(
         `WhatsApp webhook enqueue failed: ${(err as Error).message}`,
       );
+    }
+  }
+
+  /**
+   * Delivery receipts of a WhatsApp delivery. Its own try/catch: a parse or
+   * database failure is logged and never leaves the webhook.
+   */
+  private async applyWhatsAppDeliveryStatuses(payload: unknown): Promise<void> {
+    try {
+      const statuses = parseWhatsAppStatuses(payload);
+      if (statuses.length > 0) await this.deliveryStatuses.apply(statuses);
+    } catch (err) {
+      this.logger.error(
+        `WhatsApp delivery status update failed: ${err instanceof Error ? err.name : typeof err}`,
+      );
+    }
+  }
+
+  /**
+   * Every template field of a WhatsApp delivery, each kind isolated: a
+   * failure is logged and the next kind (and the message ingest) still runs.
+   */
+  private async applyWhatsAppTemplateUpdates(payload: unknown): Promise<void> {
+    let batch: ReturnType<typeof parseWhatsAppTemplateWebhook>;
+    try {
+      batch = parseWhatsAppTemplateWebhook(payload);
+    } catch (err) {
+      this.logger.error(
+        `WhatsApp template webhook could not be read: ${err instanceof Error ? err.name : typeof err}`,
+      );
+      return;
+    }
+    const kinds = [
+      [
+        'status',
+        batch.status.length,
+        () => this.templateWebhooks.applyStatus(batch.status),
+      ],
+      [
+        'quality',
+        batch.quality.length,
+        () => this.templateWebhooks.applyQuality(batch.quality),
+      ],
+      [
+        'category',
+        batch.category.length,
+        () => this.templateWebhooks.applyCategory(batch.category),
+      ],
+      [
+        'components',
+        batch.components.length,
+        () => this.templateWebhooks.applyComponents(batch.components),
+      ],
+    ] as const;
+    for (const [kind, count, apply] of kinds) {
+      if (count === 0) continue;
+      try {
+        await apply();
+      } catch (err) {
+        this.logger.error(
+          `WhatsApp template ${kind} update failed: ${err instanceof Error ? err.name : typeof err}`,
+        );
+      }
     }
   }
 
