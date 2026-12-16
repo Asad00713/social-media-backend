@@ -262,6 +262,45 @@ describeInboxDb('applyDelivery (database)', () => {
       );
     }));
 
+  it('an older replay of the same state never moves `at` backwards', () =>
+    withInboxDb(async (db, client) => {
+      const w = await world(client);
+      await replay(db, w.channelId, [info('delivered', 5)]);
+      // Same state, earlier time: refused, the stored `at` stays.
+      const [older] = await replay(db, w.channelId, [info('delivered', 2)]);
+      expect(older).toBeNull();
+      expect((await metadataOf(client, w.outbound.id))?.delivery).toEqual(
+        info('delivered', 5),
+      );
+      // The exact same receipt again is allowed (`<=`) and changes nothing.
+      const [same] = await replay(db, w.channelId, [info('delivered', 5)]);
+      expect(same).toBe(w.outbound.id);
+      expect((await metadataOf(client, w.outbound.id))?.delivery).toEqual(
+        info('delivered', 5),
+      );
+      // A later state is not held back by an earlier time: a read stamped
+      // before the delivered one still wins on rank.
+      const [read] = await replay(db, w.channelId, [info('read', 1)]);
+      expect(read).toBe(w.outbound.id);
+      expect((await metadataOf(client, w.outbound.id))?.delivery?.state).toBe(
+        'read',
+      );
+    }));
+
+  it('a same-state receipt is taken when the stored delivery has no `at`', () =>
+    withInboxDb(async (db, client) => {
+      const w = await world(client);
+      await client.query(
+        `UPDATE inbox_items SET metadata = jsonb_set(metadata, '{delivery}', '{"state":"sent","error":null}'::jsonb) WHERE id = $1`,
+        [w.outbound.id],
+      );
+      const [r] = await replay(db, w.channelId, [info('sent', 1)]);
+      expect(r).toBe(w.outbound.id);
+      expect((await metadataOf(client, w.outbound.id))?.delivery).toEqual(
+        info('sent', 1),
+      );
+    }));
+
   it('every (stored, incoming) pair obeys DELIVERY_ALLOWED_FROM', () =>
     withInboxDb(async (db, client) => {
       const w = await world(client);

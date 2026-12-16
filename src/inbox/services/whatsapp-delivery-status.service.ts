@@ -57,6 +57,9 @@ export class WhatsAppDeliveryStatusService {
   private async applyOne(s: ParsedWhatsAppStatus): Promise<void> {
     // One number = one channel (Embedded Signup refuses a number another
     // workspace owns), the same single resolution the message ingest uses.
+    // `findChannelByPlatformAccount` is `@deprecated` because it picks one
+    // channel of many; that is safe here: `whatsapp-onboarding.service.ts`
+    // rejects a number another workspace already owns, so there is only one.
     const channel = await this.inbox.findChannelByPlatformAccount(
       'whatsapp',
       s.phoneNumberId,

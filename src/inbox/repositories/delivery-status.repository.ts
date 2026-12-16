@@ -20,9 +20,10 @@ type DeliveryState = DeliveryInfo['state'];
 
 /**
  * The states a row may be in for a new `state` to be written over it
- * (`null` = no delivery stored yet). Same state again is allowed (a replayed
- * receipt just rewrites `at`); `failed` never overwrites `read`, and nothing
- * overwrites `failed`.
+ * (`null` = no delivery stored yet). Same state again is allowed, but only
+ * for a receipt at least as new as the stored one (see `applyDelivery`), so a
+ * replayed older receipt cannot move `at` backwards; `failed` never overwrites
+ * `read`, and nothing overwrites `failed`.
  */
 export const DELIVERY_ALLOWED_FROM: Record<
   DeliveryState,
@@ -68,6 +69,12 @@ export async function applyDelivery(
           allowed.map((s) => sql`${s}`),
           sql`, `,
         )})`,
+        // The same state again (a replayed receipt) may only move `at`
+        // forward: an older replay of `delivered` must not rewrite it. Part of
+        // the same single UPDATE, so it stays atomic.
+        sql`(coalesce(${inboxItems.metadata}->'delivery'->>'state', '') <> ${i.delivery.state}
+          or ${inboxItems.metadata}->'delivery'->>'at' is null
+          or (${inboxItems.metadata}->'delivery'->>'at')::timestamptz <= ${i.delivery.at}::timestamptz)`,
       ),
     )
     .returning({

@@ -5,6 +5,7 @@ import { templateError } from '../whatsapp-template-errors';
 import {
   TEST_SEND_LIMIT,
   TemplateTestSendService,
+  maskRecipient,
   testSendKey,
 } from './template-test-send.service';
 
@@ -140,7 +141,7 @@ describe('TemplateTestSendService', () => {
   const send = (over: Record<string, unknown> = {}) =>
     service.send(WS, USER, ID, { ...BODY, ...over } as never);
 
-  it('sends the test, records test_sent without the number, writes no inbox row', async () => {
+  it('sends the test, records test_sent with the masked number, writes no inbox row', async () => {
     await expect(send()).resolves.toEqual({ messageId: 'wamid.1' });
     expect(channels.getAccessToken).toHaveBeenCalledWith(41, WS);
     expect(whatsapp.sendTemplate).toHaveBeenCalledWith(
@@ -163,10 +164,11 @@ describe('TemplateTestSendService', () => {
       templateId: ID,
       workspaceId: WS,
       type: 'test_sent',
-      data: { channelId: 41 },
+      data: { channelId: 41, recipient: '+1••••••4253', result: 'sent' },
       actorUserId: USER,
     });
     expect(JSON.stringify(events.record.mock.calls)).not.toContain(TO_WA_ID);
+    expect(JSON.stringify(events.record.mock.calls)).not.toContain('2133734253');
     expect(db.insert).not.toHaveBeenCalled();
     expect(mockFetchCalls.n + mockUndiciCalls.n).toBe(0);
   });
@@ -335,9 +337,42 @@ describe('TemplateTestSendService', () => {
       expect(events.record).toHaveBeenCalledTimes(1);
     });
 
-    it('a Redis outage lets the test through', async () => {
-      redis.eval.mockRejectedValue(new Error('ECONNREFUSED'));
+    it('a limiter that errors fails closed: 503, no Meta call, no event', async () => {
+      redis.eval.mockRejectedValue(new Error('ECONNREFUSED 10.0.0.5:6379'));
+      const e = await failure(send());
+      expect(e.getStatus()).toBe(503);
+      expect(body(e)).toEqual({
+        statusCode: 503,
+        code: 'META_UNAVAILABLE',
+        message: 'Test sends are unavailable right now. Try again in a minute.',
+      });
+      expect(JSON.stringify(body(e))).not.toContain('ECONNREFUSED');
+      expect(channels.getAccessToken).not.toHaveBeenCalled();
+      expect(whatsapp.sendTemplate).not.toHaveBeenCalled();
+      expect(events.record).not.toHaveBeenCalled();
+    });
+
+    it('a limiter that answers lets the send proceed', async () => {
+      redis.eval.mockResolvedValue(1);
       await expect(send()).resolves.toEqual({ messageId: 'wamid.1' });
+      expect(whatsapp.sendTemplate).toHaveBeenCalledTimes(1);
+    });
+
+    it('logs only the error name when the limiter fails', async () => {
+      const warn = jest
+        .spyOn((service as any).logger, 'warn')
+        .mockImplementation(() => undefined);
+      redis.eval.mockRejectedValue(new Error('secret host 10.0.0.5'));
+      await failure(send());
+      expect(warn).toHaveBeenCalledWith(
+        'test-send limiter unavailable: Error',
+      );
+    });
+
+    it('a test the limiter refuses (429) leaves no audit event', async () => {
+      redis.eval.mockResolvedValue(TEST_SEND_LIMIT + 1);
+      await failure(send());
+      expect(events.record).not.toHaveBeenCalled();
     });
   });
 
@@ -353,7 +388,6 @@ describe('TemplateTestSendService', () => {
         details: { metaCode: 132015 },
       });
       expect(body(e).details.detail).toContain('Meta error 132015');
-      expect(events.record).not.toHaveBeenCalled();
     });
 
     it('a paused template says when, in the workspace zone', async () => {
@@ -391,6 +425,81 @@ describe('TemplateTestSendService', () => {
       const boom = new Error('boom');
       whatsapp.sendTemplate.mockRejectedValue(boom);
       await expect(send()).rejects.toBe(boom);
+    });
+  });
+
+  describe('the audit event', () => {
+    it('stores the actor and the masked recipient, never the full number', async () => {
+      await send();
+      const event = events.record.mock.calls[0][1];
+      expect(event.actorUserId).toBe(USER);
+      expect(event.data.recipient).toBe('+1••••••4253');
+      expect(JSON.stringify(event)).not.toContain('12133734253');
+      expect(JSON.stringify(event)).not.toContain('133734253');
+    });
+
+    it('a Meta refusal is recorded with its error code, still masked', async () => {
+      whatsapp.sendTemplate.mockRejectedValue(metaError(132015));
+      await failure(send());
+      expect(events.record).toHaveBeenCalledWith(db, {
+        templateId: ID,
+        workspaceId: WS,
+        type: 'test_sent',
+        data: {
+          channelId: 41,
+          recipient: '+1••••••4253',
+          result: 'TEMPLATE_PAUSED',
+        },
+        actorUserId: USER,
+      });
+    });
+
+    it('a network drop is recorded as META_UNAVAILABLE', async () => {
+      whatsapp.sendTemplate.mockRejectedValue(
+        metaNetworkError(new Error('fetch failed')),
+      );
+      await failure(send());
+      expect(events.record.mock.calls[0][1].data.result).toBe(
+        'META_UNAVAILABLE',
+      );
+    });
+
+    it('an error that is not Meta’s is recorded as INTERNAL_ERROR and still thrown', async () => {
+      const boom = new Error('boom');
+      whatsapp.sendTemplate.mockRejectedValue(boom);
+      await expect(send()).rejects.toBe(boom);
+      expect(events.record.mock.calls[0][1].data.result).toBe(
+        'INTERNAL_ERROR',
+      );
+    });
+
+    it('a refusal before the Meta call writes no event', async () => {
+      await failure(send({ channelId: 42 }));
+      await failure(send({ to: '5550101' }));
+      expect(events.record).not.toHaveBeenCalled();
+    });
+
+    it('a failed History write does not change the answer, success or refusal', async () => {
+      events.record.mockRejectedValue(new Error('db down'));
+      await expect(send()).resolves.toEqual({ messageId: 'wamid.1' });
+      whatsapp.sendTemplate.mockRejectedValue(metaError(132015));
+      const e = await failure(send());
+      expect(body(e).code).toBe('TEMPLATE_PAUSED');
+    });
+  });
+
+  describe('maskRecipient', () => {
+    it.each([
+      ['+12133734253', '+1••••••4253'],
+      ['+923001234567', '+92••••••4567'],
+      ['+442071838750', '+44••••••8750'],
+      ['+1 213-373-4253', '+1••••••4253'],
+    ])('%s -> %s', (input, masked) => {
+      expect(maskRecipient(input)).toBe(masked);
+    });
+
+    it('never returns more than the country code and 4 digits', () => {
+      expect(maskRecipient('+12133734253').replace(/\D/g, '')).toHaveLength(5);
     });
   });
 

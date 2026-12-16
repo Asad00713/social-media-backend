@@ -2,6 +2,7 @@ import { HttpException, Inject, Injectable, Logger } from '@nestjs/common';
 import { eq } from 'drizzle-orm';
 import { isPhoneNumber } from 'class-validator';
 import type Redis from 'ioredis';
+import { parsePhoneNumberFromString } from 'libphonenumber-js';
 import { REDIS_CLIENT } from '../../channels/analytics/redis-client.provider';
 import { isMetaGraphError } from '../../channels/services/meta-graph';
 import { ChannelService } from '../../channels/services/channel.service';
@@ -38,17 +39,53 @@ if n == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
 return n
 `;
 
+/**
+ * `+14155550134` -> `+1•••••••0134`: the country code and the last 4 digits,
+ * nothing else. A number whose country code can't be read keeps only its last
+ * 4 digits.
+ */
+export function maskRecipient(e164: string): string {
+  const digits = e164.replace(/\D/g, '');
+  const last4 = digits.slice(-4);
+  const country = parsePhoneNumberFromString(`+${digits}`)?.countryCallingCode;
+  const kept = country !== undefined && digits.length > country.length + 4 ? country : '';
+  const hidden = Math.max(0, digits.length - kept.length - last4.length);
+  return `+${kept}${'•'.repeat(hidden)}${last4}`;
+}
+
+/** The code a refusal carries, for the audit event. */
+function resultOf(failure: unknown): string {
+  if (failure instanceof HttpException) {
+    const body = failure.getResponse();
+    if (typeof body === 'object' && body !== null) {
+      const code = (body as { code?: unknown }).code;
+      if (typeof code === 'string') return code;
+    }
+  }
+  return 'INTERNAL_ERROR';
+}
+
 /** The Redis key of one user's tests in one clock hour. */
 export function testSendKey(userId: string, now: number = Date.now()): string {
   return `wa-tpl-test:${userId}:${Math.floor(now / HOUR_MS)}`;
 }
 
 /**
- * Send a test of an approved template to the tester's own number (spec 5.10).
+ * Send a test of an approved template to a number the caller types (spec 5.10).
+ *
+ * Why the recipient stays free-form E.164 and is not limited to the caller's
+ * own number: the test goes out on the WABA of the caller's own workspace, so
+ * Meta bills that account and Meta's own sending limits apply to it; the route
+ * needs `inbox:reply` and the tester gate; and at most 10 tests an hour per
+ * user get through (a limiter that is down refuses the test, it never lets
+ * it through). A tester may also want a colleague's phone.
  *
  * Looks the template up by workspace (then checks the sending number is on the
- * template's WABA), never by channel. Nothing is written to the Inbox: the
- * only record is a `test_sent` History event, which does not keep the number.
+ * template's WABA), never by channel. Nothing is written to the Inbox. Every
+ * test that reaches Meta, accepted or refused, leaves a `test_sent` History
+ * event with who sent it, the masked recipient (country code and last 4
+ * digits, never the full number) and the outcome. A test the limiter refuses
+ * leaves none.
  */
 @Injectable()
 export class TemplateTestSendService {
@@ -122,7 +159,8 @@ export class TemplateTestSendService {
       channel.id,
       workspaceId,
     );
-    let messageId: string;
+    let messageId = '';
+    let failure: unknown = null;
     try {
       ({ messageId } = await this.whatsapp.sendTemplate(
         accessToken,
@@ -133,16 +171,21 @@ export class TemplateTestSendService {
         compiled.components,
       ));
     } catch (err) {
-      throw await this.sendFailure(err, workspaceId, row, to, toWaId);
+      failure = await this.sendFailure(err, workspaceId, row, to, toWaId);
     }
 
-    // The test is delivered: History is best effort from here on.
+    // Audit after the Meta call, on accept and on refusal. Best effort: it
+    // must never change what the caller is told.
     try {
       await this.events.record(this.db, {
         templateId: row.id,
         workspaceId,
         type: 'test_sent',
-        data: { channelId: channel.id },
+        data: {
+          channelId: channel.id,
+          recipient: maskRecipient(to),
+          result: failure === null ? 'sent' : resultOf(failure),
+        },
         actorUserId: userId,
       });
     } catch (err) {
@@ -150,13 +193,15 @@ export class TemplateTestSendService {
         `test_sent event write failed: ${err instanceof Error ? err.name : typeof err}`,
       );
     }
+    if (failure !== null) throw failure;
     return { messageId };
   }
 
   /**
-   * Counts this test against the user's hour. Over the limit is 429. A Redis
-   * outage lets the test through (and says so in the log): a limit that is
-   * down must not take the feature with it, and Meta's own limits still apply.
+   * Counts this test against the user's hour. Over the limit is 429. A limiter
+   * that errors fails CLOSED: the test is refused with 503, because letting
+   * it through would silently drop the 10-an-hour limit on a route that sends
+   * real messages.
    */
   private async takeSlot(userId: string): Promise<void> {
     let count: number;
@@ -168,7 +213,16 @@ export class TemplateTestSendService {
       this.logger.warn(
         `test-send limiter unavailable: ${err instanceof Error ? err.name : typeof err}`,
       );
-      return;
+      throw new HttpException(
+        {
+          statusCode: 503,
+          code: 'META_UNAVAILABLE',
+          // NEW copy: the table's META_UNAVAILABLE says "Couldn’t reach Meta",
+          // which is not what happened here.
+          message: 'Test sends are unavailable right now. Try again in a minute.',
+        },
+        503,
+      );
     }
     if (count > TEST_SEND_LIMIT) throw templateError('RATE_LIMITED');
   }

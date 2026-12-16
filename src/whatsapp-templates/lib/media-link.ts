@@ -25,11 +25,12 @@ export function publicHttpsHref(raw: unknown): string | null {
   }
   if (url.protocol !== 'https:') return null;
   if (url.username !== '' || url.password !== '') return null;
-  // `localhost.` (a trailing dot is the same name) must not slip past the checks.
+  // `localhost.` (a trailing dot is the same name) must not slip past the
+  // checks, however many dots are stacked on it.
   const host = url.hostname
     .replace(/^\[|\]$/g, '')
     .toLowerCase()
-    .replace(/\.$/, '');
+    .replace(/\.+$/, '');
   if (host === '' || host === 'localhost' || host.endsWith('.localhost'))
     return null;
   if (isIP(host) !== 0 && isPrivateAddress(host)) return null;

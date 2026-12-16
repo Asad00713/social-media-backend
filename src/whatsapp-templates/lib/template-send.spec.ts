@@ -1015,6 +1015,9 @@ describe('media link hardening', () => {
     ['localhost with a trailing dot', 'https://localhost./x'],
     ['a .localhost subdomain with a trailing dot', 'https://app.localhost./x'],
     ['a loopback IPv4 host with a trailing dot', 'https://127.0.0.1./x'],
+    ['localhost with stacked trailing dots', 'https://localhost../x'],
+    ['a .localhost subdomain with stacked trailing dots', 'https://app.localhost.../x'],
+    ['a loopback IPv4 host with stacked trailing dots', 'https://127.0.0.1../x'],
     ['not a URL', 'not a url'],
   ])('refuses %s in a header (value.format at header)', (_label, link) => {
     const out = compileSendComponents(IMAGE, withLink(link));

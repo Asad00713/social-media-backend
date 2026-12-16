@@ -125,6 +125,20 @@ const textOrNull = (v: unknown): string | null =>
   typeof v === 'string' && v.trim() !== '' ? v : null;
 
 /**
+ * A number, or a string that holds one. `''`, `true`, `[]` and `null` are not
+ * numbers even though `Number()` would turn them into 0 or 1. Null when there
+ * is no finite number to read.
+ */
+function numberOrNull(v: unknown): number | null {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'string' && v.trim() !== '') {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+/**
  * Flatten the `value.statuses[]` of a WhatsApp `messages` change into delivery
  * receipts. Separate from `parseWhatsAppMessages` (which skips status-only
  * callbacks) and from the template-field parser: statuses ride on the
@@ -150,12 +164,17 @@ export function parseWhatsAppStatuses(payload: any): ParsedWhatsAppStatus[] {
         if (!STATUS_VALUES.has(status)) continue;
         const messageId = typeof s?.id === 'string' ? s.id : '';
         if (messageId === '') continue;
-        const seconds = s?.timestamp == null ? Date.now() / 1000 : Number(s.timestamp);
-        if (!Number.isFinite(seconds)) continue;
+        // Missing means "now". Anything else must be a number or a numeric
+        // string, and must make a real Date (1e20 seconds does not).
+        const seconds =
+          s?.timestamp == null ? Date.now() / 1000 : numberOrNull(s.timestamp);
+        if (seconds === null) continue;
+        const timestamp = new Date(seconds * 1000);
+        if (Number.isNaN(timestamp.getTime())) continue;
         const errors: ParsedWhatsAppStatusError[] = [];
         for (const e of Array.isArray(s?.errors) ? s.errors : []) {
-          const code = Number(e?.code);
-          if (e?.code == null || !Number.isFinite(code)) continue;
+          const code = numberOrNull(e?.code);
+          if (code === null) continue;
           errors.push({
             code,
             title: textOrNull(e?.title),
@@ -167,7 +186,7 @@ export function parseWhatsAppStatuses(payload: any): ParsedWhatsAppStatus[] {
           phoneNumberId: String(phoneNumberId),
           messageId,
           status: status as ParsedWhatsAppStatus['status'],
-          timestamp: new Date(seconds * 1000),
+          timestamp,
           recipientId: String(s?.recipient_id ?? ''),
           errors,
         });

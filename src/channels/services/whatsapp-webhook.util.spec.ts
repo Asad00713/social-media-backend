@@ -246,8 +246,48 @@ describe('parseWhatsAppStatuses', () => {
     expect(parseWhatsAppStatuses(wrap([status({ id: undefined })]))).toEqual([]);
     expect(parseWhatsAppStatuses(wrap([status({ id: '' })]))).toEqual([]);
     expect(parseWhatsAppStatuses(wrap([status({ timestamp: 'soon' })]))).toEqual([]);
-    expect(parseWhatsAppStatuses(wrap([status({})], undefined))).toEqual([]);
+    // `undefined` would take wrap's '1010' default: pass the absent values.
+    expect(parseWhatsAppStatuses(wrap([status({})], null))).toEqual([]);
+    expect(parseWhatsAppStatuses(wrap([status({})], ''))).toEqual([]);
     expect(parseWhatsAppStatuses(wrap([null, 'x', 7]))).toEqual([]);
+  });
+
+  it.each([
+    ['an empty string', ''],
+    ['true', true],
+    ['an array', []],
+    ['an object', {}],
+    ['a number too large for a Date', 1e20],
+    ['a numeric string too large for a Date', '1e20'],
+    ['Infinity', Infinity],
+  ])('skips an entry whose timestamp is %s', (_name, timestamp) => {
+    expect(parseWhatsAppStatuses(wrap([status({ timestamp })]))).toEqual([]);
+  });
+
+  it('reads a timestamp given as a number or a numeric string, and a missing one as now', () => {
+    const [asNumber] = parseWhatsAppStatuses(
+      wrap([status({ timestamp: 1719400000 })]),
+    );
+    expect(asNumber.timestamp.toISOString()).toBe('2024-06-26T11:06:40.000Z');
+    const before = Date.now();
+    const [missing] = parseWhatsAppStatuses(
+      wrap([status({ timestamp: undefined })]),
+    );
+    expect(missing.timestamp.getTime()).toBeGreaterThanOrEqual(before - 1000);
+  });
+
+  it.each([
+    ['an empty string', ''],
+    ['true', true],
+    ['an array', []],
+    ['null', null],
+    ['text', 'abc'],
+    ['a blank string', '  '],
+  ])('drops an error whose code is %s, never reading it as 0 or 1', (_name, code) => {
+    const [f] = parseWhatsAppStatuses(
+      wrap([status({ status: 'failed', errors: [{ code }, { code: 131050 }] })]),
+    );
+    expect(f.errors.map((e) => e.code)).toEqual([131050]);
   });
 
   it('ignores another field and another object', () => {
