@@ -14,6 +14,15 @@ import { TemplatePickerService } from './services/template-picker.service';
 import { WabaResolver } from './waba-resolver.service';
 import { TemplateNamesService } from './template-names.service';
 import { TemplateNotifyService } from './template-notify.service';
+import { TemplateGraphClient } from './meta/template-graph.client';
+import { TemplateMediaService } from './services/template-media.service';
+import { TemplateReadinessService } from './services/template-readiness.service';
+import { TemplateWritesService } from './services/template-writes.service';
+import { TemplateGroupOpsService } from './services/template-group-ops.service';
+import { TemplateLibraryService } from './services/template-library.service';
+import { SavedPlacesService } from './services/saved-places.service';
+import { TemplateWriteRepository } from './repositories/template-write.repository';
+import { CloudflareR2Service } from '../media/cloudflare-r2.service';
 import { TemplateEventsService } from './template-events.service';
 import { TemplateSyncService } from './template-sync.service';
 import { TemplateWebhooksService } from './template-webhooks.service';
@@ -62,12 +71,23 @@ import { TemplateTestSendService } from './services/template-test-send.service';
     TemplateReadService,
     TemplateWebhooksService,
     TemplateNotifyService,
+    TemplateGraphClient,
+    // Its own instance, as maestro.module.ts does: MediaModule's controllers
+    // are not needed here, only the R2 client (stateless, env-configured).
+    CloudflareR2Service,
+    TemplateMediaService,
+    TemplateReadinessService,
     TemplateDraftsService,
     TemplateTestSendService,
     TemplatePickerService,
     // The test-send limiter's own Redis client, closed on shutdown.
     RedisClientProvider,
     RedisClientCloser,
+    TemplateWriteRepository,
+    TemplateWritesService,
+    TemplateGroupOpsService,
+    TemplateLibraryService,
+    SavedPlacesService,
   ],
   exports: [
     WhatsAppTemplatesService,
@@ -78,6 +98,7 @@ import { TemplateTestSendService } from './services/template-test-send.service';
     TemplateReadService,
     TemplateWebhooksService,
     TemplateNotifyService,
+    TemplateMediaService,
     TemplateDraftsService,
   ],
 })

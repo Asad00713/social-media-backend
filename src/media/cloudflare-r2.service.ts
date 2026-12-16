@@ -15,6 +15,7 @@ import {
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import * as crypto from 'crypto';
+import { MEDIA } from '../whatsapp-templates/whatsapp-template-limits';
 
 export interface PresignedUploadResult {
   /** Key inside the R2 bucket — store this on the inbox row metadata. */
@@ -39,7 +40,8 @@ export type R2MediaKind =
   | 'composer-image'
   | 'composer-thumbnail'
   | 'avatar'
-  | 'workspace-logo';
+  | 'workspace-logo'
+  | 'wa-template-media';
 
 const KIND_TO_PREFIX: Record<R2MediaKind, string> = {
   image: 'inbox/images',
@@ -73,6 +75,10 @@ const KIND_TO_PREFIX: Record<R2MediaKind, string> = {
   // be found by prefix. Separate from `avatars` so the two never share a
   // lifecycle rule.
   'workspace-logo': 'workspace-logos',
+  // A WhatsApp template's header sample (image, video or PDF). Its own
+  // prefix: the bytes go to Meta's Resumable Upload at submit and nowhere
+  // else, so a lifecycle rule can expire them apart from inbox media.
+  'wa-template-media': 'whatsapp/template-media',
 };
 
 /**
@@ -114,6 +120,9 @@ const MAX_BYTES: Record<R2MediaKind, number> = {
   // 2 MB, the same ceiling as an avatar: a logo is drawn at thumbnail size in
   // the sidebar, switcher and emails. PresignLogoDto enforces it first.
   'workspace-logo': 2 * 1024 * 1024,
+  // The largest template sample Meta takes (a PDF, 100 MB SI). The per-format
+  // caps (image 5 MB, video 16 MB) are checked first by TemplateMediaService.
+  'wa-template-media': MEDIA.DOCUMENT.maxBytes,
 };
 
 /** The five types LinkedIn's Documents API takes, without parameters. */
@@ -145,6 +154,9 @@ const ALLOWED_MIME: Record<R2MediaKind, RegExp> = {
   // PNG and JPEG only: a logo with transparency or a photo-like mark is
   // covered, and the WebP/GIF/HEIC decode and animation cases are not.
   'workspace-logo': /^image\/(png|jpeg)$/i,
+  // Every type a template header takes (MEDIA.*.mimeTypes), bare.
+  'wa-template-media':
+    /^(image\/(jpeg|png)|video\/(mp4|3gpp)|application\/pdf)$/i,
 };
 
 /**
@@ -643,6 +655,7 @@ const MIME_EXTENSIONS: Record<string, string> = {
   'video/mp4': '.mp4',
   'video/webm': '.webm',
   'video/quicktime': '.mov',
+  'video/3gpp': '.3gp',
   'application/pdf': '.pdf',
   'application/msword': '.doc',
   'application/vnd.ms-powerpoint': '.ppt',
