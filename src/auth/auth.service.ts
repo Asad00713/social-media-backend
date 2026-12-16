@@ -45,6 +45,7 @@ import { isEmailAllowlisted } from './allowlist';
 // A pure function, not MaestroModule: AuthModule must not import the agent's
 // module graph just to answer one boolean.
 import { isMaestroOpenForEnv } from '../maestro/maestro-launch';
+import { isDiscordOpenForEnv } from '../channels/discord-launch';
 import {
   MAX_CODE_ATTEMPTS,
   verificationCodeError,
@@ -92,6 +93,12 @@ export interface MeResponse {
    * (`MAESTRO_TESTER_EMAILS`). The list itself is never sent.
    */
   maestroEnabled: boolean;
+  /**
+   * Whether the Discord connect is open for THIS user while Discord is still
+   * "Coming soon": on for everyone (`DISCORD_ENABLED`), or this user is a
+   * listed tester (`DISCORD_TESTER_EMAILS`). The list itself is never sent.
+   */
+  discordEnabled: boolean;
 }
 
 @Injectable()
@@ -285,6 +292,7 @@ export class AuthService {
       lastAccessedWorkspace,
       isAllowlisted: isEmailAllowlisted(user.email, user.role),
       maestroEnabled: isMaestroOpenForEnv(user.email),
+      discordEnabled: isDiscordOpenForEnv(user.email),
     };
   }
 
