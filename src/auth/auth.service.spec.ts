@@ -793,3 +793,72 @@ describe('AuthService.whoAmI whatsappEnabled', () => {
     expect(JSON.stringify(me)).not.toContain('WHATSAPP_TESTER');
   });
 });
+
+describe('AuthService.whoAmI discordEnabled', () => {
+  const saved = {
+    enabled: process.env.DISCORD_ENABLED,
+    testers: process.env.DISCORD_TESTER_EMAILS,
+  };
+  afterEach(() => {
+    if (saved.enabled === undefined) delete process.env.DISCORD_ENABLED;
+    else process.env.DISCORD_ENABLED = saved.enabled;
+    if (saved.testers === undefined) delete process.env.DISCORD_TESTER_EMAILS;
+    else process.env.DISCORD_TESTER_EMAILS = saved.testers;
+  });
+
+  function meFor(email: string) {
+    const db = {
+      query: {
+        workspace: {
+          findMany: jest.fn().mockResolvedValue([]),
+          findFirst: jest.fn(),
+        },
+        workspaceInvitation: { findMany: jest.fn().mockResolvedValue([]) },
+      },
+    };
+    const usersService = {
+      findOne: jest.fn().mockResolvedValue({ id: 'u-1', email, role: 'USER' }),
+    };
+    return makeAuthService({ db, usersService }).service.whoAmI('u-1');
+  }
+
+  it('is false for everyone while Discord is off and no tester is listed', async () => {
+    delete process.env.DISCORD_ENABLED;
+    delete process.env.DISCORD_TESTER_EMAILS;
+    expect((await meFor('a@b.test')).discordEnabled).toBe(false);
+  });
+
+  it('is true for everyone when DISCORD_ENABLED is exactly "true"', async () => {
+    process.env.DISCORD_ENABLED = 'true';
+    delete process.env.DISCORD_TESTER_EMAILS;
+    expect((await meFor('a@b.test')).discordEnabled).toBe(true);
+    process.env.DISCORD_ENABLED = 'TRUE';
+    expect((await meFor('a@b.test')).discordEnabled).toBe(false);
+  });
+
+  it('is true only for a listed tester while off (case/whitespace ignored)', async () => {
+    delete process.env.DISCORD_ENABLED;
+    process.env.DISCORD_TESTER_EMAILS = ' other@b.test , A@B.Test ';
+    expect((await meFor('a@b.test')).discordEnabled).toBe(true);
+    expect((await meFor('nope@b.test')).discordEnabled).toBe(false);
+  });
+
+  it('is independent of the Maestro tester list', async () => {
+    delete process.env.DISCORD_ENABLED;
+    delete process.env.DISCORD_TESTER_EMAILS;
+    const savedMaestro = process.env.MAESTRO_TESTER_EMAILS;
+    process.env.MAESTRO_TESTER_EMAILS = 'a@b.test';
+    try {
+      expect((await meFor('a@b.test')).discordEnabled).toBe(false);
+    } finally {
+      if (savedMaestro === undefined) delete process.env.MAESTRO_TESTER_EMAILS;
+      else process.env.MAESTRO_TESTER_EMAILS = savedMaestro;
+    }
+  });
+
+  it('never carries the tester list itself', async () => {
+    process.env.DISCORD_TESTER_EMAILS = 'secret-discord@b.test,a@b.test';
+    const me = await meFor('a@b.test');
+    expect(JSON.stringify(me)).not.toContain('secret-discord');
+  });
+});
