@@ -805,4 +805,161 @@ describeDb('TemplateWriteRepository (database)', () => {
       );
     });
   });
+
+  // ------------------------------------------------------- library use
+
+  const libraryClaim = (w: World, over: { name?: string } = {}) => ({
+    workspaceId: w.ws,
+    channelId: w.chan,
+    wabaId: w.waba,
+    name: over.name ?? 'account_ready',
+    language: 'en_US',
+    category: 'UTILITY' as const,
+    templateType: 'DEFAULT' as const,
+    libraryTemplateName: 'account_creation_confirmation',
+    userId: w.userId,
+    submittedAt: SUBMITTED_AT,
+  });
+
+  it('insertLibraryClaim: a SUBMITTING row with submitted_at, the library name, creator and submitter; a second use of the name is name_taken', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const w = await world(client);
+
+      const claim = await repo.insertLibraryClaim(db, libraryClaim(w));
+      expect(claim).toEqual({ id: expect.any(String) });
+      const id = (claim as { id: string }).id;
+
+      const r = await client.query<Record<string, any>>(
+        `SELECT status, workspace_id, channel_id, waba_id, name, language,
+                category, requested_category, template_type, parameter_format,
+                library_template_name, created_by_user_id, submitted_by_user_id,
+                submitted_at, meta_template_id, spec, components
+           FROM whatsapp_message_templates WHERE id = $1`,
+        [id],
+      );
+      expect(r.rows[0]).toMatchObject({
+        status: 'SUBMITTING',
+        workspace_id: w.ws,
+        waba_id: w.waba,
+        name: 'account_ready',
+        language: 'en_US',
+        category: 'UTILITY',
+        requested_category: 'UTILITY',
+        template_type: 'DEFAULT',
+        parameter_format: 'POSITIONAL',
+        library_template_name: 'account_creation_confirmation',
+        created_by_user_id: w.userId,
+        submitted_by_user_id: w.userId,
+        meta_template_id: null,
+        spec: null,
+        components: [],
+      });
+      expect(Number(r.rows[0].channel_id)).toBe(w.chan);
+      expect(new Date(r.rows[0].submitted_at).toISOString()).toBe(
+        SUBMITTED_AT.toISOString(),
+      );
+
+      // The unique (workspace, WABA, name, language) index holds the name.
+      await expect(repo.insertLibraryClaim(db, libraryClaim(w))).resolves.toBe(
+        'name_taken',
+      );
+      // A savepoint: the transaction is still usable after the violation.
+      await expect(
+        repo.insertLibraryClaim(db, libraryClaim(w, { name: 'other_name' })),
+      ).resolves.toEqual({ id: expect.any(String) });
+    });
+  });
+
+  it('storeSubmitted on a library claim writes Meta’s components and spec; APPROVED sets first_approved_at', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const w = await world(client);
+      const { id } = (await repo.insertLibraryClaim(db, libraryClaim(w))) as {
+        id: string;
+      };
+      const components = [{ type: 'BODY', text: 'Hi {{1}}' }];
+
+      await expect(
+        repo.storeSubmitted(db, id, {
+          metaTemplateId: '784120339012',
+          status: 'APPROVED',
+          category: 'UTILITY',
+          parameterFormat: 'POSITIONAL',
+          ttlSeconds: null,
+          spec: { ...SPEC, category: 'UTILITY' },
+          templateType: 'DEFAULT',
+          components: components as never,
+        }),
+      ).resolves.toBe('stored');
+
+      const row = await rowOf(client, id);
+      expect(row).toMatchObject({
+        status: 'APPROVED',
+        meta_template_id: '784120339012',
+        components,
+      });
+      expect(row.first_approved_at).not.toBeNull();
+    });
+  });
+
+  it('storeSubmitted with a null spec (Meta’s row not read back) stores no spec and keeps components empty when none given', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const w = await world(client);
+      const { id } = (await repo.insertLibraryClaim(db, libraryClaim(w))) as {
+        id: string;
+      };
+
+      await repo.storeSubmitted(db, id, {
+        metaTemplateId: '784120339013',
+        status: 'PENDING',
+        category: 'UTILITY',
+        parameterFormat: null,
+        ttlSeconds: null,
+        spec: null,
+        templateType: 'DEFAULT',
+        components: [],
+      });
+
+      const r = await client.query<Record<string, any>>(
+        `SELECT status, spec, components, first_approved_at
+           FROM whatsapp_message_templates WHERE id = $1`,
+        [id],
+      );
+      expect(r.rows[0]).toEqual({
+        status: 'PENDING',
+        spec: null,
+        components: [],
+        first_approved_at: null,
+      });
+    });
+  });
+
+  it('deleteLibraryClaim removes only a claim still SUBMITTING without a Meta id', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const w = await world(client);
+      const { id: claimed } = (await repo.insertLibraryClaim(
+        db,
+        libraryClaim(w),
+      )) as { id: string };
+      const { id: adopted } = (await repo.insertLibraryClaim(
+        db,
+        libraryClaim(w, { name: 'adopted_one' }),
+      )) as { id: string };
+      // A sync adopted the second one meanwhile: it carries Meta's id.
+      await client.query(
+        `UPDATE whatsapp_message_templates
+            SET meta_template_id = '784120339014', status = 'APPROVED'
+          WHERE id = $1`,
+        [adopted],
+      );
+
+      await repo.deleteLibraryClaim(db, claimed);
+      await repo.deleteLibraryClaim(db, adopted);
+
+      const r = await client.query<{ id: string }>(
+        `SELECT id FROM whatsapp_message_templates WHERE id = ANY($1::uuid[])`,
+        [[claimed, adopted]],
+      );
+      expect(r.rows.map((x) => x.id)).toEqual([adopted]);
+    });
+  });
 });

@@ -18,6 +18,7 @@ import { TemplateMediaService } from './services/template-media.service';
 import { TemplateReadinessService } from './services/template-readiness.service';
 import { TemplateWritesService } from './services/template-writes.service';
 import { TemplateGroupOpsService } from './services/template-group-ops.service';
+import { TemplateLibraryService } from './services/template-library.service';
 import type { Readiness } from './types/readiness';
 import { TemplateDraftsService } from './template-drafts.service';
 import { TemplateNamesService } from './template-names.service';
@@ -66,7 +67,9 @@ type Handler =
   | 'submitDraft'
   | 'edit'
   | 'addLanguage'
-  | 'duplicate';
+  | 'duplicate'
+  | 'libraryPage'
+  | 'useLibraryTemplate';
 
 describe('WhatsAppTemplatesController', () => {
   let app: INestApplication<App>;
@@ -102,6 +105,7 @@ describe('WhatsAppTemplatesController', () => {
   const names = { check: jest.fn() };
   const drafts = { create: jest.fn(), update: jest.fn() };
   const writes = { submit: jest.fn(), edit: jest.fn() };
+  const library = { browse: jest.fn(), use: jest.fn() };
   // The launch guard is overridden; this flag closes it for one case.
   const launch = { open: true };
 
@@ -124,6 +128,7 @@ describe('WhatsAppTemplatesController', () => {
         { provide: TemplateNamesService, useValue: names },
         { provide: TemplateDraftsService, useValue: drafts },
         { provide: TemplateWritesService, useValue: writes },
+        { provide: TemplateLibraryService, useValue: library },
       ],
     })
       .overrideGuard(JwtAuthGuard)
@@ -204,6 +209,8 @@ describe('WhatsAppTemplatesController', () => {
     ['edit', 'channels:manage'],
     ['addLanguage', 'channels:manage'],
     ['duplicate', 'channels:manage'],
+    ['libraryPage', 'channels:manage'],
+    ['useLibraryTemplate', 'channels:manage'],
   ] as const)('%s requires %s', (m, cap) => {
     expect(capabilityOf(m)).toBe(cap);
   });
@@ -955,6 +962,204 @@ describe('WhatsAppTemplatesController', () => {
       expect(res.status).toBeGreaterThanOrEqual(400);
       expect(res.status).toBeLessThan(500);
       expect(r2.createPresignedUpload).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('GET library', () => {
+    const PAGE = { items: [], total: null, after: null };
+    const get = (query: Record<string, string>) =>
+      request(app.getHttpServer()).get(`${BASE}/library`).query(query);
+
+    it('a MEMBER reaches the library service, not GET /:id; en-US arrives as en_US', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      library.browse.mockResolvedValue(PAGE);
+      await get({
+        wabaId: '1234',
+        category: 'UTILITY',
+        language: 'en-US',
+        search: 'address',
+        topic: 'ACCOUNT_UPDATE',
+        after: 'c24',
+      }).expect(200, PAGE);
+      expect(library.browse).toHaveBeenCalledWith(WS, {
+        wabaId: '1234',
+        category: 'UTILITY',
+        language: 'en_US',
+        search: 'address',
+        topic: 'ACCOUNT_UPDATE',
+        after: 'c24',
+      });
+      expect(reads.getGroup).not.toHaveBeenCalled();
+    });
+
+    it('a topic Meta has not documented passes through if it is an enum', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      library.browse.mockResolvedValue(PAGE);
+      await get({
+        wabaId: '1234',
+        category: 'UTILITY',
+        topic: 'SOME_NEW_TOPIC',
+      }).expect(200);
+      expect(library.browse.mock.calls[0][1].topic).toBe('SOME_NEW_TOPIC');
+    });
+
+    it.each([
+      ['a label topic', { topic: 'Order management' }],
+      ['a lower-case topic', { topic: 'order_management' }],
+      ['MARKETING', { category: 'MARKETING' }],
+      ['no category', { category: undefined }],
+    ])(
+      '%s is 422 VALIDATION_FAILED and asks Meta nothing',
+      async (_, patch) => {
+        roles.getRole.mockResolvedValue('MEMBER');
+        const query: Record<string, string> = {
+          wabaId: '1234',
+          category: 'UTILITY',
+        };
+        for (const [k, v] of Object.entries(patch)) {
+          if (v === undefined) delete query[k];
+          else query[k] = v;
+        }
+        const res = await get(query).expect(422);
+        expect(res.body.code).toBe('VALIDATION_FAILED');
+        expect(library.browse).not.toHaveBeenCalled();
+      },
+    );
+
+    it('refuses a GUEST and asks Meta nothing', async () => {
+      await get({ wabaId: '1234', category: 'UTILITY' }).expect(403);
+      expect(library.browse).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('POST library/use', () => {
+    const BODY = {
+      wabaId: '1234',
+      libraryTemplateName: 'account_creation_confirmation',
+      name: 'account_ready',
+      language: 'en_US',
+      category: 'UTILITY',
+      buttonInputs: [
+        {
+          type: 'URL',
+          url: {
+            baseUrl: 'https://daybreak.co/verify',
+            urlSuffixExample: null,
+          },
+        },
+        { type: 'PHONE_NUMBER', phoneNumber: '+12025550134' },
+      ],
+    };
+    const use = (body: Record<string, unknown>) =>
+      request(app.getHttpServer()).post(`${BASE}/library/use`).send(body);
+
+    it('is 201 with the new row, as the caller', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      library.use.mockResolvedValue({
+        httpStatus: 201,
+        body: { id: ID, status: 'APPROVED' },
+      });
+      await use(BODY).expect(201, { id: ID, status: 'APPROVED' });
+      expect(library.use).toHaveBeenCalledWith(
+        WS,
+        'user-1',
+        expect.objectContaining({
+          libraryTemplateName: 'account_creation_confirmation',
+          buttonInputs: [
+            {
+              type: 'URL',
+              url: {
+                baseUrl: 'https://daybreak.co/verify',
+                urlSuffixExample: null,
+              },
+            },
+            { type: 'PHONE_NUMBER', phoneNumber: '+12025550134' },
+          ],
+        }),
+      );
+    });
+
+    it('is 202 with the row as it stands when Meta did not answer', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      library.use.mockResolvedValue({
+        httpStatus: 202,
+        body: { id: ID, status: 'SUBMITTING' },
+      });
+      await use(BODY).expect(202, { id: ID, status: 'SUBMITTING' });
+    });
+
+    it.each([
+      [
+        'an http base URL',
+        {
+          url: { baseUrl: 'http://daybreak.co/verify', urlSuffixExample: null },
+        },
+      ],
+      [
+        'a base URL already carrying {{1}}',
+        {
+          url: {
+            baseUrl: 'https://daybreak.co/{{1}}',
+            urlSuffixExample: '1042',
+          },
+        },
+      ],
+      [
+        'a suffix example with a space',
+        {
+          url: { baseUrl: 'https://daybreak.co/o/', urlSuffixExample: '10 42' },
+        },
+      ],
+      ['a URL input with no url', {}],
+    ])('%s is 422 VALIDATION_FAILED', async (_, patch) => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      const res = await use({
+        ...BODY,
+        buttonInputs: [{ type: 'URL', ...patch }],
+      }).expect(422);
+      expect(res.body.code).toBe('VALIDATION_FAILED');
+      expect(library.use).not.toHaveBeenCalled();
+    });
+
+    it.each(['+1 202 555 0134', '2025550134', '+1555', 'call me'])(
+      'phone %s (not E.164) is 422 VALIDATION_FAILED',
+      async (phoneNumber) => {
+        roles.getRole.mockResolvedValue('MEMBER');
+        const res = await use({
+          ...BODY,
+          buttonInputs: [{ type: 'PHONE_NUMBER', phoneNumber }],
+        }).expect(422);
+        expect(res.body.code).toBe('VALIDATION_FAILED');
+        expect(library.use).not.toHaveBeenCalled();
+      },
+    );
+
+    it('a MARKETING category is 422 VALIDATION_FAILED', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      const res = await use({ ...BODY, category: 'MARKETING' }).expect(422);
+      expect(res.body.code).toBe('VALIDATION_FAILED');
+    });
+
+    it('a GUEST cannot use a library template', async () => {
+      await use(BODY).expect(403);
+      expect(library.use).not.toHaveBeenCalled();
+    });
+
+    it('a service error keeps its envelope', async () => {
+      roles.getRole.mockResolvedValue('MEMBER');
+      library.use.mockRejectedValue(
+        templateError('NAME_TAKEN', {
+          params: { name: 'account_ready' },
+          details: { groupKey: '1234:account_ready' },
+        }),
+      );
+      const res = await use(BODY).expect(409);
+      expect(res.body).toEqual({
+        statusCode: 409,
+        code: 'NAME_TAKEN',
+        message: 'account_ready already exists. Add a language to it instead.',
+        details: { groupKey: '1234:account_ready' },
+      });
     });
   });
 });

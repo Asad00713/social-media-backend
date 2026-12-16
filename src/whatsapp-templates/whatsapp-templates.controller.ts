@@ -42,9 +42,12 @@ import { TemplateReadService } from './template-read.service';
 import { TemplateSyncService } from './template-sync.service';
 import { TemplateValidationFilter } from './whatsapp-template-errors';
 import { PresignTemplateMediaDto } from './dto/presign-template-media.dto';
+import { LibraryQueryDto } from './dto/library-query.dto';
 import { ReadinessQueryDto } from './dto/readiness-query.dto';
+import { UseLibraryTemplateDto } from './dto/use-library-template.dto';
 import { SubmitDraftDto } from './dto/submit-draft.dto';
 import { TemplateGroupOpsService } from './services/template-group-ops.service';
+import { TemplateLibraryService } from './services/template-library.service';
 import { TemplateMediaService } from './services/template-media.service';
 import { TemplateReadinessService } from './services/template-readiness.service';
 import { TemplateWritesService } from './services/template-writes.service';
@@ -71,7 +74,8 @@ function viewerOf(role: WorkspaceRole | 'SUPER_ADMIN' | undefined): Viewer {
  * and the Inbox plan feature. Guard order matters: the launch guard reads
  * `req.user` (JwtAuthGuard first); the role guard resolves the caller's role
  * before the plan guard runs. Static paths are declared before `:id` so
- * `accounts`, `name-availability` and `drafts` are never read as an id.
+ * `accounts`, `name-availability`, `readiness`, `library` and `drafts` are
+ * never read as an id.
  * Webhooks live on the webhooks controller and are never gated.
  */
 @Controller('workspaces/:workspaceId/whatsapp-templates')
@@ -93,6 +97,7 @@ export class WhatsAppTemplatesController {
     private readonly readinessService: TemplateReadinessService,
     private readonly writes: TemplateWritesService,
     private readonly groupOps: TemplateGroupOpsService,
+    private readonly library: TemplateLibraryService,
   ) {}
 
   @Get('accounts')
@@ -134,6 +139,37 @@ export class WhatsAppTemplatesController {
     return this.readinessService.get(workspaceId, query.wabaId, {
       fresh: query.fresh === '1',
     });
+  }
+
+  /**
+   * One page of Meta's template library (spec 5.13), with the acting token.
+   * Declared above `@Get(':id')` so `library` is never read as a template id.
+   */
+  @Get('library')
+  @RequireCapability('channels:manage')
+  async libraryPage(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @Query() query: LibraryQueryDto,
+  ) {
+    return this.library.browse(workspaceId, query);
+  }
+
+  /**
+   * Uses a library item unchanged (spec 5.13): 201 with the new row once
+   * Meta answered, 202 with the row as it stands (SUBMITTING) when it did
+   * not (reconcile #34).
+   */
+  @Post('library/use')
+  @RequireCapability('channels:manage')
+  async useLibraryTemplate(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @CurrentUser() user: AuthUser,
+    @Body() dto: UseLibraryTemplateDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const result = await this.library.use(workspaceId, user.userId, dto);
+    res.status(result.httpStatus);
+    return result.body;
   }
 
   @Post('sync')

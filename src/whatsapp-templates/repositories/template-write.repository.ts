@@ -13,6 +13,7 @@ import type { DbOrTx, DbType } from '../../drizzle/db';
 import {
   whatsappMessageTemplates,
   type NewWhatsAppMessageTemplate,
+  type WhatsAppTemplateComponent,
   type WhatsAppMessageTemplate,
   type WhatsAppTemplateCategory,
   type WhatsAppTemplateRowStatus,
@@ -62,10 +63,34 @@ export interface SubmittedTemplate {
   metaTemplateId: string;
   status: string;
   category: string;
-  parameterFormat: ParameterFormat;
+  /** Null (library use): Meta's row could not be read; the sync fills it. */
+  parameterFormat: ParameterFormat | null;
   ttlSeconds: number | null;
-  spec: TemplateSpec;
+  /** Null (library use): Meta's row could not be read or parsed. */
+  spec: TemplateSpec | null;
   templateType: TemplateType;
+  /**
+   * Meta's own components, read back after a library use. Left out on
+   * submit: our create body carries sample handles and is never stored.
+   */
+  components?: WhatsAppTemplateComponent[];
+}
+
+/** The SUBMITTING row a library use claims before Meta is called. */
+export interface LibraryClaimInput {
+  workspaceId: string;
+  /** The acting channel (spec 5.1). */
+  channelId: number;
+  wabaId: string;
+  name: string;
+  /** Meta's `_` form. */
+  language: string;
+  /** The category asked for; Meta's returned one replaces it. */
+  category: 'UTILITY' | 'AUTHENTICATION';
+  templateType: TemplateType;
+  libraryTemplateName: string;
+  userId: string;
+  submittedAt: Date;
 }
 
 /** What an accepted edit writes (spec 5.6.3). */
@@ -215,6 +240,7 @@ export class TemplateWriteRepository {
         ttlSeconds: s.ttlSeconds,
         spec: s.spec,
         templateType: s.templateType,
+        ...(s.components !== undefined && { components: s.components }),
         ...(approved && {
           firstApprovedAt: sql`COALESCE(${t.firstApprovedAt}, ${now})`,
         }),
@@ -240,6 +266,62 @@ export class TemplateWriteRepository {
       .where(and(eq(t.id, id), eq(t.metaTemplateId, s.metaTemplateId)))
       .returning({ id: t.id });
     return adopted.length > 0 ? 'adopted' : 'gone';
+  }
+
+  /**
+   * Library use (spec 5.13): a new row, SUBMITTING, with `submitted_at` in
+   * the same statement, before Meta is called. Like a submit claim it holds
+   * the (name, language) against a second use, and a sync adopts it or
+   * reverts it if Meta's answer never arrives. Inserted in its own
+   * transaction (a savepoint under a caller's): a unique violation answers
+   * `name_taken` and leaves the caller's work intact.
+   */
+  async insertLibraryClaim(
+    dbx: DbOrTx,
+    i: LibraryClaimInput,
+  ): Promise<{ id: string } | 'name_taken'> {
+    try {
+      const [inserted] = await (dbx as DbType).transaction((tx) =>
+        tx
+          .insert(t)
+          .values({
+            workspaceId: i.workspaceId,
+            channelId: i.channelId,
+            wabaId: i.wabaId,
+            name: i.name,
+            language: i.language,
+            category: i.category,
+            status: 'SUBMITTING',
+            templateType: i.templateType,
+            parameterFormat: 'POSITIONAL',
+            requestedCategory: i.category,
+            libraryTemplateName: i.libraryTemplateName,
+            createdByUserId: i.userId,
+            submittedByUserId: i.userId,
+            submittedAt: i.submittedAt,
+            lastEditedAt: i.submittedAt,
+            updatedAt: i.submittedAt,
+          })
+          .returning({ id: t.id }),
+      );
+      return { id: inserted.id };
+    } catch (err) {
+      if (isNameLangViolation(err)) return 'name_taken';
+      throw err;
+    }
+  }
+
+  /**
+   * Meta refused a library use: the claimed row goes, so nothing of the
+   * attempt stays. Only while it is still our SUBMITTING claim: a row a sync
+   * adopted (it carries Meta's id) is Meta's and stays.
+   */
+  async deleteLibraryClaim(dbx: DbOrTx, id: string): Promise<void> {
+    await dbx
+      .delete(t)
+      .where(
+        and(eq(t.id, id), eq(t.status, 'SUBMITTING'), isNull(t.metaTemplateId)),
+      );
   }
 
   /**

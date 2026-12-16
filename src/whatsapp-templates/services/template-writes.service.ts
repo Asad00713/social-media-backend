@@ -153,9 +153,18 @@ interface Claimed {
   counts: WabaCounts;
 }
 
-interface WabaCounts {
+/** The WABA's template count and Meta's cap, as the last sync saw them. */
+export interface WabaCounts {
   count: number | null;
   limit: number | null;
+}
+
+/** What the §5.0 copy of a Meta refusal needs to know about the template. */
+export interface RefusalContext {
+  workspaceId: string;
+  wabaId: string;
+  name: string;
+  counts: WabaCounts;
 }
 
 /**
@@ -229,17 +238,7 @@ export class TemplateWritesService {
     // Resolved once: the upload after the claim reuses it.
     const samples = await this.media.resolveSamples(workspaceId, spec);
 
-    const counts = await this.wabaCounts(workspaceId, row.wabaId);
-    if (
-      counts.count !== null &&
-      counts.limit !== null &&
-      counts.count >= counts.limit
-    ) {
-      throw templateError('TEMPLATE_LIMIT_REACHED', {
-        params: { count: counts.count, limit: counts.limit },
-        details: { count: counts.count, limit: counts.limit },
-      });
-    }
+    const counts = await this.refuseTemplateCap(workspaceId, row.wabaId);
 
     const acting = await this.wabas.resolveActing(workspaceId, row.wabaId);
     const submittedAt = new Date();
@@ -736,7 +735,7 @@ export class TemplateWritesService {
 
     const now = new Date();
     const lockedUntil = new Date(now.getTime() + NAME_LOCK_DAYS * DAY_MS);
-    const error = await this.exactCopy(c, mapped, lockedUntil, now);
+    const error = await this.refusalCopy(c, mapped, lockedUntil, now);
     await this.revert(c, error, mapped, lockedUntil);
     throw error;
   }
@@ -758,10 +757,10 @@ export class TemplateWritesService {
 
   /**
    * The §5.0 copy, rebuilt from the code: the mapper's text has no dates,
-   * counts or group key, and is only the fallback.
+   * counts or group key, and is only the fallback. Shared with library use.
    */
-  private async exactCopy(
-    c: Claimed,
+  async refusalCopy(
+    c: RefusalContext,
     mapped: MappedWriteError,
     lockedUntil: Date,
     now: Date,
@@ -824,10 +823,13 @@ export class TemplateWritesService {
 
   // ------------------------------------------------------------- checks
 
-  /** `locked` / `taken` / `invalid` are refused before Meta is asked. */
-  private async refuseUnavailableName(
+  /**
+   * `locked` / `taken` / `invalid` are refused before Meta is asked. Shared
+   * with library use, which has no row yet (no `excludeId`).
+   */
+  async refuseUnavailableName(
     workspaceId: string,
-    q: { wabaId: string; name: string; language: string; excludeId: string },
+    q: { wabaId: string; name: string; language: string; excludeId?: string },
   ): Promise<void> {
     const result = await this.names.check(workspaceId, q);
     switch (result.state) {
@@ -851,7 +853,7 @@ export class TemplateWritesService {
     }
   }
 
-  private nameTaken(
+  nameTaken(
     wabaId: string,
     name: string,
     groupKey = `${wabaId}:${name}`,
@@ -890,6 +892,29 @@ export class TemplateWritesService {
       MANAGER,
     );
     return templateError('DRAFT_CHANGED', { details: { current } });
+  }
+
+  /**
+   * 409 `TEMPLATE_LIMIT_REACHED` when the WABA is at Meta's cap, as the last
+   * sync saw it (unknown counts never refuse). Answers the counts, for the
+   * copy of a later Meta refusal. Shared with library use.
+   */
+  async refuseTemplateCap(
+    workspaceId: string,
+    wabaId: string,
+  ): Promise<WabaCounts> {
+    const counts = await this.wabaCounts(workspaceId, wabaId);
+    if (
+      counts.count !== null &&
+      counts.limit !== null &&
+      counts.count >= counts.limit
+    ) {
+      throw templateError('TEMPLATE_LIMIT_REACHED', {
+        params: { count: counts.count, limit: counts.limit },
+        details: { count: counts.count, limit: counts.limit },
+      });
+    }
+    return counts;
   }
 
   /** The WABA's template count and Meta's cap, as the last sync saw them. */
