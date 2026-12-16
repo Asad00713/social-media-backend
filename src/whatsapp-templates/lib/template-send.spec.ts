@@ -1131,3 +1131,92 @@ describe('media link hardening', () => {
     });
   });
 });
+
+describe('review minors of Task 2', () => {
+  it('sends positional parameters by ascending number, not by first appearance', () => {
+    const out = compileSendComponents(
+      rowOf([{ type: 'BODY', text: 'Order {{2}} for {{1}}' }]),
+      valuesOf([body('2', 'v2'), body('1', 'v1')]),
+    );
+    expect(out.issues).toEqual([]);
+    expect(out.components).toEqual([
+      {
+        type: 'body',
+        parameters: [
+          { type: 'text', text: 'v1' },
+          { type: 'text', text: 'v2' },
+        ],
+      },
+    ]);
+  });
+
+  it('keeps a NAMED template in the order the names appear', () => {
+    const out = compileSendComponents(
+      rowOf([{ type: 'BODY', text: '{{b}} then {{a}}' }], {
+        parameterFormat: 'NAMED',
+      }),
+      valuesOf([body('a', 'A'), body('b', 'B')]),
+    );
+    expect(out.components).toEqual([
+      {
+        type: 'body',
+        parameters: [
+          { type: 'text', parameter_name: 'b', text: 'B' },
+          { type: 'text', parameter_name: 'a', text: 'A' },
+        ],
+      },
+    ]);
+  });
+
+  it('treats a null buttonIndex and cardIndex like an absent one', () => {
+    const out = compileSendComponents(
+      rowOf([
+        { type: 'HEADER', format: 'TEXT', text: 'Hi {{1}}' },
+        { type: 'BODY', text: 'Order {{1}}' },
+      ]),
+      valuesOf([
+        {
+          component: 'HEADER',
+          key: '1',
+          value: 'Amy',
+          buttonIndex: null,
+          cardIndex: null,
+        } as unknown as Var,
+        {
+          component: 'BODY',
+          key: '1',
+          value: '#7',
+          buttonIndex: null,
+          cardIndex: null,
+        } as unknown as Var,
+      ]),
+    );
+    expect(out.issues).toEqual([]);
+    expect(out.components).toEqual([
+      { type: 'header', parameters: [{ type: 'text', text: 'Amy' }] },
+      { type: 'body', parameters: [{ type: 'text', text: '#7' }] },
+    ]);
+  });
+
+  describe('countAskInputs and a limited-time offer', () => {
+    const offer = (hasExpiration: boolean) => ({
+      type: 'LIMITED_TIME_OFFER',
+      limited_time_offer: { text: 'Soon', has_expiration: hasExpiration },
+    });
+
+    it('counts the offer only when it has an expiration (no spec)', () => {
+      expect(
+        countAskInputs(rowOf([offer(true)], { templateType: 'OTHER' })),
+      ).toBe(1);
+      expect(
+        countAskInputs(rowOf([offer(false)], { templateType: 'OTHER' })),
+      ).toBe(0);
+    });
+
+    it('counts the offer only when it has an expiration (with a spec)', () => {
+      const spec = specOf({});
+      expect(countAskInputs(rowOf([offer(true)], { spec }))).toBe(1);
+      expect(countAskInputs(rowOf([offer(false)], { spec }))).toBe(0);
+    });
+  });
+});

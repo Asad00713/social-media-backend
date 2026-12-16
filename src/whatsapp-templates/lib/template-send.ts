@@ -180,8 +180,9 @@ function findVariable(
     (v) =>
       v.component === match.component &&
       v.key === match.key &&
-      v.buttonIndex === match.buttonIndex &&
-      v.cardIndex === match.cardIndex,
+      // A client may send `null` for "none": same as absent.
+      (v.buttonIndex ?? null) === (match.buttonIndex ?? null) &&
+      (v.cardIndex ?? null) === (match.cardIndex ?? null),
   );
 }
 
@@ -329,7 +330,17 @@ function buildHeader(ctx: BuildCtx, part: Obj | undefined): BuiltHeader {
   return none;
 }
 
-/** Text params for every variable of `text`, in order of first appearance. */
+/**
+ * Meta matches a positional parameter by its place in the array, so `{{2}}`
+ * written before `{{1}}` must still go out second. Named keys keep the order
+ * of first appearance (they travel with their name).
+ */
+function sendOrder(keys: string[], isNamed: boolean): string[] {
+  if (isNamed || !keys.every((k) => DIGITS.test(k))) return keys;
+  return [...keys].sort((a, b) => Number(a) - Number(b));
+}
+
+/** Text params for every variable of `text`: numbered ones ascending, named ones as written. */
 function textParams(
   ctx: BuildCtx,
   text: string,
@@ -338,7 +349,7 @@ function textParams(
 ): { parameters: Record<string, unknown>[]; resolved: Map<string, string> } {
   const parameters: Record<string, unknown>[] = [];
   const resolved = new Map<string, string>();
-  for (const key of extractVariables(text, component)) {
+  for (const key of sendOrder(extractVariables(text, component), ctx.isNamed)) {
     const entry = findVariable(ctx.values, { component, key, cardIndex });
     const path =
       cardIndex === undefined
@@ -650,7 +661,8 @@ function hasCopyCode(spec: TemplateSpec, parts: Parts): boolean {
 /** How many values the agent must fill by hand before Send (the picker's `needsInput`). */
 export function countAskInputs(row: SendableRow): number {
   const parts = partsOf(row);
-  const lto = parts.lto === undefined ? 0 : 1;
+  // An offer with no countdown has nothing for the agent to fill.
+  const lto = parts.lto !== undefined && hasExpiration(parts.lto) ? 1 : 0;
   const spec = row.spec;
 
   if (spec) {
