@@ -48,7 +48,6 @@ import {
   templateError,
   validationFailed,
   type TemplateErrorBody,
-  type TemplateErrorCode,
 } from '../whatsapp-template-errors';
 import { NAME_LOCK_DAYS, NAME_MAX } from '../whatsapp-template-limits';
 import { TemplateMediaService } from './template-media.service';
@@ -794,7 +793,7 @@ export class TemplateWritesService {
   ): Promise<void> {
     const body = error.getResponse() as TemplateErrorBody;
     const lastSubmitError: SubmitError = {
-      code: (body.code ?? 'HEADER_UPLOAD_FAILED') as TemplateErrorCode,
+      code: body.code ?? 'HEADER_UPLOAD_FAILED',
       message: body.message,
       metaCode: mapped?.log.metaCode ?? null,
       metaSubcode: mapped?.log.subcode ?? null,

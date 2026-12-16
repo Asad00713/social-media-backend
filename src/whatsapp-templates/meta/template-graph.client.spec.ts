@@ -92,8 +92,11 @@ describe('TemplateGraphClient', () => {
     });
 
     it('reads the Graph version on every call', async () => {
-      fetchSpy.mockResolvedValue(
-        reply({ id: '1', status: 'PENDING', category: 'UTILITY' }),
+      // A fresh Response per call: a body can be read only once.
+      fetchSpy.mockImplementation(() =>
+        Promise.resolve(
+          reply({ id: '1', status: 'PENDING', category: 'UTILITY' }),
+        ),
       );
       await client.createTemplate('tok', '1234', body);
       expect(lastCall().url.startsWith(`${BASE}/`)).toBe(true);

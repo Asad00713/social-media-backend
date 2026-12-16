@@ -311,7 +311,8 @@ export class TemplateGraphClient {
       {
         method: 'POST',
         headers: { Authorization: `OAuth ${token}`, file_offset: '0' },
-        body: bytes,
+        // Buffer is an ArrayBuffer-backed Uint8Array here; TS types it wider.
+        body: bytes as Uint8Array<ArrayBuffer>,
         timeoutMs: META_UPLOAD_TIMEOUT_MS,
       },
     );

@@ -178,7 +178,7 @@ function metaCall() {
   return {
     url,
     method: init.method,
-    body: JSON.parse(String(init.body)) as Record<string, unknown>,
+    body: JSON.parse(init.body as string) as Record<string, unknown>,
     auth: (init.headers as Record<string, string>).Authorization,
   };
 }

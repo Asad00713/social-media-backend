@@ -513,7 +513,12 @@ describeDb('TemplateWriteRepository (database)', () => {
       await service.delete(w.ws, en, 'all');
 
       // One delete per owned language, each by its own id.
-      expect(graph.deleteTemplate.mock.calls).toEqual([
+      // (The rows share one created_at, so the call order is by random id.)
+      expect(
+        [...graph.deleteTemplate.mock.calls].sort((a, b) =>
+          String(a[3]).localeCompare(String(b[3])),
+        ),
+      ).toEqual([
         ['tok', w.waba, 'weekend_box', '1'],
         ['tok', w.waba, 'weekend_box', '2'],
       ]);

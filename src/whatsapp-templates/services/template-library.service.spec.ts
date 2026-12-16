@@ -208,7 +208,7 @@ function call(i: number) {
   return {
     url,
     method: init.method ?? 'GET',
-    body: init.body ? (JSON.parse(String(init.body)) as unknown) : undefined,
+    body: init.body ? (JSON.parse(init.body as string) as unknown) : undefined,
     auth: (init.headers as Record<string, string>).Authorization,
   };
 }
