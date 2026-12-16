@@ -28,11 +28,28 @@ const MIGRATIONS_DIR = join(
   'migrations',
 );
 
+/** The owner's own database. HARD RULE: no spec touches it, not even in a
+ *  transaction that always rolls back. */
+const OWNER_DATABASE_NAME = 'schedura';
+
+/** Throws before any connection is made if `url` names the owner's database. */
+export function assertNotOwnerDatabase(url: string | undefined): void {
+  if (!url) throw new Error('DATABASE_URL is not set');
+  const name = decodeURIComponent(new URL(url).pathname.replace(/^\//, ''));
+  if (name.toLowerCase() === OWNER_DATABASE_NAME) {
+    throw new Error(
+      `Refusing to run DB specs against the "${OWNER_DATABASE_NAME}" database. ` +
+        'Point DATABASE_URL at a scratch database.',
+    );
+  }
+}
+
 export function assertLocalDatabase(
   url: string | undefined,
   env: NodeJS.ProcessEnv = process.env,
 ): string {
   if (!url) throw new Error('DATABASE_URL is not set');
+  assertNotOwnerDatabase(url);
   const parsed = new URL(url);
   const host = parsed.hostname;
   if (!LOCAL_HOSTS.has(host)) {

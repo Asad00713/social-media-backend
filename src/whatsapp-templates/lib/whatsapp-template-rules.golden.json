@@ -1,0 +1,1858 @@
+[
+  {
+    "id": "C1",
+    "spec": {
+      "version": 1,
+      "category": "MARKETING",
+      "type": "DEFAULT",
+      "parameterFormat": "POSITIONAL",
+      "header": {
+        "format": "TEXT",
+        "text": "The weekend box is back"
+      },
+      "body": {
+        "text": "Hi {{1}}, the weekend pastry box is back. Use code {{2}} for 10% off this week."
+      },
+      "footer": {
+        "text": "Reply STOP to opt out"
+      },
+      "buttons": [
+        {
+          "type": "QUICK_REPLY",
+          "text": "Remind me Saturday"
+        },
+        {
+          "type": "URL",
+          "text": "Order now",
+          "url": "https://daybreak.co/weekend-box",
+          "urlType": "STATIC"
+        },
+        {
+          "type": "PHONE_NUMBER",
+          "text": "Call us",
+          "phoneNumber": "+12025550134"
+        }
+      ],
+      "variables": [
+        {
+          "component": "BODY",
+          "key": "1",
+          "sample": "Sara",
+          "fillFrom": {
+            "kind": "contact.first_name"
+          }
+        },
+        {
+          "component": "BODY",
+          "key": "2",
+          "sample": "BOX10",
+          "fillFrom": {
+            "kind": "ask"
+          }
+        }
+      ],
+      "carousel": null,
+      "catalog": null,
+      "callPermission": false,
+      "otp": null,
+      "ttlSeconds": null,
+      "categoryHintDismissedFor": null
+    },
+    "expect": {
+      "name.free": {
+        "state": "ok"
+      },
+      "samples.all": {
+        "state": "ok"
+      },
+      "body.edges": {
+        "state": "ok"
+      },
+      "body.adjacent": {
+        "state": "ok"
+      },
+      "body.density": {
+        "state": "ok"
+      },
+      "marketing.optout": {
+        "state": "ok",
+        "sub": "Recommended for marketing."
+      }
+    }
+  },
+  {
+    "id": "C1b",
+    "spec": {
+      "version": 1,
+      "category": "MARKETING",
+      "type": "DEFAULT",
+      "parameterFormat": "POSITIONAL",
+      "header": null,
+      "body": {
+        "text": "{{1}} box is back {{2}}"
+      },
+      "footer": null,
+      "buttons": [],
+      "variables": [
+        {
+          "component": "BODY",
+          "key": "1",
+          "sample": "",
+          "fillFrom": {
+            "kind": "contact.first_name"
+          }
+        },
+        {
+          "component": "BODY",
+          "key": "2",
+          "sample": "",
+          "fillFrom": {
+            "kind": "ask"
+          }
+        }
+      ],
+      "carousel": null,
+      "catalog": null,
+      "callPermission": false,
+      "otp": null,
+      "ttlSeconds": null,
+      "categoryHintDismissedFor": null
+    },
+    "expect": {
+      "name.free": {
+        "state": "ok"
+      },
+      "samples.all": {
+        "state": "bad",
+        "sub": "{{1}} and {{2}} have none."
+      },
+      "body.edges": {
+        "state": "bad",
+        "sub": "Add words before {{1}} and after {{2}}."
+      },
+      "body.adjacent": {
+        "state": "ok"
+      },
+      "body.density": {
+        "state": "bad",
+        "sub": "About 3 more words for 2 variables."
+      },
+      "marketing.optout": {
+        "state": "warn",
+        "sub": "Add “Reply STOP to opt out” to the footer."
+      }
+    }
+  },
+  {
+    "id": "C6a",
+    "spec": {
+      "version": 1,
+      "category": "UTILITY",
+      "type": "DEFAULT",
+      "parameterFormat": "POSITIONAL",
+      "header": null,
+      "body": {
+        "text": "Thanks for your order, {{1}}! Use code {{2}} for 20% off your next coffee."
+      },
+      "footer": null,
+      "buttons": [],
+      "variables": [
+        {
+          "component": "BODY",
+          "key": "1",
+          "sample": "Sara",
+          "fillFrom": {
+            "kind": "contact.first_name"
+          }
+        },
+        {
+          "component": "BODY",
+          "key": "2",
+          "sample": "THANKS20",
+          "fillFrom": {
+            "kind": "ask"
+          }
+        }
+      ],
+      "carousel": null,
+      "catalog": null,
+      "callPermission": false,
+      "otp": null,
+      "ttlSeconds": null,
+      "categoryHintDismissedFor": null
+    },
+    "expect": {
+      "name.free": {
+        "state": "ok"
+      },
+      "samples.all": {
+        "state": "ok"
+      },
+      "body.edges": {
+        "state": "ok"
+      },
+      "body.adjacent": {
+        "state": "ok"
+      },
+      "body.density": {
+        "state": "ok"
+      },
+      "utility.reads": {
+        "state": "warn",
+        "sub": "Promotional words found."
+      }
+    }
+  },
+  {
+    "id": "C6a-kept",
+    "spec": {
+      "version": 1,
+      "category": "UTILITY",
+      "type": "DEFAULT",
+      "parameterFormat": "POSITIONAL",
+      "header": null,
+      "body": {
+        "text": "Thanks for your order, {{1}}! Use code {{2}} for 20% off your next coffee."
+      },
+      "footer": null,
+      "buttons": [],
+      "variables": [
+        {
+          "component": "BODY",
+          "key": "1",
+          "sample": "Sara",
+          "fillFrom": {
+            "kind": "contact.first_name"
+          }
+        },
+        {
+          "component": "BODY",
+          "key": "2",
+          "sample": "THANKS20",
+          "fillFrom": {
+            "kind": "ask"
+          }
+        }
+      ],
+      "carousel": null,
+      "catalog": null,
+      "callPermission": false,
+      "otp": null,
+      "ttlSeconds": null,
+      "categoryHintDismissedFor": "3270be6b"
+    },
+    "expect": {
+      "name.free": {
+        "state": "ok"
+      },
+      "samples.all": {
+        "state": "ok"
+      },
+      "body.edges": {
+        "state": "ok"
+      },
+      "body.adjacent": {
+        "state": "ok"
+      },
+      "body.density": {
+        "state": "ok"
+      },
+      "utility.reads": {
+        "state": "ok"
+      }
+    }
+  },
+  {
+    "id": "E1e",
+    "spec": {
+      "version": 1,
+      "category": "UTILITY",
+      "type": "DEFAULT",
+      "parameterFormat": "POSITIONAL",
+      "header": null,
+      "body": {
+        "text": "Hi {{1}}, your order is ready for pickup at {{2}}"
+      },
+      "footer": null,
+      "buttons": [],
+      "variables": [
+        {
+          "component": "BODY",
+          "key": "1",
+          "sample": "Sara",
+          "fillFrom": {
+            "kind": "contact.first_name"
+          }
+        },
+        {
+          "component": "BODY",
+          "key": "2",
+          "sample": "Elm St",
+          "fillFrom": {
+            "kind": "ask"
+          }
+        }
+      ],
+      "carousel": null,
+      "catalog": null,
+      "callPermission": false,
+      "otp": null,
+      "ttlSeconds": null,
+      "categoryHintDismissedFor": null
+    },
+    "expect": {
+      "name.free": {
+        "state": "ok"
+      },
+      "samples.all": {
+        "state": "ok"
+      },
+      "body.edges": {
+        "state": "bad",
+        "sub": "Add words after {{2}}."
+      },
+      "body.adjacent": {
+        "state": "ok"
+      },
+      "body.density": {
+        "state": "ok"
+      },
+      "utility.reads": {
+        "state": "ok"
+      }
+    }
+  },
+  {
+    "id": "ADJ",
+    "spec": {
+      "version": 1,
+      "category": "UTILITY",
+      "type": "DEFAULT",
+      "parameterFormat": "POSITIONAL",
+      "header": null,
+      "body": {
+        "text": "Hi {{1}} {{2}} thanks for coming in today friend"
+      },
+      "footer": null,
+      "buttons": [],
+      "variables": [
+        {
+          "component": "BODY",
+          "key": "1",
+          "sample": "Sara",
+          "fillFrom": {
+            "kind": "contact.first_name"
+          }
+        },
+        {
+          "component": "BODY",
+          "key": "2",
+          "sample": "Ahmed",
+          "fillFrom": {
+            "kind": "ask"
+          }
+        }
+      ],
+      "carousel": null,
+      "catalog": null,
+      "callPermission": false,
+      "otp": null,
+      "ttlSeconds": null,
+      "categoryHintDismissedFor": null
+    },
+    "expect": {
+      "name.free": {
+        "state": "ok"
+      },
+      "samples.all": {
+        "state": "ok"
+      },
+      "body.edges": {
+        "state": "ok"
+      },
+      "body.adjacent": {
+        "state": "bad",
+        "sub": "Put words between {{1}} and {{2}}."
+      },
+      "body.density": {
+        "state": "ok"
+      },
+      "utility.reads": {
+        "state": "ok"
+      }
+    }
+  },
+  {
+    "id": "HDR-EMPTY",
+    "spec": {
+      "version": 1,
+      "category": "MARKETING",
+      "type": "DEFAULT",
+      "parameterFormat": "POSITIONAL",
+      "header": {
+        "format": "TEXT",
+        "text": ""
+      },
+      "body": {
+        "text": "Hi {{1}}, the weekend pastry box is back. Use code {{2}} for 10% off this week."
+      },
+      "footer": {
+        "text": "Reply STOP to opt out"
+      },
+      "buttons": [
+        {
+          "type": "QUICK_REPLY",
+          "text": "Remind me Saturday"
+        },
+        {
+          "type": "URL",
+          "text": "Order now",
+          "url": "https://daybreak.co/weekend-box",
+          "urlType": "STATIC"
+        },
+        {
+          "type": "PHONE_NUMBER",
+          "text": "Call us",
+          "phoneNumber": "+12025550134"
+        }
+      ],
+      "variables": [
+        {
+          "component": "BODY",
+          "key": "1",
+          "sample": "Sara",
+          "fillFrom": {
+            "kind": "contact.first_name"
+          }
+        },
+        {
+          "component": "BODY",
+          "key": "2",
+          "sample": "BOX10",
+          "fillFrom": {
+            "kind": "ask"
+          }
+        }
+      ],
+      "carousel": null,
+      "catalog": null,
+      "callPermission": false,
+      "otp": null,
+      "ttlSeconds": null,
+      "categoryHintDismissedFor": null
+    },
+    "expect": {
+      "name.free": {
+        "state": "ok"
+      },
+      "samples.all": {
+        "state": "ok"
+      },
+      "body.edges": {
+        "state": "ok"
+      },
+      "body.adjacent": {
+        "state": "ok"
+      },
+      "body.density": {
+        "state": "ok"
+      },
+      "marketing.optout": {
+        "state": "ok",
+        "sub": "Recommended for marketing."
+      }
+    },
+    "issues": [
+      {
+        "path": "header.text",
+        "rule": "header.text.required"
+      }
+    ]
+  },
+  {
+    "id": "BTN-EMPTY",
+    "spec": {
+      "version": 1,
+      "category": "MARKETING",
+      "type": "DEFAULT",
+      "parameterFormat": "POSITIONAL",
+      "header": {
+        "format": "TEXT",
+        "text": "The weekend box is back"
+      },
+      "body": {
+        "text": "Hi {{1}}, the weekend pastry box is back. Use code {{2}} for 10% off this week."
+      },
+      "footer": {
+        "text": "Reply STOP to opt out"
+      },
+      "buttons": [
+        {
+          "type": "QUICK_REPLY",
+          "text": ""
+        },
+        {
+          "type": "URL",
+          "text": "Order now",
+          "url": "https://daybreak.co/weekend-box",
+          "urlType": "STATIC"
+        },
+        {
+          "type": "PHONE_NUMBER",
+          "text": "Call us",
+          "phoneNumber": "+12025550134"
+        }
+      ],
+      "variables": [
+        {
+          "component": "BODY",
+          "key": "1",
+          "sample": "Sara",
+          "fillFrom": {
+            "kind": "contact.first_name"
+          }
+        },
+        {
+          "component": "BODY",
+          "key": "2",
+          "sample": "BOX10",
+          "fillFrom": {
+            "kind": "ask"
+          }
+        }
+      ],
+      "carousel": null,
+      "catalog": null,
+      "callPermission": false,
+      "otp": null,
+      "ttlSeconds": null,
+      "categoryHintDismissedFor": null
+    },
+    "expect": {
+      "name.free": {
+        "state": "ok"
+      },
+      "samples.all": {
+        "state": "ok"
+      },
+      "body.edges": {
+        "state": "ok"
+      },
+      "body.adjacent": {
+        "state": "ok"
+      },
+      "body.density": {
+        "state": "ok"
+      },
+      "marketing.optout": {
+        "state": "ok",
+        "sub": "Recommended for marketing."
+      }
+    },
+    "issues": [
+      {
+        "path": "buttons.0.text",
+        "rule": "button.text.required"
+      }
+    ]
+  },
+  {
+    "id": "CARD-EMPTY",
+    "spec": {
+      "version": 1,
+      "category": "MARKETING",
+      "type": "CAROUSEL",
+      "parameterFormat": "POSITIONAL",
+      "header": null,
+      "body": {
+        "text": "Three new drinks this week. Swipe to see them."
+      },
+      "footer": null,
+      "buttons": [],
+      "variables": [],
+      "carousel": {
+        "cards": [
+          {
+            "header": {
+              "format": "IMAGE",
+              "sample": {
+                "source": "upload",
+                "r2Key": "wa-samples/weekend-box.jpg",
+                "url": "https://cdn.example.test/wa-samples/weekend-box.jpg",
+                "name": "weekend-box.jpg",
+                "mimeType": "image/jpeg",
+                "sizeBytes": 412000,
+                "width": 1080,
+                "height": 1080
+              },
+              "whenSending": "template_file"
+            },
+            "body": {
+              "text": "Maple oat latte"
+            },
+            "buttons": [
+              {
+                "type": "URL",
+                "text": "Order",
+                "url": "https://daybreak.co/menu",
+                "urlType": "STATIC"
+              }
+            ]
+          },
+          {
+            "header": {
+              "format": "IMAGE",
+              "sample": {
+                "source": "upload",
+                "r2Key": "wa-samples/weekend-box.jpg",
+                "url": "https://cdn.example.test/wa-samples/weekend-box.jpg",
+                "name": "weekend-box.jpg",
+                "mimeType": "image/jpeg",
+                "sizeBytes": 412000,
+                "width": 1080,
+                "height": 1080
+              },
+              "whenSending": "template_file"
+            },
+            "body": {
+              "text": ""
+            },
+            "buttons": [
+              {
+                "type": "URL",
+                "text": "Order",
+                "url": "https://daybreak.co/menu",
+                "urlType": "STATIC"
+              }
+            ]
+          },
+          {
+            "header": {
+              "format": "IMAGE",
+              "sample": {
+                "source": "upload",
+                "r2Key": "wa-samples/weekend-box.jpg",
+                "url": "https://cdn.example.test/wa-samples/weekend-box.jpg",
+                "name": "weekend-box.jpg",
+                "mimeType": "image/jpeg",
+                "sizeBytes": 412000,
+                "width": 1080,
+                "height": 1080
+              },
+              "whenSending": "template_file"
+            },
+            "body": {
+              "text": "Cortado"
+            },
+            "buttons": [
+              {
+                "type": "URL",
+                "text": "Order",
+                "url": "https://daybreak.co/menu",
+                "urlType": "STATIC"
+              }
+            ]
+          }
+        ]
+      },
+      "catalog": null,
+      "callPermission": false,
+      "otp": null,
+      "ttlSeconds": null,
+      "categoryHintDismissedFor": null
+    },
+    "expect": {
+      "name.free": {
+        "state": "ok"
+      },
+      "marketing.optout": {
+        "state": "warn",
+        "sub": "Add “Reply STOP to opt out” to the footer."
+      },
+      "body.text": {
+        "state": "ok"
+      },
+      "cards.min": {
+        "state": "ok"
+      },
+      "cards.media": {
+        "state": "ok"
+      },
+      "cards.same": {
+        "state": "ok"
+      }
+    },
+    "issues": [
+      {
+        "path": "carousel.cards.1.body.text",
+        "rule": "card.body.required"
+      }
+    ]
+  },
+  {
+    "id": "CAT-HEADER",
+    "spec": {
+      "version": 1,
+      "category": "MARKETING",
+      "type": "CATALOG",
+      "parameterFormat": "POSITIONAL",
+      "header": {
+        "format": "TEXT",
+        "text": "Fresh beans"
+      },
+      "body": {
+        "text": "Fresh beans every Saturday. Browse this week’s roasts."
+      },
+      "footer": {
+        "text": "Daybreak Coffee · Elm St"
+      },
+      "buttons": [
+        {
+          "type": "CATALOG",
+          "text": "View catalog"
+        }
+      ],
+      "variables": [],
+      "carousel": null,
+      "catalog": {
+        "format": "CATALOG"
+      },
+      "callPermission": false,
+      "otp": null,
+      "ttlSeconds": null,
+      "categoryHintDismissedFor": null
+    },
+    "expect": {
+      "name.free": {
+        "state": "ok"
+      },
+      "ready.catalog": {
+        "state": "ok"
+      },
+      "body.text": {
+        "state": "ok"
+      }
+    },
+    "issues": [
+      {
+        "path": "header",
+        "rule": "header.catalog.none"
+      }
+    ]
+  },
+  {
+    "id": "DENS-1",
+    "spec": {
+      "version": 1,
+      "category": "UTILITY",
+      "type": "DEFAULT",
+      "parameterFormat": "POSITIONAL",
+      "header": null,
+      "body": {
+        "text": "Hi {{1}} ok"
+      },
+      "footer": null,
+      "buttons": [],
+      "variables": [
+        {
+          "component": "BODY",
+          "key": "1",
+          "sample": "Sara",
+          "fillFrom": {
+            "kind": "ask"
+          }
+        }
+      ],
+      "carousel": null,
+      "catalog": null,
+      "callPermission": false,
+      "otp": null,
+      "ttlSeconds": null,
+      "categoryHintDismissedFor": null
+    },
+    "expect": {
+      "name.free": {
+        "state": "ok"
+      },
+      "samples.all": {
+        "state": "ok"
+      },
+      "body.edges": {
+        "state": "ok"
+      },
+      "body.adjacent": {
+        "state": "ok"
+      },
+      "body.density": {
+        "state": "bad",
+        "sub": "About 1 more word for 1 variable."
+      },
+      "utility.reads": {
+        "state": "ok"
+      }
+    }
+  },
+  {
+    "id": "DENS-PUNCT",
+    "spec": {
+      "version": 1,
+      "category": "UTILITY",
+      "type": "DEFAULT",
+      "parameterFormat": "POSITIONAL",
+      "header": null,
+      "body": {
+        "text": "Hi , {{1}} ok"
+      },
+      "footer": null,
+      "buttons": [],
+      "variables": [
+        {
+          "component": "BODY",
+          "key": "1",
+          "sample": "Sara",
+          "fillFrom": {
+            "kind": "ask"
+          }
+        }
+      ],
+      "carousel": null,
+      "catalog": null,
+      "callPermission": false,
+      "otp": null,
+      "ttlSeconds": null,
+      "categoryHintDismissedFor": null
+    },
+    "expect": {
+      "name.free": {
+        "state": "ok"
+      },
+      "samples.all": {
+        "state": "ok"
+      },
+      "body.edges": {
+        "state": "ok"
+      },
+      "body.adjacent": {
+        "state": "ok"
+      },
+      "body.density": {
+        "state": "bad",
+        "sub": "About 1 more word for 1 variable."
+      },
+      "utility.reads": {
+        "state": "ok"
+      }
+    }
+  },
+  {
+    "id": "DENS-REPEAT",
+    "spec": {
+      "version": 1,
+      "category": "UTILITY",
+      "type": "DEFAULT",
+      "parameterFormat": "POSITIONAL",
+      "header": null,
+      "body": {
+        "text": "Hi {{1}} and {{1}} again today"
+      },
+      "footer": null,
+      "buttons": [],
+      "variables": [
+        {
+          "component": "BODY",
+          "key": "1",
+          "sample": "Sara",
+          "fillFrom": {
+            "kind": "ask"
+          }
+        }
+      ],
+      "carousel": null,
+      "catalog": null,
+      "callPermission": false,
+      "otp": null,
+      "ttlSeconds": null,
+      "categoryHintDismissedFor": null
+    },
+    "expect": {
+      "name.free": {
+        "state": "ok"
+      },
+      "samples.all": {
+        "state": "ok"
+      },
+      "body.edges": {
+        "state": "ok"
+      },
+      "body.adjacent": {
+        "state": "ok"
+      },
+      "body.density": {
+        "state": "ok"
+      },
+      "utility.reads": {
+        "state": "ok"
+      }
+    }
+  },
+  {
+    "id": "CARD-EDGES",
+    "spec": {
+      "version": 1,
+      "category": "MARKETING",
+      "type": "CAROUSEL",
+      "parameterFormat": "POSITIONAL",
+      "header": null,
+      "body": {
+        "text": "Three new drinks this week. Swipe to see them."
+      },
+      "footer": null,
+      "buttons": [],
+      "variables": [
+        {
+          "component": "CARD_BODY",
+          "key": "1",
+          "cardIndex": 1,
+          "sample": "Maple oat latte",
+          "fillFrom": {
+            "kind": "ask"
+          }
+        }
+      ],
+      "carousel": {
+        "cards": [
+          {
+            "header": {
+              "format": "IMAGE",
+              "sample": {
+                "source": "upload",
+                "r2Key": "wa-samples/weekend-box.jpg",
+                "url": "https://cdn.example.test/wa-samples/weekend-box.jpg",
+                "name": "weekend-box.jpg",
+                "mimeType": "image/jpeg",
+                "sizeBytes": 412000,
+                "width": 1080,
+                "height": 1080
+              },
+              "whenSending": "template_file"
+            },
+            "body": {
+              "text": "Maple oat latte"
+            },
+            "buttons": [
+              {
+                "type": "URL",
+                "text": "Order",
+                "url": "https://daybreak.co/menu",
+                "urlType": "STATIC"
+              }
+            ]
+          },
+          {
+            "header": {
+              "format": "IMAGE",
+              "sample": {
+                "source": "upload",
+                "r2Key": "wa-samples/weekend-box.jpg",
+                "url": "https://cdn.example.test/wa-samples/weekend-box.jpg",
+                "name": "weekend-box.jpg",
+                "mimeType": "image/jpeg",
+                "sizeBytes": 412000,
+                "width": 1080,
+                "height": 1080
+              },
+              "whenSending": "template_file"
+            },
+            "body": {
+              "text": "{{1}} is on the menu today"
+            },
+            "buttons": [
+              {
+                "type": "URL",
+                "text": "Order",
+                "url": "https://daybreak.co/menu",
+                "urlType": "STATIC"
+              }
+            ]
+          },
+          {
+            "header": {
+              "format": "IMAGE",
+              "sample": {
+                "source": "upload",
+                "r2Key": "wa-samples/weekend-box.jpg",
+                "url": "https://cdn.example.test/wa-samples/weekend-box.jpg",
+                "name": "weekend-box.jpg",
+                "mimeType": "image/jpeg",
+                "sizeBytes": 412000,
+                "width": 1080,
+                "height": 1080
+              },
+              "whenSending": "template_file"
+            },
+            "body": {
+              "text": "Cortado"
+            },
+            "buttons": [
+              {
+                "type": "URL",
+                "text": "Order",
+                "url": "https://daybreak.co/menu",
+                "urlType": "STATIC"
+              }
+            ]
+          }
+        ]
+      },
+      "catalog": null,
+      "callPermission": false,
+      "otp": null,
+      "ttlSeconds": null,
+      "categoryHintDismissedFor": null
+    },
+    "expect": {
+      "name.free": {
+        "state": "ok"
+      },
+      "samples.all": {
+        "state": "ok"
+      },
+      "body.edges": {
+        "state": "bad",
+        "sub": "Add words before {{1}}."
+      },
+      "body.adjacent": {
+        "state": "ok"
+      },
+      "body.density": {
+        "state": "ok"
+      },
+      "marketing.optout": {
+        "state": "warn",
+        "sub": "Add “Reply STOP to opt out” to the footer."
+      },
+      "body.text": {
+        "state": "ok"
+      },
+      "cards.min": {
+        "state": "ok"
+      },
+      "cards.media": {
+        "state": "ok"
+      },
+      "cards.same": {
+        "state": "ok"
+      }
+    }
+  },
+  {
+    "id": "NAMED-ADJ",
+    "spec": {
+      "version": 1,
+      "category": "UTILITY",
+      "type": "DEFAULT",
+      "parameterFormat": "NAMED",
+      "header": null,
+      "body": {
+        "text": "Hi {{first_name}} {{last_name}} thanks for coming in today friend"
+      },
+      "footer": null,
+      "buttons": [],
+      "variables": [
+        {
+          "component": "BODY",
+          "key": "first_name",
+          "sample": "Sara",
+          "fillFrom": {
+            "kind": "ask"
+          }
+        },
+        {
+          "component": "BODY",
+          "key": "last_name",
+          "sample": "Khan",
+          "fillFrom": {
+            "kind": "ask"
+          }
+        }
+      ],
+      "carousel": null,
+      "catalog": null,
+      "callPermission": false,
+      "otp": null,
+      "ttlSeconds": null,
+      "categoryHintDismissedFor": null
+    },
+    "expect": {
+      "name.free": {
+        "state": "ok"
+      },
+      "samples.all": {
+        "state": "ok"
+      },
+      "body.edges": {
+        "state": "ok"
+      },
+      "body.adjacent": {
+        "state": "bad",
+        "sub": "Put words between {{first_name}} and {{last_name}}."
+      },
+      "body.density": {
+        "state": "ok"
+      },
+      "utility.reads": {
+        "state": "ok"
+      }
+    }
+  },
+  {
+    "id": "CARD-NOBTN",
+    "spec": {
+      "version": 1,
+      "category": "MARKETING",
+      "type": "CAROUSEL",
+      "parameterFormat": "POSITIONAL",
+      "header": null,
+      "body": {
+        "text": "Three new drinks this week. Swipe to see them."
+      },
+      "footer": null,
+      "buttons": [],
+      "variables": [],
+      "carousel": {
+        "cards": [
+          {
+            "header": {
+              "format": "IMAGE",
+              "sample": {
+                "source": "upload",
+                "r2Key": "wa-samples/weekend-box.jpg",
+                "url": "https://cdn.example.test/wa-samples/weekend-box.jpg",
+                "name": "weekend-box.jpg",
+                "mimeType": "image/jpeg",
+                "sizeBytes": 412000,
+                "width": 1080,
+                "height": 1080
+              },
+              "whenSending": "template_file"
+            },
+            "body": {
+              "text": "Maple oat latte"
+            },
+            "buttons": []
+          },
+          {
+            "header": {
+              "format": "IMAGE",
+              "sample": {
+                "source": "upload",
+                "r2Key": "wa-samples/weekend-box.jpg",
+                "url": "https://cdn.example.test/wa-samples/weekend-box.jpg",
+                "name": "weekend-box.jpg",
+                "mimeType": "image/jpeg",
+                "sizeBytes": 412000,
+                "width": 1080,
+                "height": 1080
+              },
+              "whenSending": "template_file"
+            },
+            "body": {
+              "text": "Iced cardamom chai"
+            },
+            "buttons": []
+          }
+        ]
+      },
+      "catalog": null,
+      "callPermission": false,
+      "otp": null,
+      "ttlSeconds": null,
+      "categoryHintDismissedFor": null
+    },
+    "expect": {
+      "name.free": {
+        "state": "ok"
+      },
+      "marketing.optout": {
+        "state": "warn",
+        "sub": "Add “Reply STOP to opt out” to the footer."
+      },
+      "body.text": {
+        "state": "ok"
+      },
+      "cards.min": {
+        "state": "ok"
+      },
+      "cards.media": {
+        "state": "ok"
+      },
+      "cards.same": {
+        "state": "ok"
+      }
+    },
+    "issues": [
+      {
+        "path": "carousel.cards.0.buttons",
+        "rule": "card.buttons.required"
+      },
+      {
+        "path": "carousel.cards.1.buttons",
+        "rule": "card.buttons.required"
+      }
+    ]
+  },
+  {
+    "id": "CAR-TOP",
+    "spec": {
+      "version": 1,
+      "category": "MARKETING",
+      "type": "CAROUSEL",
+      "parameterFormat": "POSITIONAL",
+      "header": {
+        "format": "TEXT",
+        "text": "Hello"
+      },
+      "body": {
+        "text": "Three new drinks this week. Swipe to see them."
+      },
+      "footer": {
+        "text": "Daybreak Coffee"
+      },
+      "buttons": [
+        {
+          "type": "QUICK_REPLY",
+          "text": "Hi"
+        }
+      ],
+      "variables": [],
+      "carousel": {
+        "cards": [
+          {
+            "header": {
+              "format": "IMAGE",
+              "sample": {
+                "source": "upload",
+                "r2Key": "wa-samples/weekend-box.jpg",
+                "url": "https://cdn.example.test/wa-samples/weekend-box.jpg",
+                "name": "weekend-box.jpg",
+                "mimeType": "image/jpeg",
+                "sizeBytes": 412000,
+                "width": 1080,
+                "height": 1080
+              },
+              "whenSending": "template_file"
+            },
+            "body": {
+              "text": "Maple oat latte"
+            },
+            "buttons": [
+              {
+                "type": "URL",
+                "text": "Order",
+                "url": "https://daybreak.co/menu",
+                "urlType": "STATIC"
+              }
+            ]
+          },
+          {
+            "header": {
+              "format": "IMAGE",
+              "sample": {
+                "source": "upload",
+                "r2Key": "wa-samples/weekend-box.jpg",
+                "url": "https://cdn.example.test/wa-samples/weekend-box.jpg",
+                "name": "weekend-box.jpg",
+                "mimeType": "image/jpeg",
+                "sizeBytes": 412000,
+                "width": 1080,
+                "height": 1080
+              },
+              "whenSending": "template_file"
+            },
+            "body": {
+              "text": "Iced cardamom chai"
+            },
+            "buttons": [
+              {
+                "type": "URL",
+                "text": "Order",
+                "url": "https://daybreak.co/menu",
+                "urlType": "STATIC"
+              }
+            ]
+          },
+          {
+            "header": {
+              "format": "IMAGE",
+              "sample": {
+                "source": "upload",
+                "r2Key": "wa-samples/weekend-box.jpg",
+                "url": "https://cdn.example.test/wa-samples/weekend-box.jpg",
+                "name": "weekend-box.jpg",
+                "mimeType": "image/jpeg",
+                "sizeBytes": 412000,
+                "width": 1080,
+                "height": 1080
+              },
+              "whenSending": "template_file"
+            },
+            "body": {
+              "text": "Cortado"
+            },
+            "buttons": [
+              {
+                "type": "URL",
+                "text": "Order",
+                "url": "https://daybreak.co/menu",
+                "urlType": "STATIC"
+              }
+            ]
+          }
+        ]
+      },
+      "catalog": null,
+      "callPermission": false,
+      "otp": null,
+      "ttlSeconds": null,
+      "categoryHintDismissedFor": null
+    },
+    "expect": {
+      "name.free": {
+        "state": "ok"
+      },
+      "marketing.optout": {
+        "state": "warn",
+        "sub": "Add “Reply STOP to opt out” to the footer."
+      },
+      "body.text": {
+        "state": "ok"
+      },
+      "cards.min": {
+        "state": "ok"
+      },
+      "cards.media": {
+        "state": "ok"
+      },
+      "cards.same": {
+        "state": "ok"
+      }
+    },
+    "issues": [
+      {
+        "path": "header",
+        "rule": "carousel.top.none"
+      },
+      {
+        "path": "footer.text",
+        "rule": "carousel.top.none"
+      },
+      {
+        "path": "buttons",
+        "rule": "carousel.top.none"
+      }
+    ]
+  },
+  {
+    "id": "FTR-EMPTY",
+    "spec": {
+      "version": 1,
+      "category": "MARKETING",
+      "type": "DEFAULT",
+      "parameterFormat": "POSITIONAL",
+      "header": {
+        "format": "TEXT",
+        "text": "The weekend box is back"
+      },
+      "body": {
+        "text": "Hi {{1}}, the weekend pastry box is back. Use code {{2}} for 10% off this week."
+      },
+      "footer": {
+        "text": ""
+      },
+      "buttons": [
+        {
+          "type": "QUICK_REPLY",
+          "text": "Remind me Saturday"
+        },
+        {
+          "type": "URL",
+          "text": "Order now",
+          "url": "https://daybreak.co/weekend-box",
+          "urlType": "STATIC"
+        },
+        {
+          "type": "PHONE_NUMBER",
+          "text": "Call us",
+          "phoneNumber": "+12025550134"
+        }
+      ],
+      "variables": [
+        {
+          "component": "BODY",
+          "key": "1",
+          "sample": "Sara",
+          "fillFrom": {
+            "kind": "contact.first_name"
+          }
+        },
+        {
+          "component": "BODY",
+          "key": "2",
+          "sample": "BOX10",
+          "fillFrom": {
+            "kind": "ask"
+          }
+        }
+      ],
+      "carousel": null,
+      "catalog": null,
+      "callPermission": false,
+      "otp": null,
+      "ttlSeconds": null,
+      "categoryHintDismissedFor": null
+    },
+    "expect": {
+      "name.free": {
+        "state": "ok"
+      },
+      "samples.all": {
+        "state": "ok"
+      },
+      "body.edges": {
+        "state": "ok"
+      },
+      "body.adjacent": {
+        "state": "ok"
+      },
+      "body.density": {
+        "state": "ok"
+      },
+      "marketing.optout": {
+        "state": "warn",
+        "sub": "Add “Reply STOP to opt out” to the footer."
+      }
+    },
+    "issues": [
+      {
+        "path": "footer.text",
+        "rule": "footer.required"
+      }
+    ]
+  },
+  {
+    "id": "BRACE-SPACED",
+    "spec": {
+      "version": 1,
+      "category": "UTILITY",
+      "type": "DEFAULT",
+      "parameterFormat": "POSITIONAL",
+      "header": null,
+      "body": {
+        "text": "Hi {{ 1 }} your order is ready for pickup today."
+      },
+      "footer": null,
+      "buttons": [],
+      "variables": [
+        {
+          "component": "BODY",
+          "key": "1",
+          "sample": "Sara",
+          "fillFrom": {
+            "kind": "ask"
+          }
+        }
+      ],
+      "carousel": null,
+      "catalog": null,
+      "callPermission": false,
+      "otp": null,
+      "ttlSeconds": null,
+      "categoryHintDismissedFor": null
+    },
+    "expect": {
+      "name.free": {
+        "state": "ok"
+      },
+      "samples.all": {
+        "state": "ok"
+      },
+      "body.edges": {
+        "state": "ok"
+      },
+      "body.adjacent": {
+        "state": "ok"
+      },
+      "body.density": {
+        "state": "ok"
+      },
+      "utility.reads": {
+        "state": "ok"
+      }
+    },
+    "issues": [
+      {
+        "path": "body.text",
+        "rule": "body.braces"
+      }
+    ]
+  },
+  {
+    "id": "BRACE-TRIPLE",
+    "spec": {
+      "version": 1,
+      "category": "UTILITY",
+      "type": "DEFAULT",
+      "parameterFormat": "POSITIONAL",
+      "header": null,
+      "body": {
+        "text": "Hi {{{1}}} your order is ready for pickup today."
+      },
+      "footer": null,
+      "buttons": [],
+      "variables": [
+        {
+          "component": "BODY",
+          "key": "1",
+          "sample": "Sara",
+          "fillFrom": {
+            "kind": "ask"
+          }
+        }
+      ],
+      "carousel": null,
+      "catalog": null,
+      "callPermission": false,
+      "otp": null,
+      "ttlSeconds": null,
+      "categoryHintDismissedFor": null
+    },
+    "expect": {
+      "name.free": {
+        "state": "ok"
+      },
+      "samples.all": {
+        "state": "ok"
+      },
+      "body.edges": {
+        "state": "ok"
+      },
+      "body.adjacent": {
+        "state": "ok"
+      },
+      "body.density": {
+        "state": "ok"
+      },
+      "utility.reads": {
+        "state": "ok"
+      }
+    },
+    "issues": [
+      {
+        "path": "body.text",
+        "rule": "body.braces"
+      }
+    ]
+  },
+  {
+    "id": "HDR-NEWLINE",
+    "spec": {
+      "version": 1,
+      "category": "MARKETING",
+      "type": "DEFAULT",
+      "parameterFormat": "POSITIONAL",
+      "header": {
+        "format": "TEXT",
+        "text": "The weekend\nbox is back"
+      },
+      "body": {
+        "text": "Hi {{1}}, the weekend pastry box is back. Use code {{2}} for 10% off this week."
+      },
+      "footer": {
+        "text": "Reply STOP to opt out"
+      },
+      "buttons": [
+        {
+          "type": "QUICK_REPLY",
+          "text": "Remind me Saturday"
+        },
+        {
+          "type": "URL",
+          "text": "Order now",
+          "url": "https://daybreak.co/weekend-box",
+          "urlType": "STATIC"
+        },
+        {
+          "type": "PHONE_NUMBER",
+          "text": "Call us",
+          "phoneNumber": "+12025550134"
+        }
+      ],
+      "variables": [
+        {
+          "component": "BODY",
+          "key": "1",
+          "sample": "Sara",
+          "fillFrom": {
+            "kind": "contact.first_name"
+          }
+        },
+        {
+          "component": "BODY",
+          "key": "2",
+          "sample": "BOX10",
+          "fillFrom": {
+            "kind": "ask"
+          }
+        }
+      ],
+      "carousel": null,
+      "catalog": null,
+      "callPermission": false,
+      "otp": null,
+      "ttlSeconds": null,
+      "categoryHintDismissedFor": null
+    },
+    "expect": {
+      "name.free": {
+        "state": "ok"
+      },
+      "samples.all": {
+        "state": "ok"
+      },
+      "body.edges": {
+        "state": "ok"
+      },
+      "body.adjacent": {
+        "state": "ok"
+      },
+      "body.density": {
+        "state": "ok"
+      },
+      "marketing.optout": {
+        "state": "ok",
+        "sub": "Recommended for marketing."
+      }
+    },
+    "issues": [
+      {
+        "path": "header.text",
+        "rule": "header.text.newline"
+      }
+    ]
+  },
+  {
+    "id": "BTN-DUP",
+    "spec": {
+      "version": 1,
+      "category": "MARKETING",
+      "type": "DEFAULT",
+      "parameterFormat": "POSITIONAL",
+      "header": {
+        "format": "TEXT",
+        "text": "The weekend box is back"
+      },
+      "body": {
+        "text": "Hi {{1}}, the weekend pastry box is back. Use code {{2}} for 10% off this week."
+      },
+      "footer": {
+        "text": "Reply STOP to opt out"
+      },
+      "buttons": [
+        {
+          "type": "QUICK_REPLY",
+          "text": "Order now"
+        },
+        {
+          "type": "URL",
+          "text": "Order now",
+          "url": "https://daybreak.co/weekend-box",
+          "urlType": "STATIC"
+        },
+        {
+          "type": "PHONE_NUMBER",
+          "text": "Call us",
+          "phoneNumber": "+12025550134"
+        }
+      ],
+      "variables": [
+        {
+          "component": "BODY",
+          "key": "1",
+          "sample": "Sara",
+          "fillFrom": {
+            "kind": "contact.first_name"
+          }
+        },
+        {
+          "component": "BODY",
+          "key": "2",
+          "sample": "BOX10",
+          "fillFrom": {
+            "kind": "ask"
+          }
+        }
+      ],
+      "carousel": null,
+      "catalog": null,
+      "callPermission": false,
+      "otp": null,
+      "ttlSeconds": null,
+      "categoryHintDismissedFor": null
+    },
+    "expect": {
+      "name.free": {
+        "state": "ok"
+      },
+      "samples.all": {
+        "state": "ok"
+      },
+      "body.edges": {
+        "state": "ok"
+      },
+      "body.adjacent": {
+        "state": "ok"
+      },
+      "body.density": {
+        "state": "ok"
+      },
+      "marketing.optout": {
+        "state": "ok",
+        "sub": "Recommended for marketing."
+      }
+    },
+    "issues": [
+      {
+        "path": "buttons.1.text",
+        "rule": "button.text.duplicate"
+      }
+    ]
+  },
+  {
+    "id": "CARD-MEDIA",
+    "spec": {
+      "version": 1,
+      "category": "MARKETING",
+      "type": "CAROUSEL",
+      "parameterFormat": "POSITIONAL",
+      "header": null,
+      "body": {
+        "text": "Three new drinks this week. Swipe to see them."
+      },
+      "footer": null,
+      "buttons": [],
+      "variables": [],
+      "carousel": {
+        "cards": [
+          {
+            "header": {
+              "format": "IMAGE",
+              "sample": {
+                "source": "upload",
+                "r2Key": "wa-samples/weekend-box.jpg",
+                "url": "https://cdn.example.test/wa-samples/weekend-box.jpg",
+                "name": "weekend-box.jpg",
+                "mimeType": "image/jpeg",
+                "sizeBytes": 412000,
+                "width": 1080,
+                "height": 1080
+              },
+              "whenSending": "template_file"
+            },
+            "body": {
+              "text": "Maple oat latte"
+            },
+            "buttons": [
+              {
+                "type": "URL",
+                "text": "Order",
+                "url": "https://daybreak.co/menu",
+                "urlType": "STATIC"
+              }
+            ]
+          },
+          {
+            "header": {
+              "format": "IMAGE",
+              "sample": {
+                "source": "upload",
+                "r2Key": "wa-samples/weekend-box.jpg",
+                "url": "https://cdn.example.test/wa-samples/weekend-box.jpg",
+                "name": "weekend-box.gif",
+                "mimeType": "image/gif",
+                "sizeBytes": 412000,
+                "width": 1080,
+                "height": 1080
+              },
+              "whenSending": "template_file"
+            },
+            "body": {
+              "text": "Iced cardamom chai"
+            },
+            "buttons": [
+              {
+                "type": "URL",
+                "text": "Order",
+                "url": "https://daybreak.co/menu",
+                "urlType": "STATIC"
+              }
+            ]
+          },
+          {
+            "header": {
+              "format": "IMAGE",
+              "sample": {
+                "source": "upload",
+                "r2Key": "wa-samples/weekend-box.jpg",
+                "url": "https://cdn.example.test/wa-samples/weekend-box.jpg",
+                "name": "weekend-box.jpg",
+                "mimeType": "image/jpeg",
+                "sizeBytes": 412000,
+                "width": 1080,
+                "height": 1080
+              },
+              "whenSending": "template_file"
+            },
+            "body": {
+              "text": "Cortado"
+            },
+            "buttons": [
+              {
+                "type": "URL",
+                "text": "Order",
+                "url": "https://daybreak.co/menu",
+                "urlType": "STATIC"
+              }
+            ]
+          }
+        ]
+      },
+      "catalog": null,
+      "callPermission": false,
+      "otp": null,
+      "ttlSeconds": null,
+      "categoryHintDismissedFor": null
+    },
+    "expect": {
+      "name.free": {
+        "state": "ok"
+      },
+      "marketing.optout": {
+        "state": "warn",
+        "sub": "Add “Reply STOP to opt out” to the footer."
+      },
+      "body.text": {
+        "state": "ok"
+      },
+      "cards.min": {
+        "state": "ok"
+      },
+      "cards.media": {
+        "state": "bad",
+        "sub": "Card 2’s file was refused. Pick a JPG or PNG under 5 MB."
+      },
+      "cards.same": {
+        "state": "ok"
+      }
+    }
+  }
+]

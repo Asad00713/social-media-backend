@@ -1,6 +1,7 @@
 import {
   ConflictException,
   ForbiddenException,
+  HttpStatus,
   Injectable,
   Logger,
   NotFoundException,
@@ -50,6 +51,7 @@ import { InboxNotifyService } from './conversations/services/inbox-notify.servic
 import { SendLockService } from './conversations/services/send-lock.service';
 import {
   ChannelNotConnectedError,
+  InboxSendError,
   ReplyWindowClosedError,
   withSendError,
 } from './conversations/lib/send-error';
@@ -58,7 +60,29 @@ import { messageEntryOf } from './conversations/lib/timeline-entry';
 import { isContentRedacted } from './conversations/lib/content-redaction';
 import type { SyncIntent } from './conversations/lib/lifecycle';
 import { computeLegacyCounts } from './legacy-counts';
+import {
+  findMetaTemplateByName,
+  findTemplateById,
+} from '../whatsapp-templates/whatsapp-template-lookup';
 import { whatsappMessageTemplates } from '../drizzle/schema/whatsapp-templates.schema';
+import type { WhatsAppMessageTemplate } from '../drizzle/schema/whatsapp-templates.schema';
+import { isMetaGraphError } from '../channels/services/meta-graph';
+import { formatTemplateDate } from '../whatsapp-templates/lib/template-dates';
+import {
+  sendErrorMetaOf,
+  sendErrorOf,
+} from '../whatsapp-templates/lib/send-errors';
+import {
+  compileSendComponents,
+  renderTemplateMessage,
+  sendSupport,
+} from '../whatsapp-templates/lib/template-send';
+import {
+  templateError,
+  validationFailed,
+} from '../whatsapp-templates/whatsapp-template-errors';
+import type { TemplateSendValues } from '../whatsapp-templates/types/send-contract';
+import { decodeDmThreadKey } from './conversations/lib/thread-key';
 import type { ResolvedChannel } from './adapters/inbox-adapter.interface';
 import { InboxFolder, InboxSort } from './dto/list-comments.dto';
 import { InjectQueue } from '@nestjs/bullmq';
@@ -2955,25 +2979,12 @@ export class InboxService {
     };
   }
 
-  /**
-   * Decode a DM thread key `<channelId>:<conversationId>` — note that
-   * conversationId itself may contain colons (e.g. FB `<pageId>:<psid>`), so
-   * we only split on the first colon.
-   */
+  /** See `decodeDmThreadKey` in conversations/lib/thread-key.ts. */
   private decodeDmThreadKey(threadKey: string): {
     channelId: number;
     conversationId: string;
   } {
-    const idx = threadKey.indexOf(':');
-    if (idx <= 0) {
-      throw new BadRequestException('Invalid DM thread key');
-    }
-    const channelId = Number(threadKey.slice(0, idx));
-    const conversationId = threadKey.slice(idx + 1);
-    if (!Number.isFinite(channelId) || !conversationId) {
-      throw new BadRequestException('Invalid DM thread key');
-    }
-    return { channelId, conversationId };
+    return decodeDmThreadKey(threadKey);
   }
 
   /**
@@ -3576,13 +3587,23 @@ export class InboxService {
    * conversation once the 24-hour reply window has closed, so unlike `sendDm`
    * it does NOT check `getReplyWindowState` — that's exactly the state this
    * exists to escape. Only WhatsApp implements template sends today.
+   *
+   * The template is named either by `templateId` (new clients, with `values`)
+   * or by `{ name, language }` (the legacy body: no values, so only a template
+   * without variables can go out). The row is found by the channel's WABA, never
+   * by the channel itself: a thread on a second number of the same WABA must
+   * find the row stored on the first.
    */
   async sendDmTemplate(
     workspaceId: string,
     userId: string,
     threadKey: string,
-    name: string,
-    language: string,
+    input: {
+      templateId?: string;
+      name?: string;
+      language?: string;
+      values?: TemplateSendValues;
+    },
     opts: SendOptions = {},
   ): Promise<DmMessageDto> {
     await this.assertWorkspaceAccess(workspaceId, userId);
@@ -3609,56 +3630,137 @@ export class InboxService {
       );
     }
 
-    // Guard against sending an unapproved template — Meta rejects these
-    // anyway, but failing early here beats a raw Graph API error surfacing.
-    const template = await db.query.whatsappMessageTemplates.findFirst({
-      where: and(
-        eq(whatsappMessageTemplates.workspaceId, workspaceId),
-        eq(whatsappMessageTemplates.channelId, channelId),
-        eq(whatsappMessageTemplates.name, name),
-        eq(whatsappMessageTemplates.language, language),
-      ),
-    });
-    if (!template) {
-      throw new BadRequestException(
-        `Template '${name}' (${language}) not found for this channel`,
-      );
+    // Guard against sending a template Meta would refuse: failing early here
+    // beats a raw Graph API error. Templates are stored once per WABA, not per
+    // number, so the lookup keys on the channel's WABA.
+    const wabaId =
+      typeof channelRow.metadata?.wabaId === 'string'
+        ? channelRow.metadata.wabaId
+        : null;
+    let found: WhatsAppMessageTemplate | undefined;
+    if (wabaId) {
+      if (input.templateId != null) {
+        found = await findTemplateById({
+          workspaceId,
+          wabaId,
+          id: String(input.templateId),
+        });
+      } else if (input.name !== undefined && input.language !== undefined) {
+        // A legacy body: `en-US` is stored as `en_US`.
+        found = await findMetaTemplateByName({
+          workspaceId,
+          wabaId,
+          name: input.name,
+          language: input.language.replace(/-/g, '_'),
+        });
+      }
+    }
+    if (!found) throw templateError('TEMPLATE_NOT_FOUND');
+    const template: WhatsAppMessageTemplate = found;
+    if (template.category === 'AUTHENTICATION') {
+      throw validationFailed([
+        {
+          path: 'templateId',
+          rule: 'send.authentication',
+          message: 'Login codes are sent by your app, not from Inbox.',
+        },
+      ]);
     }
     if (template.status !== 'APPROVED') {
-      throw new BadRequestException(
-        `Template '${name}' (${language}) is not approved (status: ${template.status})`,
-      );
+      throw templateError('TEMPLATE_NOT_SENDABLE', {
+        details: { status: template.status },
+      });
     }
+    if (sendSupport(template) !== 'ok') {
+      throw templateError('TEMPLATE_NOT_SENDABLE', {
+        details: { status: template.status, reason: 'UNSUPPORTED_TYPE' },
+      });
+    }
+
+    // A legacy body carries no values: a template without variables compiles
+    // to no components, one with variables is refused here, naming them.
+    const values: TemplateSendValues = input.values ?? { variables: [] };
+    const compiled = compileSendComponents(template, values);
+    if (compiled.issues.length > 0) throw validationFailed(compiled.issues);
+    const rendered = renderTemplateMessage(template, values);
 
     const channel = await this.sendStep(() =>
       this.resolveChannel(channelId, workspaceId, true),
     );
-    const created = await this.sendStep(() =>
-      adapter.sendTemplateDm!(channel, conversationId, name, language),
-    );
-    // From here on the template is delivered (I1): no step below may fail
-    // the call.
-    const myIdentity =
-      (await this.afterDelivery('DM identity read', () =>
-        this.loadMyDmIdentity(channelId),
-      )) ?? dmIdentityOfChannel(channel);
+    // One send at a time per conversation, the same lock `sendDm` takes: a
+    // double click on "Send right away" must not send two billed messages.
+    const { created, newRow, myIdentity } = await this.sendLock.withSendLock(
+      `${channelId}:${conversationId}`,
+      userId,
+      async () => {
+        const created = await this.sendStep(async () => {
+          try {
+            // The stored row's language: Meta matches `en_US`, never `en-US`.
+            return await adapter.sendTemplateDm!(
+              channel,
+              conversationId,
+              template.name,
+              template.language,
+              compiled.components,
+              rendered.text,
+            );
+          } catch (err) {
+            throw (
+              (await this.templateSendFailure(err, {
+                workspaceId,
+                channelId,
+                conversationId,
+                template,
+              })) ?? err
+            );
+          }
+        });
+        // From here on the template is delivered (I1): no step below may fail
+        // the call.
+        const myIdentity =
+          (await this.afterDelivery('DM identity read', () =>
+            this.loadMyDmIdentity(channelId),
+          )) ?? dmIdentityOfChannel(channel);
 
-    const newRow = await this.afterDelivery('DM row write', () =>
-      this.upsertDm({
-        workspaceId,
-        channelId,
-        platform,
-        conversationId: created.conversationId,
-        platformItemId: created.platformItemId,
-        authorPlatformId: myIdentity.platformId,
-        authorHandle: myIdentity.handle,
-        authorDisplayName: myIdentity.displayName,
-        authorAvatarUrl: myIdentity.avatarUrl,
-        text: created.text,
-        fromMe: true,
-        platformCreatedAt: created.platformCreatedAt,
-        authoredByUserId: userId,
-      }),
+        const newRow = await this.afterDelivery('DM row write', () =>
+          this.upsertDm({
+            workspaceId,
+            channelId,
+            platform,
+            conversationId: created.conversationId,
+            platformItemId: created.platformItemId,
+            authorPlatformId: myIdentity.platformId,
+            authorHandle: myIdentity.handle,
+            authorDisplayName: myIdentity.displayName,
+            authorAvatarUrl: myIdentity.avatarUrl,
+            text: rendered.text,
+            fromMe: true,
+            platformCreatedAt: created.platformCreatedAt,
+            authoredByUserId: userId,
+            metadata: {
+              template: rendered.meta,
+              delivery: {
+                state: 'sent',
+                at: created.platformCreatedAt.toISOString(),
+                error: null,
+              },
+            },
+          }),
+        );
+        return { created, newRow, myIdentity };
+      },
+    );
+
+    await this.afterDelivery('template last sent', () =>
+      db
+        .update(whatsappMessageTemplates)
+        .set({ lastSentAt: new Date(), lastSentByUserId: userId })
+        .where(
+          and(
+            eq(whatsappMessageTemplates.id, template.id),
+            eq(whatsappMessageTemplates.workspaceId, workspaceId),
+          ),
+        ),
     );
 
     void this.emitCounts(workspaceId);
@@ -3670,6 +3772,108 @@ export class InboxService {
       newRow,
       myIdentity,
     });
+  }
+
+  /**
+   * A Meta refusal of a template send, in the words of spec 5.10. Null for
+   * everything else, which keeps today's `toSendError` path: code 190 (the
+   * token, so the channel is disconnected), a code-less error and non-Meta
+   * errors. A dropped connection (`NETWORK`, no code) is answered here, in our
+   * words, so it never reads "fetch failed" or "Meta error 0".
+   */
+  private async templateSendFailure(
+    err: unknown,
+    ctx: {
+      workspaceId: string;
+      channelId: number;
+      conversationId: string;
+      template: WhatsAppMessageTemplate;
+    },
+  ): Promise<InboxSendError | null> {
+    // A dropped connection says so in our words: the runtime's own text
+    // ("fetch failed", "getaddrinfo ENOTFOUND ...") must never reach a user.
+    if (isMetaGraphError(err) && err.type === 'NETWORK') {
+      return new InboxSendError(HttpStatus.BAD_GATEWAY, {
+        code: 'PLATFORM_ERROR',
+        message: 'Couldn’t reach WhatsApp. Try again.',
+        retryable: true,
+      });
+    }
+    if (!isMetaGraphError(err) || err.code === null || err.code === 190) {
+      return null;
+    }
+    const { template } = ctx;
+    const [firstName, timeZone] = await Promise.all([
+      this.firstNameOfContact(
+        ctx.workspaceId,
+        ctx.channelId,
+        ctx.conversationId,
+      ),
+      this.zoneOfWorkspace(ctx.workspaceId),
+    ]);
+    const mapped = sendErrorOf(sendErrorMetaOf(err), {
+      firstName,
+      templateName: template.name,
+      category: template.category,
+      recipient: ctx.conversationId.slice(
+        ctx.conversationId.lastIndexOf(':') + 1,
+      ),
+      pausedUntil: template.pausedUntil
+        ? formatTemplateDate(template.pausedUntil, timeZone, 'time', new Date())
+        : null,
+    });
+    return new InboxSendError(mapped.httpStatus, {
+      code: mapped.code,
+      message: mapped.title,
+      retryable: mapped.retryable,
+      detail: mapped.detail,
+      metaCode: mapped.metaCode,
+    });
+  }
+
+  /** First word of the contact's name (latest inbound message), else their handle. */
+  private async firstNameOfContact(
+    workspaceId: string,
+    channelId: number,
+    conversationId: string,
+  ): Promise<string> {
+    try {
+      const [latest] = await db
+        .select({
+          displayName: inboxItems.authorDisplayName,
+          handle: inboxItems.authorHandle,
+        })
+        .from(inboxItems)
+        .where(
+          and(
+            eq(inboxItems.workspaceId, workspaceId),
+            eq(inboxItems.channelId, channelId),
+            eq(inboxItems.conversationId, conversationId),
+            eq(inboxItems.fromMe, false),
+          ),
+        )
+        .orderBy(desc(inboxItems.platformCreatedAt))
+        .limit(1);
+      const first = latest?.displayName?.trim().split(/\s+/)[0];
+      return first || latest?.handle?.trim() || 'This contact';
+    } catch (err) {
+      this.logger.error(`contact name read failed: ${errMsg(err)}`);
+      return 'This contact';
+    }
+  }
+
+  private async zoneOfWorkspace(workspaceId: string): Promise<string> {
+    try {
+      const [row] = await db
+        .select({ timezone: workspace.timezone })
+        .from(workspace)
+        .where(eq(workspace.id, workspaceId))
+        .limit(1);
+      return row?.timezone ?? 'UTC';
+    } catch (err) {
+      this.logger.error(`workspace time zone read failed: ${errMsg(err)}`);
+      return 'UTC';
+    }
   }
 
   /** Mark all unread inbound DM messages in a conversation as needs_reply. */
@@ -3784,7 +3988,11 @@ export class InboxService {
           authorAvatarUrl: sql`COALESCE(${inboxItems.authorAvatarUrl}, EXCLUDED.author_avatar_url)`,
           fromMe: sql`${inboxItems.fromMe} OR EXCLUDED.from_me`,
           authoredByUserId: sql`COALESCE(${inboxItems.authoredByUserId}, EXCLUDED.authored_by_user_id)`,
-          metadata: sql`${inboxItems.metadata} || EXCLUDED.metadata`,
+          // The stored `delivery` (a WhatsApp receipt) wins over the incoming
+          // one: re-upserting a sent message must not reset `read` to `sent`.
+          // Only the conditional UPDATE in delivery-status.repository may
+          // change it. coalesce: a NULL metadata would swallow the whole merge.
+          metadata: sql`coalesce(${inboxItems.metadata}, '{}'::jsonb) || EXCLUDED.metadata || CASE WHEN ${inboxItems.metadata}->'delivery' IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('delivery', ${inboxItems.metadata}->'delivery') END`,
           updatedAt: new Date(),
         },
       })

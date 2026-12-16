@@ -283,6 +283,32 @@ export class NotificationEmitterService {
     );
   }
 
+  /**
+   * A WhatsApp message template changed state at Meta (approved, rejected,
+   * paused, disabled, recategorised). The title and message are the stored
+   * copy; the frontend renders its own from `metadata`. One user per event:
+   * the submitter, else the creator, else the workspace owner (chosen by
+   * TemplateNotifyService). Migration 0110 added the notification type.
+   */
+  async whatsappTemplateUpdate(
+    userId: string,
+    title: string,
+    message: string,
+    options: {
+      priority: NotificationPriority;
+      actionUrl: string;
+      metadata: Record<string, unknown>;
+    },
+  ) {
+    return this.emitNotification(
+      userId,
+      'whatsapp_template_update',
+      title,
+      message,
+      options,
+    );
+  }
+
   async subscriptionExpiring(
     userId: string,
     daysRemaining: number,

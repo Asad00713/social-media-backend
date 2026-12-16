@@ -2,6 +2,8 @@ import {
   WhatsAppService,
   MAX_TEMPLATE_PAGES,
   WA_ERROR_PIN_MISMATCH,
+  TEMPLATE_LIST_FIELDS,
+  TEMPLATE_LIST_FIELDS_PHASE1,
   WhatsAppApiError,
 } from './whatsapp.service';
 import { MetaGraphError } from './meta-graph';
@@ -346,7 +348,7 @@ describe('WhatsAppService.listMessageTemplates', () => {
 
     const res = await svc.listMessageTemplates('tok', 'waba1');
 
-    expect(res).toEqual([
+    expect(res.templates).toEqual([
       {
         id: 't1',
         name: 'welcome',
@@ -362,6 +364,8 @@ describe('WhatsAppService.listMessageTemplates', () => {
         status: 'APPROVED',
       },
     ]);
+    // Meta sent no summary: both numbers are null, never 0.
+    expect(res.summary).toEqual({ count: null, limit: null });
   });
 
   it('follows paging.next across two pages and returns rows from both', async () => {
@@ -402,7 +406,7 @@ describe('WhatsAppService.listMessageTemplates', () => {
     const res = await svc.listMessageTemplates('tok', 'waba1');
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(res).toEqual([
+    expect(res.templates).toEqual([
       {
         id: 't1',
         name: 'welcome',
@@ -449,6 +453,136 @@ describe('WhatsAppService.listMessageTemplates', () => {
     await expect(svc.listMessageTemplates('tok', 'waba1')).rejects.toThrow(
       new RegExp(String(MAX_TEMPLATE_PAGES)),
     );
+  });
+
+  it('lists with the full field set and the summary', async () => {
+    const fetchMock = (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        data: [{ id: 't1' }],
+        paging: {},
+        summary: { message_template_count: 10, message_template_limit: 250 },
+      }),
+    });
+
+    const r = await svc.listMessageTemplates('tok', 'waba1');
+
+    expect(fetchMock.mock.calls[0][0]).toContain(
+      `fields=${TEMPLATE_LIST_FIELDS}`,
+    );
+    expect(fetchMock.mock.calls[0][0]).toContain(
+      'summary=total_count,message_template_count,message_template_limit',
+    );
+    expect(r.summary).toEqual({ count: 10, limit: 250 });
+  });
+
+  it('reads the summary from the first page only', async () => {
+    (global.fetch as jest.Mock)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: [{ id: 't1' }],
+          paging: {
+            next: 'https://graph.facebook.com/v27.0/waba1/message_templates?after=a',
+          },
+          summary: { message_template_count: 2, message_template_limit: 250 },
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ data: [{ id: 't2' }], paging: {} }),
+      });
+
+    const r = await svc.listMessageTemplates('tok', 'waba1');
+
+    expect(r.templates).toHaveLength(2);
+    expect(r.summary).toEqual({ count: 2, limit: 250 });
+  });
+
+  it('omits the summary and honours the field override when asked', async () => {
+    const fetchMock = (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ data: [], paging: {} }),
+    });
+
+    await svc.listMessageTemplates('tok', 'waba1', {
+      fields: TEMPLATE_LIST_FIELDS_PHASE1,
+      withSummary: false,
+    });
+
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      `${V}/waba1/message_templates?limit=100&fields=${TEMPLATE_LIST_FIELDS_PHASE1}`,
+    );
+  });
+
+  it('a Graph failure is a MetaGraphError', async () => {
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: false,
+      status: 400,
+      json: async () => ({
+        error: {
+          message: '(#100) Tried accessing nonexisting field',
+          code: 100,
+        },
+      }),
+    });
+
+    const err = await svc.listMessageTemplates('tok', 'waba1').catch((e) => e);
+
+    expect(err).toBeInstanceOf(MetaGraphError);
+    expect(err).toMatchObject({ code: 100, httpStatus: 400 });
+  });
+});
+
+describe('WhatsAppService.getWabaName', () => {
+  const svc = new WhatsAppService();
+
+  beforeEach(() => {
+    global.fetch = jest.fn();
+  });
+  afterEach(() => {
+    jest.resetAllMocks();
+    global.fetch = REAL_FETCH;
+  });
+
+  it('reads name', async () => {
+    const fetchMock = (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ name: 'Daybreak Coffee', id: 'waba1' }),
+    });
+
+    await expect(svc.getWabaName('tok', 'waba1')).resolves.toBe(
+      'Daybreak Coffee',
+    );
+    expect(fetchMock.mock.calls[0][0]).toBe(`${V}/waba1?fields=name`);
+  });
+
+  it('is null when Meta returns no name', async () => {
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ id: 'waba1' }),
+    });
+
+    await expect(svc.getWabaName('tok', 'waba1')).resolves.toBeNull();
+  });
+
+  it('a Graph failure is a MetaGraphError', async () => {
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: false,
+      status: 403,
+      json: async () => ({ error: { message: 'No permission', code: 200 } }),
+    });
+
+    const err = await svc.getWabaName('tok', 'waba1').catch((e) => e);
+
+    expect(err).toBeInstanceOf(MetaGraphError);
+    expect(err).toMatchObject({ code: 200 });
   });
 });
 
@@ -550,7 +684,8 @@ describe('WhatsAppService — Graph version and typed errors', () => {
   it('listMessageTemplates starts on v27.0', async () => {
     await svc.listMessageTemplates('tok', 'waba1');
     expect(fetchMock.mock.calls[0][0]).toBe(
-      `${V}/waba1/message_templates?limit=100&fields=id,name,language,category,status,components`,
+      `${V}/waba1/message_templates?limit=100&fields=${TEMPLATE_LIST_FIELDS}` +
+        '&summary=total_count,message_template_count,message_template_limit',
     );
   });
 
