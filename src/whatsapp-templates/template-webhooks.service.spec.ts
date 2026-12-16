@@ -247,11 +247,12 @@ describe('TemplateWebhooksService · status', () => {
     ]);
     await t.service.applyStatus([status()]);
 
-    // Found by (waba, meta id) only: no workspace in the WHERE.
+    // Found by (waba, meta id) in every workspace: the only workspace in
+    // the WHERE is the adoption's own-workspace guard.
     const where = sqlOf(t.selectWhere[0]);
     expect(where).toContain('"waba_id" = $1');
     expect(where).toContain('"meta_template_id" = $2');
-    expect(where).not.toContain('workspace_id');
+    expect(where).not.toMatch(/"workspace_id" = \$/);
 
     expect(t.updates).toHaveLength(2);
     expect(t.updates.every((u) => u.inTx)).toBe(true);
@@ -279,16 +280,21 @@ describe('TemplateWebhooksService · status', () => {
 
   it('adopts a SUBMITTING row when no meta id matches yet', async () => {
     const t = build([
-      [],
       [stored({ id: 's1', metaTemplateId: null, status: 'SUBMITTING' })],
     ]);
     await t.service.applyStatus([status({ status: 'PENDING' })]);
 
-    const adoptWhere = sqlOf(t.selectWhere[1]);
+    const adoptWhere = sqlOf(t.selectWhere[0]);
     expect(adoptWhere).toContain('"name" = ');
     expect(adoptWhere).toContain('"language" = ');
     expect(adoptWhere).toContain('"status" = ');
     expect(adoptWhere).toContain('"meta_template_id" is null');
+    // One adoption per workspace: only where that workspace has no row of
+    // the Meta id yet.
+    expect(adoptWhere).toMatch(/NOT EXISTS/);
+    expect(adoptWhere).toContain(
+      'own.workspace_id = "whatsapp_message_templates"."workspace_id"',
+    );
 
     expect(t.updates).toHaveLength(1);
     expect(t.updates[0].set).toMatchObject({
@@ -307,12 +313,32 @@ describe('TemplateWebhooksService · status', () => {
 
   it('an adoption that lost the race to the submit answer writes no event and rings no bell', async () => {
     const t = build(
-      [[], [stored({ id: 's1', metaTemplateId: null, status: 'SUBMITTING' })]],
+      [[stored({ id: 's1', metaTemplateId: null, status: 'SUBMITTING' })]],
       [[]],
     );
     await t.service.applyStatus([status({ status: 'APPROVED' })]);
     expect(t.events.record).not.toHaveBeenCalled();
     expect(t.notifier.notify).not.toHaveBeenCalled();
+  });
+
+  it('a workspace without the Meta id adopts its own row while another workspace updates its known row', async () => {
+    const t = build([
+      [
+        stored({ id: 'r1', workspaceId: 'ws-1' }),
+        stored({
+          id: 's2',
+          workspaceId: 'ws-2',
+          metaTemplateId: null,
+          status: 'SUBMITTING',
+        }),
+      ],
+    ]);
+    await t.service.applyStatus([status({ status: 'APPROVED' })]);
+    expect(t.updates).toHaveLength(2);
+    // The known row keeps its id; only the SUBMITTING row is adopted.
+    expect(t.updates[0].set).not.toHaveProperty('metaTemplateId');
+    expect(t.updates[1].set).toMatchObject({ metaTemplateId: '9' });
+    expect(sqlOf(t.updates[1].where)).toContain('"meta_template_id" is null');
   });
 
   it('duplicate delivery of APPROVED notifies once', async () => {
@@ -429,7 +455,7 @@ describe('TemplateWebhooksService · status', () => {
 
   it('an adoption re-reads the SUBMITTING row under lock; gone by then = nothing written', async () => {
     const t = build(
-      [[], [stored({ id: 's1', metaTemplateId: null, status: 'SUBMITTING' })]],
+      [[stored({ id: 's1', metaTemplateId: null, status: 'SUBMITTING' })]],
       [],
       { s1: null },
     );

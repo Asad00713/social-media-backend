@@ -437,7 +437,7 @@ describe('TemplateSyncService', () => {
       synced: 0,
       skipped: false,
     });
-    expect(t.transaction).not.toHaveBeenCalled();
+    expect(t.db.transaction).not.toHaveBeenCalled();
     expect(templateWrites(t.ops)).toEqual([]);
     const [state] = statesWrite(t.ops);
     expect(state).toMatchObject({ kind: 'insert', inTx: false });
@@ -448,6 +448,12 @@ describe('TemplateSyncService', () => {
     // The success clock is not moved by a failure.
     expect(state.set).not.toHaveProperty('lastSyncedAt');
     expect(warn).toHaveBeenCalled();
+    // The log line names the error and its codes, never its message.
+    const logged = warn.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(logged).toContain('MetaGraphError');
+    expect(logged).toContain('code 190');
+    expect(logged).toContain('subcode 463');
+    expect(logged).not.toContain('Error validating access token');
   });
 
   it('a failed transaction records a plain message, never the raw database text', async () => {
@@ -635,7 +641,7 @@ describe('TemplateSyncService', () => {
       skipped: false,
     });
 
-    expect(t.transaction).toHaveBeenCalledTimes(1);
+    expect(t.db.transaction).toHaveBeenCalledTimes(1);
     const inTx = t.ops.filter((o) => o.inTx);
     expect(inTx).toHaveLength(t.ops.length);
     expect(inTx.map((o) => `${o.kind}:${o.table}`)).toEqual([
