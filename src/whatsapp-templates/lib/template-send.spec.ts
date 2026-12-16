@@ -984,3 +984,150 @@ describe('countAskInputs', () => {
     expect(countAskInputs(row)).toBe(5);
   });
 });
+
+describe('media link hardening', () => {
+  const IMAGE = rowOf([
+    { type: 'HEADER', format: 'IMAGE' },
+    { type: 'BODY', text: 'Look' },
+  ]);
+  const DOCUMENT = rowOf([
+    { type: 'HEADER', format: 'DOCUMENT' },
+    { type: 'BODY', text: 'Invoice' },
+  ]);
+  const withLink = (link: string, filename?: string) =>
+    valuesOf([], { header: { media: { link, filename } } });
+
+  it.each([
+    ['http', 'http://cdn.example.com/a.jpg'],
+    ['a javascript: URL', 'javascript:alert(1)'],
+    ['a data: URL', 'data:image/png;base64,AAAA'],
+    ['a loopback IPv4 host', 'https://127.0.0.1/x'],
+    ['a loopback IPv6 host', 'https://[::1]/x'],
+    ['credentials', 'https://user:pw@host.example.com/x'],
+    ['a private IPv4 host', 'https://10.0.0.5/x'],
+    ['a 192.168 host', 'https://192.168.1.9/x'],
+    ['a 172.16 host', 'https://172.16.0.1/x'],
+    ['a link-local host', 'https://169.254.169.254/latest'],
+    ['a CGNAT host', 'https://100.64.0.1/x'],
+    ['a unique-local IPv6 host', 'https://[fc00::1]/x'],
+    ['a link-local IPv6 host', 'https://[fe80::1]/x'],
+    ['localhost', 'https://localhost/x'],
+    ['not a URL', 'not a url'],
+  ])('refuses %s in a header (value.format at header)', (_label, link) => {
+    const out = compileSendComponents(IMAGE, withLink(link));
+    expect(out.issues).toEqual([
+      expect.objectContaining({ path: 'header', rule: 'value.format' }),
+    ]);
+    expect(out.components).toEqual([]);
+  });
+
+  it('refuses an unsafe link on a card (value.format at cards.1.media)', () => {
+    const card = {
+      components: [{ type: 'HEADER', format: 'IMAGE' }],
+    };
+    const row = rowOf(
+      [
+        { type: 'BODY', text: 'Picks' },
+        { type: 'CAROUSEL', cards: [card, card] },
+      ],
+      { templateType: 'CAROUSEL', category: 'MARKETING' },
+    );
+    const out = compileSendComponents(
+      row,
+      valuesOf([], {
+        cards: [
+          { cardIndex: 0, media: { link: 'https://cdn.example.com/0.jpg' } },
+          { cardIndex: 1, media: { link: 'javascript:alert(1)' } },
+        ],
+      }),
+    );
+    expect(out.issues).toEqual([
+      expect.objectContaining({ path: 'cards.1.media', rule: 'value.format' }),
+    ]);
+  });
+
+  it('accepts a public https link and sends and stores its normalised href', () => {
+    const values = withLink(' https://CDN.example.com/a b.jpg ');
+    const out = compileSendComponents(IMAGE, values);
+    expect(out.issues).toEqual([]);
+    expect(out.components[0]).toEqual({
+      type: 'header',
+      parameters: [
+        { type: 'image', image: { link: 'https://cdn.example.com/a%20b.jpg' } },
+      ],
+    });
+    expect(renderTemplateMessage(IMAGE, values).meta.header).toEqual({
+      kind: 'image',
+      url: 'https://cdn.example.com/a%20b.jpg',
+    });
+  });
+
+  it('keeps a plain public link as it is', () => {
+    const out = compileSendComponents(
+      IMAGE,
+      withLink('https://cdn.example.com/a.jpg'),
+    );
+    expect(out.components[0]).toEqual({
+      type: 'header',
+      parameters: [
+        { type: 'image', image: { link: 'https://cdn.example.com/a.jpg' } },
+      ],
+    });
+  });
+
+  it('strips path separators from a document filename', () => {
+    const values = withLink('https://cdn.example.com/i.pdf', '../../etc/passwd');
+    const out = compileSendComponents(DOCUMENT, values);
+    expect(out.components[0]).toEqual({
+      type: 'header',
+      parameters: [
+        {
+          type: 'document',
+          document: {
+            link: 'https://cdn.example.com/i.pdf',
+            filename: '....etcpasswd',
+          },
+        },
+      ],
+    });
+    expect(renderTemplateMessage(DOCUMENT, values).meta.header).toEqual({
+      kind: 'document',
+      url: 'https://cdn.example.com/i.pdf',
+      filename: '....etcpasswd',
+    });
+  });
+
+  it('strips backslashes and control characters from a filename', () => {
+    const out = compileSendComponents(
+      DOCUMENT,
+      withLink('https://cdn.example.com/i.pdf', ' a\\b\u0000c\nd.pdf '),
+    );
+    expect(out.components[0]).toMatchObject({
+      parameters: [{ document: { filename: 'abcd.pdf' } }],
+    });
+  });
+
+  it('caps a long filename at 240 characters', () => {
+    const out = compileSendComponents(
+      DOCUMENT,
+      withLink('https://cdn.example.com/i.pdf', 'a'.repeat(300)),
+    );
+    const header = out.components[0] as {
+      parameters: { document: { filename: string } }[];
+    };
+    expect(header.parameters[0].document.filename).toBe('a'.repeat(240));
+  });
+
+  it('drops a filename that is empty after cleaning', () => {
+    const out = compileSendComponents(
+      DOCUMENT,
+      withLink('https://cdn.example.com/i.pdf', ' / \\ '),
+    );
+    expect(out.components[0]).toEqual({
+      type: 'header',
+      parameters: [
+        { type: 'document', document: { link: 'https://cdn.example.com/i.pdf' } },
+      ],
+    });
+  });
+});

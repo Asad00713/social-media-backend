@@ -17,6 +17,7 @@ import type {
 } from '../types/send-contract';
 import type { TemplateSpec } from '../types/template-spec.types';
 import { COPY_CODE_MAX, LTO_COPY_CODE_MAX } from '../whatsapp-template-limits';
+import { publicHttpsHref, safeFilename } from './media-link';
 import { toMetaLanguage } from './template-language';
 
 /** The row fields a send reads. */
@@ -47,6 +48,7 @@ type VariableEntry = TemplateSendValues['variables'][number];
 /** Meta's limit for the code of an Authentication template. */
 const AUTH_CODE_MAX = 15;
 const COPY_CODE_BUTTON_TEXT = 'Copy code';
+const LINK_MESSAGE = 'The file link must be a public https link.';
 const DIGITS = /^\d+$/;
 const PLACEHOLDER = /\{\{\s*([A-Za-z0-9_]+)\s*\}\}/g;
 // Meta refuses a newline, a tab or more than four spaces in a row in a value.
@@ -260,16 +262,18 @@ function buildHeader(ctx: BuildCtx, part: Obj | undefined): BuiltHeader {
 
   if (format === 'IMAGE' || format === 'VIDEO' || format === 'DOCUMENT') {
     const media = header && 'media' in header ? header.media : undefined;
-    const link = typeof media?.link === 'string' ? media.link.trim() : '';
-    if (link === '') {
+    const raw = typeof media?.link === 'string' ? media.link.trim() : '';
+    if (raw === '') {
       issues.add('header', 'value.required', 'Add the file for the header.');
       return none;
     }
+    const link = publicHttpsHref(raw);
+    if (link === null) {
+      issues.add('header', 'value.format', LINK_MESSAGE);
+      return none;
+    }
     const kind = format.toLowerCase() as 'image' | 'video' | 'document';
-    const filename =
-      kind === 'document' && typeof media?.filename === 'string'
-        ? media.filename.trim()
-        : '';
+    const filename = kind === 'document' ? safeFilename(media?.filename) : '';
     const file: Record<string, unknown> = { link };
     if (filename !== '') file.filename = filename;
     return {
@@ -445,13 +449,17 @@ function buildCards(ctx: BuildCtx, carousel: Obj): MetaComponent | null {
     const format = upperEnum(header?.format);
     if (format === 'IMAGE' || format === 'VIDEO') {
       const entry = ctx.values.cards?.find((c) => c.cardIndex === cardIndex);
-      const link = typeof entry?.media?.link === 'string' ? entry.media.link.trim() : '';
-      if (link === '')
+      const raw =
+        typeof entry?.media?.link === 'string' ? entry.media.link.trim() : '';
+      const link = publicHttpsHref(raw);
+      if (raw === '')
         ctx.issues.add(
           `cards.${cardIndex}.media`,
           'value.required',
           `Add the file for card ${cardIndex + 1}.`,
         );
+      else if (link === null)
+        ctx.issues.add(`cards.${cardIndex}.media`, 'value.format', LINK_MESSAGE);
       else {
         const kind = format.toLowerCase();
         components.push({
