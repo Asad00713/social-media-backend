@@ -1,3 +1,5 @@
+import { BadRequestException } from '@nestjs/common';
+
 export type ConversationKind = 'comment_thread' | 'dm' | 'mention';
 
 interface ThreadKeyInput {
@@ -32,4 +34,25 @@ export function kindOfItem(r: {
 }): ConversationKind {
   if (r.type === 'dm') return 'dm';
   return r.platformPostId !== null ? 'comment_thread' : 'mention';
+}
+
+/**
+ * Decode a DM thread key `<channelId>:<conversationId>`. The conversation id
+ * may itself contain colons (FB `<pageId>:<psid>`), so only the first colon
+ * splits.
+ */
+export function decodeDmThreadKey(threadKey: string): {
+  channelId: number;
+  conversationId: string;
+} {
+  const idx = threadKey.indexOf(':');
+  if (idx <= 0) {
+    throw new BadRequestException('Invalid DM thread key');
+  }
+  const channelId = Number(threadKey.slice(0, idx));
+  const conversationId = threadKey.slice(idx + 1);
+  if (!Number.isFinite(channelId) || !conversationId) {
+    throw new BadRequestException('Invalid DM thread key');
+  }
+  return { channelId, conversationId };
 }

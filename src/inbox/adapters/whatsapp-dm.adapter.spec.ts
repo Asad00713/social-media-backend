@@ -82,3 +82,45 @@ describe('WhatsAppDmAdapter.sendDmWithAttachments', () => {
     expect(wa.sendMedia).not.toHaveBeenCalled();
   });
 });
+
+describe('WhatsAppDmAdapter.sendTemplateDm', () => {
+  const run = (renderedText?: string) => {
+    const wa = {
+      sendTemplate: jest.fn().mockResolvedValue({ messageId: 'wamid.T' }),
+    } as any;
+    const adapter = new WhatsAppDmAdapter(wa);
+    const components = [{ type: 'body', parameters: [{ type: 'text', text: 'Amy' }] }];
+    return {
+      wa,
+      components,
+      result: adapter.sendTemplateDm(
+        channel(),
+        '1010:15551234567',
+        'order_confirmation',
+        'en_US',
+        components,
+        renderedText,
+      ),
+    };
+  };
+
+  it('stores the rendered text as the message text', async () => {
+    const { wa, components, result } = run('Hi Amy, your order is ready');
+    const res = await result;
+    expect(wa.sendTemplate).toHaveBeenCalledWith(
+      'tok',
+      '1010',
+      '15551234567',
+      'order_confirmation',
+      'en_US',
+      components,
+    );
+    expect(res.text).toBe('Hi Amy, your order is ready');
+    expect(res.platformItemId).toBe('wamid.T');
+  });
+
+  it('falls back to [template] name when no text is given', async () => {
+    const { result } = run();
+    expect((await result).text).toBe('[template] order_confirmation');
+  });
+});

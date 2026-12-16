@@ -16,6 +16,7 @@ import { WorkspaceRoleService } from '../workspace-members/workspace-role.servic
 import { CommentActionsService } from './conversations/services/comment-actions.service';
 import { ReplyResponseBuilder } from './conversations/services/reply-response.builder';
 import { REQUIRE_CAPABILITY } from '../workspace-members/require-capability.decorator';
+import { WhatsAppLaunch } from '../channels/whatsapp-launch';
 import { InboxController } from './inbox.controller';
 import { InboxService } from './inbox.service';
 import { ScheduledMessagesService } from './services/scheduled-messages.service';
@@ -33,6 +34,7 @@ const inbox = {
   sendDm: jest.fn(),
   sendDmTemplate: jest.fn(),
 };
+const launch = { isEnabledFor: jest.fn() };
 const built = {
   forComment: jest.fn(),
   forDm: jest.fn(),
@@ -72,6 +74,7 @@ describe('InboxController reply routes', () => {
         { provide: WorkspaceRoleService, useValue: roles },
         { provide: InboxService, useValue: inbox },
         { provide: ReplyResponseBuilder, useValue: built },
+        { provide: WhatsAppLaunch, useValue: launch },
         { provide: CommentActionsService, useValue: {} },
         { provide: ScheduledMessagesService, useValue: {} },
         { provide: CloudflareR2Service, useValue: {} },
@@ -107,6 +110,8 @@ describe('InboxController reply routes', () => {
     inbox.commentOnPost.mockResolvedValue(LEGACY_COMMENT);
     inbox.sendDm.mockResolvedValue(LEGACY_DM);
     inbox.sendDmTemplate.mockResolvedValue(LEGACY_DM);
+    // A non-tester unless a test says otherwise.
+    launch.isEnabledFor.mockReturnValue(false);
     built.forComment.mockResolvedValue({ node: NODE, row: ROW });
     built.forDm.mockResolvedValue({ entry: ENTRY, row: ROW });
   });
@@ -155,10 +160,66 @@ describe('InboxController reply routes', () => {
       WS,
       'user-1',
       '7:conv',
-      'tpl',
-      'en',
+      { name: 'tpl', language: 'en' },
       { markDone: true },
     );
+  });
+
+  describe('template send and the WhatsApp tester gate (R1)', () => {
+    const TEMPLATE_ID = '33333333-3333-4333-8333-333333333333';
+    const VALUES = { variables: [] };
+
+    it('a non-tester posting templateId + values is 403 WHATSAPP_COMING_SOON, service not called', async () => {
+      const res = await http()
+        .post(`${base}/dms/7:conv/template`)
+        .send({ templateId: TEMPLATE_ID, values: VALUES })
+        .expect(403);
+      expect(res.body).toMatchObject({ code: 'WHATSAPP_COMING_SOON' });
+      expect(inbox.sendDmTemplate).not.toHaveBeenCalled();
+    });
+
+    it('a non-tester posting only values is gated too', async () => {
+      await http()
+        .post(`${base}/dms/7:conv/template`)
+        .send({ name: 'a', language: 'en', values: VALUES })
+        .expect(403);
+      expect(inbox.sendDmTemplate).not.toHaveBeenCalled();
+    });
+
+    it('a non-tester posting the legacy { name, language } still gets 201', async () => {
+      await http()
+        .post(`${base}/dms/7:conv/template`)
+        .send({ name: 'a', language: 'en' })
+        .expect(201);
+      expect(inbox.sendDmTemplate).toHaveBeenCalledTimes(1);
+      expect(launch.isEnabledFor).not.toHaveBeenCalled();
+    });
+
+    it('a tester posting templateId + values is 201 and the service gets them', async () => {
+      launch.isEnabledFor.mockReturnValue(true);
+      await http()
+        .post(`${base}/dms/7:conv/template`)
+        .send({ templateId: TEMPLATE_ID, values: VALUES })
+        .expect(201);
+      expect(arg(inbox.sendDmTemplate, 3)).toMatchObject({
+        templateId: TEMPLATE_ID,
+        values: VALUES,
+      });
+    });
+
+    it.each([
+      ['neither templateId nor name', {}],
+      ['a name without a language', { name: 'a' }],
+      ['a templateId that is not a UUID', { templateId: 'nope' }],
+      ['values with a bad component', {
+        templateId: TEMPLATE_ID,
+        values: { variables: [{ component: 'FOOTER', key: '1', value: 'x' }] },
+      }],
+    ])('%s is a 400', async (_n, body) => {
+      launch.isEnabledFor.mockReturnValue(true);
+      await http().post(`${base}/dms/7:conv/template`).send(body).expect(400);
+      expect(inbox.sendDmTemplate).not.toHaveBeenCalled();
+    });
   });
 
   it('forwards { markDone, typingStartedAt: Date, force } to the service', async () => {

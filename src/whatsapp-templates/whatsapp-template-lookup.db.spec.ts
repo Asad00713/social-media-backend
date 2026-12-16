@@ -1,6 +1,9 @@
 import type { PoolClient } from 'pg';
 import { describeDb, withRollbackDb } from '../planner/testing/rollback-db';
-import { findMetaTemplateByName } from './whatsapp-template-lookup';
+import {
+  findMetaTemplateByName,
+  findTemplateById,
+} from './whatsapp-template-lookup';
 
 /**
  * The inbox template lookup against a real, LOCAL Postgres
@@ -238,6 +241,69 @@ describeDb('findMetaTemplateByName (database)', () => {
       expect(
         await findMetaTemplateByName({ ...base, language: 'en_GB' }, db),
       ).toBeUndefined();
+    });
+  });
+});
+
+describeDb('findTemplateById (database)', () => {
+  it('finds a row stored on another number of the same WABA', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const w = await world(client);
+      const id = await template(client, {
+        workspaceId: w.wsA,
+        channelId: w.chanLow,
+        wabaId: w.wabaX,
+      });
+      const found = await findTemplateById(
+        { workspaceId: w.wsA, wabaId: w.wabaX, id },
+        db,
+      );
+      expect(found?.id).toBe(id);
+      expect(found?.channelId).not.toBe(Number(w.chanSending));
+    });
+  });
+
+  it('does not find a row of another WABA', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const w = await world(client);
+      const id = await template(client, {
+        workspaceId: w.wsA,
+        channelId: w.chanLow,
+        wabaId: w.wabaY,
+      });
+      expect(
+        await findTemplateById({ workspaceId: w.wsA, wabaId: w.wabaX, id }, db),
+      ).toBeUndefined();
+    });
+  });
+
+  it('does not find a row of another workspace', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const w = await world(client);
+      const id = await template(client, {
+        workspaceId: w.wsB,
+        channelId: w.chanB,
+        wabaId: w.wabaX,
+      });
+      expect(
+        await findTemplateById({ workspaceId: w.wsA, wabaId: w.wabaX, id }, db),
+      ).toBeUndefined();
+    });
+  });
+
+  it('returns a row whatever its status; the caller decides if it can be sent', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const w = await world(client);
+      const id = await template(client, {
+        workspaceId: w.wsA,
+        channelId: w.chanLow,
+        wabaId: w.wabaX,
+        status: 'DRAFT',
+      });
+      expect(
+        (await findTemplateById({ workspaceId: w.wsA, wabaId: w.wabaX, id }, db))
+          ?.status,
+      ).toBe('DRAFT');
     });
   });
 });

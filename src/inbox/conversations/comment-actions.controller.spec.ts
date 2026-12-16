@@ -10,6 +10,7 @@ import { CloudflareR2Service } from '../../media/cloudflare-r2.service';
 import { REQUIRE_CAPABILITY } from '../../workspace-members/require-capability.decorator';
 import { WorkspaceRoleGuard } from '../../workspace-members/workspace-role.guard';
 import { WorkspaceRoleService } from '../../workspace-members/workspace-role.service';
+import { WhatsAppLaunch } from '../../channels/whatsapp-launch';
 import { InboxController } from '../inbox.controller';
 import { InboxService } from '../inbox.service';
 import { ScheduledMessagesService } from '../services/scheduled-messages.service';
@@ -51,6 +52,8 @@ async function build(
       { provide: WorkspaceRoleService, useValue: roles },
       { provide: CommentActionsService, useValue: actions },
       { provide: ReplyResponseBuilder, useValue: {} },
+        // R1: the template send asks the launch switch; none of these specs send one.
+        { provide: WhatsAppLaunch, useValue: { isEnabledFor: () => true } },
       { provide: InboxService, useValue: inbox },
       { provide: ScheduledMessagesService, useValue: {} },
       { provide: CloudflareR2Service, useValue: {} },

@@ -39,6 +39,10 @@ import type { WorkspaceRole } from '../workspace-members/role-capabilities';
 import { mayChangeReadState } from './read-state-access';
 import { PlanFeatureGuard } from '../billing/plan/plan-feature.guard';
 import { RequiresFeature } from '../billing/plan/requires-feature.decorator';
+import {
+  WhatsAppLaunch,
+  whatsAppComingSoon,
+} from '../channels/whatsapp-launch';
 
 interface AuthUser {
   userId: string;
@@ -57,6 +61,7 @@ export class InboxController {
     private readonly r2Service: CloudflareR2Service,
     private readonly commentActions: CommentActionsService,
     private readonly replyResponse: ReplyResponseBuilder,
+    private readonly whatsAppLaunch: WhatsAppLaunch,
   ) {}
 
   /**
@@ -354,12 +359,25 @@ export class InboxController {
     @Body() dto: SendDmTemplateDto,
     @CurrentUser() user: AuthUser,
   ) {
+    // R1: sending with a template id or values is the new WhatsApp surface,
+    // closed until launch. The legacy `{ name, language }` body is not: it is
+    // what a connected channel's client sends today.
+    if (
+      (dto.templateId !== undefined || dto.values !== undefined) &&
+      !this.whatsAppLaunch.isEnabledFor(user.email)
+    ) {
+      throw whatsAppComingSoon();
+    }
     const sent = await this.inboxService.sendDmTemplate(
       workspaceId,
       user.userId,
       threadKey,
-      dto.name,
-      dto.language,
+      {
+        templateId: dto.templateId,
+        name: dto.name,
+        language: dto.language,
+        values: dto.values,
+      },
       toSendOptions(dto),
     );
     return {

@@ -137,6 +137,7 @@ export class WhatsAppDmAdapter implements PlatformDmAdapter {
     name: string,
     language: string,
     components?: Array<Record<string, any>>,
+    renderedText?: string,
   ): Promise<CreatedDm> {
     const phoneNumberId = String(
       channel.metadata?.phoneNumberId ?? channel.platformAccountId,
@@ -153,7 +154,7 @@ export class WhatsAppDmAdapter implements PlatformDmAdapter {
     return {
       conversationId,
       platformItemId: messageId,
-      text: `[template] ${name}`,
+      text: renderedText ?? `[template] ${name}`,
       platformCreatedAt: new Date(),
     };
   }

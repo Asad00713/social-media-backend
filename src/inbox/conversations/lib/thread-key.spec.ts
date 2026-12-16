@@ -1,4 +1,5 @@
-import { deriveThreadKey, kindOfItem } from './thread-key';
+import { BadRequestException } from '@nestjs/common';
+import { decodeDmThreadKey, deriveThreadKey, kindOfItem } from './thread-key';
 
 const base = {
   channelId: 12,
@@ -63,5 +64,19 @@ describe('thread key', () => {
   });
   it.each(rows)('kindOfItem: $name', ({ row, kind }) => {
     expect(kindOfItem(row)).toBe(kind);
+  });
+});
+
+describe('decodeDmThreadKey', () => {
+  it('splits on the first colon only', () => {
+    expect(decodeDmThreadKey('7:123:456')).toEqual({
+      channelId: 7,
+      conversationId: '123:456',
+    });
+  });
+
+  it.each(['x', ':abc', '7:', 'abc:def', ''])('%j is a 400', (key) => {
+    expect(() => decodeDmThreadKey(key)).toThrow(BadRequestException);
+    expect(() => decodeDmThreadKey(key)).toThrow('Invalid DM thread key');
   });
 });

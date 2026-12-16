@@ -4,6 +4,7 @@
 //
 // Hand-written: the codes and sentences are this product's own contract.
 
+import type { MetaGraphError } from '../../channels/services/meta-graph';
 import type { SendErrorCode } from '../../inbox/conversations/dto/contract';
 import type { TemplateCategory } from '../types/template-spec.types';
 
@@ -11,6 +12,21 @@ export interface SendErrorMeta {
   code: number | null;
   title?: string | null;
   message?: string | null;
+}
+
+/**
+ * What `sendErrorOf` reads from a Graph failure. A dropped connection
+ * (`type === 'NETWORK'`) carries the runtime's own text ("fetch failed",
+ * "getaddrinfo ENOTFOUND ..."), which people must never see, so its words are
+ * left out.
+ */
+export function sendErrorMetaOf(err: MetaGraphError): SendErrorMeta {
+  if (err.type === 'NETWORK') return { code: null, title: null, message: null };
+  return {
+    code: err.code,
+    title: err.userTitle ?? err.message,
+    message: err.userMessage,
+  };
 }
 
 export interface SendErrorContext {
