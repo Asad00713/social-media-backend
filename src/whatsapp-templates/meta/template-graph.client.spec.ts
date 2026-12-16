@@ -303,6 +303,13 @@ describe('TemplateGraphClient', () => {
       expect(err.httpStatus).toBe(200);
     });
 
+    it('an empty hsm_id throws before any request (never a name-only delete)', async () => {
+      await expect(
+        client.deleteTemplate('tok', '1234', 'weekend_box', ''),
+      ).rejects.toThrow(/hsm_id/);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
     it('adds hsm_id when given and encodes the name', async () => {
       fetchSpy.mockResolvedValueOnce(reply({ success: true }));
       await client.deleteTemplate('tok', '1234', 'a b', '999');

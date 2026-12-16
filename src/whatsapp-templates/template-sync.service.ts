@@ -21,6 +21,7 @@ import {
   type WhatsAppTemplateRowStatus,
 } from '../drizzle/schema/whatsapp-templates.schema';
 import {
+  whatsappTemplateNameLocks,
   whatsappWabaStates,
   type WhatsAppWabaState,
 } from '../drizzle/schema/whatsapp-template-records.schema';
@@ -328,7 +329,49 @@ export class TemplateSyncService {
             .where(and(eq(t.id, d.id), eq(t.workspaceId, workspaceId)));
         }
 
-        if (plan.toRevert.length > 0) {
+        // A library use claims its row (spec NULL, library name set) before
+        // Meta is asked. With no answer for 10 minutes that row has nothing
+        // to open or submit, so it goes, with the name lock for its
+        // (WABA, name, language). Every other unanswered SUBMITTING row
+        // goes back to a DRAFT. Each statement re-checks the row is still
+        // our unanswered SUBMITTING claim of this workspace, so an answer
+        // that landed since the read wins.
+        const isLibraryClaim = (id: string): boolean => {
+          const r = byId.get(id);
+          return !!r && r.spec === null && !!r.libraryTemplateName;
+        };
+        const claimIds = plan.toRevert.filter(isLibraryClaim);
+        const revertIds = plan.toRevert.filter((id) => !isLibraryClaim(id));
+
+        if (claimIds.length > 0) {
+          const dropped = await tx
+            .delete(t)
+            .where(
+              and(
+                inArray(t.id, claimIds),
+                eq(t.workspaceId, workspaceId),
+                eq(t.wabaId, wabaId),
+                eq(t.status, 'SUBMITTING'),
+                isNull(t.metaTemplateId),
+                isNull(t.spec),
+                isNotNull(t.libraryTemplateName),
+              ),
+            )
+            .returning({ name: t.name, language: t.language });
+          for (const d of dropped) {
+            await tx
+              .delete(whatsappTemplateNameLocks)
+              .where(
+                and(
+                  eq(whatsappTemplateNameLocks.wabaId, wabaId),
+                  eq(whatsappTemplateNameLocks.name, d.name),
+                  eq(whatsappTemplateNameLocks.language, d.language),
+                ),
+              );
+          }
+        }
+
+        if (revertIds.length > 0) {
           await tx
             .update(t)
             .set({
@@ -344,7 +387,8 @@ export class TemplateSyncService {
             })
             .where(
               and(
-                inArray(t.id, plan.toRevert),
+                inArray(t.id, revertIds),
+                eq(t.workspaceId, workspaceId),
                 // The submit's own answer may have landed since the read.
                 eq(t.status, 'SUBMITTING'),
                 isNull(t.metaTemplateId),

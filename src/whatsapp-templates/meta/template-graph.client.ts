@@ -237,6 +237,12 @@ export class TemplateGraphClient {
     name: string,
     hsmId: string,
   ): Promise<void> {
+    // `query()` drops an empty value, which would send the delete by name only.
+    if (!hsmId) {
+      throw new Error(
+        'Template delete needs an hsm_id: refusing a name-only delete',
+      );
+    }
     const data = await this.call(
       'Template delete',
       `${whatsappGraphBase()}/${wabaId}/message_templates${query({
