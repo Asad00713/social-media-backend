@@ -9,6 +9,8 @@ import { NotificationsModule } from '../notifications/notifications.module';
 import { WorkspaceRoleModule } from '../workspace-members/workspace-role.module';
 import { WhatsAppTemplatesService } from './whatsapp-templates.service';
 import { WhatsAppTemplatesController } from './whatsapp-templates.controller';
+import { WhatsAppTemplatesInboxController } from './whatsapp-templates-inbox.controller';
+import { TemplatePickerService } from './services/template-picker.service';
 import { WabaResolver } from './waba-resolver.service';
 import { TemplateNamesService } from './template-names.service';
 import { TemplateNotifyService } from './template-notify.service';
@@ -50,7 +52,7 @@ import { TemplateTestSendService } from './services/template-test-send.service';
     forwardRef(() => BillingModule),
     forwardRef(() => NotificationsModule),
   ],
-  controllers: [WhatsAppTemplatesController],
+  controllers: [WhatsAppTemplatesController, WhatsAppTemplatesInboxController],
   providers: [
     WhatsAppTemplatesService,
     WabaResolver,
@@ -62,6 +64,7 @@ import { TemplateTestSendService } from './services/template-test-send.service';
     TemplateNotifyService,
     TemplateDraftsService,
     TemplateTestSendService,
+    TemplatePickerService,
     // The test-send limiter's own Redis client, closed on shutdown.
     RedisClientProvider,
     RedisClientCloser,
