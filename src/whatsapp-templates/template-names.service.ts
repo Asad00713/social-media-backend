@@ -18,6 +18,11 @@ export interface NameQuery {
   language: string;
   /** The draft being edited; decides new-template vs add-language mode. */
   excludeId?: string;
+  /**
+   * Add-language mode for a draft not created yet (`POST /:id/languages`):
+   * only (name, language) counts, as for a draft made by Add language.
+   */
+  addLanguage?: boolean;
 }
 
 export interface NameAvailability {
@@ -73,11 +78,9 @@ export class TemplateNamesService {
 
     // Add-language mode: the draft only has to clear its own (name, language).
     // Any other draft (a brand-new template) is checked by name alone.
-    const addLanguage = await this.isAddLanguageMode(
-      workspaceId,
-      q.wabaId,
-      q.excludeId,
-    );
+    const addLanguage =
+      q.addLanguage === true ||
+      (await this.isAddLanguageMode(workspaceId, q.wabaId, q.excludeId));
     const languageScope = addLanguage
       ? eq(whatsappTemplateNameLocks.language, q.language)
       : undefined;

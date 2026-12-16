@@ -1,18 +1,34 @@
 import { Module, forwardRef } from '@nestjs/common';
 import { BillingModule } from '../billing/billing.module';
+import {
+  RedisClientCloser,
+  RedisClientProvider,
+} from '../channels/analytics/redis-client.provider';
 import { ChannelsModule } from '../channels/channels.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { WorkspaceRoleModule } from '../workspace-members/workspace-role.module';
 import { WhatsAppTemplatesService } from './whatsapp-templates.service';
 import { WhatsAppTemplatesController } from './whatsapp-templates.controller';
+import { WhatsAppTemplatesInboxController } from './whatsapp-templates-inbox.controller';
+import { TemplatePickerService } from './services/template-picker.service';
 import { WabaResolver } from './waba-resolver.service';
 import { TemplateNamesService } from './template-names.service';
 import { TemplateNotifyService } from './template-notify.service';
+import { TemplateGraphClient } from './meta/template-graph.client';
+import { TemplateMediaService } from './services/template-media.service';
+import { TemplateReadinessService } from './services/template-readiness.service';
+import { TemplateWritesService } from './services/template-writes.service';
+import { TemplateGroupOpsService } from './services/template-group-ops.service';
+import { TemplateLibraryService } from './services/template-library.service';
+import { SavedPlacesService } from './services/saved-places.service';
+import { TemplateWriteRepository } from './repositories/template-write.repository';
+import { CloudflareR2Service } from '../media/cloudflare-r2.service';
 import { TemplateEventsService } from './template-events.service';
 import { TemplateSyncService } from './template-sync.service';
 import { TemplateWebhooksService } from './template-webhooks.service';
 import { TemplateReadService } from './template-read.service';
 import { TemplateDraftsService } from './template-drafts.service';
+import { TemplateTestSendService } from './services/template-test-send.service';
 
 // Task 6 (webhook routing) made this circular: WebhooksController lives in
 // InboxModule and needs TemplateWebhooksService (WhatsAppTemplatesService
@@ -45,7 +61,7 @@ import { TemplateDraftsService } from './template-drafts.service';
     forwardRef(() => BillingModule),
     forwardRef(() => NotificationsModule),
   ],
-  controllers: [WhatsAppTemplatesController],
+  controllers: [WhatsAppTemplatesController, WhatsAppTemplatesInboxController],
   providers: [
     WhatsAppTemplatesService,
     WabaResolver,
@@ -55,7 +71,23 @@ import { TemplateDraftsService } from './template-drafts.service';
     TemplateReadService,
     TemplateWebhooksService,
     TemplateNotifyService,
+    TemplateGraphClient,
+    // Its own instance, as maestro.module.ts does: MediaModule's controllers
+    // are not needed here, only the R2 client (stateless, env-configured).
+    CloudflareR2Service,
+    TemplateMediaService,
+    TemplateReadinessService,
     TemplateDraftsService,
+    TemplateTestSendService,
+    TemplatePickerService,
+    // The test-send limiter's own Redis client, closed on shutdown.
+    RedisClientProvider,
+    RedisClientCloser,
+    TemplateWriteRepository,
+    TemplateWritesService,
+    TemplateGroupOpsService,
+    TemplateLibraryService,
+    SavedPlacesService,
   ],
   exports: [
     WhatsAppTemplatesService,
@@ -66,6 +98,7 @@ import { TemplateDraftsService } from './template-drafts.service';
     TemplateReadService,
     TemplateWebhooksService,
     TemplateNotifyService,
+    TemplateMediaService,
     TemplateDraftsService,
   ],
 })

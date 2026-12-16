@@ -11,6 +11,10 @@ export interface SendErrorBody {
   code: SendFailureCode;
   message: string;
   retryable: boolean;
+  /** WhatsApp template sends only: the failure's second line (spec 5.10). */
+  detail?: string;
+  /** WhatsApp template sends only: Meta's own error code (0 = none). */
+  metaCode?: number;
 }
 
 export class InboxSendError extends HttpException {

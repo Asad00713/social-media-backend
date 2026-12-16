@@ -727,6 +727,166 @@ describe('TemplateSyncService', () => {
     });
   });
 
+  describe('unanswered SUBMITTING rows past 10 minutes', () => {
+    const LOCKS = 'whatsapp_template_name_locks';
+    const queryOf = (w: SQL | undefined) =>
+      w ? new PgDialect().sqlToQuery(w) : { sql: '', params: [] };
+    const old = () => new Date(Date.now() - 11 * MINUTE);
+
+    it('a library claim is deleted and every name lock is left alone, not reverted to a spec-less DRAFT', async () => {
+      const t = build({
+        submitting: [
+          stored({
+            id: 'claim',
+            metaTemplateId: null,
+            name: 'order_update',
+            language: 'en_US',
+            status: 'SUBMITTING',
+            spec: null,
+            libraryTemplateName: 'lib_order_update',
+            submittedAt: old(),
+          }),
+        ],
+      });
+      await t.service.syncWaba(WS, WABA);
+
+      const writes = t.ops.filter((o) => o.inTx);
+      // The claim goes: no row of it is ever written back as a DRAFT.
+      expect(
+        templateWrites(t.ops).filter(
+          (o) => o.kind === 'update' && o.set?.status === 'DRAFT',
+        ),
+      ).toEqual([]);
+      const [dropClaim] = templateWrites(writes).filter(
+        (o) => o.kind === 'delete',
+      );
+      expect(dropClaim).toBeDefined();
+      const claimSql = queryOf(dropClaim.where);
+      expect(claimSql.params).toEqual(
+        expect.arrayContaining(['claim', WS, WABA, 'SUBMITTING']),
+      );
+      expect(claimSql.sql).toMatch(/"meta_template_id" is null/);
+      expect(claimSql.sql).toMatch(/"spec" is null/);
+      expect(claimSql.sql).toMatch(/"library_template_name" is not null/);
+
+      // A lock on that name (Meta's, or another workspace's on the WABA)
+      // survives: nothing writes the locks table, and no lock helper runs.
+      expect(t.ops.filter((o) => o.table === LOCKS)).toEqual([]);
+      expect(t.names.addLock).not.toHaveBeenCalled();
+      expect(t.db.transaction).toHaveBeenCalledTimes(1);
+    });
+
+    it('an ordinary SUBMITTING draft is still reverted to a DRAFT, nothing deleted', async () => {
+      const t = build({
+        submitting: [
+          stored({
+            id: 'plain',
+            metaTemplateId: null,
+            status: 'SUBMITTING',
+            spec: C1.spec,
+            libraryTemplateName: null,
+            submittedAt: old(),
+          }),
+        ],
+      });
+      await t.service.syncWaba(WS, WABA);
+
+      expect(t.ops.filter((o) => o.kind === 'delete')).toEqual([]);
+      const reverts = templateWrites(t.ops).filter((o) => o.kind === 'update');
+      expect(reverts).toHaveLength(1);
+      expect(reverts[0].set).toMatchObject({
+        status: 'DRAFT',
+        lastSubmitError: { code: 'META_UNAVAILABLE' },
+      });
+      const q = queryOf(reverts[0].where);
+      expect(q.params).toEqual(expect.arrayContaining(['plain', WS]));
+      expect(q.sql).toMatch(/"meta_template_id" is null/);
+    });
+
+    it('both writes re-check the 10-minute age, so a row submitted again since the read (fresh submitted_at) is left alone', async () => {
+      const before = Date.now();
+      const t = build({
+        submitting: [
+          stored({
+            id: 'claim',
+            metaTemplateId: null,
+            name: 'lib_one',
+            status: 'SUBMITTING',
+            spec: null,
+            libraryTemplateName: 'lib_one',
+            submittedAt: old(),
+          }),
+          stored({
+            id: 'plain',
+            metaTemplateId: null,
+            name: 'plain_one',
+            status: 'SUBMITTING',
+            spec: C1.spec,
+            libraryTemplateName: null,
+            submittedAt: old(),
+          }),
+        ],
+      });
+      await t.service.syncWaba(WS, WABA);
+
+      const [drop] = templateWrites(t.ops).filter((o) => o.kind === 'delete');
+      const [revert] = templateWrites(t.ops).filter((o) => o.kind === 'update');
+      for (const w of [drop, revert]) {
+        const q = queryOf(w.where);
+        expect(q.sql).toMatch(
+          /"submitted_at" is null or "[a-z_]+"\."submitted_at" <= \$\d+\)/,
+        );
+        // The driver form of a timestamp is an ISO string.
+        const stamp = q.params.find(
+          (p) =>
+            p instanceof Date ||
+            (typeof p === 'string' && /^\d{4}-\d\d-\d\dT/.test(p)),
+        ) as Date | string;
+        const cutoff = new Date(stamp);
+        // The cutoff is the sync's clock minus the 10 minutes.
+        expect(cutoff.getTime()).toBeGreaterThanOrEqual(before - 10 * MINUTE);
+        expect(cutoff.getTime()).toBeLessThanOrEqual(Date.now() - 10 * MINUTE);
+      }
+    });
+
+    it('a claim and an ordinary draft in one sync: the claim goes, only the draft is reverted', async () => {
+      const t = build({
+        submitting: [
+          stored({
+            id: 'claim',
+            metaTemplateId: null,
+            name: 'lib_one',
+            status: 'SUBMITTING',
+            spec: null,
+            libraryTemplateName: 'lib_one',
+            submittedAt: old(),
+          }),
+          stored({
+            id: 'plain',
+            metaTemplateId: null,
+            name: 'plain_one',
+            status: 'SUBMITTING',
+            spec: C1.spec,
+            libraryTemplateName: null,
+            submittedAt: old(),
+          }),
+        ],
+      });
+      await t.service.syncWaba(WS, WABA);
+
+      const revert = templateWrites(t.ops).filter((o) => o.kind === 'update');
+      expect(revert).toHaveLength(1);
+      expect(queryOf(revert[0].where).params).toContain('plain');
+      expect(queryOf(revert[0].where).params).not.toContain('claim');
+      const dropClaim = templateWrites(t.ops).filter(
+        (o) => o.kind === 'delete',
+      );
+      expect(dropClaim).toHaveLength(1);
+      expect(queryOf(dropClaim[0].where).params).toContain('claim');
+      expect(t.ops.filter((o) => o.table === LOCKS)).toEqual([]);
+    });
+  });
+
   it('an empty Meta list deletes every Meta row and never a local one', async () => {
     const t = build({
       existing: [
