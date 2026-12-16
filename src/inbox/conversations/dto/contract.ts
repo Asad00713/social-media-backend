@@ -10,6 +10,7 @@ import type { ConversationStatus, DoneVia } from '../lib/lifecycle';
 import type { PatchConversationBody } from '../lib/undo';
 import type { LaterPreset } from '../lib/later-presets';
 import type { InboxSettings } from '../services/inbox-settings.service';
+import type { TemplateCategory } from '../../../whatsapp-templates/types/template-spec.types';
 
 export type { ConversationKind, ConversationStatus, DoneVia };
 export type { PatchConversationBody };
@@ -286,12 +287,57 @@ export interface SavedReply {
   updatedAt: string;
 }
 
+/** Why a WhatsApp template send failed (spec 5.10), sync or async. */
+export type SendErrorCode =
+  | 'MARKETING_LIMIT'
+  | 'US_MARKETING'
+  | 'MARKETING_OPTED_OUT'
+  | 'TEMPLATE_PAUSED'
+  | 'TEMPLATE_DISABLED'
+  | 'TEMPLATE_NOT_FOUND'
+  | 'TEMPLATE_VALUES_INVALID'
+  | 'UNDELIVERABLE'
+  | 'RATE_LIMITED'
+  | 'PLATFORM_ERROR';
+
 export type SendFailureCode =
   | 'REPLY_WINDOW_CLOSED'
   | 'CHANNEL_DISCONNECTED'
-  | 'RATE_LIMITED'
-  | 'PLATFORM_ERROR'
-  | 'REPLIED_FIRST';
+  | 'REPLIED_FIRST'
+  | SendErrorCode;
+
+/** The header of a sent template, as the bubble draws it (spec 5.10). */
+export type TemplateHeaderMeta =
+  | { kind: 'text'; text: string }
+  | {
+      kind: 'image' | 'video' | 'document';
+      url: string;
+      filename?: string;
+    }
+  | { kind: 'location'; name: string; address: string };
+
+/** `timeline[].template` of a message entry: the template as it was sent. */
+export interface TimelineTemplate {
+  templateId: string | null;
+  name: string;
+  category: TemplateCategory;
+  header: TemplateHeaderMeta | null;
+  body: string;
+  footer: string | null;
+  buttons: { type: string; text: string }[];
+}
+
+/** `timeline[].delivery` of a message entry: what WhatsApp said about it. */
+export interface DeliveryInfo {
+  state: 'sent' | 'delivered' | 'read' | 'failed';
+  at: string;
+  error: {
+    code: SendErrorCode;
+    metaCode: number;
+    title: string;
+    detail: string;
+  } | null;
+}
 
 // Realtime (socket.io, room `workspace:<id>`)
 export interface ConversationUpsertedEvent {

@@ -14,7 +14,7 @@ import type { TemplateIssue } from './types/template-api.types';
  * words; Meta's raw text goes to logs and `details.metaMessage` only.
  */
 
-/** Every spec 5.0 code, plus the BE-3 send gate. */
+/** Every spec 5.0 code, plus the BE-3 send gate and test-send limit. */
 export type TemplateErrorCode =
   | 'TEMPLATE_NOT_FOUND'
   | 'WABA_NOT_FOUND'
@@ -37,7 +37,8 @@ export type TemplateErrorCode =
   | 'META_TOKEN_INVALID'
   | 'META_UNAVAILABLE'
   | 'META_REJECTED_REQUEST'
-  | 'TEMPLATE_NOT_SENDABLE';
+  | 'TEMPLATE_NOT_SENDABLE'
+  | 'RATE_LIMITED';
 
 /** Placeholders: {name} {date} {time} {count} {limit} {file} {TYPE} {size}
  *  (and {reason} for META_REJECTED_REQUEST), filled by `templateError`. */
@@ -135,6 +136,11 @@ export const TEMPLATE_ERRORS: Record<
   TEMPLATE_NOT_SENDABLE: {
     status: 409,
     message: 'Only active templates can be sent.',
+  },
+  // NEW (BE-3): the test-send limit, 10 per user per hour (spec 5.10).
+  RATE_LIMITED: {
+    status: 429,
+    message: 'You can send 10 tests an hour. Try again later.',
   },
 };
 
