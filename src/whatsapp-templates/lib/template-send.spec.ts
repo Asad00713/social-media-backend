@@ -1012,6 +1012,9 @@ describe('media link hardening', () => {
     ['a unique-local IPv6 host', 'https://[fc00::1]/x'],
     ['a link-local IPv6 host', 'https://[fe80::1]/x'],
     ['localhost', 'https://localhost/x'],
+    ['localhost with a trailing dot', 'https://localhost./x'],
+    ['a .localhost subdomain with a trailing dot', 'https://app.localhost./x'],
+    ['a loopback IPv4 host with a trailing dot', 'https://127.0.0.1./x'],
     ['not a URL', 'not a url'],
   ])('refuses %s in a header (value.format at header)', (_label, link) => {
     const out = compileSendComponents(IMAGE, withLink(link));

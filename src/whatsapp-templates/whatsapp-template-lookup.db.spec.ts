@@ -291,7 +291,23 @@ describeDb('findTemplateById (database)', () => {
     });
   });
 
-  it('returns a row whatever its status; the caller decides if it can be sent', async () => {
+  it('returns a submitted row whatever its status; the caller decides if it can be sent', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const w = await world(client);
+      const id = await template(client, {
+        workspaceId: w.wsA,
+        channelId: w.chanLow,
+        wabaId: w.wabaX,
+        status: 'REJECTED',
+      });
+      expect(
+        (await findTemplateById({ workspaceId: w.wsA, wabaId: w.wabaX, id }, db))
+          ?.status,
+      ).toBe('REJECTED');
+    });
+  });
+
+  it('does not find a draft (no Meta id): a draft id is a 404, never a 409', async () => {
     await withRollbackDb(MIGRATIONS, async (db, client) => {
       const w = await world(client);
       const id = await template(client, {
@@ -301,9 +317,8 @@ describeDb('findTemplateById (database)', () => {
         status: 'DRAFT',
       });
       expect(
-        (await findTemplateById({ workspaceId: w.wsA, wabaId: w.wabaX, id }, db))
-          ?.status,
-      ).toBe('DRAFT');
+        await findTemplateById({ workspaceId: w.wsA, wabaId: w.wabaX, id }, db),
+      ).toBeUndefined();
     });
   });
 });

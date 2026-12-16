@@ -195,6 +195,24 @@ describe('InboxController reply routes', () => {
       expect(launch.isEnabledFor).not.toHaveBeenCalled();
     });
 
+    it('a null templateId and null values are absent: the legacy body is not gated', async () => {
+      await http()
+        .post(`${base}/dms/7:conv/template`)
+        .send({ templateId: null, values: null, name: 'a', language: 'en' })
+        .expect(201);
+      expect(launch.isEnabledFor).not.toHaveBeenCalled();
+      expect(inbox.sendDmTemplate).toHaveBeenCalledTimes(1);
+    });
+
+    it('a null templateId alone is a 400, never a 500 from the database', async () => {
+      launch.isEnabledFor.mockReturnValue(true);
+      await http()
+        .post(`${base}/dms/7:conv/template`)
+        .send({ templateId: null })
+        .expect(400);
+      expect(inbox.sendDmTemplate).not.toHaveBeenCalled();
+    });
+
     it('a tester posting templateId + values is 201 and the service gets them', async () => {
       launch.isEnabledFor.mockReturnValue(true);
       await http()

@@ -363,7 +363,7 @@ export class InboxController {
     // closed until launch. The legacy `{ name, language }` body is not: it is
     // what a connected channel's client sends today.
     if (
-      (dto.templateId !== undefined || dto.values !== undefined) &&
+      (dto.templateId != null || dto.values != null) &&
       !this.whatsAppLaunch.isEnabledFor(user.email)
     ) {
       throw whatsAppComingSoon();

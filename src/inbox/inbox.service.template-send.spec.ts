@@ -285,13 +285,29 @@ describe('sendDmTemplate: finding the template', () => {
     expect(byName).not.toHaveBeenCalled();
   });
 
-  it('a template id is looked up as a string', async () => {
+  it('a null templateId is treated as absent: it never reaches the lookup as "null"', async () => {
+    byName.mockResolvedValue(undefined);
+    const c = build();
+    const err = await failureOf(
+      c.service.sendDmTemplate(WS, USER, THREAD, {
+        templateId: null as unknown as string,
+        values: null as unknown as undefined,
+      }),
+    );
+    expect(byId).not.toHaveBeenCalled();
+    expect((err as HttpException).getStatus()).toBe(404);
+    expect(bodyOf(err)).toMatchObject({ code: 'TEMPLATE_NOT_FOUND' });
+  });
+
+  it('a null templateId with a name and language falls back to the legacy lookup', async () => {
     const c = build();
     await c.service.sendDmTemplate(WS, USER, THREAD, {
-      templateId: TPL,
-      values: VALUES,
+      templateId: null as unknown as string,
+      name: 'pickup_reminder',
+      language: 'en-US',
     });
-    expect(typeof byId.mock.calls[0][0].id).toBe('string');
+    expect(byId).not.toHaveBeenCalled();
+    expect(byName).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -601,23 +617,37 @@ describe('sendDmTemplate: Meta refuses', () => {
     });
   });
 
-  it('a dropped connection keeps today’s PLATFORM_ERROR, never "Meta error 0"', async () => {
-    const c = build();
-    c.adapter.sendTemplateDm.mockRejectedValueOnce(
-      metaNetworkError(new TypeError('fetch failed')),
-    );
-    const err = await failureOf(
-      c.service.sendDmTemplate(WS, USER, THREAD, {
-        templateId: TPL,
-        values: VALUES,
-      }),
-    );
-    const { status, body } = sendError(err);
-    expect(status).toBe(502);
-    expect(body).toMatchObject({ code: 'PLATFORM_ERROR', retryable: true });
-    expect(JSON.stringify(body)).not.toContain('Meta error');
-    expect(body).not.toHaveProperty('metaCode');
-  });
+  it.each([
+    ['fetch failed', new TypeError('fetch failed')],
+    ['getaddrinfo', new Error('getaddrinfo ENOTFOUND graph.facebook.com')],
+    ['connect ETIMEDOUT', new Error('connect ETIMEDOUT 157.240.1.1:443')],
+  ])(
+    'a dropped connection (%s) says "Couldn’t reach WhatsApp", never the runtime’s text',
+    async (_label, cause) => {
+      const c = build();
+      c.adapter.sendTemplateDm.mockRejectedValueOnce(metaNetworkError(cause));
+      const err = await failureOf(
+        c.service.sendDmTemplate(WS, USER, THREAD, {
+          templateId: TPL,
+          values: VALUES,
+        }),
+      );
+      const { status, body } = sendError(err);
+      expect(status).toBe(502);
+      expect(body).toEqual({
+        code: 'PLATFORM_ERROR',
+        message: 'Couldn’t reach WhatsApp. Try again.',
+        retryable: true,
+      });
+      const text = JSON.stringify(body);
+      expect(text).not.toContain('fetch failed');
+      expect(text).not.toContain('getaddrinfo');
+      expect(text).not.toContain('ETIMEDOUT');
+      expect(text).not.toContain('Meta error');
+      expect(body).not.toHaveProperty('metaCode');
+      expect(c.upsertDm).not.toHaveBeenCalled();
+    },
+  );
 
   it('a non-Meta error keeps today’s shaping', async () => {
     const c = build();

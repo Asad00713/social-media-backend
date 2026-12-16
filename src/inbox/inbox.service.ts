@@ -1,6 +1,7 @@
 import {
   ConflictException,
   ForbiddenException,
+  HttpStatus,
   Injectable,
   Logger,
   NotFoundException,
@@ -3638,7 +3639,7 @@ export class InboxService {
         : null;
     let found: WhatsAppMessageTemplate | undefined;
     if (wabaId) {
-      if (input.templateId !== undefined) {
+      if (input.templateId != null) {
         found = await findTemplateById({
           workspaceId,
           wabaId,
@@ -3766,9 +3767,10 @@ export class InboxService {
 
   /**
    * A Meta refusal of a template send, in the words of spec 5.10. Null for
-   * everything else, which keeps today's `toSendError` path: a dropped
-   * connection (`NETWORK`, no code: it must never read "Meta error 0"), code
-   * 190 (the token, so the channel is disconnected) and non-Meta errors.
+   * everything else, which keeps today's `toSendError` path: code 190 (the
+   * token, so the channel is disconnected), a code-less error and non-Meta
+   * errors. A dropped connection (`NETWORK`, no code) is answered here, in our
+   * words, so it never reads "fetch failed" or "Meta error 0".
    */
   private async templateSendFailure(
     err: unknown,
@@ -3779,12 +3781,16 @@ export class InboxService {
       template: WhatsAppMessageTemplate;
     },
   ): Promise<InboxSendError | null> {
-    if (
-      !isMetaGraphError(err) ||
-      err.type === 'NETWORK' ||
-      err.code === null ||
-      err.code === 190
-    ) {
+    // A dropped connection says so in our words: the runtime's own text
+    // ("fetch failed", "getaddrinfo ENOTFOUND ...") must never reach a user.
+    if (isMetaGraphError(err) && err.type === 'NETWORK') {
+      return new InboxSendError(HttpStatus.BAD_GATEWAY, {
+        code: 'PLATFORM_ERROR',
+        message: 'Couldn’t reach WhatsApp. Try again.',
+        retryable: true,
+      });
+    }
+    if (!isMetaGraphError(err) || err.code === null || err.code === 190) {
       return null;
     }
     const { template } = ctx;
