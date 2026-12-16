@@ -250,6 +250,7 @@ describe('template and delivery on a message entry', () => {
   });
 
   it('drops a template without a name', () => {
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const { name: _name, ...nameless } = template;
     const e = messageEntryOf(
       row({ metadata: { template: nameless } }),
@@ -286,10 +287,18 @@ describe('template and delivery on a message entry', () => {
       templateOf({
         template: {
           ...template,
-          header: { kind: 'document', url: 'https://cdn.x/i.pdf', filename: 'i.pdf' },
+          header: {
+            kind: 'document',
+            url: 'https://cdn.x/i.pdf',
+            filename: 'i.pdf',
+          },
         },
       })?.header,
-    ).toEqual({ kind: 'document', url: 'https://cdn.x/i.pdf', filename: 'i.pdf' });
+    ).toEqual({
+      kind: 'document',
+      url: 'https://cdn.x/i.pdf',
+      filename: 'i.pdf',
+    });
     expect(
       templateOf({
         template: {

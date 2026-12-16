@@ -40,9 +40,6 @@ export function publicHttpsHref(raw: unknown): string | null {
 /** A document filename without path separators or control characters; '' when nothing is left. */
 export function safeFilename(raw: unknown): string {
   if (typeof raw !== 'string') return '';
-  const cleaned = raw
-    .replace(CONTROL_CHARS, '')
-    .replace(/[/\\]/g, '')
-    .trim();
+  const cleaned = raw.replace(CONTROL_CHARS, '').replace(/[/\\]/g, '').trim();
   return [...cleaned].slice(0, FILENAME_MAX).join('').trim();
 }

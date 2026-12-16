@@ -1,6 +1,9 @@
 import { TEMPLATE_ERRORS, templateError } from '../whatsapp-template-errors';
 import type { TemplateCategory } from '../types/template-spec.types';
-import { metaNetworkError, metaGraphErrorFrom } from '../../channels/services/meta-graph';
+import {
+  metaNetworkError,
+  metaGraphErrorFrom,
+} from '../../channels/services/meta-graph';
 import {
   sendErrorMetaOf,
   sendErrorOf,
@@ -118,16 +121,19 @@ describe('sendErrorOf', () => {
     });
   });
 
-  it.each([130429, 131056, 80007])('%i is RATE_LIMITED, 429, retryable', (code) => {
-    expect(sendErrorOf({ code }, ctx())).toEqual({
-      code: 'RATE_LIMITED',
-      metaCode: code,
-      title: 'Not sent: too many messages right now.',
-      detail: `Meta error ${code}. Wait a minute and try again.`,
-      httpStatus: 429,
-      retryable: true,
-    });
-  });
+  it.each([130429, 131056, 80007])(
+    '%i is RATE_LIMITED, 429, retryable',
+    (code) => {
+      expect(sendErrorOf({ code }, ctx())).toEqual({
+        code: 'RATE_LIMITED',
+        metaCode: code,
+        title: 'Not sent: too many messages right now.',
+        detail: `Meta error ${code}. Wait a minute and try again.`,
+        httpStatus: 429,
+        retryable: true,
+      });
+    },
+  );
 
   it('anything else is PLATFORM_ERROR with Meta’s title, 502, retryable', () => {
     expect(
@@ -197,7 +203,9 @@ describe('send error codes of the template envelope', () => {
 
 describe('sendErrorMetaOf', () => {
   it('leaves out the runtime text of a dropped connection', () => {
-    const meta = sendErrorMetaOf(metaNetworkError(new TypeError('fetch failed')));
+    const meta = sendErrorMetaOf(
+      metaNetworkError(new TypeError('fetch failed')),
+    );
     expect(meta).toEqual({ code: null, title: null, message: null });
     const mapped = sendErrorOf(meta, ctx());
     expect(JSON.stringify(mapped)).not.toMatch(/fetch failed|getaddrinfo/);
@@ -207,14 +215,24 @@ describe('sendErrorMetaOf', () => {
   it('reads Meta’s title, else its message, from a Graph failure', () => {
     const withTitle = metaGraphErrorFrom(
       400,
-      { error: { code: 132000, message: 'raw', error_user_title: 'Count mismatch' } },
+      {
+        error: {
+          code: 132000,
+          message: 'raw',
+          error_user_title: 'Count mismatch',
+        },
+      },
       'x',
     );
     expect(sendErrorMetaOf(withTitle)).toMatchObject({
       code: 132000,
       title: 'Count mismatch',
     });
-    const bare = metaGraphErrorFrom(400, { error: { code: 1, message: 'raw' } }, 'x');
+    const bare = metaGraphErrorFrom(
+      400,
+      { error: { code: 1, message: 'raw' } },
+      'x',
+    );
     expect(sendErrorMetaOf(bare)).toMatchObject({ code: 1, title: 'raw' });
   });
 });

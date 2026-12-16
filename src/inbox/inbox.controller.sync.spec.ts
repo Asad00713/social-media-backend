@@ -47,7 +47,9 @@ describe('POST /inbox/workspaces/:id/sync over HTTP', () => {
         PlanFeatureGuard,
         {
           provide: SubscriptionLookupService,
-          useValue: { findByWorkspaceId: () => Promise.resolve({ planCode: 'MAX' }) },
+          useValue: {
+            findByWorkspaceId: () => Promise.resolve({ planCode: 'MAX' }),
+          },
         },
         WorkspaceRoleGuard,
         { provide: WorkspaceRoleService, useValue: roles },

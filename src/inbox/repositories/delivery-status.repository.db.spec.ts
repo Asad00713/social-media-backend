@@ -37,10 +37,6 @@ import {
   conversationIdOf,
 } from './delivery-status.repository';
 
-const EXTRA = [
-  '0109_whatsapp_templates_lifecycle.sql',
-  '0110_whatsapp_template_notification.sql',
-];
 const T0 = new Date('2026-12-16T10:00:00.000Z');
 const at = (minutes: number) => new Date(T0.getTime() + minutes * 60_000);
 const WAMID = 'wamid.A';
@@ -312,7 +308,12 @@ describeInboxDb('applyDelivery (database)', () => {
         'failed',
       ];
       for (const stored of states) {
-        for (const incoming of ['sent', 'delivered', 'read', 'failed'] as const) {
+        for (const incoming of [
+          'sent',
+          'delivered',
+          'read',
+          'failed',
+        ] as const) {
           // Reset the row to `stored` (no delivery key at all for null).
           await client.query(
             stored === null
@@ -349,9 +350,10 @@ describeInboxDb('applyDelivery (database)', () => {
   it('a row whose metadata is NULL takes `sent`', () =>
     withInboxDb(async (db, client) => {
       const w = await world(client);
-      await client.query(`UPDATE inbox_items SET metadata = NULL WHERE id = $1`, [
-        w.outbound.id,
-      ]);
+      await client.query(
+        `UPDATE inbox_items SET metadata = NULL WHERE id = $1`,
+        [w.outbound.id],
+      );
       const r = await applyDelivery(db, {
         channelId: w.channelId,
         messageId: WAMID,
@@ -366,9 +368,10 @@ describeInboxDb('applyDelivery (database)', () => {
   it('a row with `{}` metadata takes `delivered` straight away', () =>
     withInboxDb(async (db, client) => {
       const w = await world(client);
-      await client.query(`UPDATE inbox_items SET metadata = '{}'::jsonb WHERE id = $1`, [
-        w.outbound.id,
-      ]);
+      await client.query(
+        `UPDATE inbox_items SET metadata = '{}'::jsonb WHERE id = $1`,
+        [w.outbound.id],
+      );
       const r = await applyDelivery(db, {
         channelId: w.channelId,
         messageId: WAMID,
@@ -537,9 +540,10 @@ describeInboxDb('upsertDm keeps a stored delivery (database)', () => {
   it('an existing row with NULL metadata is merged, not wiped', () =>
     withInboxDb(async (db, client) => {
       const w = await world(client);
-      await client.query(`UPDATE inbox_items SET metadata = NULL WHERE id = $1`, [
-        w.outbound.id,
-      ]);
+      await client.query(
+        `UPDATE inbox_items SET metadata = NULL WHERE id = $1`,
+        [w.outbound.id],
+      );
       await buildService(db).upsertDm(resend(w));
       const md = await metadataOf(client, w.outbound.id);
       expect(md?.template.name).toBe('order_update');

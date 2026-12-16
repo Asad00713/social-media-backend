@@ -35,7 +35,8 @@ export function parseWhatsAppMessages(payload: any): ParsedWhatsAppMessage[] {
       if (!phoneNumberId || messages.length === 0) continue; // status-only → skip
       const nameByWaId = new Map<string, string>();
       for (const c of value?.contacts ?? []) {
-        if (c?.wa_id && c?.profile?.name) nameByWaId.set(c.wa_id, c.profile.name);
+        if (c?.wa_id && c?.profile?.name)
+          nameByWaId.set(c.wa_id, c.profile.name);
       }
       for (const msg of messages) {
         const base = {

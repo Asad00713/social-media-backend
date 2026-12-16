@@ -65,7 +65,8 @@ describe('WebhooksController — Meta signature + verify token', () => {
         { provide: WhatsAppDeliveryStatusService, useValue: deliveryStatuses },
         ...queueNames.map((q) => ({
           provide: getQueueToken(q),
-          useValue: q === QUEUES.WHATSAPP_INGEST ? whatsappQueue : { add: jest.fn() },
+          useValue:
+            q === QUEUES.WHATSAPP_INGEST ? whatsappQueue : { add: jest.fn() },
         })),
       ],
     }).compile();

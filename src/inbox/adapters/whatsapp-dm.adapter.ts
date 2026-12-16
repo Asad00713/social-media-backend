@@ -39,7 +39,9 @@ export class WhatsAppDmAdapter implements PlatformDmAdapter {
     conversationId: string,
     text: string,
   ): Promise<CreatedDm> {
-    const phoneNumberId = String(channel.metadata?.phoneNumberId ?? channel.platformAccountId);
+    const phoneNumberId = String(
+      channel.metadata?.phoneNumberId ?? channel.platformAccountId,
+    );
     const toWaId = conversationId.slice(conversationId.lastIndexOf(':') + 1);
     const { messageId } = await this.whatsapp.sendText(
       channel.accessToken,

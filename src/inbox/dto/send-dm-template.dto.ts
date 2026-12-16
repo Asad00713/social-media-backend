@@ -22,13 +22,17 @@ export class SendDmTemplateDto {
   templateId?: string;
 
   /** Required unless `templateId` is given. */
-  @ValidateIf((o: SendDmTemplateDto) => o.templateId == null || o.name !== undefined)
+  @ValidateIf(
+    (o: SendDmTemplateDto) => o.templateId == null || o.name !== undefined,
+  )
   @IsString()
   @MaxLength(512)
   name?: string;
 
   /** Required unless `templateId` is given. */
-  @ValidateIf((o: SendDmTemplateDto) => o.templateId == null || o.language !== undefined)
+  @ValidateIf(
+    (o: SendDmTemplateDto) => o.templateId == null || o.language !== undefined,
+  )
   @IsString()
   @MaxLength(32)
   language?: string;

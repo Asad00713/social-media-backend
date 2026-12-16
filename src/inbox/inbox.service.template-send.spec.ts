@@ -29,7 +29,10 @@ const script: {
   failLastSent: false,
 };
 
-function chain(result: () => unknown, onCall?: (n: string, a: unknown[]) => void) {
+function chain(
+  result: () => unknown,
+  onCall?: (n: string, a: unknown[]) => void,
+) {
   const c: unknown = new Proxy(
     {},
     {
@@ -203,7 +206,9 @@ function build() {
   i.loadSelfAuthor = () => Promise.resolve({});
   i.emitCounts = () => undefined;
   i.dmItemToDto = () => ({});
-  i.upsertDm = jest.fn(() => Promise.resolve({ id: 'new-row', threadKey: THREAD }));
+  i.upsertDm = jest.fn(() =>
+    Promise.resolve({ id: 'new-row', threadKey: THREAD }),
+  );
   i.stampAuthor = jest.fn(() => Promise.resolve(undefined));
   return { service, adapter, upsertDm: i.upsertDm };
 }
@@ -380,7 +385,12 @@ describe('sendDmTemplate: what cannot be sent', () => {
     expect((err as HttpException).getStatus()).toBe(422);
     expect(bodyOf(err)).toMatchObject({
       details: {
-        issues: [expect.objectContaining({ path: 'variables.BODY.2', rule: 'value.required' })],
+        issues: [
+          expect.objectContaining({
+            path: 'variables.BODY.2',
+            rule: 'value.required',
+          }),
+        ],
       },
     });
     expect(c.adapter.sendTemplateDm).not.toHaveBeenCalled();
@@ -417,8 +427,9 @@ describe('sendDmTemplate: a legacy { name, language } body', () => {
       }),
     );
     expect((err as HttpException).getStatus()).toBe(422);
-    const issues = (bodyOf(err).details as { issues: { path: string; rule: string }[] })
-      .issues;
+    const issues = (
+      bodyOf(err).details as { issues: { path: string; rule: string }[] }
+    ).issues;
     expect(issues.map((i) => [i.path, i.rule])).toEqual([
       ['variables.BODY.1', 'value.required'],
       ['variables.BODY.2', 'value.required'],
@@ -502,7 +513,9 @@ describe('sendDmTemplate: a delivered send', () => {
     ).resolves.toBeDefined();
     expect(c.adapter.sendTemplateDm).toHaveBeenCalledTimes(1);
     expect(error).toHaveBeenCalledWith(
-      expect.stringContaining('template last sent failed after a delivered send'),
+      expect.stringContaining(
+        'template last sent failed after a delivered send',
+      ),
     );
   });
 });
@@ -574,7 +587,8 @@ describe('sendDmTemplate: Meta refuses', () => {
       }),
     );
     expect(sendError(err).body).toMatchObject({
-      message: 'Not delivered: 15550177 turned off marketing messages from you.',
+      message:
+        'Not delivered: 15550177 turned off marketing messages from you.',
     });
   });
 

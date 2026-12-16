@@ -98,7 +98,11 @@ describe('WhatsAppTemplatesInboxController', () => {
     roles.getRole.mockResolvedValue('GUEST');
     roles.isPlatformSuperAdmin.mockResolvedValue(false);
     picker.forThread.mockResolvedValue({
-      contact: { firstName: 'Amy', phone: '+15550188', lastTemplateLanguage: null },
+      contact: {
+        firstName: 'Amy',
+        phone: '+15550188',
+        lastTemplateLanguage: null,
+      },
       groups: { usedWithContact: [], ready: [], waiting: [], cantSend: [] },
       libraryCounts: { drafts: 0, rejected: 0 },
     });
@@ -108,6 +112,7 @@ describe('WhatsAppTemplatesInboxController', () => {
     expect(
       Reflect.getMetadata(
         REQUIRE_CAPABILITY,
+        // eslint-disable-next-line @typescript-eslint/unbound-method
         WhatsAppTemplatesInboxController.prototype.pickerData,
       ),
     ).toBe('inbox:view');

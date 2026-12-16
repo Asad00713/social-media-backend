@@ -197,12 +197,17 @@ function build(seed: Seed = {}) {
         return chain;
       };
     }
-    chain.then = (resolve: (v: unknown) => void, reject: (e: unknown) => void) =>
-      Promise.resolve(result).then(resolve, reject);
+    chain.then = (
+      resolve: (v: unknown) => void,
+      reject: (e: unknown) => void,
+    ) => Promise.resolve(result).then(resolve, reject);
     return chain;
   });
   const reads = { presentCtx: jest.fn().mockResolvedValue(CTX) };
-  const service = new TemplatePickerService({ select } as never, reads as never);
+  const service = new TemplatePickerService(
+    { select } as never,
+    reads as never,
+  );
   return { service, reads, select, where };
 }
 
@@ -289,8 +294,16 @@ describe('TemplatePickerService', () => {
   it('orders used newest send first and waiting newest submission first', async () => {
     const { service } = build({
       sent: [
-        { templateId: PICKUP.id, language: 'en_US', at: new Date('2026-12-10T10:00:00Z') },
-        { templateId: ORDER.id, language: 'en_US', at: new Date('2026-12-02T15:00:00Z') },
+        {
+          templateId: PICKUP.id,
+          language: 'en_US',
+          at: new Date('2026-12-10T10:00:00Z'),
+        },
+        {
+          templateId: ORDER.id,
+          language: 'en_US',
+          at: new Date('2026-12-02T15:00:00Z'),
+        },
       ],
       templates: [
         ...FIXTURE,
@@ -347,8 +360,16 @@ describe('TemplatePickerService', () => {
     it('lastTemplateLanguage is the newest send’s, in Meta’s form, and null with no send', async () => {
       const newest = build({
         sent: [
-          { templateId: ORDER.id, language: 'pt-BR', at: new Date('2026-12-05T00:00:00Z') },
-          { templateId: PICKUP.id, language: 'en_US', at: new Date('2026-12-01T00:00:00Z') },
+          {
+            templateId: ORDER.id,
+            language: 'pt-BR',
+            at: new Date('2026-12-05T00:00:00Z'),
+          },
+          {
+            templateId: PICKUP.id,
+            language: 'en_US',
+            at: new Date('2026-12-01T00:00:00Z'),
+          },
         ],
       });
       expect(

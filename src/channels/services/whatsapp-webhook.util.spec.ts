@@ -13,7 +13,10 @@ const payload = {
           field: 'messages',
           value: {
             messaging_product: 'whatsapp',
-            metadata: { display_phone_number: '15550000000', phone_number_id: '1010' },
+            metadata: {
+              display_phone_number: '15550000000',
+              phone_number_id: '1010',
+            },
             contacts: [{ profile: { name: 'Asad' }, wa_id: '15551234567' }],
             messages: [
               {
@@ -48,7 +51,10 @@ describe('parseWhatsAppMessages', () => {
   it('marks non-text (e.g. image) as isText=false', () => {
     const img = JSON.parse(JSON.stringify(payload));
     img.entry[0].changes[0].value.messages[0] = {
-      from: '15551234567', id: 'wamid.IMG', timestamp: '1719400001', type: 'image',
+      from: '15551234567',
+      id: 'wamid.IMG',
+      timestamp: '1719400001',
+      type: 'image',
       image: { id: 'media123' },
     };
     const [m] = parseWhatsAppMessages(img);
@@ -59,10 +65,20 @@ describe('parseWhatsAppMessages', () => {
   it('returns [] for status-only callbacks (delivery/read receipts)', () => {
     const status = {
       object: 'whatsapp_business_account',
-      entry: [{ id: 'X', changes: [{ field: 'messages', value: {
-        metadata: { phone_number_id: '1010' },
-        statuses: [{ id: 'wamid.X', status: 'delivered' }],
-      } }] }],
+      entry: [
+        {
+          id: 'X',
+          changes: [
+            {
+              field: 'messages',
+              value: {
+                metadata: { phone_number_id: '1010' },
+                statuses: [{ id: 'wamid.X', status: 'delivered' }],
+              },
+            },
+          ],
+        },
+      ],
     };
     expect(parseWhatsAppMessages(status)).toEqual([]);
   });
@@ -71,54 +87,117 @@ describe('parseWhatsAppMessages', () => {
 describe('parseWhatsAppMessages — media', () => {
   const wrap = (msg: any) => ({
     object: 'whatsapp_business_account',
-    entry: [{ id: 'WABA', changes: [{ field: 'messages', value: {
-      metadata: { phone_number_id: '1010' },
-      contacts: [{ profile: { name: 'Asad' }, wa_id: '15551234567' }],
-      messages: [{ from: '15551234567', id: 'wamid.M', timestamp: '1719400000', ...msg }],
-    } }] }],
+    entry: [
+      {
+        id: 'WABA',
+        changes: [
+          {
+            field: 'messages',
+            value: {
+              metadata: { phone_number_id: '1010' },
+              contacts: [{ profile: { name: 'Asad' }, wa_id: '15551234567' }],
+              messages: [
+                {
+                  from: '15551234567',
+                  id: 'wamid.M',
+                  timestamp: '1719400000',
+                  ...msg,
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ],
   });
 
   it('captures an image with caption', () => {
-    const [m] = parseWhatsAppMessages(wrap({ type: 'image', image: { id: 'mid', mime_type: 'image/jpeg', caption: 'look' } }));
+    const [m] = parseWhatsAppMessages(
+      wrap({
+        type: 'image',
+        image: { id: 'mid', mime_type: 'image/jpeg', caption: 'look' },
+      }),
+    );
     expect(m.isText).toBe(false);
-    expect(m.media).toEqual({ mediaId: 'mid', kind: 'image', mimeType: 'image/jpeg', caption: 'look', filename: undefined });
+    expect(m.media).toEqual({
+      mediaId: 'mid',
+      kind: 'image',
+      mimeType: 'image/jpeg',
+      caption: 'look',
+      filename: undefined,
+    });
     expect(m.text).toBe('look');
   });
 
   it('maps a voice note (audio.voice=true) to kind voice', () => {
-    const [m] = parseWhatsAppMessages(wrap({ type: 'audio', audio: { id: 'a1', mime_type: 'audio/ogg', voice: true } }));
+    const [m] = parseWhatsAppMessages(
+      wrap({
+        type: 'audio',
+        audio: { id: 'a1', mime_type: 'audio/ogg', voice: true },
+      }),
+    );
     expect(m.media?.kind).toBe('voice');
   });
 
   it('maps non-voice audio to kind audio', () => {
-    const [m] = parseWhatsAppMessages(wrap({ type: 'audio', audio: { id: 'a2', mime_type: 'audio/mpeg' } }));
+    const [m] = parseWhatsAppMessages(
+      wrap({ type: 'audio', audio: { id: 'a2', mime_type: 'audio/mpeg' } }),
+    );
     expect(m.media?.kind).toBe('audio');
   });
 
   it('maps a document to kind file with filename', () => {
-    const [m] = parseWhatsAppMessages(wrap({ type: 'document', document: { id: 'd1', mime_type: 'application/pdf', filename: 'invoice.pdf', caption: 'bill' } }));
-    expect(m.media).toEqual({ mediaId: 'd1', kind: 'file', mimeType: 'application/pdf', caption: 'bill', filename: 'invoice.pdf' });
+    const [m] = parseWhatsAppMessages(
+      wrap({
+        type: 'document',
+        document: {
+          id: 'd1',
+          mime_type: 'application/pdf',
+          filename: 'invoice.pdf',
+          caption: 'bill',
+        },
+      }),
+    );
+    expect(m.media).toEqual({
+      mediaId: 'd1',
+      kind: 'file',
+      mimeType: 'application/pdf',
+      caption: 'bill',
+      filename: 'invoice.pdf',
+    });
   });
 
   it('maps a sticker to kind image', () => {
-    const [m] = parseWhatsAppMessages(wrap({ type: 'sticker', sticker: { id: 's1', mime_type: 'image/webp' } }));
+    const [m] = parseWhatsAppMessages(
+      wrap({ type: 'sticker', sticker: { id: 's1', mime_type: 'image/webp' } }),
+    );
     expect(m.media?.kind).toBe('image');
   });
 
   it('captures a video', () => {
-    const [m] = parseWhatsAppMessages(wrap({ type: 'video', video: { id: 'v1', mime_type: 'video/mp4' } }));
+    const [m] = parseWhatsAppMessages(
+      wrap({ type: 'video', video: { id: 'v1', mime_type: 'video/mp4' } }),
+    );
     expect(m.media?.kind).toBe('video');
   });
 
   it('emits a note for location and contacts', () => {
-    const [loc] = parseWhatsAppMessages(wrap({ type: 'location', location: { latitude: 1, longitude: 2 } }));
+    const [loc] = parseWhatsAppMessages(
+      wrap({ type: 'location', location: { latitude: 1, longitude: 2 } }),
+    );
     expect(loc.note).toBe('📍 Location');
-    const [con] = parseWhatsAppMessages(wrap({ type: 'contacts', contacts: [{ name: { formatted_name: 'X' } }] }));
+    const [con] = parseWhatsAppMessages(
+      wrap({ type: 'contacts', contacts: [{ name: { formatted_name: 'X' } }] }),
+    );
     expect(con.note).toBe('👤 Contact');
   });
 
   it('skips unsupported types (e.g. reaction)', () => {
-    expect(parseWhatsAppMessages(wrap({ type: 'reaction', reaction: { emoji: '👍' } }))).toEqual([]);
+    expect(
+      parseWhatsAppMessages(
+        wrap({ type: 'reaction', reaction: { emoji: '👍' } }),
+      ),
+    ).toEqual([]);
   });
 });
 
@@ -178,7 +257,8 @@ describe('parseWhatsAppStatuses', () => {
           errors: [
             {
               code: 131049,
-              title: 'This message was not delivered to maintain healthy ecosystem engagement.',
+              title:
+                'This message was not delivered to maintain healthy ecosystem engagement.',
               message: 'Message undeliverable',
               error_data: { details: 'Healthy ecosystem engagement.' },
             },
@@ -190,7 +270,8 @@ describe('parseWhatsAppStatuses', () => {
     expect(f.errors).toEqual([
       {
         code: 131049,
-        title: 'This message was not delivered to maintain healthy ecosystem engagement.',
+        title:
+          'This message was not delivered to maintain healthy ecosystem engagement.',
         message: 'Message undeliverable',
         details: 'Healthy ecosystem engagement.',
       },
@@ -211,7 +292,12 @@ describe('parseWhatsAppStatuses', () => {
       wrap([
         status({
           status: 'failed',
-          errors: [{ title: 'no code' }, { code: 'abc' }, null, { code: 131050 }],
+          errors: [
+            { title: 'no code' },
+            { code: 'abc' },
+            null,
+            { code: 131050 },
+          ],
         }),
       ]),
     );
@@ -221,13 +307,18 @@ describe('parseWhatsAppStatuses', () => {
   it.each(['deleted', 'warning', 'unknown', 'SENT', ''])(
     'drops a status of %p',
     (value) => {
-      expect(parseWhatsAppStatuses(wrap([status({ status: value })]))).toEqual([]);
+      expect(parseWhatsAppStatuses(wrap([status({ status: value })]))).toEqual(
+        [],
+      );
     },
   );
 
   it('keeps the valid statuses next to a dropped one', () => {
     const out = parseWhatsAppStatuses(
-      wrap([status({ status: 'deleted' }), status({ id: 'wamid.B', status: 'read' })]),
+      wrap([
+        status({ status: 'deleted' }),
+        status({ id: 'wamid.B', status: 'read' }),
+      ]),
     );
     expect(out.map((s) => s.messageId)).toEqual(['wamid.B']);
   });
@@ -239,13 +330,19 @@ describe('parseWhatsAppStatuses', () => {
   it('returns [] when value.statuses is missing or not a list', () => {
     expect(parseWhatsAppStatuses(wrap(undefined))).toEqual([]);
     expect(parseWhatsAppStatuses(wrap('nope'))).toEqual([]);
-    expect(parseWhatsAppStatuses(wrap({ id: 'wamid.A', status: 'read' }))).toEqual([]);
+    expect(
+      parseWhatsAppStatuses(wrap({ id: 'wamid.A', status: 'read' })),
+    ).toEqual([]);
   });
 
   it('skips malformed entries: no wamid, a bad time, no phone number id', () => {
-    expect(parseWhatsAppStatuses(wrap([status({ id: undefined })]))).toEqual([]);
+    expect(parseWhatsAppStatuses(wrap([status({ id: undefined })]))).toEqual(
+      [],
+    );
     expect(parseWhatsAppStatuses(wrap([status({ id: '' })]))).toEqual([]);
-    expect(parseWhatsAppStatuses(wrap([status({ timestamp: 'soon' })]))).toEqual([]);
+    expect(
+      parseWhatsAppStatuses(wrap([status({ timestamp: 'soon' })])),
+    ).toEqual([]);
     // `undefined` would take wrap's '1010' default: pass the absent values.
     expect(parseWhatsAppStatuses(wrap([status({})], null))).toEqual([]);
     expect(parseWhatsAppStatuses(wrap([status({})], ''))).toEqual([]);
@@ -283,12 +380,17 @@ describe('parseWhatsAppStatuses', () => {
     ['null', null],
     ['text', 'abc'],
     ['a blank string', '  '],
-  ])('drops an error whose code is %s, never reading it as 0 or 1', (_name, code) => {
-    const [f] = parseWhatsAppStatuses(
-      wrap([status({ status: 'failed', errors: [{ code }, { code: 131050 }] })]),
-    );
-    expect(f.errors.map((e) => e.code)).toEqual([131050]);
-  });
+  ])(
+    'drops an error whose code is %s, never reading it as 0 or 1',
+    (_name, code) => {
+      const [f] = parseWhatsAppStatuses(
+        wrap([
+          status({ status: 'failed', errors: [{ code }, { code: 131050 }] }),
+        ]),
+      );
+      expect(f.errors.map((e) => e.code)).toEqual([131050]);
+    },
+  );
 
   it('ignores another field and another object', () => {
     const other = wrap([status({})]);
@@ -300,7 +402,15 @@ describe('parseWhatsAppStatuses', () => {
   });
 
   it('never throws on junk', () => {
-    for (const junk of [null, undefined, 1, 'x', [], {}, { object: 'whatsapp_business_account', entry: 'x' }]) {
+    for (const junk of [
+      null,
+      undefined,
+      1,
+      'x',
+      [],
+      {},
+      { object: 'whatsapp_business_account', entry: 'x' },
+    ]) {
       expect(parseWhatsAppStatuses(junk)).toEqual([]);
     }
   });

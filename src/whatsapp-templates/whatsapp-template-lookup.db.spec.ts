@@ -301,8 +301,12 @@ describeDb('findTemplateById (database)', () => {
         status: 'REJECTED',
       });
       expect(
-        (await findTemplateById({ workspaceId: w.wsA, wabaId: w.wabaX, id }, db))
-          ?.status,
+        (
+          await findTemplateById(
+            { workspaceId: w.wsA, wabaId: w.wabaX, id },
+            db,
+          )
+        )?.status,
       ).toBe('REJECTED');
     });
   });

@@ -15,10 +15,7 @@ import { usableZone } from '../../email/links/format-when';
 import type { TestSendDto } from '../dto/test-send.dto';
 import { sendErrorMetaOf, sendErrorOf } from '../lib/send-errors';
 import { formatTemplateDate } from '../lib/template-dates';
-import {
-  compileSendComponents,
-  sendSupport,
-} from '../lib/template-send';
+import { compileSendComponents, sendSupport } from '../lib/template-send';
 import { TemplateEventsService } from '../template-events.service';
 import { TemplateReadService } from '../template-read.service';
 import { phoneNumberIdOf, wabaIdOf } from '../waba-resolver.service';
@@ -55,7 +52,8 @@ export function maskRecipient(e164: string): string {
   const digits = e164.replace(/\D/g, '');
   const last4 = digits.slice(-4);
   const country = parsePhoneNumberFromString(`+${digits}`)?.countryCallingCode;
-  const kept = country !== undefined && digits.length > country.length + 4 ? country : '';
+  const kept =
+    country !== undefined && digits.length > country.length + 4 ? country : '';
   const hidden = Math.max(0, digits.length - kept.length - last4.length);
   return `+${kept}${'•'.repeat(hidden)}${last4}`;
 }
@@ -196,7 +194,9 @@ export class TemplateTestSendService {
       to,
       failure === null ? 'sent' : resultOf(failure),
     );
-    if (failure !== null) throw failure;
+    // sendFailure returns the HttpException/Error to throw (a mapped error or
+    // the original one).
+    if (failure !== null) throw failure as Error;
     return { messageId };
   }
 
@@ -261,7 +261,8 @@ export class TemplateTestSendService {
           code: 'META_UNAVAILABLE',
           // NEW copy: the table's META_UNAVAILABLE says "Couldn’t reach Meta",
           // which is not what happened here.
-          message: 'Test sends are unavailable right now. Try again in a minute.',
+          message:
+            'Test sends are unavailable right now. Try again in a minute.',
         },
         503,
       );

@@ -150,7 +150,11 @@ describe('compileSendComponents', () => {
           type: 'BUTTONS',
           buttons: [
             { type: 'URL', text: 'Track', url: 'https://daybreak.co/o/{{1}}' },
-            { type: 'PHONE_NUMBER', text: 'Call us', phone_number: '+15550134' },
+            {
+              type: 'PHONE_NUMBER',
+              text: 'Call us',
+              phone_number: '+15550134',
+            },
             { type: 'QUICK_REPLY', text: 'Ready for pickup?' },
           ],
         },
@@ -708,7 +712,12 @@ describe('compileSendComponents', () => {
           {
             type: 'BUTTONS',
             buttons: [
-              { type: 'FLOW', text: 'Book', flow_id: '1', flow_action: 'NAVIGATE' },
+              {
+                type: 'FLOW',
+                text: 'Book',
+                flow_id: '1',
+                flow_action: 'NAVIGATE',
+              },
             ],
           },
         ],
@@ -1016,8 +1025,14 @@ describe('media link hardening', () => {
     ['a .localhost subdomain with a trailing dot', 'https://app.localhost./x'],
     ['a loopback IPv4 host with a trailing dot', 'https://127.0.0.1./x'],
     ['localhost with stacked trailing dots', 'https://localhost../x'],
-    ['a .localhost subdomain with stacked trailing dots', 'https://app.localhost.../x'],
-    ['a loopback IPv4 host with stacked trailing dots', 'https://127.0.0.1../x'],
+    [
+      'a .localhost subdomain with stacked trailing dots',
+      'https://app.localhost.../x',
+    ],
+    [
+      'a loopback IPv4 host with stacked trailing dots',
+      'https://127.0.0.1../x',
+    ],
     ['not a URL', 'not a url'],
   ])('refuses %s in a header (value.format at header)', (_label, link) => {
     const out = compileSendComponents(IMAGE, withLink(link));
@@ -1082,7 +1097,10 @@ describe('media link hardening', () => {
   });
 
   it('strips path separators from a document filename', () => {
-    const values = withLink('https://cdn.example.com/i.pdf', '../../etc/passwd');
+    const values = withLink(
+      'https://cdn.example.com/i.pdf',
+      '../../etc/passwd',
+    );
     const out = compileSendComponents(DOCUMENT, values);
     expect(out.components[0]).toEqual({
       type: 'header',
@@ -1132,7 +1150,10 @@ describe('media link hardening', () => {
     expect(out.components[0]).toEqual({
       type: 'header',
       parameters: [
-        { type: 'document', document: { link: 'https://cdn.example.com/i.pdf' } },
+        {
+          type: 'document',
+          document: { link: 'https://cdn.example.com/i.pdf' },
+        },
       ],
     });
   });

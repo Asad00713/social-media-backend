@@ -37,7 +37,9 @@ const CONV = 'conv-1';
 const AT = new Date('2026-12-16T10:00:00.000Z');
 const CHANNEL = { id: 7, workspaceId: WS };
 
-const status = (over: Partial<ParsedWhatsAppStatus> = {}): ParsedWhatsAppStatus => ({
+const status = (
+  over: Partial<ParsedWhatsAppStatus> = {},
+): ParsedWhatsAppStatus => ({
   phoneNumberId: '1010',
   messageId: 'wamid.A',
   status: 'delivered',
@@ -74,7 +76,11 @@ beforeEach(() => {
   failureContext.mockResolvedValue({
     workspaceId: WS,
     conversationId: '1010:15550177',
-    template: { templateId: 'tpl-1', name: 'order_update', category: 'UTILITY' },
+    template: {
+      templateId: 'tpl-1',
+      name: 'order_update',
+      category: 'UTILITY',
+    },
   });
   firstName.mockResolvedValue('Asad');
   pausedUntil.mockResolvedValue(null);
@@ -111,7 +117,12 @@ describe('WhatsAppDeliveryStatusService.apply', () => {
     expect(realtime.conversationChanged).toHaveBeenCalledWith(WS, CONV);
     // entry-less: an open thread refetches its timeline on this event only.
     expect(realtime.timelineAppended).toHaveBeenCalledTimes(1);
-    expect(realtime.timelineAppended).toHaveBeenCalledWith(WS, CONV, null, null);
+    expect(realtime.timelineAppended).toHaveBeenCalledWith(
+      WS,
+      CONV,
+      null,
+      null,
+    );
   });
 
   it('emits nothing when the receipt changed nothing (stale, duplicate or unknown wamid)', async () => {
@@ -160,7 +171,10 @@ describe('WhatsAppDeliveryStatusService.apply', () => {
     inbox.findChannelByPlatformAccount
       .mockRejectedValueOnce(new Error('lookup failed'))
       .mockResolvedValueOnce(CHANNEL);
-    await service.apply([status({ messageId: 'wamid.1' }), status({ messageId: 'wamid.2' })]);
+    await service.apply([
+      status({ messageId: 'wamid.1' }),
+      status({ messageId: 'wamid.2' }),
+    ]);
     expect(apply).toHaveBeenCalledTimes(1);
     expect(apply.mock.calls[0][1].messageId).toBe('wamid.2');
   });
@@ -174,7 +188,8 @@ describe('WhatsAppDeliveryStatusService.apply: failed', () => {
       errors: [
         {
           code: 131049,
-          title: 'This message was not delivered to maintain healthy ecosystem engagement.',
+          title:
+            'This message was not delivered to maintain healthy ecosystem engagement.',
           message: null,
           details: 'Healthy ecosystem engagement.',
         },
@@ -188,7 +203,11 @@ describe('WhatsAppDeliveryStatusService.apply: failed', () => {
     failureContext.mockResolvedValue({
       workspaceId: WS,
       conversationId: '1010:15550188',
-      template: { templateId: 'tpl-1', name: 'weekend_box', category: 'MARKETING' },
+      template: {
+        templateId: 'tpl-1',
+        name: 'weekend_box',
+        category: 'MARKETING',
+      },
     });
     const { service } = build();
     await service.apply([failed()]);
@@ -208,16 +227,18 @@ describe('WhatsAppDeliveryStatusService.apply: failed', () => {
   it('names the contact by the first name of the thread in 131050', async () => {
     const { service } = build();
     await service.apply([
-      failed({ errors: [{ code: 131050, title: null, message: null, details: null }] }),
+      failed({
+        errors: [{ code: 131050, title: null, message: null, details: null }],
+      }),
     ]);
     expect(firstName).toHaveBeenCalledWith(DB, {
       workspaceId: WS,
       channelId: 7,
       conversationId: '1010:15550177',
     });
-    expect(
-      (delivered().error as { title: string }).title,
-    ).toBe('Not delivered: Asad turned off marketing messages from you.');
+    expect((delivered().error as { title: string }).title).toBe(
+      'Not delivered: Asad turned off marketing messages from you.',
+    );
   });
 
   it('a message with no stored template says "This message" and counts as UTILITY', async () => {
@@ -228,7 +249,9 @@ describe('WhatsAppDeliveryStatusService.apply: failed', () => {
     });
     const { service } = build();
     await service.apply([
-      failed({ errors: [{ code: 132016, title: null, message: null, details: null }] }),
+      failed({
+        errors: [{ code: 132016, title: null, message: null, details: null }],
+      }),
     ]);
     expect((delivered().error as { title: string }).title).toBe(
       'Not sent: This message is disabled.',
@@ -236,7 +259,9 @@ describe('WhatsAppDeliveryStatusService.apply: failed', () => {
     // 131049 to a US number is the marketing refusal only for MARKETING.
     apply.mockClear();
     await service.apply([failed()]);
-    expect((delivered().error as { code: string }).code).toBe('MARKETING_LIMIT');
+    expect((delivered().error as { code: string }).code).toBe(
+      'MARKETING_LIMIT',
+    );
   });
 
   it('a paused template says when the pause ends, in the workspace time zone', async () => {
@@ -244,7 +269,9 @@ describe('WhatsAppDeliveryStatusService.apply: failed', () => {
     zone.mockResolvedValue('Asia/Karachi');
     const { service } = build();
     await service.apply([
-      failed({ errors: [{ code: 132015, title: null, message: null, details: null }] }),
+      failed({
+        errors: [{ code: 132015, title: null, message: null, details: null }],
+      }),
     ]);
     expect(pausedUntil).toHaveBeenCalledWith(DB, {
       workspaceId: WS,
@@ -258,7 +285,9 @@ describe('WhatsAppDeliveryStatusService.apply: failed', () => {
   it('a code Meta gave no words for is PLATFORM_ERROR carrying that code', async () => {
     const { service } = build();
     await service.apply([
-      failed({ errors: [{ code: 999999, title: 'Odd', message: null, details: null }] }),
+      failed({
+        errors: [{ code: 999999, title: 'Odd', message: null, details: null }],
+      }),
     ]);
     expect(delivered().error).toMatchObject({
       code: 'PLATFORM_ERROR',
@@ -281,6 +310,7 @@ describe('WhatsAppDeliveryStatusService.apply: failed', () => {
     const { service, realtime } = build();
     await expect(service.apply([failed()])).resolves.toBeUndefined();
     expect(realtime.conversationChanged).not.toHaveBeenCalled();
+    // eslint-disable-next-line @typescript-eslint/unbound-method
     expect(Logger.prototype.error).not.toHaveBeenCalled();
   });
 

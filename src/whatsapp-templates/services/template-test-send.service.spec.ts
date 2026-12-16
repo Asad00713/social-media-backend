@@ -1,5 +1,8 @@
 import { HttpException } from '@nestjs/common';
-import { MetaGraphError, metaNetworkError } from '../../channels/services/meta-graph';
+import {
+  MetaGraphError,
+  metaNetworkError,
+} from '../../channels/services/meta-graph';
 import type { WhatsAppMessageTemplate } from '../../drizzle/schema/whatsapp-templates.schema';
 import { templateError } from '../whatsapp-template-errors';
 import {
@@ -100,7 +103,10 @@ describe('TemplateTestSendService', () => {
   };
   const redis = { eval: jest.fn() };
   const reads = { findRowInWorkspace: jest.fn() };
-  const channels = { getWorkspaceChannels: jest.fn(), getAccessToken: jest.fn() };
+  const channels = {
+    getWorkspaceChannels: jest.fn(),
+    getAccessToken: jest.fn(),
+  };
   const whatsapp = { sendTemplate: jest.fn() };
   const events = { record: jest.fn() };
   let service: TemplateTestSendService;
@@ -135,8 +141,7 @@ describe('TemplateTestSendService', () => {
     throw new Error('expected the call to fail');
   }
 
-  const body = (e: HttpException) =>
-    e.getResponse() as Record<string, any>;
+  const body = (e: HttpException) => e.getResponse() as Record<string, any>;
 
   const send = (over: Record<string, unknown> = {}) =>
     service.send(WS, USER, ID, { ...BODY, ...over } as never);
@@ -168,7 +173,9 @@ describe('TemplateTestSendService', () => {
       actorUserId: USER,
     });
     expect(JSON.stringify(events.record.mock.calls)).not.toContain(TO_WA_ID);
-    expect(JSON.stringify(events.record.mock.calls)).not.toContain('2133734253');
+    expect(JSON.stringify(events.record.mock.calls)).not.toContain(
+      '2133734253',
+    );
     expect(db.insert).not.toHaveBeenCalled();
     expect(mockFetchCalls.n + mockUndiciCalls.n).toBe(0);
   });
@@ -365,7 +372,8 @@ describe('TemplateTestSendService', () => {
         expect(body(e)).toEqual({
           statusCode: 503,
           code: 'META_UNAVAILABLE',
-          message: 'Test sends are unavailable right now. Try again in a minute.',
+          message:
+            'Test sends are unavailable right now. Try again in a minute.',
         });
         expect(whatsapp.sendTemplate).not.toHaveBeenCalled();
         expect(events.record).not.toHaveBeenCalled();
@@ -398,9 +406,7 @@ describe('TemplateTestSendService', () => {
         .mockImplementation(() => undefined);
       redis.eval.mockRejectedValue(new Error('secret host 10.0.0.5'));
       await failure(send());
-      expect(warn).toHaveBeenCalledWith(
-        'test-send limiter unavailable: Error',
-      );
+      expect(warn).toHaveBeenCalledWith('test-send limiter unavailable: Error');
     });
 
     it('a test the limiter refuses (429) leaves no audit event', async () => {
@@ -508,9 +514,7 @@ describe('TemplateTestSendService', () => {
       const boom = new Error('boom');
       whatsapp.sendTemplate.mockRejectedValue(boom);
       await expect(send()).rejects.toBe(boom);
-      expect(events.record.mock.calls[0][1].data.result).toBe(
-        'INTERNAL_ERROR',
-      );
+      expect(events.record.mock.calls[0][1].data.result).toBe('INTERNAL_ERROR');
     });
 
     it('a token failure still leaves an audit event, burns no slot and never calls Meta', async () => {

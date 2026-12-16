@@ -26,10 +26,7 @@ import {
   type SendSupport,
 } from '../lib/template-send';
 import { toUiStatus } from '../lib/template-status';
-import {
-  extractVariables,
-  upperEnum,
-} from '../spec/whatsapp-template-spec';
+import { extractVariables, upperEnum } from '../spec/whatsapp-template-spec';
 import { buildPreview } from '../spec/whatsapp-template-preview';
 import type { PickerItem, PickerResponse } from '../types/send-contract';
 import type { PreviewModel } from '../types/template-api.types';
@@ -83,9 +80,7 @@ function plural(n: number, word: string): string {
 }
 
 function textOf(part: unknown, key: string): string {
-  return isObj(part) && typeof part[key] === 'string'
-    ? (part[key] as string)
-    : '';
+  return isObj(part) && typeof part[key] === 'string' ? part[key] : '';
 }
 
 /** How many variables the template holds, all of them (not only the asked). */
@@ -150,9 +145,7 @@ export class TemplatePickerService {
     const all = await this.db
       .select()
       .from(t)
-      .where(
-        and(eq(t.workspaceId, workspaceId), eq(t.wabaId, thread.wabaId)),
-      );
+      .where(and(eq(t.workspaceId, workspaceId), eq(t.wabaId, thread.wabaId)));
 
     const libraryCounts = { drafts: 0, rejected: 0 };
     const used: WhatsAppMessageTemplate[] = [];
@@ -200,10 +193,7 @@ export class TemplatePickerService {
       now,
     );
 
-    const item = (
-      row: WhatsAppMessageTemplate,
-      line: string,
-    ): PickerItem => ({
+    const item = (row: WhatsAppMessageTemplate, line: string): PickerItem => ({
       ...toTemplateLanguage(row, ctx),
       name: row.name,
       type: typeOf(row),
@@ -301,8 +291,12 @@ export class TemplatePickerService {
     // the first row to name a template id is that template's latest send.
     const sent = await this.db
       .select({
-        templateId: sql<string | null>`${inboxItems.metadata}->'template'->>'templateId'`,
-        language: sql<string | null>`${inboxItems.metadata}->'template'->>'language'`,
+        templateId: sql<
+          string | null
+        >`${inboxItems.metadata}->'template'->>'templateId'`,
+        language: sql<
+          string | null
+        >`${inboxItems.metadata}->'template'->>'language'`,
         at: inboxItems.platformCreatedAt,
       })
       .from(inboxItems)

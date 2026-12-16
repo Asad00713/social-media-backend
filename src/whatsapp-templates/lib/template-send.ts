@@ -197,10 +197,7 @@ function textParam(
     : { type: 'text', text };
 }
 
-function substitute(
-  text: string,
-  lookup: ReadonlyMap<string, string>,
-): string {
+function substitute(text: string, lookup: ReadonlyMap<string, string>): string {
   return text.replace(PLACEHOLDER, (whole, key: string) =>
     lookup.has(key) ? (lookup.get(key) as string) : whole,
   );
@@ -249,7 +246,8 @@ function buildHeader(ctx: BuildCtx, part: Obj | undefined): BuiltHeader {
     const entry = findVariable(values, { component: 'HEADER', key });
     const raw = entry?.value ?? (header && 'text' in header ? header.text : '');
     const value = issues.text(`variables.HEADER.${key}`, `{{${key}}}`, raw);
-    if (value === null) return { ...none, meta: { kind: 'text', text }, line: text };
+    if (value === null)
+      return { ...none, meta: { kind: 'text', text }, line: text };
     const shown = substitute(text, new Map([[key, value]]));
     return {
       component: {
@@ -280,9 +278,7 @@ function buildHeader(ctx: BuildCtx, part: Obj | undefined): BuiltHeader {
     return {
       component: { type: 'header', parameters: [{ type: kind, [kind]: file }] },
       meta:
-        filename !== ''
-          ? { kind, url: link, filename }
-          : { kind, url: link },
+        filename !== '' ? { kind, url: link, filename } : { kind, url: link },
       line: null,
     };
   }
@@ -387,7 +383,11 @@ function buildButtons(
         const path = inCard
           ? `variables.CARD_BUTTON.${scope.cardIndex}.${i}.${keys[0]}`
           : `variables.BUTTON.${i}.${keys[0]}`;
-        const value = issues.text(path, `the link of button ${i + 1}`, entry?.value);
+        const value = issues.text(
+          path,
+          `the link of button ${i + 1}`,
+          entry?.value,
+        );
         if (value === null) return;
         out.push({
           type: 'button',
@@ -449,9 +449,10 @@ function buildCards(ctx: BuildCtx, carousel: Obj): MetaComponent | null {
   const cards = Array.isArray(carousel.cards) ? carousel.cards : [];
   const out: MetaComponent[] = [];
   cards.forEach((card: unknown, cardIndex) => {
-    const parts = isObj(card) && Array.isArray(card.components)
-      ? card.components.filter(isObj)
-      : [];
+    const parts =
+      isObj(card) && Array.isArray(card.components)
+        ? card.components.filter(isObj)
+        : [];
     const byType = (type: string) =>
       parts.find((p) => upperEnum(p.type) === type);
     const components: MetaComponent[] = [];
@@ -470,7 +471,11 @@ function buildCards(ctx: BuildCtx, carousel: Obj): MetaComponent | null {
           `Add the file for card ${cardIndex + 1}.`,
         );
       else if (link === null)
-        ctx.issues.add(`cards.${cardIndex}.media`, 'value.format', LINK_MESSAGE);
+        ctx.issues.add(
+          `cards.${cardIndex}.media`,
+          'value.format',
+          LINK_MESSAGE,
+        );
       else {
         const kind = format.toLowerCase();
         components.push({
@@ -482,7 +487,12 @@ function buildCards(ctx: BuildCtx, carousel: Obj): MetaComponent | null {
 
     const body = byType('BODY');
     if (body) {
-      const { parameters } = textParams(ctx, str(body.text), 'CARD_BODY', cardIndex);
+      const { parameters } = textParams(
+        ctx,
+        str(body.text),
+        'CARD_BODY',
+        cardIndex,
+      );
       if (parameters.length > 0) components.push({ type: 'body', parameters });
     }
 
@@ -527,18 +537,29 @@ function buildLto(ctx: BuildCtx, lto: Obj): MetaComponent | null {
   if (!hasExpiration(lto)) return null;
   const raw = ctx.values.ltoExpiresAt;
   if (typeof raw !== 'string' || raw.trim() === '') {
-    ctx.issues.add('ltoExpiresAt', 'value.required', 'Add when the offer ends.');
+    ctx.issues.add(
+      'ltoExpiresAt',
+      'value.required',
+      'Add when the offer ends.',
+    );
     return null;
   }
   const at = Date.parse(raw.trim());
   if (Number.isNaN(at)) {
-    ctx.issues.add('ltoExpiresAt', 'value.format', 'The end time isn’t a valid date.');
+    ctx.issues.add(
+      'ltoExpiresAt',
+      'value.format',
+      'The end time isn’t a valid date.',
+    );
     return null;
   }
   return {
     type: 'limited_time_offer',
     parameters: [
-      { type: 'limited_time_offer', limited_time_offer: { expiration_time_ms: at } },
+      {
+        type: 'limited_time_offer',
+        limited_time_offer: { expiration_time_ms: at },
+      },
     ],
   };
 }
@@ -697,7 +718,8 @@ export function countAskInputs(row: SendableRow): number {
     else if (['IMAGE', 'VIDEO', 'DOCUMENT', 'LOCATION'].includes(format))
       count += 1;
   }
-  if (parts.body) count += extractVariables(str(parts.body.text), 'BODY').length;
+  if (parts.body)
+    count += extractVariables(str(parts.body.text), 'BODY').length;
   for (const button of parts.buttons) {
     const type = upperEnum(button.type);
     if (type === 'URL')

@@ -3795,14 +3795,20 @@ export class InboxService {
     }
     const { template } = ctx;
     const [firstName, timeZone] = await Promise.all([
-      this.firstNameOfContact(ctx.workspaceId, ctx.channelId, ctx.conversationId),
+      this.firstNameOfContact(
+        ctx.workspaceId,
+        ctx.channelId,
+        ctx.conversationId,
+      ),
       this.zoneOfWorkspace(ctx.workspaceId),
     ]);
     const mapped = sendErrorOf(sendErrorMetaOf(err), {
       firstName,
       templateName: template.name,
       category: template.category,
-      recipient: ctx.conversationId.slice(ctx.conversationId.lastIndexOf(':') + 1),
+      recipient: ctx.conversationId.slice(
+        ctx.conversationId.lastIndexOf(':') + 1,
+      ),
       pausedUntil: template.pausedUntil
         ? formatTemplateDate(template.pausedUntil, timeZone, 'time', new Date())
         : null,

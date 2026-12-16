@@ -114,7 +114,11 @@ export interface FailureContext {
   workspaceId: string;
   conversationId: string | null;
   /** `metadata.template` as stored at send time, when there is one. */
-  template: { templateId: string | null; name: string; category: string } | null;
+  template: {
+    templateId: string | null;
+    name: string;
+    category: string;
+  } | null;
 }
 
 export async function readFailureContext(
@@ -138,7 +142,8 @@ export async function readFailureContext(
     .limit(1);
   if (!row) return null;
   const raw = (row.metadata as Record<string, unknown> | null)?.template;
-  const t = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+  const t =
+    raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
   const template =
     t && typeof t.name === 'string' && typeof t.category === 'string'
       ? {

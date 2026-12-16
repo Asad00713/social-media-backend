@@ -68,7 +68,9 @@ describe('InboxController reply routes', () => {
         PlanFeatureGuard,
         {
           provide: SubscriptionLookupService,
-          useValue: { findByWorkspaceId: () => Promise.resolve({ planCode: 'MAX' }) },
+          useValue: {
+            findByWorkspaceId: () => Promise.resolve({ planCode: 'MAX' }),
+          },
         },
         WorkspaceRoleGuard,
         { provide: WorkspaceRoleService, useValue: roles },
@@ -229,10 +231,15 @@ describe('InboxController reply routes', () => {
       ['neither templateId nor name', {}],
       ['a name without a language', { name: 'a' }],
       ['a templateId that is not a UUID', { templateId: 'nope' }],
-      ['values with a bad component', {
-        templateId: TEMPLATE_ID,
-        values: { variables: [{ component: 'FOOTER', key: '1', value: 'x' }] },
-      }],
+      [
+        'values with a bad component',
+        {
+          templateId: TEMPLATE_ID,
+          values: {
+            variables: [{ component: 'FOOTER', key: '1', value: 'x' }],
+          },
+        },
+      ],
     ])('%s is a 400', async (_n, body) => {
       launch.isEnabledFor.mockReturnValue(true);
       await http().post(`${base}/dms/7:conv/template`).send(body).expect(400);

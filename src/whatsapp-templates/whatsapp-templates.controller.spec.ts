@@ -14,7 +14,6 @@ import { REQUIRE_CAPABILITY } from '../workspace-members/require-capability.deco
 import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
 import { WorkspaceRoleService } from '../workspace-members/workspace-role.service';
 import { WhatsAppTemplatesController } from './whatsapp-templates.controller';
-import { WhatsAppTemplatesService } from './whatsapp-templates.service';
 import { TemplateTestSendService } from './services/template-test-send.service';
 import { TemplateMediaService } from './services/template-media.service';
 import { TemplateReadinessService } from './services/template-readiness.service';
@@ -693,18 +692,21 @@ describe('WhatsAppTemplatesController', () => {
       ['channelId is below 1', { ...TEST_BODY, channelId: 0 }],
       ['to is over 20 characters', { ...TEST_BODY, to: '+'.padEnd(21, '1') }],
       ['values is missing', { channelId: 41, to: '+12133734253' }],
-    ])('a body where %s is 422 VALIDATION_FAILED, not 400', async (_n, body) => {
-      roles.getRole.mockResolvedValue('MEMBER');
-      const res = await request(app.getHttpServer())
-        .post(`${BASE}/${ID}/test`)
-        .send(body)
-        .expect(422);
-      expect(res.body).toMatchObject({
-        statusCode: 422,
-        code: 'VALIDATION_FAILED',
-      });
-      expect(testSend.send).not.toHaveBeenCalled();
-    });
+    ])(
+      'a body where %s is 422 VALIDATION_FAILED, not 400',
+      async (_n, body) => {
+        roles.getRole.mockResolvedValue('MEMBER');
+        const res = await request(app.getHttpServer())
+          .post(`${BASE}/${ID}/test`)
+          .send(body)
+          .expect(422);
+        expect(res.body).toMatchObject({
+          statusCode: 422,
+          code: 'VALIDATION_FAILED',
+        });
+        expect(testSend.send).not.toHaveBeenCalled();
+      },
+    );
 
     it('a 429 from the service reaches the client in the template envelope', async () => {
       roles.getRole.mockResolvedValue('MEMBER');
