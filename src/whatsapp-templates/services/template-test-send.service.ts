@@ -1,0 +1,224 @@
+import { HttpException, Inject, Injectable, Logger } from '@nestjs/common';
+import { eq } from 'drizzle-orm';
+import { isPhoneNumber } from 'class-validator';
+import type Redis from 'ioredis';
+import { REDIS_CLIENT } from '../../channels/analytics/redis-client.provider';
+import { isMetaGraphError } from '../../channels/services/meta-graph';
+import { ChannelService } from '../../channels/services/channel.service';
+import { WhatsAppService } from '../../channels/services/whatsapp.service';
+import type { DbType } from '../../drizzle/db';
+import { DRIZZLE } from '../../drizzle/drizzle.module';
+import type { WhatsAppMessageTemplate } from '../../drizzle/schema/whatsapp-templates.schema';
+import { workspace } from '../../drizzle/schema/workspace.schema';
+import { usableZone } from '../../email/links/format-when';
+import type { TestSendDto } from '../dto/test-send.dto';
+import { sendErrorMetaOf, sendErrorOf } from '../lib/send-errors';
+import { formatTemplateDate } from '../lib/template-dates';
+import {
+  compileSendComponents,
+  sendSupport,
+} from '../lib/template-send';
+import { TemplateEventsService } from '../template-events.service';
+import { TemplateReadService } from '../template-read.service';
+import { phoneNumberIdOf, wabaIdOf } from '../waba-resolver.service';
+import { templateError, validationFailed } from '../whatsapp-template-errors';
+
+/** Tests one user may send an hour (spec 5.10). */
+export const TEST_SEND_LIMIT = 10;
+const HOUR_MS = 3_600_000;
+const HOUR_SECONDS = 3600;
+
+/**
+ * INCR, and start the hour's expiry on the first hit, in one step: a crash
+ * between the two calls can never leave a counter that never expires.
+ */
+const COUNT_SCRIPT = `
+local n = redis.call('INCR', KEYS[1])
+if n == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
+return n
+`;
+
+/** The Redis key of one user's tests in one clock hour. */
+export function testSendKey(userId: string, now: number = Date.now()): string {
+  return `wa-tpl-test:${userId}:${Math.floor(now / HOUR_MS)}`;
+}
+
+/**
+ * Send a test of an approved template to the tester's own number (spec 5.10).
+ *
+ * Looks the template up by workspace (then checks the sending number is on the
+ * template's WABA), never by channel. Nothing is written to the Inbox: the
+ * only record is a `test_sent` History event, which does not keep the number.
+ */
+@Injectable()
+export class TemplateTestSendService {
+  private readonly logger = new Logger(TemplateTestSendService.name);
+
+  constructor(
+    @Inject(DRIZZLE) private readonly db: DbType,
+    @Inject(REDIS_CLIENT) private readonly redis: Redis,
+    private readonly reads: TemplateReadService,
+    private readonly channels: ChannelService,
+    private readonly whatsapp: WhatsAppService,
+    private readonly events: TemplateEventsService,
+  ) {}
+
+  async send(
+    workspaceId: string,
+    userId: string,
+    id: string,
+    dto: TestSendDto,
+  ): Promise<{ messageId: string }> {
+    const row = await this.reads.findRowInWorkspace(workspaceId, id);
+    // A draft has no Meta id yet: it was never a template anyone could send.
+    if (!row.metaTemplateId) throw templateError('TEMPLATE_NOT_FOUND');
+    if (row.status !== 'APPROVED') {
+      throw templateError('TEMPLATE_NOT_SENDABLE', {
+        details: { status: row.status },
+      });
+    }
+    if (sendSupport(row) !== 'ok') {
+      throw templateError('TEMPLATE_NOT_SENDABLE', {
+        details: { status: row.status, reason: 'UNSUPPORTED_TYPE' },
+      });
+    }
+
+    const to = dto.to.trim();
+    if (!to.startsWith('+') || !isPhoneNumber(to)) {
+      throw validationFailed([
+        {
+          path: 'to',
+          rule: 'value.phone',
+          message: 'Enter a full number that starts with + and a country code.',
+        },
+      ]);
+    }
+    // Meta wants digits only, no `+`, spaces or dashes.
+    const toWaId = to.replace(/\D/g, '');
+
+    const active = await this.channels.getWorkspaceChannels(workspaceId, {
+      platform: 'whatsapp',
+      isActive: true,
+    });
+    const channel = active.find(
+      (c) => c.id === dto.channelId && wabaIdOf(c) === row.wabaId,
+    );
+    if (!channel) {
+      throw validationFailed([
+        {
+          path: 'channelId',
+          rule: 'value.channel',
+          message: 'Pick a WhatsApp number of this business account.',
+        },
+      ]);
+    }
+
+    const compiled = compileSendComponents(row, dto.values);
+    if (compiled.issues.length > 0) throw validationFailed(compiled.issues);
+
+    await this.takeSlot(userId);
+
+    const accessToken = await this.channels.getAccessToken(
+      channel.id,
+      workspaceId,
+    );
+    let messageId: string;
+    try {
+      ({ messageId } = await this.whatsapp.sendTemplate(
+        accessToken,
+        phoneNumberIdOf(channel),
+        toWaId,
+        row.name,
+        row.language,
+        compiled.components,
+      ));
+    } catch (err) {
+      throw await this.sendFailure(err, workspaceId, row, to, toWaId);
+    }
+
+    // The test is delivered: History is best effort from here on.
+    try {
+      await this.events.record(this.db, {
+        templateId: row.id,
+        workspaceId,
+        type: 'test_sent',
+        data: { channelId: channel.id },
+        actorUserId: userId,
+      });
+    } catch (err) {
+      this.logger.error(
+        `test_sent event write failed: ${err instanceof Error ? err.name : typeof err}`,
+      );
+    }
+    return { messageId };
+  }
+
+  /**
+   * Counts this test against the user's hour. Over the limit is 429. A Redis
+   * outage lets the test through (and says so in the log): a limit that is
+   * down must not take the feature with it, and Meta's own limits still apply.
+   */
+  private async takeSlot(userId: string): Promise<void> {
+    let count: number;
+    try {
+      count = Number(
+        await this.redis.eval(COUNT_SCRIPT, 1, testSendKey(userId), HOUR_SECONDS),
+      );
+    } catch (err) {
+      this.logger.warn(
+        `test-send limiter unavailable: ${err instanceof Error ? err.name : typeof err}`,
+      );
+      return;
+    }
+    if (count > TEST_SEND_LIMIT) throw templateError('RATE_LIMITED');
+  }
+
+  /** A Meta refusal in the spec 5.0 envelope; anything else passes through. */
+  private async sendFailure(
+    err: unknown,
+    workspaceId: string,
+    row: WhatsAppMessageTemplate,
+    to: string,
+    toWaId: string,
+  ): Promise<unknown> {
+    if (!isMetaGraphError(err)) return err;
+    // No answer from Meta at all: not a refusal of this template.
+    if (err.type === 'NETWORK') return templateError('META_UNAVAILABLE');
+    const mapped = sendErrorOf(sendErrorMetaOf(err), {
+      firstName: to,
+      templateName: row.name,
+      category: row.category,
+      recipient: toWaId,
+      pausedUntil: row.pausedUntil
+        ? formatTemplateDate(
+            row.pausedUntil,
+            await this.zoneOf(workspaceId),
+            'time',
+            new Date(),
+          )
+        : null,
+    });
+    return new HttpException(
+      {
+        statusCode: mapped.httpStatus,
+        code: mapped.code,
+        message: mapped.title,
+        details: { detail: mapped.detail, metaCode: mapped.metaCode },
+      },
+      mapped.httpStatus,
+    );
+  }
+
+  private async zoneOf(workspaceId: string): Promise<string> {
+    try {
+      const [ws] = await this.db
+        .select({ timezone: workspace.timezone })
+        .from(workspace)
+        .where(eq(workspace.id, workspaceId))
+        .limit(1);
+      return usableZone(ws?.timezone ?? 'UTC');
+    } catch {
+      return 'UTC';
+    }
+  }
+}

@@ -1,5 +1,9 @@
 import { Module, forwardRef } from '@nestjs/common';
 import { BillingModule } from '../billing/billing.module';
+import {
+  RedisClientCloser,
+  RedisClientProvider,
+} from '../channels/analytics/redis-client.provider';
 import { ChannelsModule } from '../channels/channels.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { WorkspaceRoleModule } from '../workspace-members/workspace-role.module';
@@ -13,6 +17,7 @@ import { TemplateSyncService } from './template-sync.service';
 import { TemplateWebhooksService } from './template-webhooks.service';
 import { TemplateReadService } from './template-read.service';
 import { TemplateDraftsService } from './template-drafts.service';
+import { TemplateTestSendService } from './services/template-test-send.service';
 
 // Task 6 (webhook routing) made this circular: WebhooksController lives in
 // InboxModule and needs TemplateWebhooksService (WhatsAppTemplatesService
@@ -56,6 +61,10 @@ import { TemplateDraftsService } from './template-drafts.service';
     TemplateWebhooksService,
     TemplateNotifyService,
     TemplateDraftsService,
+    TemplateTestSendService,
+    // The test-send limiter's own Redis client, closed on shutdown.
+    RedisClientProvider,
+    RedisClientCloser,
   ],
   exports: [
     WhatsAppTemplatesService,

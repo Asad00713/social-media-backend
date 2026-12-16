@@ -73,7 +73,7 @@ function categoryOrNull(v: string | null): TemplateCategory | null {
     : null;
 }
 
-function typeOf(row: WhatsAppMessageTemplate): TemplateType {
+export function typeOf(row: WhatsAppMessageTemplate): TemplateType {
   return row.templateType ?? row.spec?.type ?? 'OTHER';
 }
 

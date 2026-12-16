@@ -17,12 +17,12 @@ export interface ActingChannel {
   phoneNumberIds: string[];
 }
 
-function wabaIdOf(channel: ChannelResponseDto): string | null {
+export function wabaIdOf(channel: ChannelResponseDto): string | null {
   const raw: unknown = channel.metadata?.wabaId;
   return typeof raw === 'string' && raw ? raw : null;
 }
 
-function phoneNumberIdOf(channel: ChannelResponseDto): string {
+export function phoneNumberIdOf(channel: ChannelResponseDto): string {
   return String(channel.metadata?.phoneNumberId ?? channel.platformAccountId);
 }
 
