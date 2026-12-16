@@ -324,8 +324,80 @@ describe('TemplateMediaService (Resumable Upload)', () => {
         }),
       }),
     );
-    expect(status).toBe(502);
-    expect(body.code).toBe('HEADER_UPLOAD_FAILED');
+    expect(status).toBe(422);
+    expect(body).toMatchObject({
+      code: 'MEDIA_TOO_LARGE',
+      details: { maxBytes: MEDIA.VIDEO.maxBytes },
+    });
+    expect(sessions()).toHaveLength(0);
+  });
+
+  it('a meta sample whose body streams past the cap is MEDIA_TOO_LARGE too, not a failed upload', async () => {
+    const { service } = make({ tokenAppId: APP_ID });
+    undici.mockResolvedValue(
+      new Response(bodyOf(MEDIA.IMAGE.maxBytes + 1), {
+        status: 200,
+        headers: { 'content-type': 'image/jpeg' },
+      }),
+    );
+    const { status, body } = await errorOf(
+      service.uploadSamples({
+        workspaceId: WS,
+        wabaId: WABA,
+        accessToken: TOKEN,
+        spec: imageHeader({ source: 'meta', url: META_URL }),
+      }),
+    );
+    expect(status).toBe(422);
+    expect(body).toMatchObject({
+      code: 'MEDIA_TOO_LARGE',
+      details: { maxBytes: MEDIA.IMAGE.maxBytes },
+    });
+    expect(sessions()).toHaveLength(0);
+  });
+
+  it('a library sample over the cap while it downloads is MEDIA_TOO_LARGE with the cap', async () => {
+    const { service } = make({
+      tokenAppId: APP_ID,
+      library: [
+        {
+          name: 'weekend-box.jpg',
+          fileUrl: LIBRARY_URL,
+          mimeType: 'image/jpeg',
+          // The row understates the file: only the download tells.
+          fileSize: 1_000,
+        },
+      ],
+    });
+    undici.mockResolvedValue(
+      new Response('x', {
+        status: 200,
+        headers: {
+          'content-type': 'image/jpeg',
+          'content-length': String(MEDIA.IMAGE.maxBytes + 1),
+        },
+      }),
+    );
+    const { status, body } = await errorOf(
+      service.uploadSamples({
+        workspaceId: WS,
+        wabaId: WABA,
+        accessToken: TOKEN,
+        spec: imageHeader({
+          source: 'library',
+          mediaItemId: ITEM,
+          url: LIBRARY_URL,
+          name: 'weekend-box.jpg',
+          mimeType: 'image/jpeg',
+          sizeBytes: 1_000,
+        }),
+      }),
+    );
+    expect(status).toBe(422);
+    expect(body).toMatchObject({
+      code: 'MEDIA_TOO_LARGE',
+      details: { maxBytes: MEDIA.IMAGE.maxBytes },
+    });
     expect(sessions()).toHaveLength(0);
   });
 
@@ -550,6 +622,87 @@ describe('TemplateMediaService (Resumable Upload)', () => {
     expect(sessions()[0].url.searchParams.get('file_name')).toBe(
       'weekend-box.jpg',
     );
+  });
+
+  it('a library sample is typed by what came down, not by the row: a stored image/jpeg that downloads as webp is refused', async () => {
+    const { service } = make({
+      tokenAppId: APP_ID,
+      library: [
+        {
+          name: 'weekend-box.jpg',
+          fileUrl: LIBRARY_URL,
+          mimeType: 'image/jpeg',
+          fileSize: 10,
+        },
+      ],
+    });
+    undici.mockResolvedValue(
+      new Response(bodyOf(10), {
+        status: 200,
+        headers: { 'content-type': 'image/webp' },
+      }),
+    );
+    const { status, body } = await errorOf(
+      service.uploadSamples({
+        workspaceId: WS,
+        wabaId: WABA,
+        accessToken: TOKEN,
+        spec: imageHeader({
+          source: 'library',
+          mediaItemId: ITEM,
+          url: LIBRARY_URL,
+          name: 'weekend-box.jpg',
+          mimeType: 'image/jpeg',
+          sizeBytes: 10,
+        }),
+      }),
+    );
+    expect(status).toBe(422);
+    expect(body.code).toBe('MEDIA_TYPE_NOT_ALLOWED');
+    expect(sessions()).toHaveLength(0);
+  });
+
+  it('a library sample’s session carries the downloaded type; the row’s is only the fallback for a download that names none', async () => {
+    const row = {
+      name: 'weekend-box.png',
+      fileUrl: LIBRARY_URL,
+      mimeType: 'image/jpeg',
+      fileSize: 10,
+    };
+    const ref: MediaRef = {
+      source: 'library',
+      mediaItemId: ITEM,
+      url: LIBRARY_URL,
+      name: 'weekend-box.png',
+      mimeType: 'image/jpeg',
+      sizeBytes: 10,
+    };
+
+    const a = make({ tokenAppId: APP_ID, library: [row] });
+    undici.mockResolvedValue(
+      new Response(bodyOf(10), {
+        status: 200,
+        headers: { 'content-type': 'image/png; charset=binary' },
+      }),
+    );
+    await a.service.uploadSamples({
+      workspaceId: WS,
+      wabaId: WABA,
+      accessToken: TOKEN,
+      spec: imageHeader(ref),
+    });
+    expect(sessions()[0].url.searchParams.get('file_type')).toBe('image/png');
+
+    graphCalls.length = 0;
+    const b = make({ tokenAppId: APP_ID, library: [row] });
+    undici.mockResolvedValue(new Response(bodyOf(10), { status: 200 }));
+    await b.service.uploadSamples({
+      workspaceId: WS,
+      wabaId: WABA,
+      accessToken: TOKEN,
+      spec: imageHeader(ref),
+    });
+    expect(sessions()[0].url.searchParams.get('file_type')).toBe('image/jpeg');
   });
 
   it('a carousel of 2 cards: two sessions, handles in card order', async () => {

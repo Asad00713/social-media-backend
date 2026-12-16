@@ -34,7 +34,11 @@ import {
   mapMetaTemplateRow,
   type MappedMetaTemplate,
 } from '../channels/services/whatsapp-template.util';
-import { reconcileWaba, shouldSyncWaba } from './lib/template-reconcile';
+import {
+  reconcileWaba,
+  shouldSyncWaba,
+  SUBMITTING_REVERT_MS,
+} from './lib/template-reconcile';
 import {
   impliesApproved,
   isLockingStatus,
@@ -336,6 +340,12 @@ export class TemplateSyncService {
         // DRAFT. Each statement re-checks the row is still
         // our unanswered SUBMITTING claim of this workspace, so an answer
         // that landed since the read wins.
+        // Re-checked at the write too: a row submitted again since the read
+        // carries a fresh `submitted_at` and is a newer claim, not ours.
+        const stillStale = or(
+          isNull(t.submittedAt),
+          lte(t.submittedAt, new Date(now.getTime() - SUBMITTING_REVERT_MS)),
+        );
         const isLibraryClaim = (id: string): boolean => {
           const r = byId.get(id);
           return !!r && r.spec === null && !!r.libraryTemplateName;
@@ -355,6 +365,7 @@ export class TemplateSyncService {
                 isNull(t.metaTemplateId),
                 isNull(t.spec),
                 isNotNull(t.libraryTemplateName),
+                stillStale,
               ),
             );
         }
@@ -380,6 +391,7 @@ export class TemplateSyncService {
                 // The submit's own answer may have landed since the read.
                 eq(t.status, 'SUBMITTING'),
                 isNull(t.metaTemplateId),
+                stillStale,
               ),
             );
         }

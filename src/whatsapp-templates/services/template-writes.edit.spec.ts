@@ -498,6 +498,82 @@ describe('TemplateWritesService.edit', () => {
     expect(s.repo.storeEdited.mock.calls[1][3].ttlSeconds).toBeUndefined();
   });
 
+  it('clearing a stored validity → 422 ttl.clear on ttlSeconds, before the quota and any Meta call, nothing recorded', async () => {
+    const utility = specWith({ category: 'UTILITY', ttlSeconds: 600 });
+    const s = setup({
+      row: metaRow(utility),
+      // Would be refused as spent if the quota were read first.
+      editTimes: [new Date(NOW.getTime() - HOUR_MS)],
+    });
+
+    const r = await refusal(s.edit(specWith({ category: 'UTILITY' }), null));
+
+    expect(r.status).toBe(422);
+    expect(r.body.code).toBe('VALIDATION_FAILED');
+    expect(r.body.details.issues).toEqual([
+      {
+        path: 'ttlSeconds',
+        rule: 'ttl.clear',
+        message: 'Validity can’t be removed yet.',
+      },
+    ]);
+    expect(s.events.editTimes).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(s.media.uploadSamples).not.toHaveBeenCalled();
+    expect(s.repo.storeEdited).not.toHaveBeenCalled();
+    expect(s.repo.storeLocalEdit).not.toHaveBeenCalled();
+    expect(s.events.record).not.toHaveBeenCalled();
+  });
+
+  it('clearing the passcode validity of an Authentication template is refused the same way', async () => {
+    const before = otpSpecWith({ deliveryType: 'COPY_CODE' });
+    const s = setup({ row: metaRow(before) });
+
+    const r = await refusal(s.edit(before, null));
+
+    expect(r.status).toBe(422);
+    expect(r.body.details.issues).toEqual([
+      expect.objectContaining({ path: 'ttlSeconds', rule: 'ttl.clear' }),
+    ]);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(s.repo.storeEdited).not.toHaveBeenCalled();
+  });
+
+  it('changing a stored validity to another value still goes to Meta (600 → 3600)', async () => {
+    const utility = specWith({ category: 'UTILITY', ttlSeconds: 600 });
+    const s = setup({ row: metaRow(utility) });
+
+    await expect(
+      s.edit(specWith({ category: 'UTILITY' }), 3600),
+    ).resolves.toMatchObject({ httpStatus: 200 });
+
+    expect(metaCall().body.message_send_ttl_seconds).toBe(3600);
+    expect(s.repo.storeEdited.mock.calls[0][3]).toMatchObject({
+      ttlSeconds: 3600,
+    });
+  });
+
+  it('a template with no stored validity that stays without one is unaffected, and a local-only save that keeps the validity too', async () => {
+    const none = specWith({ category: 'UTILITY' });
+    const a = setup({ row: metaRow(none) });
+    await a.edit(specWith({ category: 'UTILITY', body: { text: SUNDAY } }));
+    expect(metaCall().body).not.toHaveProperty('message_send_ttl_seconds');
+
+    fetchSpy.mockClear();
+    const kept = specWith({ category: 'UTILITY', ttlSeconds: 600 });
+    const b = setup({ row: metaRow(kept) });
+    await b.edit(
+      specWith({
+        category: 'UTILITY',
+        ttlSeconds: 600,
+        categoryHintDismissedFor: 'h:5f1c',
+      }),
+      600,
+    );
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(b.repo.storeLocalEdit).toHaveBeenCalledTimes(1);
+  });
+
   it('every media sample is uploaded again and its handle sent (components is a full replace)', async () => {
     const spec = specWith({
       header: { format: 'IMAGE', sample: IMAGE_SAMPLE, whenSending: 'ask' },
@@ -737,7 +813,14 @@ describe('TemplateWritesService.edit', () => {
       ...before,
       header: {
         format: 'IMAGE',
-        sample: { ...IMAGE_SAMPLE, r2Key: 'wa-samples/other.jpg' },
+        sample: {
+          source: 'library',
+          mediaItemId: 'other-item',
+          url: 'https://cdn.example.test/library/other.jpg',
+          name: 'other.jpg',
+          mimeType: 'image/jpeg',
+          sizeBytes: 412000,
+        },
         whenSending: 'template_file',
       },
     });

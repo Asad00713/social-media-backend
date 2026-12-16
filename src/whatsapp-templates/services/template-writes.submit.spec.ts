@@ -108,6 +108,7 @@ function setup(
   const repo = {
     claimForSubmit: jest.fn().mockResolvedValue('claimed'),
     revertToDraft: jest.fn().mockResolvedValue(undefined),
+    refreshClaim: jest.fn().mockResolvedValue(true),
     storeSubmitted: jest.fn().mockResolvedValue('stored'),
     findById: jest.fn().mockResolvedValue(o.row ?? draftRow()),
   };
@@ -583,6 +584,46 @@ describe('TemplateWritesService.submit', () => {
       metaSubcode: null,
       at: NOW.toISOString(),
     });
+    expect(s.graph.createTemplate).not.toHaveBeenCalled();
+  });
+
+  it('the claim’s clock restarts after the uploads and just before Meta is asked', async () => {
+    const s = setup();
+    await s.submit();
+    expect(s.repo.refreshClaim).toHaveBeenCalledWith(s.db, ID, NOW);
+    expect(s.repo.refreshClaim.mock.invocationCallOrder[0]).toBeGreaterThan(
+      s.media.uploadSamples.mock.invocationCallOrder[0],
+    );
+    expect(s.repo.refreshClaim.mock.invocationCallOrder[0]).toBeLessThan(
+      s.graph.createTemplate.mock.invocationCallOrder[0],
+    );
+  });
+
+  it('a row a sync reverted while the samples uploaded: createTemplate is never called, 503 META_UNAVAILABLE, nothing stored', async () => {
+    const s = setup();
+    s.repo.refreshClaim.mockResolvedValue(false);
+    s.repo.findById.mockResolvedValue(
+      draftRow(specWith(), { draftVersion: 4 }),
+    );
+
+    const { status, body } = await refusal(s.submit());
+
+    expect(status).toBe(503);
+    expect(body.code).toBe('META_UNAVAILABLE');
+    expect(s.graph.createTemplate).not.toHaveBeenCalled();
+    expect(s.repo.storeSubmitted).not.toHaveBeenCalled();
+    expect(s.notifier.notify).not.toHaveBeenCalled();
+  });
+
+  it('a row deleted while the samples uploaded: createTemplate is never called, 404 TEMPLATE_NOT_FOUND', async () => {
+    const s = setup();
+    s.repo.refreshClaim.mockResolvedValue(false);
+    s.repo.findById.mockResolvedValue(null);
+
+    const { status, body } = await refusal(s.submit());
+
+    expect(status).toBe(404);
+    expect(body.code).toBe('TEMPLATE_NOT_FOUND');
     expect(s.graph.createTemplate).not.toHaveBeenCalled();
   });
 

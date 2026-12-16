@@ -152,7 +152,8 @@ export class TemplateMediaService {
       workspaceId,
       userId,
       kind: 'wa-template-media',
-      contentType: dto.contentType,
+      // R2 rejects parameters (`image/jpeg; x=y`) with a 400 outside §5.0.
+      contentType: bareType(dto.contentType),
       sizeBytes: dto.sizeBytes,
       filename: dto.filename,
     });
@@ -464,12 +465,23 @@ export class TemplateMediaService {
       ) {
         throw this.refusedSample(format, path);
       }
+      if (err instanceof UnsafeMediaUrlError && err.reason === 'too_large') {
+        // The body passed the cap while it downloaded: that is the file's
+        // size, not a failed upload. The real size is never read.
+        throw templateError('MEDIA_TOO_LARGE', {
+          params: {
+            file: sample.name,
+            size: `over ${formatBytes(sample.maxBytes)}`,
+          },
+          details: { maxBytes: sample.maxBytes },
+        });
+      }
       throw templateError('HEADER_UPLOAD_FAILED');
     }
     if (bytes.length === 0) throw templateError('HEADER_UPLOAD_FAILED');
-    const type = bareType(sample.mimeType ?? downloadedType);
-    // A Meta URL (or a Library row without a type) is checked here, on what
-    // actually came down.
+    // What actually came down beats what a Library row says it is; the row's
+    // type is only the fallback when the server named none. Checked either way.
+    const type = bareType(downloadedType) || bareType(sample.mimeType ?? '');
     this.assertAllowed(format, {
       name: sample.name,
       mimeType: type,

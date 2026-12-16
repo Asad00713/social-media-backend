@@ -123,6 +123,8 @@ const claimInput = (w: World, id: string, draftVersion = 3) => ({
 
 const repo = new TemplateWriteRepository();
 
+const GONE_ID = '99999999-9999-4999-8999-999999999999';
+
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** One language of `weekend_box`, as `scope=all` finds it. */
@@ -903,6 +905,123 @@ describeDb('TemplateWriteRepository (database)', () => {
         components,
       });
       expect(row.first_approved_at).not.toBeNull();
+    });
+  });
+
+  it('storeSubmitted on a library claim a webhook adopted first fills spec, components and type from the read-back; what the webhook stored stays', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const w = await world(client);
+      const { id } = (await repo.insertLibraryClaim(db, libraryClaim(w))) as {
+        id: string;
+      };
+      // What a webhook's adoption writes: its status and Meta's id.
+      await client.query(
+        `UPDATE whatsapp_message_templates
+            SET status = 'APPROVED', meta_template_id = '784120339099',
+                last_submit_error = '{"code":"X"}'::jsonb,
+                first_approved_at = '2026-12-16T00:00:00Z'
+          WHERE id = $1`,
+        [id],
+      );
+      const components = [{ type: 'BODY', text: 'Hi {{1}}' }];
+
+      await expect(
+        repo.storeSubmitted(db, id, {
+          metaTemplateId: '784120339099',
+          status: 'PENDING',
+          category: 'UTILITY',
+          parameterFormat: 'NAMED',
+          ttlSeconds: null,
+          spec: { ...SPEC, category: 'UTILITY', type: 'CAROUSEL' },
+          templateType: 'CAROUSEL',
+          components: components as never,
+        }),
+      ).resolves.toBe('adopted');
+
+      const r = await client.query<Record<string, any>>(
+        `SELECT status, spec, components, template_type, parameter_format,
+                last_submit_error
+           FROM whatsapp_message_templates WHERE id = $1`,
+        [id],
+      );
+      expect(r.rows[0]).toMatchObject({
+        status: 'APPROVED',
+        components,
+        template_type: 'CAROUSEL',
+        parameter_format: 'NAMED',
+        last_submit_error: null,
+      });
+      expect(r.rows[0].spec).toMatchObject({
+        category: 'UTILITY',
+        type: 'CAROUSEL',
+      });
+    });
+  });
+
+  it('an adoption never overwrites a spec, components or type already stored', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const w = await world(client);
+      const id = await insertRow(client, w);
+      await repo.claimForSubmit(db, claimInput(w, id));
+      const stored = [{ type: 'BODY', text: 'Meta’s own' }];
+      await client.query(
+        `UPDATE whatsapp_message_templates
+            SET status = 'APPROVED', meta_template_id = '784120339098',
+                components = $2::jsonb, template_type = 'DEFAULT',
+                parameter_format = 'POSITIONAL'
+          WHERE id = $1`,
+        [id, JSON.stringify(stored)],
+      );
+
+      await expect(
+        repo.storeSubmitted(db, id, {
+          ...submitted('PENDING'),
+          metaTemplateId: '784120339098',
+          parameterFormat: 'NAMED',
+          templateType: 'CAROUSEL',
+          spec: { ...SPEC, body: { text: 'Another body entirely here.' } },
+          components: [{ type: 'BODY', text: 'Later' }] as never,
+        }),
+      ).resolves.toBe('adopted');
+
+      const r = await client.query<Record<string, any>>(
+        `SELECT spec, components, template_type, parameter_format
+           FROM whatsapp_message_templates WHERE id = $1`,
+        [id],
+      );
+      expect(r.rows[0].spec).toEqual(SPEC);
+      expect(r.rows[0]).toMatchObject({
+        components: stored,
+        template_type: 'DEFAULT',
+        parameter_format: 'POSITIONAL',
+      });
+    });
+  });
+
+  it('refreshClaim restarts submitted_at of an unanswered SUBMITTING row only', async () => {
+    await withRollbackDb(MIGRATIONS, async (db, client) => {
+      const w = await world(client);
+      const id = await insertRow(client, w);
+      await repo.claimForSubmit(db, claimInput(w, id));
+      const later = new Date(SUBMITTED_AT.getTime() + 9 * 60_000);
+
+      await expect(repo.refreshClaim(db, id, later)).resolves.toBe(true);
+      expect(
+        new Date((await rowOf(client, id)).submitted_at).toISOString(),
+      ).toBe(later.toISOString());
+
+      // Reverted by a sync: answers false and writes nothing.
+      await client.query(
+        `UPDATE whatsapp_message_templates SET status = 'DRAFT' WHERE id = $1`,
+        [id],
+      );
+      await expect(
+        repo.refreshClaim(db, id, new Date(later.getTime() + 60_000)),
+      ).resolves.toBe(false);
+      expect(
+        new Date((await rowOf(client, id)).submitted_at).toISOString(),
+      ).toBe(later.toISOString());
+      await expect(repo.refreshClaim(db, GONE_ID, later)).resolves.toBe(false);
     });
   });
 

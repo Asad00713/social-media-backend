@@ -1,5 +1,5 @@
 import { otpSpecWith, specWith } from './__fixtures__/rules.fixtures';
-import { editCountsTowardQuota } from './edit-diff';
+import { clearsValidity, editCountsTowardQuota } from './edit-diff';
 
 const APP = { packageName: 'com.daybreak.app', signatureHash: 'K8a/AZ3cl2d' };
 
@@ -66,5 +66,37 @@ describe('editCountsTowardQuota', () => {
       JSON.stringify(Object.fromEntries(Object.entries(before).reverse())),
     );
     expect(editCountsTowardQuota(before, reordered)).toBe(false);
+  });
+});
+
+describe('clearsValidity', () => {
+  const utility = (ttlSeconds: number | null) =>
+    specWith({ category: 'UTILITY', ttlSeconds });
+
+  it('a stored validity that the new spec drops: true', () => {
+    expect(clearsValidity(utility(600), utility(null))).toBe(true);
+    expect(
+      clearsValidity(otpSpecWith(), { ...otpSpecWith(), ttlSeconds: null }),
+    ).toBe(true);
+  });
+
+  it('a changed or kept validity, or none either side: false', () => {
+    expect(clearsValidity(utility(600), utility(3600))).toBe(false);
+    expect(clearsValidity(utility(600), utility(600))).toBe(false);
+    expect(clearsValidity(utility(null), utility(null))).toBe(false);
+    expect(clearsValidity(utility(null), utility(600))).toBe(false);
+  });
+
+  it('a Marketing spec carries no validity to clear', () => {
+    expect(
+      clearsValidity(
+        specWith({ ttlSeconds: 600 }),
+        specWith({ ttlSeconds: null }),
+      ),
+    ).toBe(false);
+  });
+
+  it('a stored spec that fails the shape check is never a clear', () => {
+    expect(clearsValidity({ junk: true }, utility(null))).toBe(false);
   });
 });

@@ -23,6 +23,13 @@ import {
   listJoin,
 } from './whatsapp-template-rules-checklist';
 import { isWhatsAppNumber } from './whatsapp-template-rules-fields';
+import {
+  BODY_MAX,
+  CARDS,
+  COPY_CODE_MAX,
+  FOOTER_MAX,
+  HEADER_TEXT_MAX,
+} from '../whatsapp-template-limits';
 
 function validate(
   spec: TemplateSpec,
@@ -409,6 +416,225 @@ describe('validateTemplateSpec', () => {
       expect(issueOf(spec, 'button.share_contact.location')?.path).toBe(
         'buttons.0',
       );
+    });
+  });
+
+  // One passing and one failing case for each §6.2 rule that the golden table
+  // does not cover. The limits are the ones in whatsapp-template-limits.ts,
+  // so a change to a limit moves the boundary here too.
+  describe('field rules without a golden case (§6.2): a pass and a fail each', () => {
+    const header = (text: string) =>
+      specWith({ header: { format: 'TEXT', text } });
+    const withButton = (b: ButtonSpec) => specWith({ buttons: [b] });
+    const cardTexted = (text: string) => {
+      const cards = [cardWith(), cardWith()];
+      cards[1] = { ...cards[1], body: { text } };
+      return carouselWith(cards);
+    };
+    const cardButtons = (n: number) =>
+      carouselWith([
+        cardWith(),
+        cardWith(Array.from({ length: n }, (_, i) => qr(`Option ${i + 1}`))),
+      ]);
+
+    it('header.text.length: exactly 60 passes, 61 fails on header.text', () => {
+      expect(rulesOf(header('x'.repeat(HEADER_TEXT_MAX)))).not.toContain(
+        'header.text.length',
+      );
+      expect(
+        issueOf(header('x'.repeat(HEADER_TEXT_MAX + 1)), 'header.text.length'),
+      ).toEqual({
+        path: 'header.text',
+        rule: 'header.text.length',
+        message: 'The header can be 60 characters at most.',
+      });
+    });
+
+    it('header.text.vars: one variable passes, two fail on header.text', () => {
+      const one = {
+        ...header('Hi {{1}}'),
+        variables: [variable('HEADER', '1', 'Sara')],
+      };
+      expect(rulesOf(one)).not.toContain('header.text.vars');
+      expect(issueOf(header('Hi {{1}} and {{2}}'), 'header.text.vars')).toEqual(
+        {
+          path: 'header.text',
+          rule: 'header.text.vars',
+          message: 'A header can have one variable at most.',
+        },
+      );
+    });
+
+    it('body.required: some text passes, whitespace only fails on body.text', () => {
+      expect(rulesOf(specWith())).not.toContain('body.required');
+      expect(
+        issueOf(specWith({ body: { text: '   ' } }), 'body.required'),
+      ).toEqual({
+        path: 'body.text',
+        rule: 'body.required',
+        message: 'Write the message text.',
+      });
+    });
+
+    it('body.length: exactly 1,024 passes, 1,025 fails on body.text', () => {
+      expect(
+        rulesOf(specWith({ body: { text: 'x'.repeat(BODY_MAX) } })),
+      ).not.toContain('body.length');
+      expect(
+        issueOf(
+          specWith({ body: { text: 'x'.repeat(BODY_MAX + 1) } }),
+          'body.length',
+        ),
+      ).toEqual({
+        path: 'body.text',
+        rule: 'body.length',
+        message: 'The body can be 1,024 characters at most.',
+      });
+    });
+
+    it('body.var.chars: {{1}} passes, {{a#b}} fails on body.text (# $ and % are refused)', () => {
+      expect(
+        rulesOf(
+          specWith({
+            body: { text: 'Hi {{1}}, your order is ready for pickup now.' },
+            variables: [variable('BODY', '1', 'Sara')],
+          }),
+        ),
+      ).not.toContain('body.var.chars');
+      for (const key of ['a#b', 'a$b', 'a%b']) {
+        expect(
+          issueOf(
+            specWith({
+              body: { text: `Hi {{${key}}}, your order is ready for pickup.` },
+            }),
+            'body.var.chars',
+          ),
+        ).toEqual({
+          path: 'body.text',
+          rule: 'body.var.chars',
+          message: 'Variables can’t contain #, $ or %.',
+        });
+      }
+    });
+
+    it('vars.sequence: {{1}} {{2}} passes, {{1}} {{3}} and {{2}} {{1}} fail on body.text', () => {
+      const body = (text: string) =>
+        specWith({
+          body: { text },
+          variables: [
+            variable('BODY', '1', 'Sara'),
+            variable('BODY', '2', 'latte'),
+          ],
+        });
+      expect(
+        rulesOf(body('Hi {{1}}, your {{2}} order is ready for pickup now.')),
+      ).not.toContain('vars.sequence');
+      for (const text of [
+        'Hi {{1}}, your {{3}} order is ready for pickup now.',
+        'Hi {{2}}, your {{1}} order is ready for pickup now.',
+      ]) {
+        expect(issueOf(body(text), 'vars.sequence')).toEqual({
+          path: 'body.text',
+          rule: 'vars.sequence',
+          message: 'Number the variables 1, 2, 3 in order.',
+        });
+      }
+    });
+
+    it('footer.length: exactly 60 passes, 61 fails on footer.text', () => {
+      expect(
+        rulesOf(specWith({ footer: { text: 'x'.repeat(FOOTER_MAX) } })),
+      ).not.toContain('footer.length');
+      expect(
+        issueOf(
+          specWith({ footer: { text: 'x'.repeat(FOOTER_MAX + 1) } }),
+          'footer.length',
+        ),
+      ).toEqual({
+        path: 'footer.text',
+        rule: 'footer.length',
+        message: 'The footer can be 60 characters at most.',
+      });
+    });
+
+    it('button.copycode: letters and digits up to 20 pass; a symbol, a space, empty or 21 characters fail on buttons.0.example', () => {
+      for (const example of ['SAVE20', 'a'.repeat(COPY_CODE_MAX)]) {
+        expect(
+          rulesOf(withButton({ type: 'COPY_CODE', example })),
+        ).not.toContain('button.copycode');
+      }
+      for (const example of [
+        'SAVE-20',
+        'SAVE 20',
+        '',
+        'a'.repeat(COPY_CODE_MAX + 1),
+      ]) {
+        expect(
+          issueOf(
+            withButton({ type: 'COPY_CODE', example }),
+            'button.copycode',
+          ),
+        ).toEqual({
+          path: 'buttons.0.example',
+          rule: 'button.copycode',
+          message: 'Use 1 to 20 letters and numbers.',
+        });
+      }
+    });
+
+    it('button.flow: a chosen Flow passes, a blank one fails on buttons.0.flowId', () => {
+      const flow = (flowId: string): ButtonSpec => ({
+        type: 'FLOW',
+        text: 'Book a table',
+        flowId,
+        flowName: 'Table booking',
+        icon: 'DEFAULT',
+      });
+      expect(rulesOf(withButton(flow('flow-booking')))).not.toContain(
+        'button.flow',
+      );
+      expect(issueOf(withButton(flow('  ')), 'button.flow')).toEqual({
+        path: 'buttons.0.flowId',
+        rule: 'button.flow',
+        message: 'Choose a published Flow.',
+      });
+    });
+
+    it('card.body.length: exactly 160 passes, 161 fails on that card’s body', () => {
+      expect(rulesOf(cardTexted('x'.repeat(CARDS.bodyMax)))).not.toContain(
+        'card.body.length',
+      );
+      expect(
+        issueOf(cardTexted('x'.repeat(CARDS.bodyMax + 1)), 'card.body.length'),
+      ).toEqual({
+        path: 'carousel.cards.1.body.text',
+        rule: 'card.body.length',
+        message: 'Card text can be 160 characters at most.',
+      });
+    });
+
+    it('card.buttons: two quick replies pass; three, or a phone number twice, fail on that card’s buttons', () => {
+      expect(rulesOf(cardButtons(CARDS.buttonsMax))).not.toContain(
+        'card.buttons',
+      );
+      expect(
+        issueOf(cardButtons(CARDS.buttonsMax + 1), 'card.buttons'),
+      ).toEqual({
+        path: 'carousel.cards.1.buttons',
+        rule: 'card.buttons',
+        message: 'Up to 2 buttons per card: website, phone or quick reply.',
+      });
+      const phone = (text: string): ButtonSpec => ({
+        type: 'PHONE_NUMBER',
+        text,
+        phoneNumber: '+12133734253',
+      });
+      expect(
+        issueOf(
+          carouselWith([cardWith(), cardWith([phone('Call'), phone('Ring')])]),
+          'card.buttons',
+        )?.path,
+      ).toBe('carousel.cards.1.buttons');
     });
   });
 

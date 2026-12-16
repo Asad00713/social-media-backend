@@ -97,3 +97,28 @@ export function metaBodyUnchanged(
   const after = metaBodyOf(next);
   return before !== null && after !== null && isDeepStrictEqual(before, after);
 }
+
+/** The validity Meta would receive for a spec; null when it carries none. */
+function ttlOf(spec: TemplateSpec): number | null | undefined {
+  try {
+    const ttl = compileSpec(spec, sampleMarkers(spec)).message_send_ttl_seconds;
+    return typeof ttl === 'number' ? ttl : null;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * `true` when the stored spec sends Meta a validity and the new one does not.
+ * Meta's edit call keeps its value when none is sent, so such an edit would
+ * spend a review and quota and change nothing: it is refused instead. A stored
+ * spec that fails the shape check, or either spec that cannot be compiled, is
+ * never a clear (the other checks report those).
+ */
+export function clearsValidity(stored: unknown, next: TemplateSpec): boolean {
+  const shape = checkSpecShape(stored);
+  if (!shape.ok) return false;
+  const before = ttlOf(shape.spec);
+  const after = ttlOf(next);
+  return typeof before === 'number' && after === null;
+}

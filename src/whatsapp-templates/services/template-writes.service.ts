@@ -10,7 +10,11 @@ import {
   MetaNoAnswerError,
   type MappedWriteError,
 } from '../lib/meta-write-error';
-import { editCountsTowardQuota, metaBodyUnchanged } from '../lib/edit-diff';
+import {
+  clearsValidity,
+  editCountsTowardQuota,
+  metaBodyUnchanged,
+} from '../lib/edit-diff';
 import { formatTemplateDate } from '../lib/template-dates';
 import { toMetaLanguage } from '../lib/template-language';
 import type { Viewer } from '../lib/template-presenter';
@@ -109,6 +113,9 @@ const CATEGORY_LOCKED = 'The category can’t be changed after submitting.';
 
 /** NEW copy: the template type is locked once submitted, like the category. */
 const TYPE_LOCKED = 'The template type can’t be changed after submitting.';
+
+/** NEW copy: Meta keeps its validity when an edit sends none. */
+const TTL_CLEAR = 'Validity can’t be removed yet.';
 
 /**
  * NEW copy: `compileSpec` threw on a spec that passed every check. Neutral on
@@ -303,6 +310,13 @@ export class TemplateWritesService {
       throw error;
     }
 
+    // The uploads can outlast the sync's 10-minute revert. Restart the clock
+    // now; a row already reverted or removed gets no Meta call, which would
+    // create a template no row waits for.
+    if (!(await this.repo.refreshClaim(this.db, id, new Date()))) {
+      throw await this.claimLost(id);
+    }
+
     let created: Awaited<ReturnType<TemplateGraphClient['createTemplate']>>;
     try {
       created = await this.graph.createTemplate(
@@ -376,6 +390,14 @@ export class TemplateWritesService {
     if (spec.type !== row.templateType) {
       throw validationFailed([
         { path: 'type', rule: 'type.pair', message: TYPE_LOCKED },
+      ]);
+    }
+
+    // Meta keeps its validity when an edit sends none: refused before the
+    // quota and before any Meta call.
+    if (clearsValidity(row.spec, spec)) {
+      throw validationFailed([
+        { path: 'ttlSeconds', rule: 'ttl.clear', message: TTL_CLEAR },
       ]);
     }
 
@@ -512,6 +534,23 @@ export class TemplateWritesService {
       httpStatus: 200,
       body: await this.reads.getLanguageDetail(workspaceId, id, MANAGER),
     };
+  }
+
+  /**
+   * The claim was reverted (or the row deleted) while the samples uploaded.
+   * Nothing was sent to Meta: gone is a 404, a reverted draft the same
+   * "try again" the sync recorded on it.
+   */
+  private async claimLost(id: string): Promise<HttpException> {
+    const row = await this.repo.findById(this.db, id);
+    if (!row) {
+      this.logger.warn(`Template ${id} was deleted before Meta was asked`);
+      return templateError('TEMPLATE_NOT_FOUND');
+    }
+    this.logger.warn(
+      `Template ${id} left SUBMITTING before Meta was asked; not sent`,
+    );
+    return templateError('META_UNAVAILABLE');
   }
 
   /**

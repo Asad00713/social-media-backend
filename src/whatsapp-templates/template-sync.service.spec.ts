@@ -803,6 +803,52 @@ describe('TemplateSyncService', () => {
       expect(q.sql).toMatch(/"meta_template_id" is null/);
     });
 
+    it('both writes re-check the 10-minute age, so a row submitted again since the read (fresh submitted_at) is left alone', async () => {
+      const before = Date.now();
+      const t = build({
+        submitting: [
+          stored({
+            id: 'claim',
+            metaTemplateId: null,
+            name: 'lib_one',
+            status: 'SUBMITTING',
+            spec: null,
+            libraryTemplateName: 'lib_one',
+            submittedAt: old(),
+          }),
+          stored({
+            id: 'plain',
+            metaTemplateId: null,
+            name: 'plain_one',
+            status: 'SUBMITTING',
+            spec: C1.spec,
+            libraryTemplateName: null,
+            submittedAt: old(),
+          }),
+        ],
+      });
+      await t.service.syncWaba(WS, WABA);
+
+      const [drop] = templateWrites(t.ops).filter((o) => o.kind === 'delete');
+      const [revert] = templateWrites(t.ops).filter((o) => o.kind === 'update');
+      for (const w of [drop, revert]) {
+        const q = queryOf(w.where);
+        expect(q.sql).toMatch(
+          /"submitted_at" is null or "[a-z_]+"\."submitted_at" <= \$\d+\)/,
+        );
+        // The driver form of a timestamp is an ISO string.
+        const stamp = q.params.find(
+          (p) =>
+            p instanceof Date ||
+            (typeof p === 'string' && /^\d{4}-\d\d-\d\dT/.test(p)),
+        ) as Date | string;
+        const cutoff = new Date(stamp);
+        // The cutoff is the sync's clock minus the 10 minutes.
+        expect(cutoff.getTime()).toBeGreaterThanOrEqual(before - 10 * MINUTE);
+        expect(cutoff.getTime()).toBeLessThanOrEqual(Date.now() - 10 * MINUTE);
+      }
+    });
+
     it('a claim and an ordinary draft in one sync: the claim goes, only the draft is reverted', async () => {
       const t = build({
         submitting: [

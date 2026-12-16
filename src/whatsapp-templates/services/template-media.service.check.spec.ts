@@ -106,6 +106,47 @@ describe('TemplateMediaService (checks)', () => {
     });
   });
 
+  describe('presign', () => {
+    it('a content type with parameters is checked and signed bare: R2 never sees `; x=y`', async () => {
+      const { service } = make();
+      const signed = jest
+        .spyOn(r2, 'createPresignedUpload')
+        .mockResolvedValue({ key: 'k' } as never);
+
+      await service.presign(WS, 'user-1', {
+        format: 'IMAGE',
+        contentType: 'Image/JPEG; x=y',
+        sizeBytes: 412_000,
+        filename: 'weekend-box.jpg',
+      });
+
+      expect(signed).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: 'wa-template-media',
+          contentType: 'image/jpeg',
+        }),
+      );
+    });
+
+    it('a type the format does not take is still the 422 and R2 is never asked', async () => {
+      const { service } = make();
+      const signed = jest.spyOn(r2, 'createPresignedUpload');
+
+      const { status, body } = await errorOf(() =>
+        service.presign(WS, 'user-1', {
+          format: 'IMAGE',
+          contentType: 'image/webp; q=1',
+          sizeBytes: 10,
+          filename: 'a.webp',
+        }),
+      );
+
+      expect(status).toBe(422);
+      expect(body.code).toBe('MEDIA_TYPE_NOT_ALLOWED');
+      expect(signed).not.toHaveBeenCalled();
+    });
+  });
+
   describe('assertAllowed', () => {
     it('refuses a MOV for a video header, naming the file and its type', async () => {
       const { service } = make();

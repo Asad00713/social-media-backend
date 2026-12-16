@@ -43,7 +43,7 @@ function rowOf(over: Record<string, unknown> = {}) {
     id: ID,
     workspaceId: WS,
     wabaId: WABA,
-    metaTemplateId: '1',
+    metaTemplateId: '1' as string | null,
     name: 'weekend_box',
     language: 'en_US',
     status: 'APPROVED',
@@ -358,6 +358,31 @@ describe('TemplateGroupOpsService.delete', () => {
     // Meta first, local after.
     expect(fetchSpy.mock.invocationCallOrder[1]).toBeLessThan(
       s.repo.deleteRows.mock.invocationCallOrder[0],
+    );
+  });
+
+  it('scope=all takes every name lock, in language order, before it deletes any row (the sync takes lock then row)', async () => {
+    // Held in en_US, fr and ar order; every one ever approved.
+    const group = [
+      rowOf({ metaTemplateId: '1' }),
+      rowOf({ id: FR, language: 'fr', metaTemplateId: '3' }),
+      rowOf({ id: AR, language: 'ar', metaTemplateId: '2' }),
+    ];
+    const s = setup({ group });
+
+    await s.service.delete(WS, ID, 'all');
+
+    expect(s.names.addLock.mock.calls).toEqual([
+      [s.tx, lock('ar')],
+      [s.tx, lock('en_US')],
+      [s.tx, lock('fr')],
+    ]);
+    const lastLock = Math.max(...s.names.addLock.mock.invocationCallOrder);
+    expect(lastLock).toBeLessThan(
+      s.repo.deleteRows.mock.invocationCallOrder[0],
+    );
+    expect(lastLock).toBeLessThan(
+      s.repo.deleteDraftRows.mock.invocationCallOrder[0],
     );
   });
 

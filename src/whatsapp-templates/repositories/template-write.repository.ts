@@ -218,6 +218,23 @@ export class TemplateWriteRepository {
   }
 
   /**
+   * Restarts the 10-minute clock of an unanswered claim, just before Meta is
+   * asked (the sample uploads before it can take minutes). Conditional, so a
+   * row a sync already reverted or removed answers false: Meta must not be
+   * called for it, or it would create a template no row waits for.
+   */
+  async refreshClaim(dbx: DbOrTx, id: string, at: Date): Promise<boolean> {
+    const refreshed = await dbx
+      .update(t)
+      .set({ submittedAt: at })
+      .where(
+        and(eq(t.id, id), eq(t.status, 'SUBMITTING'), isNull(t.metaTemplateId)),
+      )
+      .returning({ id: t.id });
+    return refreshed.length > 0;
+  }
+
+  /**
    * Meta's answer to the create. `meta_updated_at = now` so a sync holding an
    * older list defers to it. Our create body is never stored as `components`
    * (it carries sample handles); the next sync writes Meta's own.
@@ -258,11 +275,30 @@ export class TemplateWriteRepository {
       .returning({ id: t.id });
     if (stored.length > 0) return 'stored';
 
-    // A sync adopted it between the create and this write: its status and
-    // columns are Meta's own, so they stay. Never fail or revert it.
+    // A webhook or sync adopted it between the create and this write: the
+    // status and every column it wrote are Meta's own, so they stay. Never
+    // fail or revert it. What it never writes is the read-back of a library
+    // use (spec, components, type): a library claim has none of them yet,
+    // so they fill in only where still empty, never over what is stored.
+    const stillClaim = sql`${t.spec} IS NULL`;
     const adopted = await dbx
       .update(t)
-      .set({ lastSubmitError: null, updatedAt: now })
+      .set({
+        lastSubmitError: null,
+        updatedAt: now,
+        ...(s.spec !== null && {
+          spec: sql`COALESCE(${t.spec}, ${JSON.stringify(s.spec)}::jsonb)`,
+          templateType: sql`CASE WHEN ${stillClaim} THEN ${s.templateType}::varchar ELSE ${t.templateType} END`,
+        }),
+        ...(s.spec !== null &&
+          s.parameterFormat !== null && {
+            parameterFormat: sql`CASE WHEN ${stillClaim} THEN ${s.parameterFormat}::varchar ELSE ${t.parameterFormat} END`,
+          }),
+        ...(s.components !== undefined &&
+          s.components.length > 0 && {
+            components: sql`CASE WHEN jsonb_array_length(${t.components}) = 0 THEN ${JSON.stringify(s.components)}::jsonb ELSE ${t.components} END`,
+          }),
+      })
       .where(and(eq(t.id, id), eq(t.metaTemplateId, s.metaTemplateId)))
       .returning({ id: t.id });
     return adopted.length > 0 ? 'adopted' : 'gone';

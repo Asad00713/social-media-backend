@@ -527,17 +527,14 @@ export class TemplateGroupOpsService {
     deletedAtMeta: WhatsAppMessageTemplate[];
   }): Promise<void> {
     const lockedUntil = new Date(Date.now() + NAME_LOCK_DAYS * DAY_MS);
+    // The locks first, in language order, then the rows: the sync's delete
+    // takes the lock and then the row, so the opposite order here deadlocks
+    // (40P01) and the person sees a 500 for a delete Meta already did.
+    const toLock = o.deletedAtMeta
+      .filter((r) => r.firstApprovedAt !== null)
+      .sort((a, b) => a.language.localeCompare(b.language));
     await this.db.transaction(async (tx) => {
-      await this.repo.deleteRows(
-        tx,
-        o.rows.map((r) => r.id),
-      );
-      await this.repo.deleteDraftRows(
-        tx,
-        o.drafts.map((r) => r.id),
-      );
-      for (const r of o.deletedAtMeta) {
-        if (r.firstApprovedAt === null) continue;
+      for (const r of toLock) {
         await this.names.addLock(tx, {
           wabaId: r.wabaId,
           name: r.name,
@@ -546,6 +543,14 @@ export class TemplateGroupOpsService {
           source: 'deleted_here',
         });
       }
+      await this.repo.deleteRows(
+        tx,
+        o.rows.map((r) => r.id),
+      );
+      await this.repo.deleteDraftRows(
+        tx,
+        o.drafts.map((r) => r.id),
+      );
     });
   }
 }
