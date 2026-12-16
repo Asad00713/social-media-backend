@@ -15,6 +15,7 @@ import { MediaLibraryController } from '../media-library/media-library.controlle
 import { MediaSourcesController } from '../media-sources/media-sources.controller';
 import { ChannelsController } from '../channels/channels.controller';
 import { ConnectLinksController } from '../channels/connect-links/connect-links.controller';
+import { WhatsAppTemplatesInboxController } from '../whatsapp-templates/whatsapp-templates-inbox.controller';
 
 type Cap =
   | 'posts:view'
@@ -473,6 +474,13 @@ const EXPECTED: Array<
       get: 'channels:connect',
       resend: 'channels:connect',
       revoke: 'channels:connect',
+    },
+  ],
+  [
+    'WhatsAppTemplatesInboxController',
+    WhatsAppTemplatesInboxController,
+    {
+      pickerData: 'inbox:view',
     },
   ],
 ];

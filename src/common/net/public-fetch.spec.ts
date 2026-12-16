@@ -140,6 +140,70 @@ describe('fetchPublicMedia', () => {
     });
   });
 
+  describe('allowHost (Meta sample downloads)', () => {
+    const onlyCdn = (host: string) => host === 'cdn.example.com';
+
+    it('fetches an allowed host, asking with the lowercase hostname', async () => {
+      const seen: string[] = [];
+      mockedFetch.mockResolvedValueOnce(new Response('ok'));
+      const res = await fetchPublicMedia('https://CDN.example.com/a.jpg', {
+        allowHost: (host) => {
+          seen.push(host);
+          return onlyCdn(host);
+        },
+      });
+      expect(await res.text()).toBe('ok');
+      expect(seen).toEqual(['cdn.example.com']);
+      expect(mockedFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('refuses a host it does not allow before any request', async () => {
+      await expect(
+        fetchPublicMedia('https://evil.example.net/a.jpg', {
+          allowHost: onlyCdn,
+        }),
+      ).rejects.toThrow(UnsafeMediaUrlError);
+      expect(mockedFetch).not.toHaveBeenCalled();
+    });
+
+    it('refuses a redirect to a host it does not allow, without following it', async () => {
+      mockedFetch.mockResolvedValueOnce(
+        redirect('https://evil.example.net/b.jpg'),
+      );
+      const err = await fetchPublicMedia('https://cdn.example.com/a.jpg', {
+        allowHost: onlyCdn,
+      }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(UnsafeMediaUrlError);
+      expect((err as UnsafeMediaUrlError).reason).toBe('unsafe');
+      expect((mockedFetch.mock.calls as [string][]).map((c) => c[0])).toEqual([
+        'https://cdn.example.com/a.jpg',
+      ]);
+    });
+
+    it('follows a redirect that stays on an allowed host', async () => {
+      mockedFetch
+        .mockResolvedValueOnce(redirect('/b.jpg'))
+        .mockResolvedValueOnce(new Response('ok'));
+      const res = await fetchPublicMedia('https://cdn.example.com/a.jpg', {
+        allowHost: onlyCdn,
+      });
+      expect(await res.text()).toBe('ok');
+      expect(mockedFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('without allowHost, any public host and its redirects are followed as before', async () => {
+      mockedFetch
+        .mockResolvedValueOnce(redirect('https://evil.example.net/b.jpg'))
+        .mockResolvedValueOnce(new Response('ok'));
+      const res = await fetchPublicMedia('https://cdn.example.com/a.jpg');
+      expect(await res.text()).toBe('ok');
+      expect((mockedFetch.mock.calls as [string][]).map((c) => c[0])).toEqual([
+        'https://cdn.example.com/a.jpg',
+        'https://evil.example.net/b.jpg',
+      ]);
+    });
+  });
+
   it('gives up after 5 redirects', async () => {
     mockedFetch.mockImplementation(() =>
       Promise.resolve(redirect('https://cdn.example.com/loop')),

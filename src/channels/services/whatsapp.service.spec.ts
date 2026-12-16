@@ -1,8 +1,37 @@
 import {
   WhatsAppService,
-  GRAPH_API_VERSION,
   MAX_TEMPLATE_PAGES,
+  WA_ERROR_PIN_MISMATCH,
+  TEMPLATE_LIST_FIELDS,
+  TEMPLATE_LIST_FIELDS_PHASE1,
+  WhatsAppApiError,
 } from './whatsapp.service';
+import { MetaGraphError } from './meta-graph';
+
+// WhatsApp calls go through global fetch only. Stub undici's fetch too and count
+// calls on a plain counter (jest.resetAllMocks in the blocks below would wipe a
+// jest.fn's calls before the guard in the top-level afterEach could see them).
+const mockUndiciCalls = { n: 0 };
+jest.mock('undici', () => ({
+  ...jest.requireActual<typeof import('undici')>('undici'),
+  fetch: () => {
+    mockUndiciCalls.n++;
+    return Promise.reject(new Error('undici fetch is stubbed in this spec'));
+  },
+}));
+
+const REAL_FETCH = global.fetch;
+const V = 'https://graph.facebook.com/v27.0';
+
+beforeEach(() => {
+  // The default-version assertions must not depend on the developer's shell.
+  delete process.env.WHATSAPP_GRAPH_VERSION;
+  mockUndiciCalls.n = 0;
+});
+afterEach(() => {
+  expect(mockUndiciCalls.n).toBe(0);
+  delete process.env.WHATSAPP_GRAPH_VERSION;
+});
 
 describe('WhatsAppService.sendText', () => {
   const svc = new WhatsAppService();
@@ -18,7 +47,7 @@ describe('WhatsAppService.sendText', () => {
 
     expect(res).toEqual({ messageId: 'wamid.ABC' });
     const [url, init] = fetchMock.mock.calls[0];
-    expect(url).toBe('https://graph.facebook.com/v21.0/1010/messages');
+    expect(url).toBe('https://graph.facebook.com/v27.0/1010/messages');
     expect((init as any).method).toBe('POST');
     expect(JSON.parse((init as any).body)).toEqual({
       messaging_product: 'whatsapp',
@@ -34,7 +63,9 @@ describe('WhatsAppService.sendText', () => {
     jest.spyOn(global, 'fetch' as any).mockResolvedValue({
       ok: false,
       status: 400,
-      json: async () => ({ error: { message: 'Recipient not in allowed list' } }),
+      json: async () => ({
+        error: { message: 'Recipient not in allowed list' },
+      }),
     } as any);
     await expect(svc.sendText('tok', '1010', '999', 'hi')).rejects.toThrow(
       'Recipient not in allowed list',
@@ -51,7 +82,10 @@ describe('WhatsAppService.downloadMedia', () => {
       .spyOn(global, 'fetch' as any)
       .mockResolvedValueOnce({
         ok: true,
-        json: async () => ({ url: 'https://lookaside.fbsbx.com/x', mime_type: 'image/jpeg' }),
+        json: async () => ({
+          url: 'https://lookaside.fbsbx.com/x',
+          mime_type: 'image/jpeg',
+        }),
       } as any)
       .mockResolvedValueOnce({
         ok: true,
@@ -64,10 +98,16 @@ describe('WhatsAppService.downloadMedia', () => {
     expect(out.contentType).toBe('image/jpeg');
     expect(Buffer.isBuffer(out.buffer)).toBe(true);
     expect(out.buffer.length).toBe(3);
-    expect(fetchMock.mock.calls[0][0]).toBe('https://graph.facebook.com/v21.0/media123');
-    expect((fetchMock.mock.calls[0][1] as any).headers.Authorization).toBe('Bearer tok');
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      'https://graph.facebook.com/v27.0/media123',
+    );
+    expect((fetchMock.mock.calls[0][1] as any).headers.Authorization).toBe(
+      'Bearer tok',
+    );
     expect(fetchMock.mock.calls[1][0]).toBe('https://lookaside.fbsbx.com/x');
-    expect((fetchMock.mock.calls[1][1] as any).headers.Authorization).toBe('Bearer tok');
+    expect((fetchMock.mock.calls[1][1] as any).headers.Authorization).toBe(
+      'Bearer tok',
+    );
   });
 
   it('throws when the media lookup fails', async () => {
@@ -76,7 +116,9 @@ describe('WhatsAppService.downloadMedia', () => {
       status: 404,
       json: async () => ({ error: { message: 'media not found' } }),
     } as any);
-    await expect(svc.downloadMedia('tok', 'bad')).rejects.toThrow('media not found');
+    await expect(svc.downloadMedia('tok', 'bad')).rejects.toThrow(
+      'media not found',
+    );
   });
 });
 
@@ -138,14 +180,20 @@ describe('WhatsAppService.subscribeWaba', () => {
       json: async () => ({ success: true }),
     } as any);
     await svc.subscribeWaba('tok', '12345');
-    expect(fetchMock.mock.calls[0][0]).toBe('https://graph.facebook.com/v21.0/12345/subscribed_apps');
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      'https://graph.facebook.com/v27.0/12345/subscribed_apps',
+    );
     expect((fetchMock.mock.calls[0][1] as any).method).toBe('POST');
-    expect((fetchMock.mock.calls[0][1] as any).headers.Authorization).toBe('Bearer tok');
+    expect((fetchMock.mock.calls[0][1] as any).headers.Authorization).toBe(
+      'Bearer tok',
+    );
   });
 
   it('throws on API failure', async () => {
     jest.spyOn(global, 'fetch' as any).mockResolvedValue({
-      ok: false, status: 400, json: async () => ({ error: { message: 'no perms' } }),
+      ok: false,
+      status: 400,
+      json: async () => ({ error: { message: 'no perms' } }),
     } as any);
     await expect(svc.subscribeWaba('tok', '12345')).rejects.toThrow('no perms');
   });
@@ -157,16 +205,16 @@ describe('WhatsAppService — Embedded Signup Graph methods', () => {
 
   beforeEach(() => {
     service = new WhatsAppService();
-    process.env = { ...OLD_ENV, META_APP_ID: 'app123', META_APP_SECRET: 'secret456' };
+    process.env = {
+      ...OLD_ENV,
+      META_APP_ID: 'app123',
+      META_APP_SECRET: 'secret456',
+    };
     global.fetch = jest.fn();
   });
   afterEach(() => {
     process.env = OLD_ENV;
     jest.resetAllMocks();
-  });
-
-  it('pins Graph API version to v21.0', () => {
-    expect(GRAPH_API_VERSION).toBe('v21.0');
   });
 
   it('exchangeCodeForBusinessToken hits oauth/access_token with app creds + code', async () => {
@@ -177,7 +225,7 @@ describe('WhatsAppService — Embedded Signup Graph methods', () => {
     const res = await service.exchangeCodeForBusinessToken('the-code');
     expect(res).toEqual({ accessToken: 'biz-token', expiresIn: 5184000 });
     const url = (global.fetch as jest.Mock).mock.calls[0][0] as string;
-    expect(url).toContain(`/${GRAPH_API_VERSION}/oauth/access_token`);
+    expect(url).toContain('/v27.0/oauth/access_token');
     expect(url).toContain('client_id=app123');
     expect(url).toContain('client_secret=secret456');
     expect(url).toContain('code=the-code');
@@ -198,35 +246,49 @@ describe('WhatsAppService — Embedded Signup Graph methods', () => {
       status: 400,
       json: async () => ({ error: { message: 'Invalid code' } }),
     });
-    await expect(service.exchangeCodeForBusinessToken('bad')).rejects.toThrow('Invalid code');
+    await expect(service.exchangeCodeForBusinessToken('bad')).rejects.toThrow(
+      'Invalid code',
+    );
   });
 
   it('registerPhoneNumber posts messaging_product + pin', async () => {
-    (global.fetch as jest.Mock).mockResolvedValue({ ok: true, json: async () => ({ success: true }) });
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      json: async () => ({ success: true }),
+    });
     await service.registerPhoneNumber('tok', '111', '123456');
     const [url, init] = (global.fetch as jest.Mock).mock.calls[0];
-    expect(url).toBe(`https://graph.facebook.com/${GRAPH_API_VERSION}/111/register`);
-    expect(JSON.parse((init as any).body)).toEqual({ messaging_product: 'whatsapp', pin: '123456' });
+    expect(url).toBe(`${V}/111/register`);
+    expect(JSON.parse(init.body)).toEqual({
+      messaging_product: 'whatsapp',
+      pin: '123456',
+    });
   });
 
   it('registerPhoneNumber treats "already registered" as success', async () => {
     (global.fetch as jest.Mock).mockResolvedValue({
       ok: false,
       status: 400,
-      json: async () => ({ error: { message: 'Phone number already registered', code: 100 } }),
+      json: async () => ({
+        error: { message: 'Phone number already registered', code: 100 },
+      }),
     });
-    await expect(service.registerPhoneNumber('tok', '111', '123456')).resolves.toBeUndefined();
+    await expect(
+      service.registerPhoneNumber('tok', '111', '123456'),
+    ).resolves.toBeUndefined();
   });
 
   it('registerPhoneNumber throws on a genuine failure', async () => {
     (global.fetch as jest.Mock).mockResolvedValue({
       ok: false,
       status: 400,
-      json: async () => ({ error: { message: 'Two-step verification pin mismatch' } }),
+      json: async () => ({
+        error: { message: 'Two-step verification pin mismatch' },
+      }),
     });
-    await expect(service.registerPhoneNumber('tok', '111', '000000')).rejects.toThrow(
-      'Two-step verification pin mismatch',
-    );
+    await expect(
+      service.registerPhoneNumber('tok', '111', '000000'),
+    ).rejects.toThrow('Two-step verification pin mismatch');
   });
 
   it('getWabaPhoneNumbers maps the Graph response', async () => {
@@ -265,8 +327,20 @@ describe('WhatsAppService.listMessageTemplates', () => {
       ok: true,
       json: async () => ({
         data: [
-          { id: 't1', name: 'welcome', language: 'en', category: 'MARKETING', status: 'APPROVED' },
-          { id: 't2', name: 'otp', language: 'en', category: 'AUTHENTICATION', status: 'APPROVED' },
+          {
+            id: 't1',
+            name: 'welcome',
+            language: 'en',
+            category: 'MARKETING',
+            status: 'APPROVED',
+          },
+          {
+            id: 't2',
+            name: 'otp',
+            language: 'en',
+            category: 'AUTHENTICATION',
+            status: 'APPROVED',
+          },
         ],
         paging: {},
       }),
@@ -274,10 +348,24 @@ describe('WhatsAppService.listMessageTemplates', () => {
 
     const res = await svc.listMessageTemplates('tok', 'waba1');
 
-    expect(res).toEqual([
-      { id: 't1', name: 'welcome', language: 'en', category: 'MARKETING', status: 'APPROVED' },
-      { id: 't2', name: 'otp', language: 'en', category: 'AUTHENTICATION', status: 'APPROVED' },
+    expect(res.templates).toEqual([
+      {
+        id: 't1',
+        name: 'welcome',
+        language: 'en',
+        category: 'MARKETING',
+        status: 'APPROVED',
+      },
+      {
+        id: 't2',
+        name: 'otp',
+        language: 'en',
+        category: 'AUTHENTICATION',
+        status: 'APPROVED',
+      },
     ]);
+    // Meta sent no summary: both numbers are null, never 0.
+    expect(res.summary).toEqual({ count: null, limit: null });
   });
 
   it('follows paging.next across two pages and returns rows from both', async () => {
@@ -285,14 +373,32 @@ describe('WhatsAppService.listMessageTemplates', () => {
       .mockResolvedValueOnce({
         ok: true,
         json: async () => ({
-          data: [{ id: 't1', name: 'welcome', language: 'en', category: 'MARKETING', status: 'APPROVED' }],
-          paging: { next: 'https://graph.facebook.com/v21.0/waba1/message_templates?after=abc' },
+          data: [
+            {
+              id: 't1',
+              name: 'welcome',
+              language: 'en',
+              category: 'MARKETING',
+              status: 'APPROVED',
+            },
+          ],
+          paging: {
+            next: 'https://graph.facebook.com/v27.0/waba1/message_templates?after=abc',
+          },
         }),
       })
       .mockResolvedValueOnce({
         ok: true,
         json: async () => ({
-          data: [{ id: 't2', name: 'otp', language: 'en', category: 'AUTHENTICATION', status: 'APPROVED' }],
+          data: [
+            {
+              id: 't2',
+              name: 'otp',
+              language: 'en',
+              category: 'AUTHENTICATION',
+              status: 'APPROVED',
+            },
+          ],
           paging: {},
         }),
       });
@@ -300,9 +406,21 @@ describe('WhatsAppService.listMessageTemplates', () => {
     const res = await svc.listMessageTemplates('tok', 'waba1');
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(res).toEqual([
-      { id: 't1', name: 'welcome', language: 'en', category: 'MARKETING', status: 'APPROVED' },
-      { id: 't2', name: 'otp', language: 'en', category: 'AUTHENTICATION', status: 'APPROVED' },
+    expect(res.templates).toEqual([
+      {
+        id: 't1',
+        name: 'welcome',
+        language: 'en',
+        category: 'MARKETING',
+        status: 'APPROVED',
+      },
+      {
+        id: 't2',
+        name: 'otp',
+        language: 'en',
+        category: 'AUTHENTICATION',
+        status: 'APPROVED',
+      },
     ]);
   });
 
@@ -311,8 +429,18 @@ describe('WhatsAppService.listMessageTemplates', () => {
     const fetchMock = (global.fetch as jest.Mock).mockResolvedValue({
       ok: true,
       json: async () => ({
-        data: [{ id: 'tX', name: 'x', language: 'en', category: 'MARKETING', status: 'APPROVED' }],
-        paging: { next: 'https://graph.facebook.com/v21.0/waba1/message_templates?after=next' },
+        data: [
+          {
+            id: 'tX',
+            name: 'x',
+            language: 'en',
+            category: 'MARKETING',
+            status: 'APPROVED',
+          },
+        ],
+        paging: {
+          next: 'https://graph.facebook.com/v27.0/waba1/message_templates?after=next',
+        },
       }),
     });
 
@@ -325,5 +453,398 @@ describe('WhatsAppService.listMessageTemplates', () => {
     await expect(svc.listMessageTemplates('tok', 'waba1')).rejects.toThrow(
       new RegExp(String(MAX_TEMPLATE_PAGES)),
     );
+  });
+
+  it('lists with the full field set and the summary', async () => {
+    const fetchMock = (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        data: [{ id: 't1' }],
+        paging: {},
+        summary: { message_template_count: 10, message_template_limit: 250 },
+      }),
+    });
+
+    const r = await svc.listMessageTemplates('tok', 'waba1');
+
+    expect(fetchMock.mock.calls[0][0]).toContain(
+      `fields=${TEMPLATE_LIST_FIELDS}`,
+    );
+    expect(fetchMock.mock.calls[0][0]).toContain(
+      'summary=total_count,message_template_count,message_template_limit',
+    );
+    expect(r.summary).toEqual({ count: 10, limit: 250 });
+  });
+
+  it('reads the summary from the first page only', async () => {
+    (global.fetch as jest.Mock)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: [{ id: 't1' }],
+          paging: {
+            next: 'https://graph.facebook.com/v27.0/waba1/message_templates?after=a',
+          },
+          summary: { message_template_count: 2, message_template_limit: 250 },
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ data: [{ id: 't2' }], paging: {} }),
+      });
+
+    const r = await svc.listMessageTemplates('tok', 'waba1');
+
+    expect(r.templates).toHaveLength(2);
+    expect(r.summary).toEqual({ count: 2, limit: 250 });
+  });
+
+  it('omits the summary and honours the field override when asked', async () => {
+    const fetchMock = (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ data: [], paging: {} }),
+    });
+
+    await svc.listMessageTemplates('tok', 'waba1', {
+      fields: TEMPLATE_LIST_FIELDS_PHASE1,
+      withSummary: false,
+    });
+
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      `${V}/waba1/message_templates?limit=100&fields=${TEMPLATE_LIST_FIELDS_PHASE1}`,
+    );
+  });
+
+  it('a Graph failure is a MetaGraphError', async () => {
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: false,
+      status: 400,
+      json: async () => ({
+        error: {
+          message: '(#100) Tried accessing nonexisting field',
+          code: 100,
+        },
+      }),
+    });
+
+    const err = await svc.listMessageTemplates('tok', 'waba1').catch((e) => e);
+
+    expect(err).toBeInstanceOf(MetaGraphError);
+    expect(err).toMatchObject({ code: 100, httpStatus: 400 });
+  });
+});
+
+describe('WhatsAppService.getWabaName', () => {
+  const svc = new WhatsAppService();
+
+  beforeEach(() => {
+    global.fetch = jest.fn();
+  });
+  afterEach(() => {
+    jest.resetAllMocks();
+    global.fetch = REAL_FETCH;
+  });
+
+  it('reads name', async () => {
+    const fetchMock = (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ name: 'Daybreak Coffee', id: 'waba1' }),
+    });
+
+    await expect(svc.getWabaName('tok', 'waba1')).resolves.toBe(
+      'Daybreak Coffee',
+    );
+    expect(fetchMock.mock.calls[0][0]).toBe(`${V}/waba1?fields=name`);
+  });
+
+  it('is null when Meta returns no name', async () => {
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ id: 'waba1' }),
+    });
+
+    await expect(svc.getWabaName('tok', 'waba1')).resolves.toBeNull();
+  });
+
+  it('a Graph failure is a MetaGraphError', async () => {
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: false,
+      status: 403,
+      json: async () => ({ error: { message: 'No permission', code: 200 } }),
+    });
+
+    const err = await svc.getWabaName('tok', 'waba1').catch((e) => e);
+
+    expect(err).toBeInstanceOf(MetaGraphError);
+    expect(err).toMatchObject({ code: 200 });
+  });
+});
+
+describe('WhatsAppService — Graph version and typed errors', () => {
+  const svc = new WhatsAppService();
+  let fetchMock: jest.Mock;
+
+  const okJson = (body: unknown) => ({
+    ok: true,
+    status: 200,
+    json: async () => body,
+  });
+  const failJson = (status: number, body: unknown) => ({
+    ok: false,
+    status,
+    json: async () => body,
+  });
+
+  beforeEach(() => {
+    fetchMock = jest
+      .fn()
+      .mockResolvedValue(
+        okJson({ success: true, messages: [{ id: 'w' }], data: [] }),
+      );
+    global.fetch = fetchMock as unknown as typeof fetch;
+  });
+  afterEach(() => {
+    global.fetch = REAL_FETCH;
+  });
+
+  it.each<[string, (s: WhatsAppService) => Promise<unknown>, string]>([
+    [
+      'sendText',
+      (s) => s.sendText('tok', '1010', '1555', 'hi'),
+      `${V}/1010/messages`,
+    ],
+    [
+      'sendMedia',
+      (s) =>
+        s.sendMedia('tok', '1010', '1555', {
+          type: 'image',
+          link: 'https://r2/x.jpg',
+        }),
+      `${V}/1010/messages`,
+    ],
+    [
+      'sendTemplate',
+      (s) => s.sendTemplate('tok', '1010', '1555', 'hello_world', 'en_US'),
+      `${V}/1010/messages`,
+    ],
+    [
+      'markRead',
+      (s) => s.markRead('tok', '1010', 'wamid.1'),
+      `${V}/1010/messages`,
+    ],
+    [
+      'subscribeWaba',
+      (s) => s.subscribeWaba('tok', '12345'),
+      `${V}/12345/subscribed_apps`,
+    ],
+    [
+      'registerPhoneNumber',
+      (s) => s.registerPhoneNumber('tok', '111', '123456'),
+      `${V}/111/register`,
+    ],
+    [
+      'getWabaPhoneNumbers',
+      (s) => s.getWabaPhoneNumbers('tok', 'waba1'),
+      `${V}/waba1/phone_numbers?fields=id,display_phone_number,verified_name`,
+    ],
+    [
+      'deleteMessageTemplate',
+      (s) => s.deleteMessageTemplate('tok', 'waba1', 'n', '9'),
+      `${V}/waba1/message_templates?name=n&hsm_id=9`,
+    ],
+  ])('%s calls v27.0 by default', async (_name, call, url) => {
+    await call(svc);
+    expect(fetchMock.mock.calls[0][0]).toBe(url);
+  });
+
+  it('downloadMedia resolves the media id on v27.0', async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        okJson({
+          url: 'https://lookaside.fbsbx.com/x',
+          mime_type: 'image/png',
+        }),
+      )
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: { get: () => 'image/png' },
+        arrayBuffer: async () => new Uint8Array([1]).buffer,
+      });
+    await svc.downloadMedia('tok', 'media1');
+    expect(fetchMock.mock.calls[0][0]).toBe(`${V}/media1`);
+  });
+
+  it('listMessageTemplates starts on v27.0', async () => {
+    await svc.listMessageTemplates('tok', 'waba1');
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      `${V}/waba1/message_templates?limit=100&fields=${TEMPLATE_LIST_FIELDS}` +
+        '&summary=total_count,message_template_count,message_template_limit',
+    );
+  });
+
+  it('every call follows WHATSAPP_GRAPH_VERSION', async () => {
+    process.env.WHATSAPP_GRAPH_VERSION = 'v21.0';
+    await svc.sendText('tok', '1010', '1555', 'hi');
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      'https://graph.facebook.com/v21.0/1010/messages',
+    );
+  });
+
+  it('sendText throws MetaGraphError with the same message as before', async () => {
+    fetchMock.mockResolvedValue(
+      failJson(400, {
+        error: {
+          message: 'Recipient not in allowed list',
+          code: 131030,
+          fbtrace_id: 'T',
+        },
+      }),
+    );
+    const err = await svc.sendText('tok', '1010', '999', 'hi').catch((e) => e);
+    expect(err).toBeInstanceOf(MetaGraphError);
+    expect(err).toMatchObject({
+      name: 'MetaGraphError',
+      message: 'Recipient not in allowed list',
+      code: 131030,
+      httpStatus: 400,
+      fbtraceId: 'T',
+    });
+  });
+
+  it('a non-JSON error body keeps the fallback message', async () => {
+    fetchMock.mockResolvedValue({
+      ok: false,
+      status: 502,
+      json: async () => {
+        throw new SyntaxError('Unexpected token <');
+      },
+    });
+    await expect(
+      svc.sendText('tok', '1010', '999', 'hi'),
+    ).rejects.toMatchObject({
+      message: 'WhatsApp send failed (502)',
+      code: null,
+    });
+  });
+
+  it('a rejected fetch becomes a NETWORK MetaGraphError with the original message', async () => {
+    fetchMock.mockRejectedValue(new TypeError('fetch failed'));
+    await expect(
+      svc.sendTemplate('tok', '1010', '1', 'n', 'en'),
+    ).rejects.toMatchObject({
+      name: 'MetaGraphError',
+      type: 'NETWORK',
+      httpStatus: 0,
+      message: 'fetch failed',
+    });
+  });
+
+  it('markRead swallows a failed call', async () => {
+    fetchMock.mockRejectedValue(new TypeError('fetch failed'));
+    await expect(
+      svc.markRead('tok', '1010', 'wamid.1'),
+    ).resolves.toBeUndefined();
+  });
+
+  it('subscribeWaba on a 200 with success:false throws MetaGraphError with status 200', async () => {
+    fetchMock.mockResolvedValue(okJson({ success: false }));
+    await expect(svc.subscribeWaba('tok', '12345')).rejects.toMatchObject({
+      name: 'MetaGraphError',
+      httpStatus: 200,
+      message: 'WABA subscribe failed (200)',
+    });
+  });
+
+  it('downloadMedia binary failure is a MetaGraphError with the download message', async () => {
+    fetchMock
+      .mockResolvedValueOnce(okJson({ url: 'https://lookaside.fbsbx.com/x' }))
+      .mockResolvedValueOnce({ ok: false, status: 410 });
+    await expect(svc.downloadMedia('tok', 'media1')).rejects.toMatchObject({
+      name: 'MetaGraphError',
+      httpStatus: 410,
+      message: 'WhatsApp media download failed (410)',
+    });
+  });
+
+  it('registerPhoneNumber PIN mismatch is still a WhatsAppApiError with code 133005', async () => {
+    fetchMock.mockResolvedValue(
+      failJson(400, {
+        error: {
+          message: 'Two-step verification pin mismatch',
+          code: WA_ERROR_PIN_MISMATCH,
+        },
+      }),
+    );
+    const err = await svc
+      .registerPhoneNumber('tok', '111', '000000')
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(WhatsAppApiError);
+    expect(err).toBeInstanceOf(MetaGraphError);
+    expect(err.code).toBe(WA_ERROR_PIN_MISMATCH);
+  });
+
+  it('exchangeCodeForBusinessToken with no access_token on a 200 throws MetaGraphError', async () => {
+    process.env.META_APP_ID = 'app123';
+    process.env.META_APP_SECRET = 'secret456';
+    try {
+      fetchMock.mockResolvedValue(okJson({}));
+      await expect(svc.exchangeCodeForBusinessToken('c')).rejects.toMatchObject(
+        {
+          name: 'MetaGraphError',
+          httpStatus: 200,
+          message: 'Code exchange failed (200)',
+        },
+      );
+    } finally {
+      delete process.env.META_APP_ID;
+      delete process.env.META_APP_SECRET;
+    }
+  });
+
+  it('debug_token and the code exchange use the resolved version', async () => {
+    process.env.META_APP_ID = 'app123';
+    process.env.META_APP_SECRET = 'secret456';
+    try {
+      fetchMock.mockResolvedValue(okJson({ access_token: 'biz', data: {} }));
+      await svc.exchangeCodeForBusinessToken('c');
+      await svc.getGrantedWabaIds('tok');
+      expect(fetchMock.mock.calls[0][0]).toMatch(
+        new RegExp(`^${V}/oauth/access_token`),
+      );
+      expect(fetchMock.mock.calls[1][0]).toMatch(
+        new RegExp(`^${V}/debug_token`),
+      );
+    } finally {
+      delete process.env.META_APP_ID;
+      delete process.env.META_APP_SECRET;
+    }
+  });
+
+  it('a missing META_APP_ID is still a plain Error, not MetaGraphError', async () => {
+    delete process.env.META_APP_ID;
+    delete process.env.META_APP_SECRET;
+    const err = await svc.getGrantedWabaIds('tok').catch((e) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(MetaGraphError);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('the template page-cap error is a plain Error, not a Graph failure', async () => {
+    fetchMock.mockResolvedValue(
+      okJson({
+        data: [],
+        paging: { next: `${V}/waba1/message_templates?after=n` },
+      }),
+    );
+    const err = await svc.listMessageTemplates('tok', 'waba1').catch((e) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(MetaGraphError);
   });
 });

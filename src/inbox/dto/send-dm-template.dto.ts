@@ -1,13 +1,46 @@
-import { IsBoolean, IsOptional, IsString, MaxLength } from 'class-validator';
+import { Type } from 'class-transformer';
+import {
+  IsBoolean,
+  IsOptional,
+  IsString,
+  IsUUID,
+  MaxLength,
+  ValidateIf,
+  ValidateNested,
+} from 'class-validator';
+import { TemplateSendValuesDto } from '../../whatsapp-templates/dto/send-template-values.dto';
 
+/**
+ * Send a WhatsApp template. Two bodies are accepted:
+ * - new: `{ templateId, values }`, the template by id with the values filled;
+ * - legacy: `{ name, language }`, today's client, no values. It still sends a
+ *   template with no variables; one that has variables gets a 422.
+ */
 export class SendDmTemplateDto {
+  @IsOptional()
+  @IsUUID()
+  templateId?: string;
+
+  /** Required unless `templateId` is given. */
+  @ValidateIf(
+    (o: SendDmTemplateDto) => o.templateId == null || o.name !== undefined,
+  )
   @IsString()
   @MaxLength(512)
-  name: string;
+  name?: string;
 
+  /** Required unless `templateId` is given. */
+  @ValidateIf(
+    (o: SendDmTemplateDto) => o.templateId == null || o.language !== undefined,
+  )
   @IsString()
   @MaxLength(32)
-  language: string;
+  language?: string;
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => TemplateSendValuesDto)
+  values?: TemplateSendValuesDto;
 
   /** Mark the conversation Done with this send; omitted = the sender's setting. */
   @IsOptional()

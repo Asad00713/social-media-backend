@@ -12,6 +12,7 @@ import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
 import { WorkspaceRoleService } from '../workspace-members/workspace-role.service';
 import { CommentActionsService } from './conversations/services/comment-actions.service';
 import { ReplyResponseBuilder } from './conversations/services/reply-response.builder';
+import { WhatsAppLaunch } from '../channels/whatsapp-launch';
 import { InboxController } from './inbox.controller';
 import { InboxService } from './inbox.service';
 import { ScheduledMessagesService } from './services/scheduled-messages.service';
@@ -44,6 +45,8 @@ describe('inbox thread and DM read routes over HTTP', () => {
         { provide: InboxService, useValue: inbox },
         { provide: CommentActionsService, useValue: {} },
         { provide: ReplyResponseBuilder, useValue: {} },
+        // R1: the template send asks the launch switch; none of these specs send one.
+        { provide: WhatsAppLaunch, useValue: { isEnabledFor: () => true } },
         { provide: ScheduledMessagesService, useValue: {} },
         { provide: CloudflareR2Service, useValue: {} },
       ],

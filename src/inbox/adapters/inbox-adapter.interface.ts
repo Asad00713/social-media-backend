@@ -327,6 +327,8 @@ export interface PlatformDmAdapter {
     name: string,
     language: string,
     components?: Array<Record<string, any>>,
+    /** The message as the customer reads it; stored as the row's text. */
+    renderedText?: string,
   ): Promise<CreatedDm>;
 }
 

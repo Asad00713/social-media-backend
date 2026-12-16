@@ -35,7 +35,8 @@ export function parseWhatsAppMessages(payload: any): ParsedWhatsAppMessage[] {
       if (!phoneNumberId || messages.length === 0) continue; // status-only → skip
       const nameByWaId = new Map<string, string>();
       for (const c of value?.contacts ?? []) {
-        if (c?.wa_id && c?.profile?.name) nameByWaId.set(c.wa_id, c.profile.name);
+        if (c?.wa_id && c?.profile?.name)
+          nameByWaId.set(c.wa_id, c.profile.name);
       }
       for (const msg of messages) {
         const base = {
@@ -93,6 +94,103 @@ export function parseWhatsAppMessages(payload: any): ParsedWhatsAppMessage[] {
           out.push({ ...base, text: '', isText: false, note: '👤 Contact' });
         }
         // else: unsupported (reaction/button/system/...) — skip
+      }
+    }
+  }
+  return out;
+}
+
+/** One error Meta attached to a `failed` status (`statuses[].errors[]`). */
+export interface ParsedWhatsAppStatusError {
+  code: number;
+  title: string | null;
+  message: string | null;
+  /** `error_data.details`: Meta's longer explanation. */
+  details: string | null;
+}
+
+/** What Meta reported about one message WE sent (a delivery receipt). */
+export interface ParsedWhatsAppStatus {
+  phoneNumberId: string;
+  /** The wamid of the outbound message. */
+  messageId: string;
+  status: 'sent' | 'delivered' | 'read' | 'failed';
+  timestamp: Date;
+  recipientId: string;
+  errors: ParsedWhatsAppStatusError[];
+}
+
+const STATUS_VALUES = new Set(['sent', 'delivered', 'read', 'failed']);
+
+const textOrNull = (v: unknown): string | null =>
+  typeof v === 'string' && v.trim() !== '' ? v : null;
+
+/**
+ * A number, or a string that holds one. `''`, `true`, `[]` and `null` are not
+ * numbers even though `Number()` would turn them into 0 or 1. Null when there
+ * is no finite number to read.
+ */
+function numberOrNull(v: unknown): number | null {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'string' && v.trim() !== '') {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+/**
+ * Flatten the `value.statuses[]` of a WhatsApp `messages` change into delivery
+ * receipts. Separate from `parseWhatsAppMessages` (which skips status-only
+ * callbacks) and from the template-field parser: statuses ride on the
+ * `messages` field but are not messages and not template updates.
+ *
+ * Any other `status` (`deleted`, `warning`, ...) is dropped, and so is an
+ * entry without a message id or a readable time. `timestamp` is unix seconds.
+ */
+export function parseWhatsAppStatuses(payload: any): ParsedWhatsAppStatus[] {
+  const out: ParsedWhatsAppStatus[] = [];
+  if (payload?.object !== 'whatsapp_business_account') return out;
+  const entries = Array.isArray(payload.entry) ? payload.entry : [];
+  for (const entry of entries) {
+    const changes = Array.isArray(entry?.changes) ? entry.changes : [];
+    for (const change of changes) {
+      if (change?.field !== 'messages') continue;
+      const value = change.value;
+      const phoneNumberId = value?.metadata?.phone_number_id;
+      const statuses = value?.statuses;
+      if (!phoneNumberId || !Array.isArray(statuses)) continue;
+      for (const s of statuses) {
+        const status = typeof s?.status === 'string' ? s.status : '';
+        if (!STATUS_VALUES.has(status)) continue;
+        const messageId = typeof s?.id === 'string' ? s.id : '';
+        if (messageId === '') continue;
+        // Missing means "now". Anything else must be a number or a numeric
+        // string, and must make a real Date (1e20 seconds does not).
+        const seconds =
+          s?.timestamp == null ? Date.now() / 1000 : numberOrNull(s.timestamp);
+        if (seconds === null) continue;
+        const timestamp = new Date(seconds * 1000);
+        if (Number.isNaN(timestamp.getTime())) continue;
+        const errors: ParsedWhatsAppStatusError[] = [];
+        for (const e of Array.isArray(s?.errors) ? s.errors : []) {
+          const code = numberOrNull(e?.code);
+          if (code === null) continue;
+          errors.push({
+            code,
+            title: textOrNull(e?.title),
+            message: textOrNull(e?.message),
+            details: textOrNull(e?.error_data?.details),
+          });
+        }
+        out.push({
+          phoneNumberId: String(phoneNumberId),
+          messageId,
+          status: status as ParsedWhatsAppStatus['status'],
+          timestamp,
+          recipientId: String(s?.recipient_id ?? ''),
+          errors,
+        });
       }
     }
   }
