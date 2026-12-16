@@ -98,3 +98,81 @@ export function parseWhatsAppMessages(payload: any): ParsedWhatsAppMessage[] {
   }
   return out;
 }
+
+/** One error Meta attached to a `failed` status (`statuses[].errors[]`). */
+export interface ParsedWhatsAppStatusError {
+  code: number;
+  title: string | null;
+  message: string | null;
+  /** `error_data.details`: Meta's longer explanation. */
+  details: string | null;
+}
+
+/** What Meta reported about one message WE sent (a delivery receipt). */
+export interface ParsedWhatsAppStatus {
+  phoneNumberId: string;
+  /** The wamid of the outbound message. */
+  messageId: string;
+  status: 'sent' | 'delivered' | 'read' | 'failed';
+  timestamp: Date;
+  recipientId: string;
+  errors: ParsedWhatsAppStatusError[];
+}
+
+const STATUS_VALUES = new Set(['sent', 'delivered', 'read', 'failed']);
+
+const textOrNull = (v: unknown): string | null =>
+  typeof v === 'string' && v.trim() !== '' ? v : null;
+
+/**
+ * Flatten the `value.statuses[]` of a WhatsApp `messages` change into delivery
+ * receipts. Separate from `parseWhatsAppMessages` (which skips status-only
+ * callbacks) and from the template-field parser: statuses ride on the
+ * `messages` field but are not messages and not template updates.
+ *
+ * Any other `status` (`deleted`, `warning`, ...) is dropped, and so is an
+ * entry without a message id or a readable time. `timestamp` is unix seconds.
+ */
+export function parseWhatsAppStatuses(payload: any): ParsedWhatsAppStatus[] {
+  const out: ParsedWhatsAppStatus[] = [];
+  if (payload?.object !== 'whatsapp_business_account') return out;
+  const entries = Array.isArray(payload.entry) ? payload.entry : [];
+  for (const entry of entries) {
+    const changes = Array.isArray(entry?.changes) ? entry.changes : [];
+    for (const change of changes) {
+      if (change?.field !== 'messages') continue;
+      const value = change.value;
+      const phoneNumberId = value?.metadata?.phone_number_id;
+      const statuses = value?.statuses;
+      if (!phoneNumberId || !Array.isArray(statuses)) continue;
+      for (const s of statuses) {
+        const status = typeof s?.status === 'string' ? s.status : '';
+        if (!STATUS_VALUES.has(status)) continue;
+        const messageId = typeof s?.id === 'string' ? s.id : '';
+        if (messageId === '') continue;
+        const seconds = s?.timestamp == null ? Date.now() / 1000 : Number(s.timestamp);
+        if (!Number.isFinite(seconds)) continue;
+        const errors: ParsedWhatsAppStatusError[] = [];
+        for (const e of Array.isArray(s?.errors) ? s.errors : []) {
+          const code = Number(e?.code);
+          if (e?.code == null || !Number.isFinite(code)) continue;
+          errors.push({
+            code,
+            title: textOrNull(e?.title),
+            message: textOrNull(e?.message),
+            details: textOrNull(e?.error_data?.details),
+          });
+        }
+        out.push({
+          phoneNumberId: String(phoneNumberId),
+          messageId,
+          status: status as ParsedWhatsAppStatus['status'],
+          timestamp: new Date(seconds * 1000),
+          recipientId: String(s?.recipient_id ?? ''),
+          errors,
+        });
+      }
+    }
+  }
+  return out;
+}

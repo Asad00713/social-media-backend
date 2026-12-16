@@ -1,4 +1,7 @@
-import { parseWhatsAppMessages } from './whatsapp-webhook.util';
+import {
+  parseWhatsAppMessages,
+  parseWhatsAppStatuses,
+} from './whatsapp-webhook.util';
 
 const payload = {
   object: 'whatsapp_business_account',
@@ -116,5 +119,149 @@ describe('parseWhatsAppMessages — media', () => {
 
   it('skips unsupported types (e.g. reaction)', () => {
     expect(parseWhatsAppMessages(wrap({ type: 'reaction', reaction: { emoji: '👍' } }))).toEqual([]);
+  });
+});
+
+describe('parseWhatsAppStatuses', () => {
+  const wrap = (statuses: unknown, phoneNumberId: unknown = '1010') => ({
+    object: 'whatsapp_business_account',
+    entry: [
+      {
+        id: 'WABA_ID',
+        changes: [
+          {
+            field: 'messages',
+            value: {
+              messaging_product: 'whatsapp',
+              metadata: {
+                display_phone_number: '15550000000',
+                phone_number_id: phoneNumberId,
+              },
+              statuses,
+            },
+          },
+        ],
+      },
+    ],
+  });
+  const status = (over: Record<string, unknown>) => ({
+    id: 'wamid.A',
+    status: 'sent',
+    timestamp: '1719400000',
+    recipient_id: '15551234567',
+    ...over,
+  });
+
+  it('turns sent, delivered and read for one wamid into three entries with a Date', () => {
+    const out = parseWhatsAppStatuses(
+      wrap([
+        status({ status: 'sent', timestamp: '1719400000' }),
+        status({ status: 'delivered', timestamp: '1719400005' }),
+        status({ status: 'read', timestamp: '1719400060' }),
+      ]),
+    );
+    expect(out.map((s) => s.status)).toEqual(['sent', 'delivered', 'read']);
+    expect(out.every((s) => s.messageId === 'wamid.A')).toBe(true);
+    expect(out.every((s) => s.phoneNumberId === '1010')).toBe(true);
+    expect(out.every((s) => s.recipientId === '15551234567')).toBe(true);
+    expect(out[0].timestamp).toBeInstanceOf(Date);
+    expect(out[0].timestamp.getTime()).toBe(1719400000 * 1000);
+    expect(out[2].timestamp.getTime()).toBe(1719400060 * 1000);
+    expect(out.every((s) => s.errors.length === 0)).toBe(true);
+  });
+
+  it('maps a failed status with its errors, error_data.details becoming details', () => {
+    const [f] = parseWhatsAppStatuses(
+      wrap([
+        status({
+          status: 'failed',
+          errors: [
+            {
+              code: 131049,
+              title: 'This message was not delivered to maintain healthy ecosystem engagement.',
+              message: 'Message undeliverable',
+              error_data: { details: 'Healthy ecosystem engagement.' },
+            },
+          ],
+        }),
+      ]),
+    );
+    expect(f.status).toBe('failed');
+    expect(f.errors).toEqual([
+      {
+        code: 131049,
+        title: 'This message was not delivered to maintain healthy ecosystem engagement.',
+        message: 'Message undeliverable',
+        details: 'Healthy ecosystem engagement.',
+      },
+    ]);
+  });
+
+  it('keeps a missing title, message or details as null and reads a numeric string code', () => {
+    const [f] = parseWhatsAppStatuses(
+      wrap([status({ status: 'failed', errors: [{ code: '131026' }] })]),
+    );
+    expect(f.errors).toEqual([
+      { code: 131026, title: null, message: null, details: null },
+    ]);
+  });
+
+  it('drops an error without a numeric code, and keeps the status', () => {
+    const [f] = parseWhatsAppStatuses(
+      wrap([
+        status({
+          status: 'failed',
+          errors: [{ title: 'no code' }, { code: 'abc' }, null, { code: 131050 }],
+        }),
+      ]),
+    );
+    expect(f.errors.map((e) => e.code)).toEqual([131050]);
+  });
+
+  it.each(['deleted', 'warning', 'unknown', 'SENT', ''])(
+    'drops a status of %p',
+    (value) => {
+      expect(parseWhatsAppStatuses(wrap([status({ status: value })]))).toEqual([]);
+    },
+  );
+
+  it('keeps the valid statuses next to a dropped one', () => {
+    const out = parseWhatsAppStatuses(
+      wrap([status({ status: 'deleted' }), status({ id: 'wamid.B', status: 'read' })]),
+    );
+    expect(out.map((s) => s.messageId)).toEqual(['wamid.B']);
+  });
+
+  it('returns [] for a messages-only payload', () => {
+    expect(parseWhatsAppStatuses(payload)).toEqual([]);
+  });
+
+  it('returns [] when value.statuses is missing or not a list', () => {
+    expect(parseWhatsAppStatuses(wrap(undefined))).toEqual([]);
+    expect(parseWhatsAppStatuses(wrap('nope'))).toEqual([]);
+    expect(parseWhatsAppStatuses(wrap({ id: 'wamid.A', status: 'read' }))).toEqual([]);
+  });
+
+  it('skips malformed entries: no wamid, a bad time, no phone number id', () => {
+    expect(parseWhatsAppStatuses(wrap([status({ id: undefined })]))).toEqual([]);
+    expect(parseWhatsAppStatuses(wrap([status({ id: '' })]))).toEqual([]);
+    expect(parseWhatsAppStatuses(wrap([status({ timestamp: 'soon' })]))).toEqual([]);
+    expect(parseWhatsAppStatuses(wrap([status({})], undefined))).toEqual([]);
+    expect(parseWhatsAppStatuses(wrap([null, 'x', 7]))).toEqual([]);
+  });
+
+  it('ignores another field and another object', () => {
+    const other = wrap([status({})]);
+    other.entry[0].changes[0].field = 'message_template_status_update';
+    expect(parseWhatsAppStatuses(other)).toEqual([]);
+    expect(
+      parseWhatsAppStatuses({ ...wrap([status({})]), object: 'instagram' }),
+    ).toEqual([]);
+  });
+
+  it('never throws on junk', () => {
+    for (const junk of [null, undefined, 1, 'x', [], {}, { object: 'whatsapp_business_account', entry: 'x' }]) {
+      expect(parseWhatsAppStatuses(junk)).toEqual([]);
+    }
   });
 });
