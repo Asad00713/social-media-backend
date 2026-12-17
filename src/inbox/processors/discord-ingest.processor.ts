@@ -1,15 +1,16 @@
 import { InjectQueue, Processor, WorkerHost } from '@nestjs/bullmq';
 import { Logger } from '@nestjs/common';
 import { Job, Queue } from 'bullmq';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import { liveChannel } from '../../channels/lib/live-channel';
 import { db } from '../../drizzle/db';
-import { socialMediaChannels } from '../../drizzle/schema';
+import { inboxItems, socialMediaChannels } from '../../drizzle/schema';
 import { QUEUES } from '../../queue/queue.module';
 import { InboxService } from '../inbox.service';
 import { DiscordService } from '../../channels/services/discord.service';
 import { CloudflareR2Service } from '../../media/cloudflare-r2.service';
 import type { R2MediaKind } from '../../media/cloudflare-r2.service';
+import { pickDmRows } from './discord-dm-routing';
 
 /** How long a delete that found no message waits before its one retry. The
  *  create it raced may still be rehosting attachments (concurrency 5). */
@@ -61,7 +62,7 @@ export class DiscordIngestProcessor extends WorkerHost {
   ): Promise<void> {
     const { type, message: msg } = job.data;
 
-    const channels = await this.resolveChannels(msg.guild_id);
+    const channels = await this.resolveChannels(msg, type);
     if (channels.length === 0) {
       this.logger.warn(
         `No Discord channel row for guild ${msg.guild_id ?? '(dm)'} — skipping`,
@@ -191,30 +192,85 @@ export class DiscordIngestProcessor extends WorkerHost {
   }
 
   /** Resolve the Schedura channel rows for an event. Guild messages fan out to
-   *  EVERY channel mapped to `guild_id`; DMs (no guild) can't be attributed to a
-   *  specific workspace with a shared bot, so they keep the Phase-1 behaviour of
-   *  the most-recently-connected Discord channel as a single-element list (proper
-   *  per-workspace DM routing needs per-workspace bots — tracked separately). */
-  private async resolveChannels(guildId?: string) {
-    if (guildId) {
+   *  EVERY live channel mapped to `guild_id`. A DM has no guild: see
+   *  {@link resolveDmChannels}. */
+  private async resolveChannels(
+    msg: { guild_id?: string; channel_id?: string; author?: { id?: string } },
+    type: 'create' | 'update' | 'delete' | 'ask',
+  ) {
+    if (msg.guild_id) {
       return db
         .select()
         .from(socialMediaChannels)
         .where(
           and(
             eq(socialMediaChannels.platform, 'discord'),
-            eq(socialMediaChannels.platformAccountId, guildId),
+            eq(socialMediaChannels.platformAccountId, msg.guild_id),
             // A disconnected server (history) ingests nothing new.
             liveChannel(),
           ),
         );
     }
-    const [c] = await db
+    return this.resolveDmChannels(msg, type);
+  }
+
+  /**
+   * A DM to the shared bot carries no guild. It used to go to the most
+   * recently connected Discord row of ANY workspace, so one customer's DMs
+   * could land in another customer's inbox. Now it goes only to live rows
+   * whose server has the sender as a member, preferring the rows that already
+   * hold this conversation ({@link pickDmRows}).
+   *
+   * A delete carries no author, so it goes to the rows holding the
+   * conversation and nowhere else. A membership check that errors (429, 5xx)
+   * throws, so BullMQ retries the job instead of dropping or spreading it.
+   */
+  private async resolveDmChannels(
+    msg: { channel_id?: string; author?: { id?: string } },
+    type: 'create' | 'update' | 'delete' | 'ask',
+  ) {
+    const rows = await db
       .select()
       .from(socialMediaChannels)
-      .where(and(eq(socialMediaChannels.platform, 'discord'), liveChannel()))
-      .orderBy(desc(socialMediaChannels.id))
-      .limit(1);
-    return c ? [c] : [];
+      .where(and(eq(socialMediaChannels.platform, 'discord'), liveChannel()));
+    if (rows.length === 0 || !msg.channel_id) return [];
+
+    const holdingRes = await db
+      .selectDistinct({ channelId: inboxItems.channelId })
+      .from(inboxItems)
+      .where(
+        and(
+          eq(inboxItems.platform, 'discord'),
+          eq(inboxItems.conversationId, msg.channel_id),
+          inArray(
+            inboxItems.channelId,
+            rows.map((r) => r.id),
+          ),
+        ),
+      );
+    const holding = new Set(holdingRes.map((r) => r.channelId));
+
+    const authorId = msg.author?.id;
+    if (type === 'delete' || !authorId) {
+      return rows.filter((r) => holding.has(r.id));
+    }
+
+    const isMember = await Promise.all(
+      rows.map((r) =>
+        r.platformAccountId
+          ? this.discord.isGuildMember(r.platformAccountId, authorId)
+          : Promise.resolve(false),
+      ),
+    );
+    const picked = pickDmRows(
+      rows.filter((_, k) => isMember[k]),
+      holding,
+    );
+    if (picked.length === 0) {
+      this.logger.warn(
+        `Discord DM from ${authorId} in ${msg.channel_id} matches no connected server — dropped`,
+      );
+    }
+    return picked;
   }
 }
