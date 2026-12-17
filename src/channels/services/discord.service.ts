@@ -3,6 +3,11 @@ import { REST, Routes } from 'discord.js';
 import { fetchPublicMedia } from '../../common/net/public-fetch';
 import { attachmentRefusal } from '../../common/net/attachment-refusal';
 
+/** How long a "is this user in that guild" answer is trusted. */
+export const GUILD_MEMBER_TTL_MS = 10 * 60_000;
+/** Upper bound on remembered answers; the oldest goes first. */
+export const GUILD_MEMBER_CACHE_MAX = 10_000;
+
 /**
  * Discord REST client (uses the single shared bot token). Handles the OUTBOUND
  * surface for the Discord inbox: create/delete messages, fetch user profiles,
@@ -17,6 +22,46 @@ export class DiscordService {
   private readonly rest = new REST({ version: '10' }).setToken(
     process.env.DISCORD_BOT_TOKEN ?? '',
   );
+
+  /** (guild:user) -> answer and when it was read. Map order = insert order. */
+  private readonly memberCache = new Map<
+    string,
+    { member: boolean; at: number }
+  >();
+
+  /**
+   * Is `userId` a member of `guildId`? Read with the bot token from
+   * `GET /guilds/{guild}/members/{user}` (a single-member read needs no
+   * privileged intent); 404 means no. Yes and no are both remembered for
+   * GUILD_MEMBER_TTL_MS. Any other error is not remembered and is thrown, so
+   * the caller's job retries rather than guessing.
+   */
+  async isGuildMember(
+    guildId: string,
+    userId: string,
+    now: number = Date.now(),
+  ): Promise<boolean> {
+    const key = `${guildId}:${userId}`;
+    const hit = this.memberCache.get(key);
+    if (hit && now - hit.at < GUILD_MEMBER_TTL_MS) return hit.member;
+
+    let member: boolean;
+    try {
+      await this.rest.get(Routes.guildMember(guildId, userId));
+      member = true;
+    } catch (err) {
+      if ((err as { status?: number }).status !== 404) throw err;
+      member = false;
+    }
+
+    this.memberCache.delete(key);
+    if (this.memberCache.size >= GUILD_MEMBER_CACHE_MAX) {
+      const oldest = this.memberCache.keys().next().value;
+      if (oldest !== undefined) this.memberCache.delete(oldest);
+    }
+    this.memberCache.set(key, { member, at: now });
+    return member;
+  }
 
   /** Build a CDN avatar URL, or null when the user has no custom avatar. */
   avatarUrl(userId: string, avatarHash: string | null): string | null {
