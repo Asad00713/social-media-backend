@@ -378,12 +378,30 @@ describe('InboxService ingest -> syncThread (R1)', () => {
         { id: 'row-1', channelId: CH, threadKey: `${CH}:dc`, metadata: {} },
       ]),
     );
-    await service.softDeleteDmByPlatformItemId({
-      workspaceId: WS,
-      channelId: CH,
-      platformItemId: 'd1',
-    });
+    await expect(
+      service.softDeleteDmByPlatformItemId({
+        workspaceId: WS,
+        channelId: CH,
+        platformItemId: 'd1',
+      }),
+    ).resolves.toBe(true);
     expect(resync.syncOrEnqueue).toHaveBeenCalledWith(WS, [`${CH}:dc`]);
+  });
+
+  it('a Discord delete that finds no message says so', async () => {
+    const { service, resync } = build();
+    const { db } = jest.requireMock<{
+      db: { select: jest.Mock };
+    }>('../drizzle/db');
+    db.select.mockReturnValueOnce(chain(() => []));
+    await expect(
+      service.softDeleteDmByPlatformItemId({
+        workspaceId: WS,
+        channelId: CH,
+        platformItemId: 'd404',
+      }),
+    ).resolves.toBe(false);
+    expect(resync.syncOrEnqueue).not.toHaveBeenCalled();
   });
 
   it('the orphan cleanup re-syncs every deleted row thread', async () => {

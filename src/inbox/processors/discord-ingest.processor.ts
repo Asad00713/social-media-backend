@@ -1,6 +1,6 @@
-import { Processor, WorkerHost } from '@nestjs/bullmq';
+import { InjectQueue, Processor, WorkerHost } from '@nestjs/bullmq';
 import { Logger } from '@nestjs/common';
-import { Job } from 'bullmq';
+import { Job, Queue } from 'bullmq';
 import { and, desc, eq } from 'drizzle-orm';
 import { liveChannel } from '../../channels/lib/live-channel';
 import { db } from '../../drizzle/db';
@@ -10,6 +10,10 @@ import { InboxService } from '../inbox.service';
 import { DiscordService } from '../../channels/services/discord.service';
 import { CloudflareR2Service } from '../../media/cloudflare-r2.service';
 import type { R2MediaKind } from '../../media/cloudflare-r2.service';
+
+/** How long a delete that found no message waits before its one retry. The
+ *  create it raced may still be rehosting attachments (concurrency 5). */
+export const DELETE_RETRY_DELAY_MS = 30_000;
 
 /** Map a Discord attachment content-type to our R2 storage kind + the DM
  *  attachment kind the inbox UI renders. */
@@ -47,6 +51,7 @@ export class DiscordIngestProcessor extends WorkerHost {
     private readonly inbox: InboxService,
     private readonly discord: DiscordService,
     private readonly r2: CloudflareR2Service,
+    @InjectQueue(QUEUES.DISCORD_INGEST) private readonly queue: Queue,
   ) {
     super();
   }
@@ -67,25 +72,43 @@ export class DiscordIngestProcessor extends WorkerHost {
     // Fan out to EVERY workspace this guild is connected to (a guild can be
     // linked by more than one workspace); a single-row lookup would drop the
     // message for the others.
+    let missed = false;
     for (const channel of channels) {
-      await this.ingestForChannel(channel, type, msg);
+      const found = await this.ingestForChannel(channel, type, msg);
+      if (found === false) missed = true;
+    }
+
+    // Five jobs run at once, so a delete can beat the create of its own
+    // message (still rehosting attachments) and find nothing. Retry it once,
+    // later, so a message deleted on Discord does not stay in the inbox.
+    const retried = (msg as { retried?: boolean }).retried === true;
+    if (type === 'delete' && missed && !retried) {
+      await this.queue.add(
+        'delete',
+        { type: 'delete', message: { ...(msg as object), retried: true } },
+        {
+          delay: DELETE_RETRY_DELAY_MS,
+          removeOnComplete: true,
+          removeOnFail: 50,
+        },
+      );
     }
   }
 
   /** Ingest one Discord gateway event into a single channel/workspace. Called
-   *  once per matching channel by {@link process}. */
+   *  once per matching channel by {@link process}. A delete returns whether it
+   *  found the message. */
   private async ingestForChannel(
     channel: { id: number; workspaceId: string },
     type: 'create' | 'update' | 'delete' | 'ask',
     msg: any,
-  ): Promise<void> {
+  ): Promise<boolean | void> {
     if (type === 'delete') {
-      await this.inbox.softDeleteDmByPlatformItemId({
+      return this.inbox.softDeleteDmByPlatformItemId({
         workspaceId: channel.workspaceId,
         channelId: channel.id,
         platformItemId: msg.id,
       });
-      return;
     }
 
     // `/ask` slash command — open a DM channel with the asker so the question
