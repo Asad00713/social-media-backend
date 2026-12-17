@@ -56,8 +56,10 @@ export class DiscordService {
 
     this.memberCache.delete(key);
     if (this.memberCache.size >= GUILD_MEMBER_CACHE_MAX) {
-      const oldest = this.memberCache.keys().next().value;
-      if (oldest !== undefined) this.memberCache.delete(oldest);
+      for (const oldest of this.memberCache.keys()) {
+        this.memberCache.delete(oldest);
+        break;
+      }
     }
     this.memberCache.set(key, { member, at: now });
     return member;
