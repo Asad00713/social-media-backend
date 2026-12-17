@@ -3,8 +3,11 @@ import { REST, Routes } from 'discord.js';
 import { fetchPublicMedia } from '../../common/net/public-fetch';
 import { attachmentRefusal } from '../../common/net/attachment-refusal';
 
-/** How long a "is this user in that guild" answer is trusted. */
+/** How long a "yes, this user is in that guild" answer is trusted. */
 export const GUILD_MEMBER_TTL_MS = 10 * 60_000;
+/** A "no" is trusted for a minute only: someone told "join my server"
+ *  usually DMs again right after joining. */
+export const GUILD_NON_MEMBER_TTL_MS = 60_000;
 /** Upper bound on remembered answers; the oldest goes first. */
 export const GUILD_MEMBER_CACHE_MAX = 10_000;
 
@@ -32,9 +35,11 @@ export class DiscordService {
   /**
    * Is `userId` a member of `guildId`? Read with the bot token from
    * `GET /guilds/{guild}/members/{user}` (a single-member read needs no
-   * privileged intent); 404 means no. Yes and no are both remembered for
-   * GUILD_MEMBER_TTL_MS. Any other error is not remembered and is thrown, so
-   * the caller's job retries rather than guessing.
+   * privileged intent). 404 (not a member, or no such guild) and 403 (the bot
+   * is no longer in that guild) mean no. A yes is remembered for
+   * GUILD_MEMBER_TTL_MS, a no for GUILD_NON_MEMBER_TTL_MS. Any other error
+   * (429, 5xx, network) is not remembered and is thrown, so the caller can
+   * retry rather than guess.
    */
   async isGuildMember(
     guildId: string,
@@ -43,14 +48,16 @@ export class DiscordService {
   ): Promise<boolean> {
     const key = `${guildId}:${userId}`;
     const hit = this.memberCache.get(key);
-    if (hit && now - hit.at < GUILD_MEMBER_TTL_MS) return hit.member;
+    const ttl = hit?.member ? GUILD_MEMBER_TTL_MS : GUILD_NON_MEMBER_TTL_MS;
+    if (hit && now - hit.at < ttl) return hit.member;
 
     let member: boolean;
     try {
       await this.rest.get(Routes.guildMember(guildId, userId));
       member = true;
     } catch (err) {
-      if ((err as { status?: number }).status !== 404) throw err;
+      const status = (err as { status?: number }).status;
+      if (status !== 404 && status !== 403) throw err;
       member = false;
     }
 

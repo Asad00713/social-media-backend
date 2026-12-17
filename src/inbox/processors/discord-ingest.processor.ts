@@ -62,11 +62,24 @@ export class DiscordIngestProcessor extends WorkerHost {
   ): Promise<void> {
     const { type, message: msg } = job.data;
 
-    const channels = await this.resolveChannels(msg, type);
+    // During process(), attemptsMade counts only the attempts that already
+    // failed, so this run is the last when one more reaches the limit.
+    const lastTry = job.attemptsMade + 1 >= (job.opts?.attempts ?? 1);
+    const channels = await this.resolveChannels(msg, type, lastTry);
+    const retried = (msg as { retried?: boolean }).retried === true;
+    const guildId = (msg as { guild_id?: string }).guild_id;
     if (channels.length === 0) {
-      this.logger.warn(
-        `No Discord channel row for guild ${msg.guild_id ?? '(dm)'} — skipping`,
-      );
+      // The first message of a new DM thread can be deleted before its create
+      // lands: no row holds the conversation yet. Retry like any missed delete.
+      if (type === 'delete' && !guildId && !retried) {
+        await this.requeueDelete(msg);
+        return;
+      }
+      if (guildId) {
+        this.logger.warn(
+          `No Discord channel row for guild ${guildId} — skipping`,
+        );
+      }
       return;
     }
 
@@ -82,18 +95,22 @@ export class DiscordIngestProcessor extends WorkerHost {
     // Five jobs run at once, so a delete can beat the create of its own
     // message (still rehosting attachments) and find nothing. Retry it once,
     // later, so a message deleted on Discord does not stay in the inbox.
-    const retried = (msg as { retried?: boolean }).retried === true;
     if (type === 'delete' && missed && !retried) {
-      await this.queue.add(
-        'delete',
-        { type: 'delete', message: { ...(msg as object), retried: true } },
-        {
-          delay: DELETE_RETRY_DELAY_MS,
-          removeOnComplete: true,
-          removeOnFail: 50,
-        },
-      );
+      await this.requeueDelete(msg);
     }
+  }
+
+  /** Run a delete once more, DELETE_RETRY_DELAY_MS later. */
+  private async requeueDelete(msg: object): Promise<void> {
+    await this.queue.add(
+      'delete',
+      { type: 'delete', message: { ...msg, retried: true } },
+      {
+        delay: DELETE_RETRY_DELAY_MS,
+        removeOnComplete: true,
+        removeOnFail: 50,
+      },
+    );
   }
 
   /** Ingest one Discord gateway event into a single channel/workspace. Called
@@ -197,6 +214,7 @@ export class DiscordIngestProcessor extends WorkerHost {
   private async resolveChannels(
     msg: { guild_id?: string; channel_id?: string; author?: { id?: string } },
     type: 'create' | 'update' | 'delete' | 'ask',
+    lastTry = true,
   ) {
     if (msg.guild_id) {
       return db
@@ -211,7 +229,7 @@ export class DiscordIngestProcessor extends WorkerHost {
           ),
         );
     }
-    return this.resolveDmChannels(msg, type);
+    return this.resolveDmChannels(msg, type, lastTry);
   }
 
   /**
@@ -222,12 +240,17 @@ export class DiscordIngestProcessor extends WorkerHost {
    * hold this conversation ({@link pickDmRows}).
    *
    * A delete carries no author, so it goes to the rows holding the
-   * conversation and nowhere else. A membership check that errors (429, 5xx)
-   * throws, so BullMQ retries the job instead of dropping or spreading it.
+   * conversation and nowhere else.
+   *
+   * A membership check that errors (429, 5xx) fails the job so BullMQ retries
+   * it. On the last attempt a server still erroring counts as "not a member"
+   * (fails closed for privacy), so one broken server never blocks the DM for
+   * the servers that answered.
    */
   private async resolveDmChannels(
     msg: { channel_id?: string; author?: { id?: string } },
     type: 'create' | 'update' | 'delete' | 'ask',
+    lastTry: boolean,
   ) {
     const rows = await db
       .select()
@@ -255,13 +278,23 @@ export class DiscordIngestProcessor extends WorkerHost {
       return rows.filter((r) => holding.has(r.id));
     }
 
-    const isMember = await Promise.all(
+    const checks = await Promise.allSettled(
       rows.map((r) =>
         r.platformAccountId
           ? this.discord.isGuildMember(r.platformAccountId, authorId)
           : Promise.resolve(false),
       ),
     );
+    const failed = checks.find(
+      (c): c is PromiseRejectedResult => c.status === 'rejected',
+    );
+    if (failed && !lastTry) throw failed.reason;
+    if (failed) {
+      this.logger.warn(
+        `Discord DM from ${authorId}: membership check still failing on the last attempt; those servers are skipped`,
+      );
+    }
+    const isMember = checks.map((c) => c.status === 'fulfilled' && c.value);
     const picked = pickDmRows(
       rows.filter((_, k) => isMember[k]),
       holding,

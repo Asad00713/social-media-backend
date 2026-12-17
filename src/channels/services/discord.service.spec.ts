@@ -2,6 +2,7 @@ import {
   DiscordService,
   GUILD_MEMBER_CACHE_MAX,
   GUILD_MEMBER_TTL_MS,
+  GUILD_NON_MEMBER_TTL_MS,
 } from './discord.service';
 
 describe('DiscordService', () => {
@@ -40,7 +41,7 @@ describe('DiscordService.isGuildMember', () => {
     await expect(svc.isGuildMember('g1', 'u1')).resolves.toBe(false);
   });
 
-  it('caches yes and no for 10 minutes', async () => {
+  it('caches a yes for 10 minutes', async () => {
     const { svc, get } = withRest();
     get.mockResolvedValue({ user: { id: 'u1' } });
     await svc.isGuildMember('g1', 'u1', 0);
@@ -48,11 +49,24 @@ describe('DiscordService.isGuildMember', () => {
     expect(get).toHaveBeenCalledTimes(1);
     await svc.isGuildMember('g1', 'u1', GUILD_MEMBER_TTL_MS);
     expect(get).toHaveBeenCalledTimes(2);
+  });
 
+  it('is false on a 403 (the bot is no longer in that server)', async () => {
+    const { svc, get } = withRest();
+    get.mockRejectedValueOnce(
+      Object.assign(new Error('Missing Access'), { status: 403, code: 50001 }),
+    );
+    await expect(svc.isGuildMember('g1', 'u1')).resolves.toBe(false);
+  });
+
+  it('remembers a no for one minute only, so a user who just joined gets in', async () => {
+    const { svc, get } = withRest();
     get.mockRejectedValue(notFound());
     await svc.isGuildMember('g1', 'u2', 0);
-    await svc.isGuildMember('g1', 'u2', 1);
-    expect(get).toHaveBeenCalledTimes(3);
+    await svc.isGuildMember('g1', 'u2', GUILD_NON_MEMBER_TTL_MS - 1);
+    expect(get).toHaveBeenCalledTimes(1);
+    await svc.isGuildMember('g1', 'u2', GUILD_NON_MEMBER_TTL_MS);
+    expect(get).toHaveBeenCalledTimes(2);
   });
 
   it('rethrows a non-404 error and caches nothing', async () => {

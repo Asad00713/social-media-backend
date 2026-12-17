@@ -157,10 +157,19 @@ describe('DiscordIngestProcessor guild-less DM routing', () => {
       {} as never,
       queue as never,
     );
-    return { proc, inbox, discord };
+    return { proc, inbox, discord, queue };
   };
-  const run = (proc: DiscordIngestProcessor, type: string, message: object) =>
-    proc.process({ data: { type, message } } as never);
+  const run = (
+    proc: DiscordIngestProcessor,
+    type: string,
+    message: object,
+    attemptsMade = 0,
+  ) =>
+    proc.process({
+      data: { type, message },
+      attemptsMade,
+      opts: { attempts: 3 },
+    } as never);
 
   afterEach(() => jest.restoreAllMocks());
 
@@ -187,7 +196,7 @@ describe('DiscordIngestProcessor guild-less DM routing', () => {
     );
   });
 
-  it('propagates a membership error', async () => {
+  it('retries a membership error while attempts remain', async () => {
     const { proc, inbox } = setup(() =>
       Promise.reject(Object.assign(new Error('unavailable'), { status: 503 })),
     );
@@ -205,5 +214,45 @@ describe('DiscordIngestProcessor guild-less DM routing', () => {
       expect.objectContaining({ channelId: 2 }),
     );
     expect(discord.isGuildMember).not.toHaveBeenCalled();
+  });
+
+  it('on the last attempt, a server whose check keeps failing does not block the others', async () => {
+    const { proc, inbox } = setup((g) =>
+      g === 'gA'
+        ? Promise.reject(
+            Object.assign(new Error('unavailable'), { status: 503 }),
+          )
+        : Promise.resolve(true),
+    );
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    dbResults.push(ROWS, []);
+    await run(proc, 'create', DM, 2);
+    expect(inbox.upsertDm).toHaveBeenCalledTimes(1);
+    expect(inbox.upsertDm).toHaveBeenCalledWith(
+      expect.objectContaining({ workspaceId: 'wB' }),
+    );
+  });
+
+  it('re-queues a delete of a brand-new DM whose create has not landed yet', async () => {
+    const { proc, queue, inbox } = setup(() => Promise.resolve(true));
+    dbResults.push(ROWS, []);
+    await run(proc, 'delete', { id: 'm1', channel_id: 'dm1' });
+    expect(inbox.softDeleteDmByPlatformItemId).not.toHaveBeenCalled();
+    expect(queue.add).toHaveBeenCalledWith(
+      'delete',
+      {
+        type: 'delete',
+        message: { id: 'm1', channel_id: 'dm1', retried: true },
+      },
+      expect.objectContaining({ delay: 30_000 }),
+    );
+  });
+
+  it('does not re-queue that delete a second time', async () => {
+    const { proc, queue } = setup(() => Promise.resolve(true));
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    dbResults.push(ROWS, []);
+    await run(proc, 'delete', { id: 'm1', channel_id: 'dm1', retried: true });
+    expect(queue.add).not.toHaveBeenCalled();
   });
 });
