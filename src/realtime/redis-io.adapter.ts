@@ -24,6 +24,35 @@ export function redisOptionsFromEnv(env: NodeJS.ProcessEnv): RedisOptions {
 }
 
 /**
+ * Makes each named promise method of `client` resolve with `0` instead of
+ * rejecting, after reporting the error.
+ *
+ * `@socket.io/redis-adapter` calls `publish` / `subscribe` without awaiting
+ * or catching them. During a Redis outage every emit would reject unhandled,
+ * which kills the process when no `unhandledRejection` handler is installed
+ * (and floods Sentry when one is). A lost realtime emit is acceptable; the
+ * frontend refetches on reconnect.
+ */
+export function catchRejections<T extends object>(
+  client: T,
+  methods: readonly (keyof T & string)[],
+  onError: (method: string, err: Error) => void,
+): void {
+  for (const method of methods) {
+    const original = client[method];
+    if (typeof original !== 'function') continue;
+    const fn = original as (...a: unknown[]) => unknown;
+    (client as Record<string, unknown>)[method] = (...args: unknown[]) => {
+      const result: unknown = Reflect.apply(fn, client, args);
+      return Promise.resolve(result).catch((err: unknown) => {
+        onError(method, err instanceof Error ? err : new Error(String(err)));
+        return 0;
+      });
+    };
+  }
+}
+
+/**
  * socket.io over Redis, so an emit on ANY process reaches the sockets of
  * EVERY process.
  *
@@ -49,20 +78,25 @@ export class RedisIoAdapter extends IoAdapter {
     options: RedisOptions,
     timeoutMs = 5000,
   ): Promise<boolean> {
-    const pub = new Redis(options);
-    const sub = pub.duplicate();
+    // pub fails fast while disconnected: an emit buffered through an outage
+    // is stale by the time it would send. sub keeps the offline queue, so it
+    // re-subscribes on reconnect.
+    const pub = new Redis({ ...options, enableOfflineQueue: false });
+    const sub = pub.duplicate({ enableOfflineQueue: true });
     this.clients = [pub, sub];
     for (const [name, client] of [
       ['pub', pub],
       ['sub', sub],
     ] as const) {
-      let lastLog = 0;
-      client.on('error', (err: Error) => {
-        const now = Date.now();
-        if (now - lastLog < ERROR_LOG_INTERVAL_MS) return;
-        lastLog = now;
-        this.logger.error(`Realtime Redis ${name} error: ${err.message}`);
-      });
+      const report = this.throttledErrorLog(name);
+      client.on('error', (err: Error) => report(err.message));
+      catchRejections(
+        client,
+        name === 'pub'
+          ? ['publish']
+          : ['subscribe', 'psubscribe', 'unsubscribe', 'punsubscribe'],
+        (method, err) => report(`${method} failed: ${err.message}`),
+      );
     }
 
     let timer: NodeJS.Timeout | undefined;
@@ -98,6 +132,17 @@ export class RedisIoAdapter extends IoAdapter {
 
   async dispose(): Promise<void> {
     await this.closeClients();
+  }
+
+  /** One log line per client per minute, whatever the error. */
+  private throttledErrorLog(name: string): (message: string) => void {
+    let lastLog = 0;
+    return (message) => {
+      const now = Date.now();
+      if (now - lastLog < ERROR_LOG_INTERVAL_MS) return;
+      lastLog = now;
+      this.logger.error(`Realtime Redis ${name} error: ${message}`);
+    };
   }
 
   private async closeClients(): Promise<void> {

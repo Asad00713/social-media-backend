@@ -1,5 +1,9 @@
 import type { Server } from 'socket.io';
-import { RedisIoAdapter, redisOptionsFromEnv } from './redis-io.adapter';
+import {
+  catchRejections,
+  RedisIoAdapter,
+  redisOptionsFromEnv,
+} from './redis-io.adapter';
 
 describe('redisOptionsFromEnv', () => {
   it('maps the REDIS_* variables, the same ones BullMQ reads', () => {
@@ -75,5 +79,56 @@ describe('RedisIoAdapter', () => {
     serverA.of('/realtime').serverSideEmit('ping', 42);
 
     await expect(received).resolves.toBe(42);
+  });
+
+  live('an emit while Redis is down never rejects unhandled', async () => {
+    const adapter = new RedisIoAdapter();
+    adapters.push(adapter);
+    expect(await adapter.connectToRedis(redisOptionsFromEnv(process.env))).toBe(
+      true,
+    );
+    const server = adapter.createIOServer(0);
+    servers.push(server);
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      // Cut the pub connection for good, then emit as the gateway does.
+      (
+        adapter as unknown as { clients: { disconnect(): void }[] }
+      ).clients[0].disconnect();
+      server.of('/realtime').to('workspace:w1').emit('inbox.counts', 1);
+      await new Promise((r) => setTimeout(r, 300));
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+    expect(unhandled).toEqual([]);
+  });
+});
+
+describe('catchRejections', () => {
+  it('turns a rejected call into a resolved fallback and reports it', async () => {
+    const errors: string[] = [];
+    const client = {
+      publish: jest.fn<Promise<number>, [string, string]>(() =>
+        Promise.reject(new Error('down')),
+      ),
+    };
+    catchRejections(client, ['publish'], (method, err) =>
+      errors.push(`${method}: ${err.message}`),
+    );
+    await expect(client.publish('c', 'm')).resolves.toBe(0);
+    expect(errors).toEqual(['publish: down']);
+  });
+
+  it('passes a successful call through', async () => {
+    const client = {
+      publish: jest.fn<Promise<number>, [string, string]>(() =>
+        Promise.resolve(3),
+      ),
+    };
+    catchRejections(client, ['publish'], () => undefined);
+    await expect(client.publish('c', 'm')).resolves.toBe(3);
   });
 });
