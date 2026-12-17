@@ -161,6 +161,13 @@ Found while testing on 2026-12-17: messages in `#general` and `#maestro-channel`
   - **Channel and thread replies** go through a channel webhook that the bot creates once per channel and stores in `metadata.webhooks[channelId]`. Each message carries the teammate's Schedura name and avatar (`username`, `avatar_url`, and `thread_id` for threads). If the webhook is missing or was deleted, the bot recreates it once, then falls back to a normal bot message with a "**Name:**" prefix.
   - **DMs** cannot use webhooks, and a server nickname does not show in a DM. They stay from the shared bot, and every DM reply starts with "**Name (Workspace):**".
   - **Per-server bot identity.** The Manage channels dialog sets the bot's nickname (and, if Discord accepts it, its per-server avatar) through `PATCH /guilds/{id}/members/@me`. Test the avatar on a real server first. If Discord refuses it, ship the nickname only and say so.
+- **Explain how it works, in the product (owner, 2026-12-17).** The Discord connect step and the Discord channel's details (and the Manage channels dialog) say plainly:
+  - What reaches the inbox: DMs to the bot, `@Schedura` mentions, `/ask`, and every message in the channels marked Show in Inbox.
+  - What can never reach it: messages to a person's own Discord account, and servers the bot is not in.
+  - Who a reply is from: in a channel, the teammate's name and photo; in a DM, the bot, with "Name (Workspace):" first.
+  - The bot's per-server name and photo, and where to change them.
+  - The permissions the bot needs, and why each one.
+  - Copy follows the product's writing rules: short, plain, from the user's side. It is not a wall of text: a few lines with a "How Discord works" disclosure.
 - **The rest of "everything Discord allows" (my call; confirm the list when Part 5 is planned).**
   - Threads under a chosen channel arrive, and replies go back into the thread.
   - Discord edits and deletes show in the inbox. `update` currently does nothing to the text.
