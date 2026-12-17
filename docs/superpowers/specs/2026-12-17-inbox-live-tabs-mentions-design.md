@@ -157,7 +157,20 @@ Found while testing on 2026-12-17: messages in `#general` and `#maestro-channel`
   - It has a **Create channel** button (existing `POST .../channels/create`).
   - It opens on its own right after a successful Discord connect, so the user chooses channels then.
   - It replaces the unused `DiscordBrowserDialog`, and that dialog's "post to channel" goes away. Posting stays in Campaigns and Maestro.
-- **Invite permissions.** `oauth.service.ts` changes `permissions` from `101392` to `274878024720`, which adds Embed Links and Send Messages in Threads to View Channels, Manage Channels, Send Messages, Attach Files and Read Message History. Already connected servers keep their old role until they are reconnected, or until an admin adds the two permissions to the Schedura role.
+- **Who a reply is from (owner, 2026-12-17: "jo jo ho skta hai wo sab chahiye").**
+  - **Channel and thread replies** go through a channel webhook that the bot creates once per channel and stores in `metadata.webhooks[channelId]`. Each message carries the teammate's Schedura name and avatar (`username`, `avatar_url`, and `thread_id` for threads). If the webhook is missing or was deleted, the bot recreates it once, then falls back to a normal bot message with a "**Name:**" prefix.
+  - **DMs** cannot use webhooks, and a server nickname does not show in a DM. They stay from the shared bot, and every DM reply starts with "**Name (Workspace):**".
+  - **Per-server bot identity.** The Manage channels dialog sets the bot's nickname (and, if Discord accepts it, its per-server avatar) through `PATCH /guilds/{id}/members/@me`. Test the avatar on a real server first. If Discord refuses it, ship the nickname only and say so.
+- **The rest of "everything Discord allows" (my call; confirm the list when Part 5 is planned).**
+  - Threads under a chosen channel arrive, and replies go back into the thread.
+  - Discord edits and deletes show in the inbox. `update` currently does nothing to the text.
+  - Images and files go both ways. Inbound already works; outbound is added for the inbox composer.
+  - React to a message with an emoji from the inbox.
+  - Discord shows "Schedura is typing…" while a teammate types a reply.
+  - A permission health check: the row shows **Fix permissions**, with a re-invite link, when the bot lacks a permission it needs.
+  - Disconnecting can also remove the bot from the server.
+  - **Later, as a separate effort:** "bring your own bot". The customer pastes their own bot token, so DMs carry their brand name too.
+- **Invite permissions.** `oauth.service.ts` changes `permissions` from `101392` to `275482004560`. That is View Channels, Manage Channels, Send Messages, Send Messages in Threads, Embed Links, Attach Files, Read Message History, Manage Webhooks, Change Nickname and Add Reactions. The owner checked `275482004496` (all but Add Reactions) in the portal calculator. Servers that are already connected keep their old role until they are reconnected or an admin adds the new permissions, and the health check above tells them.
 - **Not in scope:** the post composer. It leaves out conversation channels on purpose (owner).
 - **Tests.**
   - A DM from a user who is in no connected guild is dropped.
