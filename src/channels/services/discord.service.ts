@@ -3,6 +3,14 @@ import { REST, Routes } from 'discord.js';
 import { fetchPublicMedia } from '../../common/net/public-fetch';
 import { attachmentRefusal } from '../../common/net/attachment-refusal';
 
+/** How long a "yes, this user is in that guild" answer is trusted. */
+export const GUILD_MEMBER_TTL_MS = 10 * 60_000;
+/** A "no" is trusted for a minute only: someone told "join my server"
+ *  usually DMs again right after joining. */
+export const GUILD_NON_MEMBER_TTL_MS = 60_000;
+/** Upper bound on remembered answers; the oldest goes first. */
+export const GUILD_MEMBER_CACHE_MAX = 10_000;
+
 /**
  * Discord REST client (uses the single shared bot token). Handles the OUTBOUND
  * surface for the Discord inbox: create/delete messages, fetch user profiles,
@@ -17,6 +25,52 @@ export class DiscordService {
   private readonly rest = new REST({ version: '10' }).setToken(
     process.env.DISCORD_BOT_TOKEN ?? '',
   );
+
+  /** (guild:user) -> answer and when it was read. Map order = insert order. */
+  private readonly memberCache = new Map<
+    string,
+    { member: boolean; at: number }
+  >();
+
+  /**
+   * Is `userId` a member of `guildId`? Read with the bot token from
+   * `GET /guilds/{guild}/members/{user}` (a single-member read needs no
+   * privileged intent). 404 (not a member, or no such guild) and 403 (the bot
+   * is no longer in that guild) mean no. A yes is remembered for
+   * GUILD_MEMBER_TTL_MS, a no for GUILD_NON_MEMBER_TTL_MS. Any other error
+   * (429, 5xx, network) is not remembered and is thrown, so the caller can
+   * retry rather than guess.
+   */
+  async isGuildMember(
+    guildId: string,
+    userId: string,
+    now: number = Date.now(),
+  ): Promise<boolean> {
+    const key = `${guildId}:${userId}`;
+    const hit = this.memberCache.get(key);
+    const ttl = hit?.member ? GUILD_MEMBER_TTL_MS : GUILD_NON_MEMBER_TTL_MS;
+    if (hit && now - hit.at < ttl) return hit.member;
+
+    let member: boolean;
+    try {
+      await this.rest.get(Routes.guildMember(guildId, userId));
+      member = true;
+    } catch (err) {
+      const status = (err as { status?: number }).status;
+      if (status !== 404 && status !== 403) throw err;
+      member = false;
+    }
+
+    this.memberCache.delete(key);
+    if (this.memberCache.size >= GUILD_MEMBER_CACHE_MAX) {
+      for (const oldest of this.memberCache.keys()) {
+        this.memberCache.delete(oldest);
+        break;
+      }
+    }
+    this.memberCache.set(key, { member, at: now });
+    return member;
+  }
 
   /** Build a CDN avatar URL, or null when the user has no custom avatar. */
   avatarUrl(userId: string, avatarHash: string | null): string | null {
