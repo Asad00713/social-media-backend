@@ -146,7 +146,42 @@ export class DiscordGatewayService implements OnModuleInit, OnModuleDestroy {
       void this.handleInteraction(i);
     });
 
-    await this.client.login(process.env.DISCORD_BOT_TOKEN);
+    // discord.js reconnects on its own; these lines make a drop visible in
+    // the Railway logs. Each starts with "Discord gateway" so one search
+    // finds them all.
+    this.client.on(Events.ShardDisconnect, (event, shardId) => {
+      this.logger.warn(
+        `Discord gateway shard ${shardId} disconnected (code ${event?.code ?? '?'})`,
+      );
+    });
+    this.client.on(Events.ShardReconnecting, (shardId) => {
+      this.logger.warn(`Discord gateway shard ${shardId} reconnecting`);
+    });
+    this.client.on(Events.ShardResume, (shardId, replayedEvents) => {
+      this.logger.warn(
+        `Discord gateway shard ${shardId} resumed (${replayedEvents} events replayed)`,
+      );
+    });
+    this.client.on(Events.ShardError, (err, shardId) => {
+      this.logger.error(
+        `Discord gateway shard ${shardId} error: ${errText(err)}`,
+      );
+    });
+    this.client.on(Events.Error, (err) => {
+      this.logger.error(`Discord gateway error: ${errText(err)}`);
+    });
+
+    // A bad token or a disallowed intent rejects here. It must not stop the
+    // whole app from booting: log it, drop the client, carry on without
+    // Discord.
+    try {
+      await this.client.login(process.env.DISCORD_BOT_TOKEN);
+    } catch (err) {
+      this.logger.error(`Discord gateway login failed: ${errText(err)}`);
+      const client = this.client;
+      this.client = null;
+      await client.destroy().catch(() => undefined);
+    }
   }
 
   /** Register the /ask slash command for a guild (idempotent — Discord upserts
@@ -287,4 +322,8 @@ export class DiscordGatewayService implements OnModuleInit, OnModuleDestroy {
   async onModuleDestroy(): Promise<void> {
     await this.client?.destroy();
   }
+}
+
+function errText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }

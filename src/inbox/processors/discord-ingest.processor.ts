@@ -37,7 +37,9 @@ export function classifyDiscordAttachment(contentType?: string): {
  * Discord uses the single shared bot token (via `DiscordService`) for all REST
  * calls, so there is no per-channel token to decrypt here.
  */
-@Processor(QUEUES.DISCORD_INGEST)
+// 5 at once: one slow attachment rehost no longer holds every other
+// message. Two jobs of one thread are safe: syncThread locks per thread.
+@Processor(QUEUES.DISCORD_INGEST, { concurrency: 5 })
 export class DiscordIngestProcessor extends WorkerHost {
   private readonly logger = new Logger(DiscordIngestProcessor.name);
 

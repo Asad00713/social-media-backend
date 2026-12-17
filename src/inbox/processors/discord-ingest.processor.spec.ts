@@ -1,4 +1,7 @@
-import { classifyDiscordAttachment } from './discord-ingest.processor';
+import {
+  classifyDiscordAttachment,
+  DiscordIngestProcessor,
+} from './discord-ingest.processor';
 
 describe('classifyDiscordAttachment', () => {
   it('maps image content types', () => {
@@ -31,5 +34,13 @@ describe('classifyDiscordAttachment', () => {
       r2Kind: 'file',
       dmKind: 'file',
     });
+  });
+});
+
+describe('DiscordIngestProcessor worker options', () => {
+  it('runs up to 5 jobs at once', () => {
+    expect(
+      Reflect.getMetadata('bullmq:worker_metadata', DiscordIngestProcessor),
+    ).toEqual({ concurrency: 5 });
   });
 });
