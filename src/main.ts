@@ -20,6 +20,7 @@ import { SAMPLE_ASSET_ROUTE } from './media-library/samples/sample-content';
 import { sampleAssetsMiddleware } from './media-library/samples/sample-assets';
 import { APP_VERSION_HEADER, appVersionMiddleware } from './common/app-version';
 import { bodyShapeMiddleware } from './common/validation/body-shape.middleware';
+import { RedisIoAdapter, redisOptionsFromEnv } from './realtime/redis-io.adapter';
 
 /**
  * The ceiling for a JSON or form body. See the note in `bootstrap` for why
@@ -236,6 +237,13 @@ async function bootstrap() {
       });
     });
   }
+
+  // Every role, the worker included: inbox ingest runs on the worker, and
+  // its realtime emits only reach browsers (connected to web) through Redis.
+  // See RedisIoAdapter. Falls back to in-process if Redis is unreachable.
+  const ioAdapter = new RedisIoAdapter(app);
+  await ioAdapter.connectToRedis(redisOptionsFromEnv(process.env));
+  app.useWebSocketAdapter(ioAdapter);
 
   const port = process.env.PORT ?? 8000;
   await app.listen(port, '0.0.0.0');

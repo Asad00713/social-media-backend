@@ -4121,7 +4121,7 @@ export class InboxService {
     workspaceId: string;
     channelId: number;
     platformItemId: string;
-  }): Promise<void> {
+  }): Promise<boolean> {
     const [row] = await db
       .select()
       .from(inboxItems)
@@ -4132,7 +4132,8 @@ export class InboxService {
         ),
       )
       .limit(1);
-    if (!row) return;
+    // False tells the Discord ingest the message is not stored (yet).
+    if (!row) return false;
 
     const now = new Date();
     await db
@@ -4156,5 +4157,6 @@ export class InboxService {
       changes: { status: 'done' },
     });
     void this.emitCounts(input.workspaceId);
+    return true;
   }
 }

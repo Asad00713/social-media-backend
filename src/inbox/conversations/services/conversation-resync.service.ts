@@ -8,6 +8,7 @@ import {
   ConversationSyncService,
   SyncThreadsError,
 } from './conversation-sync.service';
+import { InboxRealtimeService } from './inbox-realtime.service';
 
 /** The authored outbound intent, JSON-safe (a retried first sync needs it, N5). */
 export interface OutboundIntentPayload {
@@ -212,7 +213,10 @@ function intentOfPayload(p: ResyncIntentPayload | undefined): SyncIntent {
 export class ConversationResyncProcessor extends WorkerHost {
   private readonly logger = new Logger(ConversationResyncProcessor.name);
 
-  constructor(private readonly sync: ConversationSyncService) {
+  constructor(
+    private readonly sync: ConversationSyncService,
+    private readonly realtime: InboxRealtimeService,
+  ) {
     super();
   }
 
@@ -224,7 +228,21 @@ export class ConversationResyncProcessor extends WorkerHost {
         return;
       }
       const intent = intentOfPayload(d.intent);
-      await this.sync.syncThread(d.workspaceId, d.threadKey, intent);
+      const result = await this.sync.syncThread(
+        d.workspaceId,
+        d.threadKey,
+        intent,
+      );
+      // The first sync failed, so ingest never sent the timeline event: an
+      // open chat would stay stale. An entry-less append makes it refetch.
+      if (result.conversationId !== null) {
+        this.realtime.timelineAppended(
+          d.workspaceId,
+          result.conversationId,
+          null,
+          null,
+        );
+      }
     } catch (err) {
       const what =
         d.type === 'rekey' ? `rekey ${d.fromKey} -> ${d.toKey}` : d.threadKey;
