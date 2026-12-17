@@ -232,18 +232,85 @@ describe('ConversationResyncService.syncOrEnqueue', () => {
 });
 
 describe('ConversationResyncProcessor', () => {
-  const run = (data: ConversationResyncJob, name = 'resync') => {
+  const run = (
+    data: ConversationResyncJob,
+    name = 'resync',
+    conversationId: string | null = null,
+  ) => {
     const sync = {
-      syncThread: jest.fn<Promise<void>, [string, string, SyncIntent]>(() =>
-        Promise.resolve(),
-      ),
+      syncThread: jest.fn<
+        Promise<{ conversationId: string | null }>,
+        [string, string, SyncIntent]
+      >(() => Promise.resolve({ conversationId })),
       rekey: jest.fn<Promise<void>, [string, string, string]>(() =>
         Promise.resolve(),
       ),
     };
-    const proc = new ConversationResyncProcessor(sync as never);
-    return { sync, go: () => proc.process({ name, data } as never) };
+    const realtime = { timelineAppended: jest.fn() };
+    const proc = new ConversationResyncProcessor(
+      sync as never,
+      realtime as never,
+    );
+    return {
+      sync,
+      realtime,
+      go: () => proc.process({ name, data } as never),
+    };
   };
+
+  it('emits an entry-less timeline append after a successful thread resync', async () => {
+    const { realtime, go } = run(
+      { type: 'sync', workspaceId: WS, threadKey: '7:p1' },
+      'resync',
+      'c1',
+    );
+    await go();
+    expect(realtime.timelineAppended).toHaveBeenCalledWith(
+      WS,
+      'c1',
+      null,
+      null,
+    );
+  });
+
+  it('does not emit when the resync removed or found no conversation', async () => {
+    const { realtime, go } = run({
+      type: 'sync',
+      workspaceId: WS,
+      threadKey: '7:p1',
+    });
+    await go();
+    expect(realtime.timelineAppended).not.toHaveBeenCalled();
+  });
+
+  it('does not emit for a rekey job', async () => {
+    const { realtime, go } = run(
+      {
+        type: 'rekey',
+        workspaceId: WS,
+        fromKey: '7:mention:m7',
+        toKey: '7:p9',
+      },
+      'rekey',
+      'c1',
+    );
+    await go();
+    expect(realtime.timelineAppended).not.toHaveBeenCalled();
+  });
+
+  it('does not emit when the sync throws', async () => {
+    const { sync, realtime, go } = run(
+      { type: 'sync', workspaceId: WS, threadKey: '7:p1' },
+      'resync',
+      'c1',
+    );
+    sync.syncThread.mockRejectedValueOnce(new Error('db down'));
+    jest
+      .spyOn(Logger.prototype, 'error')
+      .mockImplementationOnce(() => undefined);
+    await expect(go()).rejects.toThrow('db down');
+    expect(realtime.timelineAppended).not.toHaveBeenCalled();
+  });
 
   it('re-runs a plain refresh sync', async () => {
     const { sync, go } = run({
