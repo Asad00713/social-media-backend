@@ -60,6 +60,7 @@ import { LeadFormService } from '../ads/services/lead-form.service';
 import { LeadCampaignService } from '../ads/services/lead-campaign.service';
 import { LeadIntakeService } from '../ads/services/lead-intake.service';
 import { LeadIntakeProcessor } from '../ads/processors/lead-intake.processor';
+import { CoexistenceStateRepository } from './coexistence/coexistence-state.repository';
 import { InboxModule } from '../inbox/inbox.module';
 import { DrizzleModule } from '../drizzle/drizzle.module';
 import { AnalyticsModule } from './analytics/analytics.module';
@@ -176,9 +177,11 @@ import { YoutubeAuthorizationCheckScheduler } from './schedulers/youtube-authori
     LeadCampaignService,
     LeadIntakeService,
     LeadIntakeProcessor,
+    CoexistenceStateRepository,
   ],
   exports: [
     ChannelService,
+    CoexistenceStateRepository,
     OAuthService,
     FacebookService,
     PinterestService,
