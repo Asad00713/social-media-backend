@@ -5,6 +5,7 @@ import type { WhatsAppIngestService } from '../services/whatsapp-ingest.service'
 import type { WhatsAppEchoIngestService } from '../services/whatsapp-echo-ingest.service';
 import type { WhatsAppContactsIngestService } from '../services/whatsapp-contacts-ingest.service';
 import type { WhatsAppHistoryIngestService } from '../services/whatsapp-history-ingest.service';
+import type { WhatsAppAccountUpdateService } from '../../channels/services/whatsapp-account-update.service';
 
 // The service is a mock; no database, no network. Both fetches are stubbed so
 // a stray call fails loudly, and the last case proves neither was reached.
@@ -19,6 +20,9 @@ jest.mock('../services/whatsapp-contacts-ingest.service', () => ({
 }));
 jest.mock('../services/whatsapp-history-ingest.service', () => ({
   WhatsAppHistoryIngestService: class {},
+}));
+jest.mock('../../channels/services/whatsapp-account-update.service', () => ({
+  WhatsAppAccountUpdateService: class {},
 }));
 const mockUndiciCalls = { n: 0 };
 jest.mock('undici', () => ({
@@ -48,6 +52,7 @@ describe('WhatsAppIngestProcessor', () => {
   let contactsIngest: { ingest: jest.Mock };
   let echoIngest: { ingest: jest.Mock };
   let historyIngest: { ingest: jest.Mock };
+  let accountUpdates: { apply: jest.Mock };
   let processor: WhatsAppIngestProcessor;
 
   beforeEach(() => {
@@ -55,11 +60,13 @@ describe('WhatsAppIngestProcessor', () => {
     contactsIngest = { ingest: jest.fn().mockResolvedValue(undefined) };
     echoIngest = { ingest: jest.fn().mockResolvedValue(undefined) };
     historyIngest = { ingest: jest.fn().mockResolvedValue(undefined) };
+    accountUpdates = { apply: jest.fn().mockResolvedValue(undefined) };
     processor = new WhatsAppIngestProcessor(
       ingest as unknown as WhatsAppIngestService,
       contactsIngest as unknown as WhatsAppContactsIngestService,
       echoIngest as unknown as WhatsAppEchoIngestService,
       historyIngest as unknown as WhatsAppHistoryIngestService,
+      accountUpdates as unknown as WhatsAppAccountUpdateService,
     );
   });
 
@@ -105,6 +112,24 @@ describe('WhatsAppIngestProcessor', () => {
     expect(ingest.ingest).not.toHaveBeenCalled();
     expect(echoIngest.ingest).not.toHaveBeenCalled();
     expect(contactsIngest.ingest).not.toHaveBeenCalled();
+  });
+
+  it('whatsapp-account-update hands its payload to the account updates only', async () => {
+    const payload = { object: 'whatsapp_business_account', entry: [] };
+    await expect(
+      processor.process(job('whatsapp-account-update', payload)),
+    ).resolves.toEqual({ ok: true });
+    expect(accountUpdates.apply).toHaveBeenCalledTimes(1);
+    expect(accountUpdates.apply).toHaveBeenCalledWith(payload);
+    expect(ingest.ingest).not.toHaveBeenCalled();
+    expect(historyIngest.ingest).not.toHaveBeenCalled();
+  });
+
+  it('a failing account update rejects, so the job retries', async () => {
+    accountUpdates.apply.mockRejectedValue(new Error('db down'));
+    await expect(
+      processor.process(job('whatsapp-account-update', {})),
+    ).rejects.toThrow('db down');
   });
 
   it('a failing history ingest rejects, so the job retries', async () => {

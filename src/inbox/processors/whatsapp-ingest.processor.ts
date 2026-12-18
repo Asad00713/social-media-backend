@@ -6,6 +6,7 @@ import { WhatsAppIngestService } from '../services/whatsapp-ingest.service';
 import { WhatsAppEchoIngestService } from '../services/whatsapp-echo-ingest.service';
 import { WhatsAppContactsIngestService } from '../services/whatsapp-contacts-ingest.service';
 import { WhatsAppHistoryIngestService } from '../services/whatsapp-history-ingest.service';
+import { WhatsAppAccountUpdateService } from '../../channels/services/whatsapp-account-update.service';
 import { WHATSAPP_INGEST_JOB } from '../../channels/services/whatsapp-coexistence-webhook.util';
 
 @Processor(QUEUES.WHATSAPP_INGEST)
@@ -17,6 +18,7 @@ export class WhatsAppIngestProcessor extends WorkerHost {
     private readonly contactsIngest: WhatsAppContactsIngestService,
     private readonly echoIngest: WhatsAppEchoIngestService,
     private readonly historyIngest: WhatsAppHistoryIngestService,
+    private readonly accountUpdates: WhatsAppAccountUpdateService,
   ) {
     super();
   }
@@ -42,6 +44,10 @@ export class WhatsAppIngestProcessor extends WorkerHost {
         return { ok: true };
       case WHATSAPP_INGEST_JOB.smb_app_state_sync:
         await this.contactsIngest.ingest(job.data.payload);
+        return { ok: true };
+      case WHATSAPP_INGEST_JOB.account_update:
+        // A connection change: a retry re-marks an expired channel, a no-op.
+        await this.accountUpdates.apply(job.data.payload);
         return { ok: true };
       default:
         this.logger.warn(
