@@ -11,6 +11,7 @@ import {
   type ThreadFacts,
 } from '../lib/lifecycle';
 import { replyWindowClosesAt } from '../lib/reply-window';
+import { NOT_IMPORTED_RAW } from '../../lib/imported';
 import { kindOfItem, type ConversationKind } from '../lib/thread-key';
 import { InboxRealtimeService } from './inbox-realtime.service';
 
@@ -229,15 +230,18 @@ export class ConversationSyncService {
       WITH agg AS (
         SELECT count(*)::int AS item_count,
                date_trunc('milliseconds', max(platform_created_at)) AS last_message_at,
-               date_trunc('milliseconds', max(platform_created_at) FILTER (WHERE NOT from_me AND NOT is_hidden)) AS last_inbound_at,
+               date_trunc('milliseconds', max(platform_created_at) FILTER (WHERE NOT from_me AND NOT is_hidden AND ${NOT_IMPORTED_RAW})) AS last_inbound_at,
                date_trunc('milliseconds', max(platform_created_at) FILTER (WHERE from_me)) AS last_outbound_at,
-               date_trunc('milliseconds', max(platform_created_at) FILTER (WHERE from_me AND authored_by_user_id IS NULL)) AS last_platform_outbound_at,
-               (count(*) FILTER (WHERE NOT from_me AND NOT is_hidden AND status = 'unread'))::int AS unread_count,
+               date_trunc('milliseconds', max(platform_created_at) FILTER (WHERE from_me AND authored_by_user_id IS NULL AND ${NOT_IMPORTED_RAW})) AS last_platform_outbound_at,
+               (count(*) FILTER (WHERE NOT from_me AND NOT is_hidden AND status = 'unread'
+                                   AND ${NOT_IMPORTED_RAW}))::int AS unread_count,
                (count(*) FILTER (WHERE NOT from_me AND replied_at IS NULL
                                    AND metadata->>'deletedAt' IS NULL
-                                   AND NOT is_hidden))::int AS unanswered_inbound,
+                                   AND NOT is_hidden
+                                   AND ${NOT_IMPORTED_RAW}))::int AS unanswered_inbound,
                (count(*) FILTER (WHERE NOT from_me AND NOT is_hidden
-                                   AND status IN ('unread', 'needs_reply')))::int AS open_legacy_inbound,
+                                   AND status IN ('unread', 'needs_reply')
+                                   AND ${NOT_IMPORTED_RAW}))::int AS open_legacy_inbound,
                bool_and(archived_at IS NOT NULL) AS all_archived,
                max(archived_at) AS max_archived_at,
                max(our_post_id::text)::uuid AS post_id

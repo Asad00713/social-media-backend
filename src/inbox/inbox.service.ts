@@ -43,6 +43,7 @@ import { ChannelService } from '../channels/services/channel.service';
 import { FacebookService } from '../channels/services/facebook.service';
 import { InstagramService } from '../channels/services/instagram.service';
 import { InboxDispatcher } from './services/inbox-dispatcher.service';
+import { isImportedMetadata, notImported } from './lib/imported';
 import { InboxRealtimeService } from './conversations/services/inbox-realtime.service';
 import { ConversationSyncService } from './conversations/services/conversation-sync.service';
 import { ConversationResyncService } from './conversations/services/conversation-resync.service';
@@ -3076,7 +3077,7 @@ export class InboxService {
       const incoming = items.find((i) => !i.fromMe) ?? latest;
       const lastIncomingAt =
         items
-          .filter((i) => !i.fromMe)
+          .filter((i) => !i.fromMe && !isImportedMetadata(i.metadata))
           .map((i) => i.platformCreatedAt)
           .sort((a, b) => b.getTime() - a.getTime())[0] ?? null;
 
@@ -3204,7 +3205,7 @@ export class InboxService {
     ).length;
     const lastIncomingAt =
       items
-        .filter((i) => !i.fromMe)
+        .filter((i) => !i.fromMe && !isImportedMetadata(i.metadata))
         .map((i) => i.platformCreatedAt)
         .sort((a, b) => b.getTime() - a.getTime())[0] ?? null;
 
@@ -3372,6 +3373,7 @@ export class InboxService {
           eq(inboxItems.channelId, channelId),
           eq(inboxItems.conversationId, conversationId),
           eq(inboxItems.fromMe, false),
+          notImported(),
         ),
       )
       .orderBy(desc(inboxItems.platformCreatedAt))

@@ -95,6 +95,37 @@ describe('presentRow', () => {
     });
   });
 
+  it('a whatsapp dm with no window is closed, so the template card shows', () => {
+    expect(
+      presentRow(rec({ platform: 'whatsapp', replyWindowClosesAt: null }), NOW)
+        .replyWindow,
+    ).toEqual({ closesAt: null, state: 'closed' });
+  });
+
+  it('an instagram dm with no window stays none', () => {
+    expect(
+      presentRow(rec({ platform: 'instagram', replyWindowClosesAt: null }), NOW)
+        .replyWindow,
+    ).toEqual({ closesAt: null, state: 'none' });
+  });
+
+  it('a whatsapp dm with an open window is open', () => {
+    const closes = new Date('2026-10-26T20:00:00.000Z');
+    expect(
+      presentRow(
+        rec({ platform: 'whatsapp', replyWindowClosesAt: closes }),
+        NOW,
+      ).replyWindow,
+    ).toEqual({ closesAt: closes.toISOString(), state: 'open' });
+  });
+
+  it('a whatsapp comment_thread is not forced closed', () => {
+    expect(
+      presentRow(rec({ platform: 'whatsapp', kind: 'comment_thread' }), NOW)
+        .replyWindow.state,
+    ).toBe('none');
+  });
+
   it('serialises dates and the snippet', () => {
     const row = presentRow(
       rec({ lastSnippet: null, lastFromMe: true, lastAuthorLabel: null }),
