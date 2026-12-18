@@ -77,14 +77,24 @@ export class CoexistenceSyncService {
 
     let accessToken: string | null = null;
     for (const step of STEPS) {
-      if (!this.isDue(state[step], now, false)) continue;
+      if (!this.isDue(state[step], now, false)) {
+        // Held by a live-looking claim: its worker may have crashed. Skipping
+        // would let history go before contacts and end the job, and nothing
+        // would ever take the claim back. Retry after the backoff instead:
+        // by then the call is recorded, or the claim is stale and taken over.
+        if (state[step].status === 'calling') this.holdOrRetry(step, opts);
+        continue;
+      }
       // Fetched before the claim, only once a step is due: a finished sync
       // never touches the token, and a token failure cannot strand a claim.
       accessToken ??= await this.channels.getAccessToken(
         channelId,
         workspaceId,
       );
-      if (!(await this.repo.claimStep(channelId, step, now))) continue;
+      if (!(await this.repo.claimStep(channelId, step, now))) {
+        this.holdOrRetry(step, opts);
+        continue;
+      }
 
       let requestId: string | null;
       try {
@@ -131,6 +141,19 @@ export class CoexistenceSyncService {
       stateSync: after.state.stateSync.status,
       history: after.state.history.status,
     };
+  }
+
+  /**
+   * Another worker holds the step's claim. Not the final attempt: retry the
+   * whole job (contacts stay first). The final attempt has no retry left, so
+   * the step is skipped and the next one still gets its turn.
+   */
+  private holdOrRetry(step: SyncStep, opts: { isFinalAttempt: boolean }): void {
+    if (opts.isFinalAttempt) return;
+    throw new CoexistenceRetryError(step, {
+      code: null,
+      message: 'the step is claimed by another worker',
+    });
   }
 
   /**

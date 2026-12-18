@@ -401,15 +401,83 @@ describe('CoexistenceSyncService.run', () => {
       expect(getAccessToken).not.toHaveBeenCalled();
     });
 
-    it('leaves a `calling` step on a fresh claim to the worker that holds it', async () => {
+    const freshCalling = () => {
       const state = initialCoexistenceState(ONBOARDED_AT);
       state.stateSync.status = 'calling';
       state.stateSync.claimedAt = at(4 * MINUTE).toISOString();
+      return setup(state);
+    };
+
+    it('retries the job when contacts sit on a fresh claim, with no Graph call', async () => {
+      const { service, repo, requestSmbAppData, getAccessToken } =
+        freshCalling();
+
+      await expect(
+        service.run(DATA, { isFinalAttempt: false, now: NOW }),
+      ).rejects.toBeInstanceOf(CoexistenceRetryError);
+
+      // History is not asked before contacts, and the claim is left alone.
+      expect(requestSmbAppData).not.toHaveBeenCalled();
+      expect(getAccessToken).not.toHaveBeenCalled();
+      expect(repo.state?.stateSync.status).toBe('calling');
+      expect(repo.state?.history.status).toBe('pending');
+    });
+
+    it('on the final attempt skips the held step without throwing and still asks history', async () => {
+      const { service, requestSmbAppData } = freshCalling();
+
+      const result = await service.run(DATA, {
+        isFinalAttempt: true,
+        now: NOW,
+      });
+
+      expect(syncTypes(requestSmbAppData)).toEqual(['history']);
+      expect(result).toEqual({ stateSync: 'calling', history: 'requested' });
+    });
+
+    it('retries when history alone sits on a fresh claim', async () => {
+      const state = initialCoexistenceState(ONBOARDED_AT);
+      state.stateSync.status = 'requested';
+      state.history.status = 'calling';
+      state.history.claimedAt = at(4 * MINUTE).toISOString();
       const { service, requestSmbAppData } = setup(state);
 
-      await service.run(DATA, { isFinalAttempt: false, now: NOW });
+      await expect(
+        service.run(DATA, { isFinalAttempt: false, now: NOW }),
+      ).rejects.toBeInstanceOf(CoexistenceRetryError);
+      expect(requestSmbAppData).not.toHaveBeenCalled();
+    });
 
-      // Only history is asked; contacts belong to the live claim.
+    it('after the backoff, a crashed worker\u2019s claim is taken over and called once', async () => {
+      const { service, repo, requestSmbAppData } = freshCalling();
+      await expect(
+        service.run(DATA, { isFinalAttempt: false, now: NOW }),
+      ).rejects.toBeInstanceOf(CoexistenceRetryError);
+
+      const later = at(4 * MINUTE + COEXISTENCE_CLAIM_STALE_MS + 1);
+      const result = await service.run(DATA, {
+        isFinalAttempt: false,
+        now: later,
+      });
+
+      expect(syncTypes(requestSmbAppData)).toEqual([
+        'smb_app_state_sync',
+        'history',
+      ]);
+      expect(result).toEqual({ stateSync: 'requested', history: 'requested' });
+      expect(repo.state?.stateSync.requestId).toBe('req-smb_app_state_sync');
+    });
+
+    it('after the backoff, a call that did finish is not made again', async () => {
+      const { service, repo, requestSmbAppData } = freshCalling();
+      await expect(
+        service.run(DATA, { isFinalAttempt: false, now: NOW }),
+      ).rejects.toBeInstanceOf(CoexistenceRetryError);
+      // The "crashed" worker had in fact finished its call.
+      repo.state!.stateSync.status = 'requested';
+
+      await service.run(DATA, { isFinalAttempt: false, now: at(10 * MINUTE) });
+
       expect(syncTypes(requestSmbAppData)).toEqual(['history']);
     });
 
@@ -431,12 +499,23 @@ describe('CoexistenceSyncService.run', () => {
   });
 
   describe('a claim that is not won', () => {
-    it('makes no call for that step', async () => {
+    it('retries the job on a non-final attempt, making no call', async () => {
+      const { service, repo, requestSmbAppData } = setup();
+      repo.heldElsewhere.add('stateSync');
+
+      await expect(
+        service.run(DATA, { isFinalAttempt: false, now: NOW }),
+      ).rejects.toBeInstanceOf(CoexistenceRetryError);
+
+      expect(requestSmbAppData).not.toHaveBeenCalled();
+    });
+
+    it('on the final attempt makes no call for that step and goes on', async () => {
       const { service, repo, requestSmbAppData } = setup();
       repo.heldElsewhere.add('stateSync');
 
       const result = await service.run(DATA, {
-        isFinalAttempt: false,
+        isFinalAttempt: true,
         now: NOW,
       });
 
