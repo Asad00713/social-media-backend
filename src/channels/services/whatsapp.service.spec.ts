@@ -357,6 +357,18 @@ describe('WhatsAppService — Business app coexistence calls', () => {
     });
   });
 
+  it('requestSmbAppData reads a literal JSON null body as no request id', async () => {
+    jest.spyOn(global, 'fetch' as any).mockResolvedValue({
+      ok: true,
+      json: async () => null,
+    } as any);
+    await expect(
+      svc.requestSmbAppData('tok', '106', 'history'),
+    ).resolves.toEqual({
+      requestId: null,
+    });
+  });
+
   it('requestSmbAppData throws a typed MetaGraphError carrying the Meta code', async () => {
     jest.spyOn(global, 'fetch' as any).mockResolvedValue({
       ok: false,

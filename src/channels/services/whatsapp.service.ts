@@ -334,9 +334,9 @@ export class WhatsAppService {
       );
     }
     return {
-      isOnBizApp: data.is_on_biz_app === true,
+      isOnBizApp: data?.is_on_biz_app === true,
       platformType:
-        typeof data.platform_type === 'string' ? data.platform_type : null,
+        typeof data?.platform_type === 'string' ? data.platform_type : null,
     };
   }
 
@@ -380,7 +380,7 @@ export class WhatsAppService {
       );
     }
     return {
-      requestId: typeof data.request_id === 'string' ? data.request_id : null,
+      requestId: typeof data?.request_id === 'string' ? data.request_id : null,
     };
   }
 
