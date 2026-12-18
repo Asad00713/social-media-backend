@@ -23,14 +23,18 @@ export const INBOX_CONVERSATION_KINDS = [
 ] as const;
 export type InboxConversationKind = (typeof INBOX_CONVERSATION_KINDS)[number];
 
-export const INBOX_CONVERSATION_STATUSES = [
-  'to_reply',
-  'later',
-  'done',
-] as const;
+export const INBOX_CONVERSATION_STATUSES = ['open', 'later'] as const;
 export type InboxConversationStatus =
   (typeof INBOX_CONVERSATION_STATUSES)[number];
 
+/**
+ * The statuses before 0111 (Done removed). Still allowed by the check until
+ * the follow-up migration, because an old process may write them while it
+ * drains; the code reads either as 'open'.
+ */
+export const LEGACY_CONVERSATION_STATUSES = ['to_reply', 'done'] as const;
+
+/** Kept, unread since 0111 (Done removed). */
 export const INBOX_CONVERSATION_DONE_VIA = [
   'reply',
   'manual',
@@ -65,7 +69,7 @@ export const inboxConversations = pgTable(
     status: varchar('status', { length: 10 })
       .$type<InboxConversationStatus>()
       .notNull()
-      .default('to_reply'),
+      .default('open'),
     laterUntil: tz('later_until'),
     laterUntilReply: boolean('later_until_reply').notNull().default(false),
     assigneeUserId: uuid('assignee_user_id').references(() => users.id, {
@@ -74,11 +78,14 @@ export const inboxConversations = pgTable(
     assignedByUserId: uuid('assigned_by_user_id').references(() => users.id, {
       onDelete: 'set null',
     }),
+    /** Kept, unread since 0111 (Done removed). */
     doneByUserId: uuid('done_by_user_id').references(() => users.id, {
       onDelete: 'set null',
     }),
     assignedAt: tz('assigned_at'),
+    /** Kept, unread since 0111 (Done removed). */
     doneAt: tz('done_at'),
+    /** Kept, unread since 0111 (Done removed). */
     doneVia: varchar('done_via', {
       length: 10,
     }).$type<InboxConversationDoneVia>(),
@@ -113,6 +120,10 @@ export const inboxConversations = pgTable(
     viewIdx: index('inbox_conversations_view_idx')
       .on(t.workspaceId, t.status, t.lastMessageAt.desc(), t.id.desc())
       .where(sql`${t.archivedAt} IS NULL`),
+    // All: every non-Later row, newest first (0111).
+    allIdx: index('inbox_conversations_all_idx')
+      .on(t.workspaceId, t.lastMessageAt.desc(), t.id.desc())
+      .where(sql`${t.archivedAt} IS NULL`),
     assigneeIdx: index('inbox_conversations_assignee_idx').on(
       t.workspaceId,
       t.assigneeUserId,
@@ -131,7 +142,7 @@ export const inboxConversations = pgTable(
     ),
     statusChk: check(
       'inbox_conversations_status_chk',
-      sql`${t.status} IN ('to_reply', 'later', 'done')`,
+      sql`${t.status} IN ('open', 'later', 'to_reply', 'done')`,
     ),
     doneViaChk: check(
       'inbox_conversations_done_via_chk',
