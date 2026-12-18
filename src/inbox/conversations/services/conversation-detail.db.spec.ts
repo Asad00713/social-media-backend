@@ -679,6 +679,155 @@ describeInboxDb('ConversationDetailService', () => {
       });
     }));
 
+  describe('channelChat', () => {
+    const discordItem = (
+      workspaceId: string,
+      channelId: number,
+      conversationId: string,
+      min: number,
+      metadata: Record<string, unknown>,
+    ) => ({
+      workspaceId,
+      channelId,
+      platform: 'discord',
+      type: 'dm' as const,
+      conversationId,
+      text: `m${min}`,
+      authorHandle: 'asad',
+      authorDisplayName: 'Asad',
+      platformCreatedAt: at(min),
+      metadata,
+    });
+
+    it('names the channel and server of a Discord guild conversation from its latest named item', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId, ownerId } = await seedWorkspace(client);
+        const ch = await seedChannel(client, workspaceId, 'discord', {
+          accountName: 'Acme Bot',
+        });
+        const conv = await seedConv(
+          client,
+          workspaceId,
+          ch,
+          'discord',
+          'dm',
+          `${ch}:c1`,
+        );
+        await seedItem(
+          client,
+          discordItem(workspaceId, ch, 'c1', 1, {
+            guildId: 'g1',
+            channelName: 'old-name',
+            guildName: 'Acme',
+          }),
+        );
+        await seedItem(
+          client,
+          discordItem(workspaceId, ch, 'c1', 2, {
+            guildId: 'g1',
+            channelName: 'general',
+            guildName: 'Acme',
+          }),
+        );
+        // A newer guild item without names does not blank them.
+        await seedItem(
+          client,
+          discordItem(workspaceId, ch, 'c1', 3, { guildId: 'g1' }),
+        );
+        const d = await service(db).getDetail(workspaceId, conv, ownerId, NOW);
+        expect(d.channelChat).toEqual({
+          channelName: 'general',
+          serverName: 'Acme',
+        });
+      }));
+
+    it('falls back to the channel account name when the guild name is missing', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId, ownerId } = await seedWorkspace(client);
+        const ch = await seedChannel(client, workspaceId, 'discord', {
+          accountName: 'Acme Bot',
+        });
+        const conv = await seedConv(
+          client,
+          workspaceId,
+          ch,
+          'discord',
+          'dm',
+          `${ch}:c2`,
+        );
+        await seedItem(
+          client,
+          discordItem(workspaceId, ch, 'c2', 1, {
+            guildId: 'g1',
+            channelName: 'general',
+          }),
+        );
+        const d = await service(db).getDetail(workspaceId, conv, ownerId, NOW);
+        expect(d.channelChat).toEqual({
+          channelName: 'general',
+          serverName: 'Acme Bot',
+        });
+      }));
+
+    it('is null for a Discord DM, an old Discord item and every other platform', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId, ownerId } = await seedWorkspace(client);
+        const ch = await seedChannel(client, workspaceId, 'discord', {
+          accountName: 'Acme Bot',
+        });
+        const dm = await seedConv(
+          client,
+          workspaceId,
+          ch,
+          'discord',
+          'dm',
+          `${ch}:d1`,
+          { handle: 'asad', name: 'Asad' },
+        );
+        await seedItem(
+          client,
+          discordItem(workspaceId, ch, 'd1', 1, {
+            guildId: null,
+            channelName: null,
+            guildName: null,
+          }),
+        );
+        const old = await seedConv(
+          client,
+          workspaceId,
+          ch,
+          'discord',
+          'dm',
+          `${ch}:o1`,
+        );
+        await seedItem(client, discordItem(workspaceId, ch, 'o1', 1, {}));
+        const fb = await seedChannel(client, workspaceId, 'facebook');
+        const other = await seedConv(
+          client,
+          workspaceId,
+          fb,
+          'facebook',
+          'dm',
+          `${fb}:f1`,
+        );
+        await seedItem(client, {
+          workspaceId,
+          channelId: fb,
+          platform: 'facebook',
+          type: 'dm',
+          conversationId: 'f1',
+          text: 'hi',
+          platformCreatedAt: at(1),
+          metadata: { guildId: 'g1', channelName: 'general' },
+        });
+        const svc = service(db);
+        for (const id of [dm, old, other]) {
+          const d = await svc.getDetail(workspaceId, id, ownerId, NOW);
+          expect(d.channelChat).toBeNull();
+        }
+      }));
+  });
+
   it('answers 404 for a conversation of another workspace', () =>
     withInboxDb(async (db, client) => {
       const a = await seedWorkspace(client);

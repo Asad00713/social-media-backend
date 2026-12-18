@@ -872,6 +872,166 @@ describeInboxDb('ConversationSyncService.syncThread', () => {
     }));
 });
 
+describeInboxDb(
+  'ConversationSyncService.syncThread — Discord channel titles',
+  () => {
+    const discordItem = (
+      workspaceId: string,
+      channelId: number,
+      conversationId: string,
+      minutes: number,
+      metadata: Record<string, unknown>,
+      author: { handle: string; name: string; id: string } = {
+        handle: 'asad',
+        name: 'Asad',
+        id: 'u-asad',
+      },
+    ) => ({
+      workspaceId,
+      channelId,
+      platform: 'discord',
+      type: 'dm' as const,
+      conversationId,
+      text: `msg ${minutes}`,
+      authorHandle: author.handle,
+      authorDisplayName: author.name,
+      authorPlatformId: author.id,
+      platformCreatedAt: at(minutes),
+      metadata,
+    });
+
+    it('titles a guild conversation by the latest item carrying names; participant stays the person', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId } = await seedWorkspace(client);
+        const ch = await seedChannel(client, workspaceId, 'discord', {
+          accountName: 'Acme Bot',
+        });
+        await seedItem(
+          client,
+          discordItem(workspaceId, ch, 'c1', 0, {
+            guildId: 'g1',
+            channelName: 'old-name',
+            guildName: 'Acme',
+          }),
+        );
+        await seedItem(
+          client,
+          discordItem(
+            workspaceId,
+            ch,
+            'c1',
+            1,
+            { guildId: 'g1', channelName: 'general', guildName: 'Acme' },
+            { handle: 'maya', name: 'Maya', id: 'u-maya' },
+          ),
+        );
+        // Newer, but without names: it must not blank the title.
+        const last = await seedItem(
+          client,
+          discordItem(workspaceId, ch, 'c1', 2, { guildId: 'g1' }),
+        );
+        const key = last.threadKey!;
+        const { service } = build(db);
+        await service.syncThread(workspaceId, key);
+        const c = (await conv(client, workspaceId, key))!;
+        expect(c).toMatchObject({
+          title: '#general · Acme',
+          participant_name: 'Asad',
+          participant_handle: 'asad',
+          participant_platform_id: 'u-asad',
+          last_author_label: 'Asad',
+        });
+        expect(c.search_text).toContain('#general · acme');
+
+        // A refresh changes nothing (idempotent).
+        const first = { ...c };
+        await service.syncThread(workspaceId, key);
+        const after = { ...(await conv(client, workspaceId, key))! };
+        delete first.updated_at;
+        delete after.updated_at;
+        expect(after).toEqual(first);
+      }));
+
+    it('falls back to the channel account name for the server', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId } = await seedWorkspace(client);
+        const ch = await seedChannel(client, workspaceId, 'discord', {
+          accountName: 'Acme Bot',
+        });
+        const named = await seedItem(
+          client,
+          discordItem(workspaceId, ch, 'c1', 0, {
+            guildId: 'g1',
+            channelName: 'general',
+          }),
+        );
+        const bare = await seedItem(
+          client,
+          discordItem(workspaceId, ch, 'c2', 0, { guildId: 'g1' }),
+        );
+        const { service } = build(db);
+        await service.syncThread(workspaceId, named.threadKey!);
+        await service.syncThread(workspaceId, bare.threadKey!);
+        expect((await conv(client, workspaceId, named.threadKey!))!.title).toBe(
+          '#general · Acme Bot',
+        );
+        expect((await conv(client, workspaceId, bare.threadKey!))!.title).toBe(
+          'Acme Bot',
+        );
+      }));
+
+    it('a Discord DM (no guildId) and an old item keep the person name', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId } = await seedWorkspace(client);
+        const ch = await seedChannel(client, workspaceId, 'discord', {
+          accountName: 'Acme Bot',
+        });
+        const dm = await seedItem(
+          client,
+          discordItem(workspaceId, ch, 'd1', 0, {
+            guildId: null,
+            channelName: null,
+            guildName: null,
+          }),
+        );
+        const old = await seedItem(
+          client,
+          discordItem(workspaceId, ch, 'o1', 0, {}),
+        );
+        const { service } = build(db);
+        await service.syncThread(workspaceId, dm.threadKey!);
+        await service.syncThread(workspaceId, old.threadKey!);
+        for (const key of [dm.threadKey!, old.threadKey!]) {
+          expect(await conv(client, workspaceId, key)).toMatchObject({
+            title: 'Asad',
+            participant_name: 'Asad',
+          });
+        }
+      }));
+
+    it('never applies to another platform carrying the same keys', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId } = await seedWorkspace(client);
+        const ch = await seedChannel(client, workspaceId, 'instagram', {
+          accountName: 'Acme IG',
+        });
+        const item = await seedItem(client, {
+          ...discordItem(workspaceId, ch, 'i1', 0, {
+            guildId: 'g1',
+            channelName: 'general',
+            guildName: 'Acme',
+          }),
+          platform: 'instagram',
+        });
+        const { service } = build(db);
+        await service.syncThread(workspaceId, item.threadKey!);
+        expect((await conv(client, workspaceId, item.threadKey!))!.title).toBe(
+          'Asad',
+        );
+      }));
+  },
+);
+
 describeInboxDb('ConversationSyncService.rekey', () => {
   it('moves notes and pending scheduled replies to the target and drops the emptied conversation', () =>
     withInboxDb(async (db, client) => {
