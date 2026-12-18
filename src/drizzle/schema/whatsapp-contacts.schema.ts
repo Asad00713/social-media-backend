@@ -10,7 +10,7 @@ import { sql } from 'drizzle-orm';
 import { socialMediaChannels } from './channels.schema';
 
 /**
- * Contacts of a WhatsApp Business app number (migration 0111), synced by
+ * Contacts of a WhatsApp Business app number (migration 0113), synced by
  * Meta's `smb_app_state_sync` webhook. One row per channel and contact.
  *
  * `contact_key` is the digits of the wa_id, else the business-scoped user id.

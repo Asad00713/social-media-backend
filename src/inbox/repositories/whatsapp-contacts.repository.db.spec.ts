@@ -1,7 +1,7 @@
 // The WhatsApp Business app address book against a real, LOCAL Postgres
 // (PLANNER_DB_TESTS=1, --runInBand). Every case runs in a transaction that is
 // rolled back; the harness refuses non-local databases and applies
-// 0111_whatsapp_contacts.sql twice, which proves it is a no-op the second time.
+// 0113_whatsapp_contacts.sql twice, which proves it is a no-op the second time.
 //
 // The invariant under test: whatever order or how often Meta's webhooks
 // arrive, the stored contact reflects the NEWEST event, and a removed
@@ -16,7 +16,7 @@ import {
 } from '../testing/inbox-db';
 import { WhatsAppContactsRepository } from './whatsapp-contacts.repository';
 
-const MIGRATION = ['0111_whatsapp_contacts.sql'];
+const MIGRATION = ['0113_whatsapp_contacts.sql'];
 const T0 = new Date('2026-12-17T10:00:00.000Z');
 const at = (minutes: number) => new Date(T0.getTime() + minutes * 60_000);
 
@@ -32,7 +32,7 @@ const contact = (
   ...over,
 });
 
-describeInboxDb('WhatsAppContactsRepository (migration 0111)', () => {
+describeInboxDb('WhatsAppContactsRepository (migration 0113)', () => {
   it('keeps the newest name: an older add that arrives late does not apply', async () => {
     await withInboxDb(async (db, client) => {
       const { workspaceId } = await seedWorkspace(client);

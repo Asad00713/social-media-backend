@@ -1,4 +1,4 @@
--- 0111 - whatsapp_contacts: the address book of a WhatsApp Business app
+-- 0113 - whatsapp_contacts: the address book of a WhatsApp Business app
 --        number, kept up to date by Meta's `smb_app_state_sync` webhook.
 --
 -- WHY

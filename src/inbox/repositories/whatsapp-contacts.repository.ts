@@ -1,4 +1,4 @@
-// The address book of a WhatsApp Business app number (migration 0111).
+// The address book of a WhatsApp Business app number (migration 0113).
 //
 // Hand-rolled on purpose (no package applies): this is our own table over our
 // own channel, written by Meta's `smb_app_state_sync` webhook.
