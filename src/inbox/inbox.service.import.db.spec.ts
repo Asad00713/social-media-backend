@@ -100,7 +100,7 @@ async function countRows(client: PoolClient, channelId: number) {
 }
 
 describeInboxDb('InboxService import / attach / edit primitives', () => {
-  it('imports history quietly: stored done/replied, flagged imported, no notify, no emit, no unread', () =>
+  it('imports history quietly: items stored done/replied, flagged imported, no notify, no emit, no unread', () =>
     withInboxDb(async (db, client) => {
       const { workspaceId } = await seedWorkspace(client);
       const ch = await seedChannel(client, workspaceId, 'whatsapp');
@@ -155,10 +155,81 @@ describeInboxDb('InboxService import / attach / edit primitives', () => {
         [workspaceId, `${ch}:${CONV}`],
       );
       expect(conv.rows).toHaveLength(1);
-      expect(conv.rows[0].status).toBe('done');
+      // Imported history lands in All, never Later, and with nothing to read.
+      expect(conv.rows[0].status).toBe('open');
       expect(conv.rows[0].unread_count).toBe(0);
       expect(conv.rows[0].last_inbound_at).toBeNull();
       expect(conv.rows[0].reply_window_closes_at).toBeNull();
+    }));
+
+  it('writes only open | later conversation statuses (the 0112 CHECK) and keeps Later', () =>
+    withInboxDb(async (db, client) => {
+      // 0112 narrows the check to ('open', 'later'). NOT VALID: older scratch
+      // rows are not re-checked, every write from here on is.
+      await client.query(
+        `ALTER TABLE inbox_conversations DROP CONSTRAINT IF EXISTS inbox_conversations_status_chk`,
+      );
+      await client.query(
+        `ALTER TABLE inbox_conversations ADD CONSTRAINT inbox_conversations_status_chk
+           CHECK (status IN ('open', 'later')) NOT VALID`,
+      );
+      const { workspaceId, ownerId } = await seedWorkspace(client);
+      const ch = await seedChannel(client, workspaceId, 'whatsapp');
+      const { service, sync } = build(db);
+      const key = `${ch}:${CONV}`;
+      const status = async () =>
+        (
+          await client.query<{ status: string; later_until_reply: boolean }>(
+            `SELECT status, later_until_reply FROM inbox_conversations
+              WHERE workspace_id = $1 AND thread_key = $2`,
+            [workspaceId, key],
+          )
+        ).rows[0];
+
+      await service.importDms(workspaceId, ch, [
+        row({ platformItemId: 'wamid.a', platformCreatedAt: at(1) }),
+        row({
+          platformItemId: 'wamid.b',
+          fromMe: true,
+          platformCreatedAt: at(2),
+        }),
+      ]);
+      expect(await status()).toMatchObject({ status: 'open' });
+
+      await sync.syncThread(workspaceId, key, {
+        kind: 'manual',
+        userId: ownerId,
+        status: 'later',
+        laterUntilReply: true,
+      });
+      // More history, inbound and dated after everything stored: still Later.
+      await service.importDms(workspaceId, ch, [
+        row({ platformItemId: 'wamid.c', platformCreatedAt: at(90) }),
+        row({
+          platformItemId: 'wamid.d',
+          text: '',
+          platformCreatedAt: at(91),
+          metadata: { mediaPlaceholder: { kind: 'image' } },
+        }),
+      ]);
+      await service.attachImportedMedia({
+        workspaceId,
+        channelId: ch,
+        platformItemId: 'wamid.d',
+        attachment: { kind: 'image', url: 'https://r2.example/d.jpg' },
+        kind: 'image',
+      });
+      await service.editDmByPlatformItemId({
+        workspaceId,
+        channelId: ch,
+        platformItemId: 'wamid.c',
+        text: 'edited',
+        editedAt: at(95),
+      });
+      expect(await status()).toEqual({
+        status: 'later',
+        later_until_reply: true,
+      });
     }));
 
   it('a history row never overwrites a live row with the same id', () =>
