@@ -261,7 +261,7 @@ describe('WhatsAppEchoIngestService.ingest', () => {
   });
 
   it('an unknown phone_number_id writes nothing and applies no edits', async () => {
-    const d = make(undefined);
+    const d = make(null);
     await d.svc.ingest(delivery([textEcho()]));
     expect(d.inbox.upsertDm).not.toHaveBeenCalled();
     expect(d.edits.apply).not.toHaveBeenCalled();

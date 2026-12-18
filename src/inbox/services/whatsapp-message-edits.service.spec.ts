@@ -131,7 +131,7 @@ describe('WhatsAppMessageEditsService.apply', () => {
   });
 
   it('an unknown phone_number_id does nothing', async () => {
-    const d = make(undefined);
+    const d = make(null);
     await d.svc.apply(changeOf('messages', 'messages', [edit('new'), revoke]));
     expect(d.inbox.editDmByPlatformItemId).not.toHaveBeenCalled();
     expect(d.inbox.softDeleteDmByPlatformItemId).not.toHaveBeenCalled();
