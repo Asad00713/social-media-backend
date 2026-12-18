@@ -30,6 +30,21 @@ interface RawDiscordMessage {
     avatar: string | null;
   };
   content: string;
+  /** `content` as Discord shows it: `<@1517…>` → `@Schedura`, `<#…>` →
+   *  `#general`. Falls back to `content` when discord.js cannot build it. */
+  clean_content: string;
+  /** The channel's (or thread's) name; null in a DM or when uncached. */
+  channel_name: string | null;
+  guild_name: string | null;
+  /** A thread message's parent channel id (the channel a workspace chooses);
+   *  null outside threads. */
+  parent_channel_id: string | null;
+  /** True when the message mentions our bot. Always set by this gateway; a job
+   *  queued before the field existed lacks it (see keepsGuildMessage). */
+  mentions_bot: boolean;
+  /** When the text was last edited (ISO), null if never. An `update` with null
+   *  is not an edit (an embed resolved, a pin). */
+  edited_timestamp: string | null;
   mentions: { id: string }[];
   attachments: {
     id: string;
@@ -45,9 +60,11 @@ interface RawDiscordMessage {
  * Owns the single persistent Discord Gateway (WebSocket) connection for the
  * whole platform. discord.js manages heartbeat / resume / reconnect internally.
  *
- * Receives MESSAGE_CREATE / UPDATE / DELETE, filters to DMs + bot @mentions,
- * and enqueues a normalized payload to DISCORD_INGEST. It never touches the DB,
- * which keeps it thin and trivially extractable into a dedicated worker later.
+ * Receives MESSAGE_CREATE / UPDATE / DELETE, filters to DMs + bot @mentions
+ * (every guild message with DISCORD_INGEST_CHANNEL_MESSAGES=true), and enqueues
+ * a normalized payload to DISCORD_INGEST. Which channels a workspace keeps is
+ * decided by the ingest processor. It never touches the DB, which keeps it thin
+ * and trivially extractable into a dedicated worker later.
  *
  * Starts ONLY when `DISCORD_GATEWAY_ENABLED === 'true'` so exactly one running
  * instance opens the connection (Discord disconnects a second IDENTIFY).
@@ -290,11 +307,17 @@ export class DiscordGatewayService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private toRaw(m: any): RawDiscordMessage {
+  /** Normalize a discord.js Message. Public for tests; `botUserId` defaults
+   *  to the id learned on ClientReady. */
+  toRaw(m: any, botUserId: string = this.botUserId): RawDiscordMessage {
     const mentionUsers: any[] = m.mentions?.users
       ? [...m.mentions.users.values()]
       : [];
     const attachments: any[] = m.attachments ? [...m.attachments.values()] : [];
+    const content: string = m.content ?? '';
+    const channel = m.channel ?? null;
+    const isThread =
+      typeof channel?.isThread === 'function' && channel.isThread() === true;
     return {
       id: m.id,
       channel_id: m.channelId,
@@ -306,7 +329,17 @@ export class DiscordGatewayService implements OnModuleInit, OnModuleDestroy {
         global_name: m.author?.globalName ?? null,
         avatar: m.author?.avatar ?? null,
       },
-      content: m.content ?? '',
+      content,
+      clean_content: cleanContentOf(m, content),
+      channel_name: stringOrNull(channel?.name),
+      guild_name: stringOrNull(m.guild?.name),
+      parent_channel_id: isThread ? stringOrNull(channel.parentId) : null,
+      mentions_bot:
+        botUserId !== '' && mentionUsers.some((u) => u?.id === botUserId),
+      edited_timestamp:
+        typeof m.editedTimestamp === 'number'
+          ? new Date(m.editedTimestamp).toISOString()
+          : null,
       mentions: mentionUsers.map((u) => ({ id: u.id })),
       attachments: attachments.map((a) => ({
         id: a.id,
@@ -322,6 +355,22 @@ export class DiscordGatewayService implements OnModuleInit, OnModuleDestroy {
   async onModuleDestroy(): Promise<void> {
     await this.client?.destroy();
   }
+}
+
+/** `message.cleanContent` resolves mentions against the cache; a member who
+ *  left (or an odd partial) must not lose the message, so any failure falls
+ *  back to the raw text. */
+function cleanContentOf(m: any, content: string): string {
+  try {
+    const clean: unknown = m.cleanContent;
+    return typeof clean === 'string' ? clean : content;
+  } catch {
+    return content;
+  }
+}
+
+function stringOrNull(v: unknown): string | null {
+  return typeof v === 'string' && v !== '' ? v : null;
 }
 
 function errText(err: unknown): string {
