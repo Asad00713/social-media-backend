@@ -4,6 +4,7 @@ import type { ScheduledInboxMessage } from '../../../drizzle/schema/scheduled-in
 import type {
   Attachment,
   DeliveryInfo,
+  MediaPlaceholder,
   SendErrorCode,
   TemplateHeaderMeta,
   TimelineEntry,
@@ -169,6 +170,33 @@ export function deliveryOf(
   };
 }
 
+const PLACEHOLDER_KINDS: ReadonlySet<string> = new Set([
+  'image',
+  'video',
+  'audio',
+  'file',
+]);
+
+/** `metadata.mediaPlaceholder` of an imported row whose media is still missing. */
+export function mediaPlaceholderOf(
+  metadata: InboxItem['metadata'],
+): MediaPlaceholder | undefined {
+  const raw = metadataKey(metadata, 'mediaPlaceholder');
+  if (!isObj(raw)) return undefined;
+  if (raw.kind === null) return { kind: null };
+  if (isStr(raw.kind) && PLACEHOLDER_KINDS.has(raw.kind))
+    return { kind: raw.kind as NonNullable<MediaPlaceholder['kind']> };
+  return undefined;
+}
+
+/** `metadata.editedAt` (ISO string) of an edited message. */
+export function editedAtOf(
+  metadata: InboxItem['metadata'],
+): string | undefined {
+  const raw = metadataKey(metadata, 'editedAt');
+  return isStr(raw) && raw !== '' ? raw : undefined;
+}
+
 /** One dm row as a conversation-timeline message entry (contract shape). */
 export function messageEntryOf(
   item: InboxItem,
@@ -177,6 +205,8 @@ export function messageEntryOf(
 ): MessageEntry {
   const template = templateOf(item.metadata);
   const delivery = deliveryOf(item.metadata);
+  const mediaPlaceholder = mediaPlaceholderOf(item.metadata);
+  const editedAt = editedAtOf(item.metadata);
   const entry: MessageEntry = {
     kind: 'message',
     id: item.id,
@@ -195,6 +225,8 @@ export function messageEntryOf(
   // Keys appear only when there is something to show.
   if (template) entry.template = template;
   if (delivery) entry.delivery = delivery;
+  if (mediaPlaceholder) entry.mediaPlaceholder = mediaPlaceholder;
+  if (editedAt) entry.editedAt = editedAt;
   return entry;
 }
 

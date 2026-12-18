@@ -140,6 +140,10 @@ export interface CommentNode {
   replies: CommentNode[];
 }
 
+export interface MediaPlaceholder {
+  kind: 'image' | 'video' | 'audio' | 'file' | null;
+}
+
 export interface Attachment {
   kind: 'image' | 'video' | 'audio' | 'voice' | 'file';
   url: string;
@@ -166,6 +170,10 @@ export type TimelineEntry =
       template?: TimelineTemplate;
       /** WhatsApp outbound messages: what WhatsApp said about it (spec 5.10). */
       delivery?: DeliveryInfo;
+      /** Imported history whose media has not arrived (or never will). */
+      mediaPlaceholder?: MediaPlaceholder;
+      /** ISO time of the last WhatsApp edit of this message. */
+      editedAt?: string;
     }
   | {
       kind: 'note';

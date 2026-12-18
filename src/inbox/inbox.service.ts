@@ -43,7 +43,11 @@ import { ChannelService } from '../channels/services/channel.service';
 import { FacebookService } from '../channels/services/facebook.service';
 import { InstagramService } from '../channels/services/instagram.service';
 import { InboxDispatcher } from './services/inbox-dispatcher.service';
-import { isImportedMetadata, notImported } from './lib/imported';
+import {
+  IMPORTED_METADATA_KEY,
+  isImportedMetadata,
+  notImported,
+} from './lib/imported';
 import { InboxRealtimeService } from './conversations/services/inbox-realtime.service';
 import { ConversationSyncService } from './conversations/services/conversation-sync.service';
 import { ConversationResyncService } from './conversations/services/conversation-resync.service';
@@ -515,6 +519,33 @@ const returningWithInserted = {
   ...getTableColumns(inboxItems),
   inserted: sql<boolean>`(xmax = 0)`,
 };
+
+/** What a history row's media placeholder stands for (null = unknown kind). */
+export type MediaPlaceholderKind = 'image' | 'video' | 'audio' | 'file' | null;
+
+/** The `attachments` element `upsertDm` stores (not the adapter's input). */
+export interface ImportedAttachment {
+  kind: 'image' | 'voice' | 'video' | 'file' | 'audio';
+  url: string;
+  contentType?: string;
+}
+
+/** One message of imported history (WhatsApp Business app coexistence). */
+export interface ImportedDmRow {
+  conversationId: string;
+  platformItemId: string;
+  fromMe: boolean;
+  authorPlatformId: string | null;
+  authorHandle: string | null;
+  authorDisplayName: string | null;
+  text: string;
+  platformCreatedAt: Date;
+  metadata?: Record<string, unknown>;
+  attachments?: ImportedAttachment[];
+}
+
+/** 500 rows x ~20 columns stays far below Postgres' 65,535 bind-parameter cap. */
+const IMPORT_BATCH_SIZE = 500;
 
 @Injectable()
 export class InboxService {
@@ -4159,6 +4190,169 @@ export class InboxService {
       changes: { status: 'done' },
     });
     void this.emitCounts(input.workspaceId);
+    return true;
+  }
+
+  /**
+   * Bulk-insert imported history rows (WhatsApp Business app coexistence).
+   *
+   * Imported rows are OLD: they never notify, never emit a realtime / timeline
+   * event, never raise unread (stored `done` inbound, `replied` outbound), and
+   * `ON CONFLICT DO NOTHING` means a history row can never overwrite a live row
+   * that already holds the same (channel_id, platform_item_id). One resync per
+   * call, only for the threads that actually gained a row.
+   */
+  async importDms(
+    workspaceId: string,
+    channelId: number,
+    rows: ImportedDmRow[],
+  ): Promise<{ inserted: number; threadKeys: string[] }> {
+    const threadKeys = new Set<string>();
+    let inserted = 0;
+
+    for (let i = 0; i < rows.length; i += IMPORT_BATCH_SIZE) {
+      const batch = rows.slice(i, i + IMPORT_BATCH_SIZE);
+      const values: NewInboxItem[] = batch.map((r): NewInboxItem => {
+        const metadata: Record<string, unknown> = {
+          ...(r.metadata ?? {}),
+          [IMPORTED_METADATA_KEY]: true,
+        };
+        if (r.attachments && r.attachments.length > 0) {
+          metadata.attachments = r.attachments;
+        }
+        return {
+          workspaceId,
+          channelId,
+          platform: 'whatsapp',
+          type: 'dm',
+          platformItemId: r.platformItemId,
+          platformParentId: null,
+          platformPostId: null,
+          conversationId: r.conversationId,
+          ourPostId: null,
+          authorPlatformId: r.authorPlatformId,
+          authorHandle: r.authorHandle,
+          authorDisplayName: r.authorDisplayName,
+          authorAvatarUrl: null,
+          text: r.text,
+          status: r.fromMe ? 'replied' : 'done',
+          fromMe: r.fromMe,
+          platformCreatedAt: r.platformCreatedAt,
+          metadata,
+          authoredByUserId: null,
+        };
+      });
+      if (values.length === 0) continue;
+
+      const fresh = await db
+        .insert(inboxItems)
+        .values(values)
+        .onConflictDoNothing({
+          target: [inboxItems.channelId, inboxItems.platformItemId],
+        })
+        .returning({ threadKey: inboxItems.threadKey });
+
+      inserted += fresh.length;
+      for (const f of fresh) if (f.threadKey) threadKeys.add(f.threadKey);
+    }
+
+    const keys = [...threadKeys];
+    if (keys.length > 0) {
+      await this.resync.syncOrEnqueue(workspaceId, keys);
+    }
+    return { inserted, threadKeys: keys };
+  }
+
+  /**
+   * Fill in the media of an imported placeholder row (history media arrives
+   * later, as a separate webhook). Only rows imported by `importDms` match, so
+   * a live row that shares the id is never touched. No notify: the row is old.
+   */
+  async attachImportedMedia(i: {
+    workspaceId: string;
+    channelId: number;
+    platformItemId: string;
+    attachment: ImportedAttachment | null;
+    kind: MediaPlaceholderKind;
+    caption?: string;
+  }): Promise<boolean> {
+    const base = sql`coalesce(${inboxItems.metadata}, '{}'::jsonb)`;
+    const set = i.attachment
+      ? {
+          metadata: sql`(${base} - 'mediaPlaceholder') || ${JSON.stringify({ attachments: [i.attachment] })}::jsonb`,
+          text:
+            i.caption === undefined
+              ? sql`${inboxItems.text}`
+              : sql`CASE WHEN coalesce(${inboxItems.text}, '') = '' THEN ${i.caption} ELSE ${inboxItems.text} END`,
+          updatedAt: new Date(),
+        }
+      : {
+          metadata: sql`${base} || ${JSON.stringify({ mediaPlaceholder: { kind: i.kind } })}::jsonb`,
+          updatedAt: new Date(),
+        };
+
+    const [row] = await db
+      .update(inboxItems)
+      .set(set)
+      .where(
+        and(
+          eq(inboxItems.channelId, i.channelId),
+          eq(inboxItems.platformItemId, i.platformItemId),
+          sql`(${inboxItems.metadata}->>'imported') = 'true'`,
+        ),
+      )
+      .returning({ id: inboxItems.id, threadKey: inboxItems.threadKey });
+    if (!row) return false;
+
+    if (row.threadKey) {
+      await this.resync.syncOrEnqueue(i.workspaceId, [row.threadKey]);
+    }
+    this.emitter.emit(i.workspaceId, 'inbox.item.updated', {
+      id: row.id,
+      workspaceId: i.workspaceId,
+      channelId: i.channelId,
+      changes: {},
+    });
+    return true;
+  }
+
+  /**
+   * A WhatsApp customer or business edit: replace the text and stamp
+   * `metadata.editedAt`. False when the message was never stored, so an edit
+   * can never create a row. (channelId, platformItemId) pins exactly one row.
+   */
+  async editDmByPlatformItemId(i: {
+    workspaceId: string;
+    channelId: number;
+    platformItemId: string;
+    text: string;
+    editedAt: Date;
+  }): Promise<boolean> {
+    const [row] = await db
+      .update(inboxItems)
+      .set({
+        text: i.text,
+        metadata: sql`coalesce(${inboxItems.metadata}, '{}'::jsonb) || ${JSON.stringify({ editedAt: i.editedAt.toISOString() })}::jsonb`,
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(inboxItems.channelId, i.channelId),
+          eq(inboxItems.platformItemId, i.platformItemId),
+        ),
+      )
+      .returning({ id: inboxItems.id, threadKey: inboxItems.threadKey });
+    if (!row) return false;
+
+    if (row.threadKey) {
+      await this.resync.syncOrEnqueue(i.workspaceId, [row.threadKey]);
+    }
+    this.emitter.emit(i.workspaceId, 'inbox.item.updated', {
+      id: row.id,
+      workspaceId: i.workspaceId,
+      channelId: i.channelId,
+      changes: {},
+    });
     return true;
   }
 }
