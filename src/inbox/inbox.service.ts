@@ -4319,7 +4319,7 @@ export class InboxService {
   /**
    * A WhatsApp customer or business edit: replace the text and stamp
    * `metadata.editedAt`. False when the message was never stored, so an edit
-   * can never create a row. (channelId, platformItemId) pins exactly one row.
+   * can never create a row, and a revoked one (`deletedAt`) is never revived.
    */
   async editDmByPlatformItemId(i: {
     workspaceId: string;
@@ -4339,6 +4339,8 @@ export class InboxService {
         and(
           eq(inboxItems.channelId, i.channelId),
           eq(inboxItems.platformItemId, i.platformItemId),
+          // A late or retried edit must not bring back a revoked message.
+          sql`(${inboxItems.metadata}->>'deletedAt') IS NULL`,
         ),
       )
       .returning({ id: inboxItems.id, threadKey: inboxItems.threadKey });

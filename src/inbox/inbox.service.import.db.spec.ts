@@ -419,6 +419,44 @@ describeInboxDb('InboxService import / attach / edit primitives', () => {
         );
       }));
 
+    it('never brings back a revoked message: an edit after the revoke returns false', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId } = await seedWorkspace(client);
+        const ch = await seedChannel(client, workspaceId, 'whatsapp');
+        const { service } = build(db);
+        await service.upsertDm({
+          workspaceId,
+          channelId: ch,
+          platform: 'whatsapp',
+          conversationId: CONV,
+          platformItemId: 'wamid.R',
+          text: 'original',
+          platformCreatedAt: at(1),
+        });
+        expect(
+          await service.softDeleteDmByPlatformItemId({
+            workspaceId,
+            channelId: ch,
+            platformItemId: 'wamid.R',
+          }),
+        ).toBe(true);
+        const afterRevoke = await stored(client, ch, 'wamid.R');
+
+        const ok = await service.editDmByPlatformItemId({
+          workspaceId,
+          channelId: ch,
+          platformItemId: 'wamid.R',
+          text: 'late edit',
+          editedAt: at(5),
+        });
+
+        expect(ok).toBe(false);
+        const r = await stored(client, ch, 'wamid.R');
+        expect(r?.text).toBe('[deleted]');
+        expect(r?.metadata.deletedAt).toBe(afterRevoke?.metadata.deletedAt);
+        expect('editedAt' in (r?.metadata ?? {})).toBe(false);
+      }));
+
     it('returns false for an unknown id and never creates a row', () =>
       withInboxDb(async (db, client) => {
         const { workspaceId } = await seedWorkspace(client);
