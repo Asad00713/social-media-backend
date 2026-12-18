@@ -1075,8 +1075,10 @@ describeInboxDb('ConversationSyncService.syncThread — imported history', () =>
       const key = inbound.threadKey!;
       const { service } = build(db);
       await service.syncThread(workspaceId, key);
+      // A realistic done conversation: the live inbound was answered, so its
+      // item is 'replied' (not the seed default 'unread') and carries replied_at.
       await client.query(
-        `UPDATE inbox_items SET replied_at = $2 WHERE id = $1`,
+        `UPDATE inbox_items SET replied_at = $2, status = 'replied' WHERE id = $1`,
         [inbound.id, at(1)],
       );
       await seedItem(
@@ -1096,8 +1098,11 @@ describeInboxDb('ConversationSyncService.syncThread — imported history', () =>
       });
       expect(await conv(client, workspaceId, key)).toMatchObject({
         status: 'done',
+        unread_count: 0,
       });
 
+      // The imported inbound is 'unread': only the NOT_IMPORTED filter on
+      // unread_count keeps it out of the facts.
       await seedItem(
         client,
         wa(workspaceId, ch, {

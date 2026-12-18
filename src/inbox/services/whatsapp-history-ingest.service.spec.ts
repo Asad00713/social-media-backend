@@ -354,7 +354,7 @@ describe('WhatsAppHistoryIngestService', () => {
   });
 
   it('warns and does nothing when no channel owns the number', async () => {
-    const d = make(undefined);
+    const d = make(null);
     await d.svc.ingest(chunkDelivery());
     expect(d.inbox.importDms).not.toHaveBeenCalled();
     expect(d.state.recordHistoryProgress).not.toHaveBeenCalled();
