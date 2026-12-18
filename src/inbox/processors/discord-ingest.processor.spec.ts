@@ -301,14 +301,24 @@ describe('DiscordIngestProcessor guild channels chosen for the inbox', () => {
       upsertDm: jest.fn(() => Promise.resolve()),
       editDmByPlatformItemId: jest.fn(() => Promise.resolve(edited)),
     };
-    const discord = { avatarUrl: () => null };
+    const discord = {
+      avatarUrl: () => null,
+      downloadAttachment: jest.fn(() =>
+        Promise.resolve({ buffer: Buffer.from('x'), contentType: 'image/png' }),
+      ),
+    };
+    const r2 = {
+      uploadBuffer: jest.fn(() =>
+        Promise.resolve({ publicUrl: 'https://r2.example/x.png' }),
+      ),
+    };
     const proc = new DiscordIngestProcessor(
       inbox as never,
       discord as never,
-      {} as never,
+      r2 as never,
       { add: jest.fn() } as never,
     );
-    return { proc, inbox };
+    return { proc, inbox, discord, r2 };
   };
   const run = (proc: DiscordIngestProcessor, type: string, message: object) =>
     proc.process({
@@ -436,11 +446,31 @@ describe('DiscordIngestProcessor guild channels chosen for the inbox', () => {
     );
   });
 
-  it('an update that is not an edit (embed resolved) does not stamp an edit', async () => {
+  it('an update that is not an edit (embed resolved) does not stamp an edit, and stores nothing', async () => {
     const { proc, inbox } = setup(true);
     dbResults.push(ROWS);
     await run(proc, 'update', MSG);
     expect(inbox.editDmByPlatformItemId).not.toHaveBeenCalled();
+    expect(inbox.upsertDm).not.toHaveBeenCalled();
+  });
+
+  it('an update that is not an edit never re-uploads the attachments to R2', async () => {
+    const { proc, inbox, discord, r2 } = setup(true);
+    dbResults.push(ROWS);
+    await run(proc, 'update', {
+      ...MSG,
+      attachments: [
+        {
+          id: 'a1',
+          url: 'https://cdn.discordapp.com/a1.png',
+          filename: 'a1.png',
+          content_type: 'image/png',
+        },
+      ],
+    });
+    expect(discord.downloadAttachment).not.toHaveBeenCalled();
+    expect(r2.uploadBuffer).not.toHaveBeenCalled();
+    expect(inbox.upsertDm).not.toHaveBeenCalled();
   });
 
   it('an old-shape update (no edited_timestamp) still rewrites the text', async () => {

@@ -44,11 +44,16 @@ export function discordChannelTitle(x: DiscordTitleInput): string | null {
   return channel ?? server;
 }
 
-/** The guild facts in one item's metadata, or null for a DM / an old item. */
+/**
+ * The guild facts in one item's metadata, or null for a DM / an old item. A
+ * `/ask` question carries the guildId it was asked in, but it is stored in the
+ * asker's DM conversation: it never makes that DM a channel chat.
+ */
 export function discordGuildMetaOf(
   metadata: Record<string, unknown> | null | undefined,
 ): DiscordGuildMeta | null {
   const m = metadata ?? {};
+  if (m.source === 'slash:ask') return null;
   const raw = m.guildId;
   // Snowflakes are strings; a number would still be an id (SQL ->> agrees).
   const guildId =

@@ -769,6 +769,40 @@ describeInboxDb('ConversationDetailService', () => {
         });
       }));
 
+    it('is null for a DM opened by /ask, though its question carries a guildId', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId, ownerId } = await seedWorkspace(client);
+        const ch = await seedChannel(client, workspaceId, 'discord', {
+          accountName: 'Acme Bot',
+        });
+        const dm = await seedConv(
+          client,
+          workspaceId,
+          ch,
+          'discord',
+          'dm',
+          `${ch}:dm-ask`,
+          { handle: 'asad', name: 'Asad' },
+        );
+        await seedItem(
+          client,
+          discordItem(workspaceId, ch, 'dm-ask', 1, {
+            guildId: 'g1',
+            source: 'slash:ask',
+          }),
+        );
+        await seedItem(
+          client,
+          discordItem(workspaceId, ch, 'dm-ask', 2, {
+            guildId: null,
+            channelName: null,
+            guildName: null,
+          }),
+        );
+        const d = await service(db).getDetail(workspaceId, dm, ownerId, NOW);
+        expect(d.channelChat).toBeNull();
+      }));
+
     it('is null for a Discord DM, an old Discord item and every other platform', () =>
       withInboxDb(async (db, client) => {
         const { workspaceId, ownerId } = await seedWorkspace(client);

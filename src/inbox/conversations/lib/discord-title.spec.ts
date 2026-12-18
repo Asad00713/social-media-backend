@@ -56,6 +56,18 @@ describe('discordGuildMetaOf', () => {
       }),
     ).toEqual({ guildId: 'g1', channelName: 'general', guildName: null });
   });
+
+  it('is null for a /ask question: it lives in the asker DM, not a channel', () => {
+    expect(
+      discordGuildMetaOf({ guildId: 'g1', source: 'slash:ask' }),
+    ).toBeNull();
+    expect(
+      latestDiscordGuildMeta([
+        { metadata: { guildId: 'g1', source: 'slash:ask' } },
+        { metadata: { guildId: null, channelName: null, guildName: null } },
+      ]),
+    ).toBeNull();
+  });
 });
 
 describe('latestDiscordGuildMeta', () => {

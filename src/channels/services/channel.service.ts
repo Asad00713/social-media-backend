@@ -216,7 +216,15 @@ export class ChannelService {
         reconnectData.capabilities = dto.capabilities;
       }
       if (dto.metadata !== undefined) {
-        reconnectData.metadata = dto.metadata;
+        // The metadata comes fresh from the platform, but the Discord channels
+        // the workspace chose for its inbox are ours: a reconnect that does
+        // not set them must not drop them.
+        const prev = existingChannel.metadata as Record<string, unknown> | null;
+        const next = (dto.metadata ?? {}) as Record<string, unknown>;
+        reconnectData.metadata =
+          prev && 'inboxChannelIds' in prev && !('inboxChannelIds' in next)
+            ? { ...next, inboxChannelIds: prev.inboxChannelIds }
+            : dto.metadata;
       }
       if (dto.username !== undefined) {
         reconnectData.username = dto.username;

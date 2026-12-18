@@ -182,10 +182,16 @@ export class DiscordIngestProcessor extends WorkerHost {
     // gateway before the field existed falls back to the raw text.
     const text: string = msg.clean_content ?? msg.content ?? '';
 
-    // An edit rewrites the stored text. Not an edit (`edited_timestamp: null`
-    // — an embed resolved, a pin) or a message never stored (or deleted):
+    // Not an edit (`edited_timestamp: null` — an embed resolved, a pin): the
+    // stored message is unchanged, so stop before the attachments are rehosted
+    // to R2 again (the upsert would never store them: orphaned objects). A job
+    // from the old gateway has no edited_timestamp at all and keeps the path
+    // below.
+    if (type === 'update' && msg.edited_timestamp === null) return;
+
+    // An edit rewrites the stored text. A message never stored (or deleted):
     // fall through to the upsert, which leaves a stored text alone.
-    if (type === 'update' && msg.edited_timestamp !== null) {
+    if (type === 'update') {
       const edited = await this.inbox.editDmByPlatformItemId({
         workspaceId: channel.workspaceId,
         channelId: channel.id,

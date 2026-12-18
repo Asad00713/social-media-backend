@@ -292,7 +292,8 @@ export class ConversationSyncService {
          LIMIT 1
       ),
       -- A Discord guild channel: the latest guild item carrying a name wins,
-      -- else the latest guild item (latestDiscordGuildMeta mirrors this).
+      -- else the latest guild item (latestDiscordGuildMeta mirrors this). A
+      -- /ask question carries its guildId but lives in the asker's DM: skip it.
       dg AS (
         SELECT i.metadata->>'guildId' AS discord_guild_id,
                NULLIF(btrim(i.metadata->>'channelName'), '') AS discord_channel_name,
@@ -303,6 +304,7 @@ export class ConversationSyncService {
          WHERE i.workspace_id = ${workspaceId}::uuid AND i.thread_key = ${threadKey}
            AND i.platform = 'discord'
            AND NULLIF(i.metadata->>'guildId', '') IS NOT NULL
+           AND (i.metadata->>'source') IS DISTINCT FROM 'slash:ask'
          ORDER BY (NULLIF(btrim(i.metadata->>'channelName'), '') IS NULL
                    AND NULLIF(btrim(i.metadata->>'guildName'), '') IS NULL),
                   i.platform_created_at DESC, i.id DESC
@@ -394,11 +396,17 @@ export class ConversationSyncService {
     const participantName = kind === 'comment_thread' ? null : f.inbound_name;
     const participantHandle =
       kind === 'comment_thread' ? null : f.inbound_handle;
-    // A Discord guild channel holds many people: it is titled by the channel
-    // (`#general · Acme`); a real DM (no guildId) keeps the person's name, and
-    // so does an old item stored before names were kept.
+    // A Discord guild channel holds many people: once its channel name is
+    // known it is titled by the channel (`#general · Acme`). Without a channel
+    // name (an item stored before names were kept, or a guild name alone) it
+    // keeps the person's name: the bare server name would give every channel
+    // of that server the same title. A real DM (no guildId) and a /ask DM keep
+    // the person's name too.
     const discordTitle =
-      platform === 'discord' && kind !== 'comment_thread' && f.discord_guild_id
+      platform === 'discord' &&
+      kind !== 'comment_thread' &&
+      f.discord_guild_id &&
+      f.discord_channel_name
         ? discordChannelTitle({
             channelName: f.discord_channel_name,
             guildName: f.discord_guild_name,
