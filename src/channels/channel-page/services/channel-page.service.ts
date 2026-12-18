@@ -173,7 +173,9 @@ export class ChannelPageService {
                 workspaceId,
                 userId,
                 {
-                  view: 'to_reply',
+                  // Needs reply = this channel's unread conversations in All.
+                  view: 'all',
+                  unread: true,
                   channelIds: [channelId],
                   limit: NEEDS_REPLY_ROWS,
                 },

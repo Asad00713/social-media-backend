@@ -52,7 +52,7 @@ const RECENT_PER_TYPE = 4;
 const SEARCH_PER_TYPE = 6;
 
 /** The Inbox tabs a conversation mention can come from. */
-const CONVERSATION_MENTION_VIEWS = ['to_reply', 'later', 'done'] as const;
+const CONVERSATION_MENTION_VIEWS = ['all', 'later'] as const;
 
 /** How many rows per tab to fetch when a short query is filtered here. */
 const SHORT_QUERY_FETCH = 50;

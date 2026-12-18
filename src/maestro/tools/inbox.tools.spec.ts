@@ -21,7 +21,7 @@ function row(over: Partial<ConversationRow> = {}): ConversationRow {
     channelId: 2,
     channelLabel: 'Shop FB',
     platform: 'facebook',
-    status: 'to_reply',
+    status: 'open',
     title: 'Omar Hassan',
     avatarUrl: null,
     thumbnailUrl: null,
@@ -97,9 +97,11 @@ function fakes(
         guard(ws);
         return Promise.resolve(
           data.counts ?? {
-            toReply: 4,
+            all: 5,
+            unread: 4,
             later: 2,
             scheduled: 1,
+            toReply: 4,
             answeredToday: {
               total: 7,
               by: [
@@ -177,7 +179,8 @@ describe('get_inbox_summary', () => {
       unknown
     >;
     expect(out).toEqual({
-      toReplyConversations: 4,
+      allConversations: 5,
+      unreadConversations: 4,
       laterConversations: 2,
       scheduledConversations: 1,
       answeredToday: { total: 7, by: ['Dana Lee', 'Sam Ortiz'] },
@@ -210,13 +213,13 @@ describe('list_conversations', () => {
     });
     expect(calls).toHaveLength(0);
   });
-  it('defaults to the to_reply view, all types, limit 15', async () => {
+  it('defaults to the all view, all types, limit 15', async () => {
     const calls: Call[] = [];
     await tool('list_conversations', { rows: [row()] }, calls).handler({}, CTX);
     expect(calls[0].args).toEqual([
       'ws-1',
       'u1',
-      expect.objectContaining({ view: 'to_reply', type: 'all', limit: 15 }),
+      expect.objectContaining({ view: 'all', type: 'all', limit: 15 }),
     ]);
   });
 
@@ -242,7 +245,7 @@ describe('list_conversations', () => {
     await t.handler({ limit: 500, view: 'bogus', type: 'dm' }, CTX);
     await t.handler({ limit: -3 }, CTX);
     expect(calls[0].args[2]).toEqual(
-      expect.objectContaining({ limit: 50, view: 'to_reply', type: 'all' }),
+      expect.objectContaining({ limit: 50, view: 'all', type: 'all' }),
     );
     expect(calls[1].args[2]).toEqual(expect.objectContaining({ limit: 1 }));
   });
@@ -267,7 +270,7 @@ describe('list_conversations', () => {
       expect.objectContaining({
         id: UUID_A,
         kind: 'dm',
-        status: 'to_reply',
+        status: 'open',
         title: 'Omar Hassan',
         snippet: 'Is the discount still valid?',
         assignee: 'Dana Lee',
@@ -283,12 +286,37 @@ describe('list_conversations', () => {
   it('emits references keyed by the uuid with the conversation status', async () => {
     const refs = refsOf(
       await tool('list_conversations', {
-        rows: [row(), row({ id: UUID_B, status: 'done' })],
+        rows: [row(), row({ id: UUID_B, status: 'later' })],
       }).handler({}, CTX),
     );
     expect(refs.map((r) => [r.kind, r.id, r.status])).toEqual([
-      ['conversation', UUID_A, 'to_reply'],
-      ['conversation', UUID_B, 'done'],
+      ['conversation', UUID_A, 'open'],
+      ['conversation', UUID_B, 'later'],
+    ]);
+  });
+
+  it.each(['done', 'to_reply'])('view %s asks for all', async (view) => {
+    const calls: Call[] = [];
+    await tool('list_conversations', {}, calls).handler({ view }, CTX);
+    expect(calls[0].args[2]).toEqual(
+      expect.objectContaining({ view: 'all' }),
+    );
+  });
+
+  it('only an open unread row suggests a reply', async () => {
+    const out = unwrap(
+      await tool('list_conversations', {
+        rows: [
+          row(),
+          row({ id: UUID_B, unreadCount: 0 }),
+          row({ id: FOREIGN, status: 'later' }),
+        ],
+      }).handler({}, CTX),
+    ) as { conversations: Array<Record<string, unknown>> };
+    expect(out.conversations.map((c) => c.suggestedAction ?? null)).toEqual([
+      'send a reply',
+      null,
+      null,
     ]);
   });
 
