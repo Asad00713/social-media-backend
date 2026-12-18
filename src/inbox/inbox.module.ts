@@ -39,6 +39,7 @@ import { WhatsAppMediaRehostService } from './services/whatsapp-media-rehost.ser
 import { WhatsAppMessageEditsService } from './services/whatsapp-message-edits.service';
 import { WhatsAppEchoIngestService } from './services/whatsapp-echo-ingest.service';
 import { WhatsAppContactsIngestService } from './services/whatsapp-contacts-ingest.service';
+import { WhatsAppHistoryIngestService } from './services/whatsapp-history-ingest.service';
 import { WhatsAppContactsRepository } from './repositories/whatsapp-contacts.repository';
 import { WhatsAppDeliveryStatusService } from './services/whatsapp-delivery-status.service';
 import { InboxPollProcessor } from './processors/inbox-poll.processor';
@@ -155,6 +156,7 @@ import { BillingModule } from '../billing/billing.module';
     WhatsAppMessageEditsService,
     WhatsAppEchoIngestService,
     WhatsAppContactsIngestService,
+    WhatsAppHistoryIngestService,
     WhatsAppContactsRepository,
     WhatsAppDeliveryStatusService,
     WhatsAppIngestProcessor,

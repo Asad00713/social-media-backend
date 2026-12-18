@@ -5,6 +5,7 @@ import { QUEUES } from '../../queue/queue.module';
 import { WhatsAppIngestService } from '../services/whatsapp-ingest.service';
 import { WhatsAppEchoIngestService } from '../services/whatsapp-echo-ingest.service';
 import { WhatsAppContactsIngestService } from '../services/whatsapp-contacts-ingest.service';
+import { WhatsAppHistoryIngestService } from '../services/whatsapp-history-ingest.service';
 import { WHATSAPP_INGEST_JOB } from '../../channels/services/whatsapp-coexistence-webhook.util';
 
 @Processor(QUEUES.WHATSAPP_INGEST)
@@ -15,6 +16,7 @@ export class WhatsAppIngestProcessor extends WorkerHost {
     private readonly ingest: WhatsAppIngestService,
     private readonly contactsIngest: WhatsAppContactsIngestService,
     private readonly echoIngest: WhatsAppEchoIngestService,
+    private readonly historyIngest: WhatsAppHistoryIngestService,
   ) {
     super();
   }
@@ -33,6 +35,10 @@ export class WhatsAppIngestProcessor extends WorkerHost {
         return { ok: true };
       case WHATSAPP_INGEST_JOB.smb_message_echoes:
         await this.echoIngest.ingest(job.data.payload);
+        return { ok: true };
+      case WHATSAPP_INGEST_JOB.history:
+        // Every write is idempotent, so the job's retries are safe.
+        await this.historyIngest.ingest(job.data.payload);
         return { ok: true };
       case WHATSAPP_INGEST_JOB.smb_app_state_sync:
         await this.contactsIngest.ingest(job.data.payload);
