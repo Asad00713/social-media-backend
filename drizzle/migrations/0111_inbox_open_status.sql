@@ -19,12 +19,13 @@
 -- read or written (history is never thrown away).
 --
 -- LOCKS AND COST
--- The UPDATE rewrites every row that is not in Later, and takes row locks on
--- them. ADD CONSTRAINT scans the table once to validate. CREATE INDEX (not
--- CONCURRENTLY: the migrator runs in a transaction) blocks writes to the table
--- while it builds. The owner checks the prod row count first
+-- The first ALTER TABLE takes an ACCESS EXCLUSIVE lock on inbox_conversations
+-- and the transaction holds it until COMMIT, so READS as well as writes of the
+-- table wait for the whole file: the constraint scan, the UPDATE (it rewrites
+-- every row not in Later) and the index build (not CONCURRENTLY: the migrator
+-- runs in a transaction). The owner checks the prod row count first
 -- (SELECT status, count(*) FROM inbox_conversations GROUP BY status); at a
--- few thousand rows all three take well under a second.
+-- few thousand rows the whole file holds the lock for well under a second.
 -- `SET LOCAL lock_timeout = '10s'` comes first, so a blocked deploy fails fast
 -- and rolls back. Retry the deploy.
 --
@@ -32,10 +33,13 @@
 -- guard refuses to boot. Write a new migration for any later change.
 --
 -- ROLLBACK
--- Revert the code first. The old code does not know 'open', so a rollback
--- also needs a NEW migration running
+-- The boot migrator applies migrations when the image starts, and the old
+-- code does not know 'open' (its To reply tab would be empty). So the revert
+-- PR itself must ADD a new migration running
 --   UPDATE inbox_conversations SET status = 'to_reply' WHERE status = 'open';
--- and resetting the default to 'to_reply'. The index can stay.
+--   ALTER TABLE inbox_conversations ALTER COLUMN status SET DEFAULT 'to_reply';
+-- and ship it in the same image as the reverted code. Never edit this file.
+-- The index can stay.
 
 SET LOCAL lock_timeout = '10s';
 

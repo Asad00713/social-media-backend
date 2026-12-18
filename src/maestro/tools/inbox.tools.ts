@@ -235,7 +235,7 @@ export function createInboxTools(deps: InboxToolDeps): AgentToolDefinition[] {
     {
       name: 'list_conversations',
       description:
-        'List inbox conversations — direct messages, comments on posts and mentions together, newest first. Use this for "who is waiting on me", "what is parked for later", "what came in on Instagram", or before offering to draft a reply.\n\n' +
+        'List inbox conversations — direct messages, comments on posts and mentions together, newest first. Use this with `unread: true` for "who is waiting on me" (the same set as `unreadConversations`), and without it for "what is parked for later", "what came in on Instagram", or before offering to draft a reply.\n\n' +
         'Pick the Inbox tab with `view`: all (every conversation, the default), later (snoozed) or scheduled (replies queued to send). Each row is one conversation; `status` is the conversation status (open or later), and `unreadCount` says how many messages are unread.\n\n' +
         'COUNT CONVERSATIONS, NOT PEOPLE. Two rows can be the same person, so "5 conversations" is right and "5 people" is a claim the data does not support. NEVER MERGE IDENTITIES ACROSS PLATFORMS: a Threads handle and a Discord name that look alike are different accounts as far as you know.\n\n' +
         'The chip already shows the name, the platform logo and the status. So your prose beside a chip must carry only what the chip CANNOT: what was said (`snippet`; check `snippetFromMe` — when true it is the USER\'S OWN last message, so say "you replied last"). Mention `replyWindow` only when its state is `closing` or `closed`, because it changes what the user can do. One conversation per line, opening with the chip. Use `suggestedAction` instead of writing your own.' +
@@ -256,6 +256,12 @@ export function createInboxTools(deps: InboxToolDeps): AgentToolDefinition[] {
           .optional()
           .describe(
             'Optional channel id to restrict to one connected account. Omit for every channel.',
+          ),
+        unread: z
+          .boolean()
+          .optional()
+          .describe(
+            'true lists only conversations with an unread message: the ones waiting on the user, the same set the Inbox badge and `unreadConversations` count. Use it for "who is waiting on me".',
           ),
         limit: z
           .number()
@@ -296,6 +302,7 @@ export function createInboxTools(deps: InboxToolDeps): AgentToolDefinition[] {
           type,
           limit,
           ...(rawChannel !== '' ? { channelIds: [channel] } : {}),
+          ...(args.unread === true ? { unread: true } : {}),
         } as ListConversationsQueryDto;
 
         const res = await deps.list.list(ctx.workspaceId, ctx.userId, query);

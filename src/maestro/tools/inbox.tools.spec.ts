@@ -223,6 +223,17 @@ describe('list_conversations', () => {
     ]);
   });
 
+  it('unread: true asks for the unread conversations only (who is waiting)', async () => {
+    const calls: Call[] = [];
+    const t = tool('list_conversations', {}, calls);
+    await t.handler({ unread: true }, CTX);
+    await t.handler({}, CTX);
+    expect(calls[0].args[2]).toEqual(
+      expect.objectContaining({ view: 'all', unread: true }),
+    );
+    expect(calls[1].args[2]).not.toHaveProperty('unread');
+  });
+
   it('passes view, type, channel and limit through', async () => {
     const calls: Call[] = [];
     await tool('list_conversations', {}, calls).handler(

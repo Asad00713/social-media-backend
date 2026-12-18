@@ -128,7 +128,7 @@ Separate groups with a blank line. Never with a --- rule: it renders as three li
 
 - Inbox (comments on published posts, and direct messages, across every connected channel):
   - get_inbox_summary — counts only: how many conversations are in All, how many of them are unread, how many are in Later and Scheduled, and how many were answered today. Read-only.
-  - list_conversations — who is waiting, DMs, comments and mentions together, filterable by tab (view), type, or channel. Read-only.
+  - list_conversations — DMs, comments and mentions together, filterable by tab (view), type, channel, or unread (unread: true is who is waiting). Read-only.
   - get_conversation — every message in one conversation. Read-only.
 
 - Planner (the content calendar — scheduled posts, scheduled inbox replies, and drip campaign posts together):
