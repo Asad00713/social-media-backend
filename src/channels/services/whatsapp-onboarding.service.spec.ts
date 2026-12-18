@@ -10,6 +10,7 @@ function makeService(overrides: {
   whatsapp?: Partial<any>;
   channels?: Partial<any>;
   inbox?: Partial<any>;
+  queue?: Partial<any>;
 } = {}) {
   const whatsapp = {
     exchangeCodeForBusinessToken: jest.fn().mockResolvedValue({ accessToken: 'biz', expiresIn: 5184000 }),
@@ -19,6 +20,7 @@ function makeService(overrides: {
     ]),
     registerPhoneNumber: jest.fn().mockResolvedValue(undefined),
     subscribeWaba: jest.fn().mockResolvedValue(undefined),
+    getPhoneNumberPlatformInfo: jest.fn().mockResolvedValue({ isOnBizApp: false, platformType: null }),
     ...overrides.whatsapp,
   };
   const channels = {
@@ -30,8 +32,9 @@ function makeService(overrides: {
     assertWorkspaceAccessPublic: jest.fn().mockResolvedValue(undefined),
     ...overrides.inbox,
   };
-  const service = new WhatsAppOnboardingService(whatsapp as any, channels as any, inbox as any);
-  return { service, whatsapp, channels, inbox };
+  const queue = { add: jest.fn().mockResolvedValue({}), ...overrides.queue };
+  const service = new WhatsAppOnboardingService(whatsapp as any, channels as any, inbox as any, queue as any);
+  return { service, whatsapp, channels, inbox, queue };
 }
 
 describe('WhatsAppOnboardingService.completeEmbeddedSignup', () => {
@@ -312,6 +315,153 @@ describe('WhatsAppOnboardingService.completeEmbeddedSignup', () => {
         service.completeEmbeddedSignup('ws-A', 'u1', input),
       ).rejects.toThrow('Rate limit hit');
     });
+  });
+});
+
+describe('WhatsAppOnboardingService.completeEmbeddedSignup — Business app number (coexistence)', () => {
+  const input = { code: 'c', wabaId: 'w1', phoneNumberId: '111' };
+
+  it('never registers a business_app number, even when a pin was sent, and queues the sync', async () => {
+    const { service, whatsapp, channels, queue } = makeService({
+      channels: { createChannel: jest.fn().mockResolvedValue({ id: 1, accountName: 'Acme' }) },
+    });
+    const res = await service.completeEmbeddedSignup('ws-A', 'u1', {
+      ...input,
+      onboardingType: 'business_app',
+      pin: '123456',
+    });
+
+    expect(whatsapp.registerPhoneNumber).not.toHaveBeenCalled();
+    expect(whatsapp.getPhoneNumberPlatformInfo).not.toHaveBeenCalled();
+    expect(whatsapp.subscribeWaba).toHaveBeenCalledWith('biz', 'w1');
+    expect(channels.createChannel).toHaveBeenCalledWith(
+      'ws-A',
+      'u1',
+      expect.objectContaining({
+        metadata: expect.objectContaining({
+          wabaId: 'w1',
+          connectMethod: 'embedded_signup',
+          onboardingType: 'business_app',
+          coexistence: expect.objectContaining({
+            stateSync: expect.objectContaining({ status: 'pending' }),
+            history: expect.objectContaining({ status: 'pending', progress: 0 }),
+          }),
+        }),
+      }),
+    );
+    expect(queue.add).toHaveBeenCalledTimes(1);
+    expect(queue.add).toHaveBeenCalledWith(
+      'coexistence-sync',
+      { channelId: 1, workspaceId: 'ws-A' },
+      expect.objectContaining({
+        jobId: expect.stringMatching(/^wa-coex-1-\d+$/),
+        attempts: 10,
+      }),
+    );
+    expect(res).toEqual({ id: 1, accountName: 'Acme' });
+  });
+
+  it('keys the job id on the same onboardedAt it stores in the state', async () => {
+    const { service, channels, queue } = makeService();
+    await service.completeEmbeddedSignup('ws-A', 'u1', { ...input, onboardingType: 'business_app' });
+
+    const meta = channels.createChannel.mock.calls[0][2].metadata;
+    const onboardedAt = new Date(meta.coexistence.onboardedAt).getTime();
+    expect(queue.add.mock.calls[0][2].jobId).toBe(`wa-coex-1-${onboardedAt}`);
+  });
+
+  it('resolves the phone number from the WABA when Meta sent none, still without register', async () => {
+    const { service, whatsapp, channels, queue } = makeService();
+    await service.completeEmbeddedSignup('ws-A', 'u1', {
+      code: 'c',
+      wabaId: 'w1',
+      onboardingType: 'business_app',
+    });
+
+    expect(whatsapp.getWabaPhoneNumbers).toHaveBeenCalledWith('biz', 'w1');
+    expect(whatsapp.registerPhoneNumber).not.toHaveBeenCalled();
+    expect(channels.createChannel).toHaveBeenCalledWith(
+      'ws-A',
+      'u1',
+      expect.objectContaining({ platformAccountId: '111' }),
+    );
+    expect(queue.add).toHaveBeenCalledTimes(1);
+  });
+
+  it('takes the business-app path when no type was sent and Meta says the number is on the app', async () => {
+    const { service, whatsapp, queue } = makeService({
+      whatsapp: {
+        getPhoneNumberPlatformInfo: jest.fn().mockResolvedValue({ isOnBizApp: true, platformType: 'CLOUD_API' }),
+      },
+    });
+    await service.completeEmbeddedSignup('ws-A', 'u1', input);
+
+    expect(whatsapp.getPhoneNumberPlatformInfo).toHaveBeenCalledWith('biz', '111');
+    expect(whatsapp.registerPhoneNumber).not.toHaveBeenCalled();
+    expect(queue.add).toHaveBeenCalledTimes(1);
+  });
+
+  it('registers the number when no type was sent and Meta says it is not on the app', async () => {
+    const { service, whatsapp, queue } = makeService({
+      whatsapp: {
+        getPhoneNumberPlatformInfo: jest.fn().mockResolvedValue({ isOnBizApp: false, platformType: null }),
+      },
+    });
+    await service.completeEmbeddedSignup('ws-A', 'u1', input);
+
+    expect(whatsapp.registerPhoneNumber).toHaveBeenCalledWith('biz', '111', '000000');
+    expect(queue.add).not.toHaveBeenCalled();
+  });
+
+  it('falls back to today\'s register path when the platform lookup throws, and the connect succeeds', async () => {
+    const { service, whatsapp, queue } = makeService({
+      whatsapp: {
+        getPhoneNumberPlatformInfo: jest.fn().mockRejectedValue(new Error('graph down')),
+      },
+    });
+    const res = await service.completeEmbeddedSignup('ws-A', 'u1', input);
+
+    expect(whatsapp.registerPhoneNumber).toHaveBeenCalledWith('biz', '111', '000000');
+    expect(queue.add).not.toHaveBeenCalled();
+    expect(res).toEqual({ id: 1, accountName: 'Acme' });
+  });
+
+  it('does not ask Meta which kind of number it is when the caller said', async () => {
+    const { service, whatsapp } = makeService();
+    await service.completeEmbeddedSignup('ws-A', 'u1', { ...input, onboardingType: 'new_number' });
+
+    expect(whatsapp.getPhoneNumberPlatformInfo).not.toHaveBeenCalled();
+  });
+
+  it('still returns the channel when the sync job cannot be queued', async () => {
+    const { service, queue } = makeService({
+      queue: { add: jest.fn().mockRejectedValue(new Error('redis down')) },
+    });
+    const res = await service.completeEmbeddedSignup('ws-A', 'u1', { ...input, onboardingType: 'business_app' });
+
+    expect(queue.add).toHaveBeenCalledTimes(1);
+    expect(res).toEqual({ id: 1, accountName: 'Acme' });
+  });
+
+  it('leaves a new_number alone: registered, tagged, no coexistence state, nothing queued', async () => {
+    const { service, whatsapp, channels, queue } = makeService();
+    await service.completeEmbeddedSignup('ws-A', 'u1', { ...input, onboardingType: 'new_number' });
+
+    expect(whatsapp.registerPhoneNumber).toHaveBeenCalledWith('biz', '111', '000000');
+    const meta = channels.createChannel.mock.calls[0][2].metadata;
+    expect(meta.onboardingType).toBe('new_number');
+    expect(meta).not.toHaveProperty('coexistence');
+    expect(queue.add).not.toHaveBeenCalled();
+  });
+
+  it('does not queue anything when the connect fails before the channel exists', async () => {
+    const { service, queue } = makeService({
+      whatsapp: { subscribeWaba: jest.fn().mockRejectedValue(new Error('subscribe boom')) },
+    });
+    await expect(
+      service.completeEmbeddedSignup('ws-A', 'u1', { ...input, onboardingType: 'business_app' }),
+    ).rejects.toThrow('subscribe boom');
+    expect(queue.add).not.toHaveBeenCalled();
   });
 });
 

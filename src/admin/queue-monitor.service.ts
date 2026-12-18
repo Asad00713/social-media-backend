@@ -65,6 +65,8 @@ export const QUEUE_PURPOSE: Record<string, string> = {
   [QUEUES.DISCORD_INGEST]: 'Ingests Discord messages into the inbox',
   [QUEUES.WHATSAPP_INGEST]: 'Ingests WhatsApp messages into the inbox',
   [QUEUES.MAESTRO_BRIDGE]: 'Relays Maestro assistant messages across channels',
+  [QUEUES.WHATSAPP_COEXISTENCE]:
+    'Starts the one-time WhatsApp Business app contacts and history sync',
 };
 
 @Injectable()
@@ -95,6 +97,7 @@ export class QueueMonitorService {
     @InjectQueue(QUEUES.DISCORD_INGEST) discordIngest: Queue,
     @InjectQueue(QUEUES.WHATSAPP_INGEST) whatsappIngest: Queue,
     @InjectQueue(QUEUES.MAESTRO_BRIDGE) maestroBridge: Queue,
+    @InjectQueue(QUEUES.WHATSAPP_COEXISTENCE) whatsappCoexistence: Queue,
   ) {
     this.queues = {
       [QUEUES.POST_PUBLISHING]: postPublishing,
@@ -111,6 +114,7 @@ export class QueueMonitorService {
       [QUEUES.DISCORD_INGEST]: discordIngest,
       [QUEUES.WHATSAPP_INGEST]: whatsappIngest,
       [QUEUES.MAESTRO_BRIDGE]: maestroBridge,
+      [QUEUES.WHATSAPP_COEXISTENCE]: whatsappCoexistence,
     };
   }
 

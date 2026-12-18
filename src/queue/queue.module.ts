@@ -34,6 +34,8 @@ export const QUEUES = {
   WORKSPACE_TZ_MOVE: 'workspace-tz-move',
   // One user's Sender.net marketing subscriber, brought in line (src/marketing).
   MARKETING_SYNC: 'marketing-sync',
+  // The one-time WhatsApp Business app contacts + history sync, started at connect.
+  WHATSAPP_COEXISTENCE: 'whatsapp-coexistence',
 } as const;
 
 @Module({
@@ -99,6 +101,7 @@ export const QUEUES = {
       { name: QUEUES.PLATFORM_STATUS },
       { name: QUEUES.WORKSPACE_TZ_MOVE },
       { name: QUEUES.MARKETING_SYNC },
+      { name: QUEUES.WHATSAPP_COEXISTENCE },
     ),
   ],
   providers: [RateLimiterService, WorkerDrainService],

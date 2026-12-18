@@ -9,9 +9,21 @@ import {
   WhatsAppApiError,
   WA_ERROR_PIN_MISMATCH,
 } from './whatsapp.service';
+import { InjectQueue } from '@nestjs/bullmq';
+import type { Queue } from 'bullmq';
 import { ChannelService, isChannelHealthy } from './channel.service';
 import { InboxService } from '../../inbox/inbox.service';
 import type { ChannelResponseDto } from '../dto/channel.dto';
+import { QUEUES } from '../../queue/queue.module';
+import {
+  initialCoexistenceState,
+  type OnboardingType,
+} from '../coexistence/coexistence.types';
+import {
+  COEXISTENCE_SYNC_JOB,
+  coexistenceSyncJobOptions,
+  type CoexistenceSyncJobData,
+} from '../coexistence/coexistence-sync.job';
 
 /**
  * Machine-readable marker on the 400 body. The client keys the "enter your PIN"
@@ -26,6 +38,11 @@ export interface EmbeddedSignupInput {
   /** Same — and Meta omits it entirely on `FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING`. */
   phoneNumberId?: string;
   pin?: string;
+  /**
+   * `business_app`: a number also used in the WhatsApp Business app (coexistence)
+   * — never registered, no PIN. Absent: Meta is asked which kind of number it is.
+   */
+  onboardingType?: OnboardingType;
 }
 
 @Injectable()
@@ -36,6 +53,8 @@ export class WhatsAppOnboardingService {
     private readonly whatsapp: WhatsAppService,
     private readonly channels: ChannelService,
     private readonly inbox: InboxService,
+    @InjectQueue(QUEUES.WHATSAPP_COEXISTENCE)
+    private readonly coexistenceQueue: Queue,
   ) {}
 
   /**
@@ -120,8 +139,18 @@ export class WhatsAppOnboardingService {
       `Embedded Signup resolved: waba=${wabaId} phone=${phoneNumberId}`,
     );
 
-    // 5. Register the phone number for Cloud API (idempotent).
-    await this.registerNumber(accessToken, phoneNumberId, input.pin);
+    // 5. Register the phone number for Cloud API (idempotent) — only for a number
+    //    that is NOT in the WhatsApp Business app. Registering a Business app
+    //    number would take it over from the app, and we never set a PIN on it.
+    const onboardingType = await this.resolveOnboardingType(
+      input,
+      accessToken,
+      phoneNumberId,
+    );
+    const isBusinessApp = onboardingType === 'business_app';
+    if (!isBusinessApp) {
+      await this.registerNumber(accessToken, phoneNumberId, input.pin);
+    }
 
     // 6. Subscribe our app to the WABA — BLOCKING. A channel that never
     //    receives webhooks is worse than a visible failure.
@@ -131,7 +160,8 @@ export class WhatsAppOnboardingService {
     //    same-workspace row reaching here is broken/expired — createChannel's
     //    reconnect branch refreshes it in place.
     const accountName = verifiedName || phoneNumberId;
-    return this.channels.createChannel(workspaceId, userId, {
+    const onboardedAt = new Date();
+    const channel = await this.channels.createChannel(workspaceId, userId, {
       platform: 'whatsapp',
       accountType: 'business_account',
       platformAccountId: phoneNumberId,
@@ -144,8 +174,67 @@ export class WhatsAppOnboardingService {
         wabaId,
         displayPhoneNumber: displayPhoneNumber ?? phoneNumberId,
         connectMethod: 'embedded_signup',
+        onboardingType,
+        ...(isBusinessApp && {
+          coexistence: initialCoexistenceState(onboardedAt),
+        }),
       },
     });
+
+    // 8. A Business app number starts its one-time contacts + history sync. A
+    //    queue failure must never fail the connect: the channel works without it.
+    if (isBusinessApp) {
+      await this.enqueueCoexistenceSync(channel.id, workspaceId, onboardedAt);
+    }
+    return channel;
+  }
+
+  /**
+   * The caller's choice wins. Without one, Meta says whether the number is also in
+   * the Business app; if that lookup fails we fall back to today's path
+   * (`new_number`, which registers) rather than failing the connect.
+   */
+  private async resolveOnboardingType(
+    input: EmbeddedSignupInput,
+    accessToken: string,
+    phoneNumberId: string,
+  ): Promise<OnboardingType> {
+    if (input.onboardingType) return input.onboardingType;
+    try {
+      const info = await this.whatsapp.getPhoneNumberPlatformInfo(
+        accessToken,
+        phoneNumberId,
+      );
+      return info.isOnBizApp ? 'business_app' : 'new_number';
+    } catch (err) {
+      this.logger.warn(
+        `Could not tell whether phone=${phoneNumberId} is in the Business app (${
+          (err as Error).message
+        }); treating it as a new number.`,
+      );
+      return 'new_number';
+    }
+  }
+
+  private async enqueueCoexistenceSync(
+    channelId: number,
+    workspaceId: string,
+    onboardedAt: Date,
+  ): Promise<void> {
+    try {
+      const data: CoexistenceSyncJobData = { channelId, workspaceId };
+      await this.coexistenceQueue.add(
+        COEXISTENCE_SYNC_JOB,
+        data,
+        coexistenceSyncJobOptions(channelId, onboardedAt),
+      );
+    } catch (err) {
+      this.logger.error(
+        `Could not enqueue the coexistence sync for channel=${channelId}: ${
+          (err as Error).message
+        }`,
+      );
+    }
   }
 
   /**
