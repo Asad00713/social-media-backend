@@ -4,7 +4,6 @@ import { WhatsAppIngestProcessor } from './whatsapp-ingest.processor';
 import type { WhatsAppIngestService } from '../services/whatsapp-ingest.service';
 import type { WhatsAppEchoIngestService } from '../services/whatsapp-echo-ingest.service';
 import type { WhatsAppContactsIngestService } from '../services/whatsapp-contacts-ingest.service';
-import type { WhatsAppHistoryIngestService } from '../services/whatsapp-history-ingest.service';
 import type { WhatsAppAccountUpdateService } from '../../channels/services/whatsapp-account-update.service';
 
 // The service is a mock; no database, no network. Both fetches are stubbed so
@@ -17,9 +16,6 @@ jest.mock('../services/whatsapp-echo-ingest.service', () => ({
 }));
 jest.mock('../services/whatsapp-contacts-ingest.service', () => ({
   WhatsAppContactsIngestService: class {},
-}));
-jest.mock('../services/whatsapp-history-ingest.service', () => ({
-  WhatsAppHistoryIngestService: class {},
 }));
 jest.mock('../../channels/services/whatsapp-account-update.service', () => ({
   WhatsAppAccountUpdateService: class {},
@@ -51,7 +47,6 @@ describe('WhatsAppIngestProcessor', () => {
   let ingest: { ingest: jest.Mock };
   let contactsIngest: { ingest: jest.Mock };
   let echoIngest: { ingest: jest.Mock };
-  let historyIngest: { ingest: jest.Mock };
   let accountUpdates: { apply: jest.Mock };
   let processor: WhatsAppIngestProcessor;
 
@@ -59,13 +54,11 @@ describe('WhatsAppIngestProcessor', () => {
     ingest = { ingest: jest.fn().mockResolvedValue(undefined) };
     contactsIngest = { ingest: jest.fn().mockResolvedValue(undefined) };
     echoIngest = { ingest: jest.fn().mockResolvedValue(undefined) };
-    historyIngest = { ingest: jest.fn().mockResolvedValue(undefined) };
     accountUpdates = { apply: jest.fn().mockResolvedValue(undefined) };
     processor = new WhatsAppIngestProcessor(
       ingest as unknown as WhatsAppIngestService,
       contactsIngest as unknown as WhatsAppContactsIngestService,
       echoIngest as unknown as WhatsAppEchoIngestService,
-      historyIngest as unknown as WhatsAppHistoryIngestService,
       accountUpdates as unknown as WhatsAppAccountUpdateService,
     );
   });
@@ -102,16 +95,18 @@ describe('WhatsAppIngestProcessor', () => {
     expect(contactsIngest.ingest).not.toHaveBeenCalled();
   });
 
-  it('whatsapp-history hands its payload to the history ingest only', async () => {
-    const payload = { object: 'whatsapp_business_account', entry: [] };
+  it('whatsapp-history is not handled here (it has its own queue): skipped, nothing called', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
     await expect(
-      processor.process(job('whatsapp-history', payload)),
+      processor.process(job('whatsapp-history', {})),
     ).resolves.toEqual({ ok: true });
-    expect(historyIngest.ingest).toHaveBeenCalledTimes(1);
-    expect(historyIngest.ingest).toHaveBeenCalledWith(payload);
     expect(ingest.ingest).not.toHaveBeenCalled();
     expect(echoIngest.ingest).not.toHaveBeenCalled();
     expect(contactsIngest.ingest).not.toHaveBeenCalled();
+    expect(accountUpdates.apply).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining('whatsapp-history'),
+    );
   });
 
   it('whatsapp-account-update hands its payload to the account updates only', async () => {
@@ -122,20 +117,13 @@ describe('WhatsAppIngestProcessor', () => {
     expect(accountUpdates.apply).toHaveBeenCalledTimes(1);
     expect(accountUpdates.apply).toHaveBeenCalledWith(payload);
     expect(ingest.ingest).not.toHaveBeenCalled();
-    expect(historyIngest.ingest).not.toHaveBeenCalled();
+    expect(echoIngest.ingest).not.toHaveBeenCalled();
   });
 
   it('a failing account update rejects, so the job retries', async () => {
     accountUpdates.apply.mockRejectedValue(new Error('db down'));
     await expect(
       processor.process(job('whatsapp-account-update', {})),
-    ).rejects.toThrow('db down');
-  });
-
-  it('a failing history ingest rejects, so the job retries', async () => {
-    historyIngest.ingest.mockRejectedValue(new Error('db down'));
-    await expect(
-      processor.process(job('whatsapp-history', {})),
     ).rejects.toThrow('db down');
   });
 

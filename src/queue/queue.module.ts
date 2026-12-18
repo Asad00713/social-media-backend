@@ -20,6 +20,8 @@ export const QUEUES = {
   TELEGRAM_INGEST: 'telegram-ingest',
   DISCORD_INGEST: 'discord-ingest',
   WHATSAPP_INGEST: 'whatsapp-ingest',
+  // The WhatsApp Business app history import, apart from live messages.
+  WHATSAPP_HISTORY: 'whatsapp-history',
   MAESTRO_BRIDGE: 'maestro-bridge',
   EVERGREEN_ROTATION: 'evergreen-rotation',
   FIRST_WEEK: 'first-week',
@@ -90,6 +92,7 @@ export const QUEUES = {
       { name: QUEUES.TELEGRAM_INGEST },
       { name: QUEUES.DISCORD_INGEST },
       { name: QUEUES.WHATSAPP_INGEST },
+      { name: QUEUES.WHATSAPP_HISTORY },
       { name: QUEUES.MAESTRO_BRIDGE },
       { name: QUEUES.EVERGREEN_ROTATION },
       { name: QUEUES.FIRST_WEEK },

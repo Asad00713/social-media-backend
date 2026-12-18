@@ -157,13 +157,19 @@ const payload = (...changes: object[]) => ({
 type AddCall = [
   string,
   { payload: unknown },
-  { attempts: number; deduplication?: { id: string; ttl: number } },
+  {
+    attempts: number;
+    removeOnComplete?: boolean;
+    removeOnFail?: number;
+    deduplication?: { id: string; ttl: number };
+  },
 ];
 
 describe('WebhooksController — WhatsApp coexistence routing', () => {
   let saved: Record<string, string | undefined>;
   let controller: WebhooksController;
   let ingestQueue: { add: jest.Mock };
+  let historyQueue: { add: jest.Mock };
   let maestroQueue: { add: jest.Mock };
   let templates: Record<string, jest.Mock>;
 
@@ -181,12 +187,14 @@ describe('WebhooksController — WhatsApp coexistence routing', () => {
       applyComponents: jest.fn().mockResolvedValue(undefined),
     };
     ingestQueue = { add: jest.fn().mockResolvedValue(undefined) };
+    historyQueue = { add: jest.fn().mockResolvedValue(undefined) };
     maestroQueue = { add: jest.fn().mockResolvedValue(undefined) };
     const queues: Record<string, unknown> = {
       [QUEUES.LEAD_INTAKE]: { add: jest.fn() },
       [QUEUES.SLACK_INGEST]: { add: jest.fn() },
       [QUEUES.TELEGRAM_INGEST]: { add: jest.fn() },
       [QUEUES.WHATSAPP_INGEST]: ingestQueue,
+      [QUEUES.WHATSAPP_HISTORY]: historyQueue,
       [QUEUES.MAESTRO_BRIDGE]: maestroQueue,
     };
     const moduleRef = await Test.createTestingModule({
@@ -234,18 +242,19 @@ describe('WebhooksController — WhatsApp coexistence routing', () => {
   }
 
   const ingestCalls = () => ingestQueue.add.mock.calls as AddCall[];
+  const historyCalls = () => historyQueue.add.mock.calls as AddCall[];
+  /** Every add on either WhatsApp queue, live first. */
+  const allCalls = () => [...ingestCalls(), ...historyCalls()];
   const dedupId = (call: AddCall) => call[2].deduplication?.id;
   const changeOf = (call: AddCall) =>
     (call[1].payload as { entry: { changes: { field: string }[] }[] }).entry[0]
       .changes;
 
-  it('one delivery with a messages and a history change is two jobs, each with only its own change', async () => {
+  it('one delivery with a messages and a history change is two jobs, each with only its own change, history on its own queue', async () => {
     await deliver(payload(messages('106'), history('106', 'wamid.LIVE')));
-    const calls = ingestCalls();
-    expect(calls.map((c) => c[0]).sort()).toEqual([
-      'whatsapp-history',
-      'whatsapp-ingest',
-    ]);
+    expect(ingestCalls().map((c) => c[0])).toEqual(['whatsapp-ingest']);
+    expect(historyCalls().map((c) => c[0])).toEqual(['whatsapp-history']);
+    const calls = allCalls();
     const [a, b] = calls;
     expect(dedupId(a)).toBeDefined();
     expect(dedupId(b)).toBeDefined();
@@ -256,30 +265,65 @@ describe('WebhooksController — WhatsApp coexistence routing', () => {
       expect(changes[0].field).toBe(
         call[0] === 'whatsapp-ingest' ? 'messages' : 'history',
       );
+      // Completed jobs are not kept: a history payload is megabytes. The
+      // dedup is TTL'd, so dropping the job does not reopen a replay.
       expect(call[2]).toEqual(
         expect.objectContaining({
           attempts: 3,
           backoff: { type: 'exponential', delay: 5000 },
+          removeOnComplete: true,
+          removeOnFail: 100,
+          deduplication: expect.objectContaining({
+            ttl: 24 * 60 * 60 * 1000,
+          }) as unknown,
         }),
       );
     }
   });
 
-  it('a history-only delivery is enqueued', async () => {
+  it('a history-only delivery goes to the history queue, never the live one', async () => {
     await deliver(payload(history('106')));
-    expect(ingestQueue.add).toHaveBeenCalledTimes(1);
-    expect(ingestCalls()[0][0]).toBe('whatsapp-history');
+    expect(historyQueue.add).toHaveBeenCalledTimes(1);
+    expect(historyCalls()[0][0]).toBe('whatsapp-history');
+    expect(ingestQueue.add).not.toHaveBeenCalled();
   });
 
   it.each([
     ['smb_message_echoes', echoes('106'), 'whatsapp-echoes'],
     ['smb_app_state_sync', stateSync('106'), 'whatsapp-state-sync'],
     ['account_update', accountUpdate, 'whatsapp-account-update'],
-  ])('%s becomes the %s job', async (_field, change, jobName) => {
-    await deliver(payload(change));
-    expect(ingestQueue.add).toHaveBeenCalledTimes(1);
-    expect(ingestCalls()[0][0]).toBe(jobName);
-    expect(maestroQueue.add).not.toHaveBeenCalled();
+  ])(
+    '%s becomes the %s job on the live queue',
+    async (_field, change, jobName) => {
+      await deliver(payload(change));
+      expect(ingestQueue.add).toHaveBeenCalledTimes(1);
+      expect(ingestCalls()[0][0]).toBe(jobName);
+      expect(ingestCalls()[0][2]).toEqual(
+        expect.objectContaining({ removeOnComplete: true, removeOnFail: 100 }),
+      );
+      expect(historyQueue.add).not.toHaveBeenCalled();
+      expect(maestroQueue.add).not.toHaveBeenCalled();
+    },
+  );
+
+  it('a mixed delivery: live changes on the live queue in order, history on its own', async () => {
+    await deliver(
+      payload(
+        messages('106'),
+        history('106'),
+        echoes('106'),
+        stateSync('106'),
+        accountUpdate,
+      ),
+    );
+    expect(ingestCalls().map((c) => c[0])).toEqual([
+      'whatsapp-ingest',
+      'whatsapp-echoes',
+      'whatsapp-state-sync',
+      'whatsapp-account-update',
+    ]);
+    expect(historyCalls().map((c) => c[0])).toEqual(['whatsapp-history']);
+    expect(changeOf(historyCalls()[0])[0].field).toBe('history');
   });
 
   it('the same wamid on a message, an echo and a history follow-up is three jobs', async () => {
@@ -290,7 +334,7 @@ describe('WebhooksController — WhatsApp coexistence routing', () => {
         history('106', 'wamid.B'),
       ),
     );
-    const ids = ingestCalls().map(dedupId);
+    const ids = allCalls().map(dedupId);
     expect(ids).toHaveLength(3);
     expect(new Set(ids).size).toBe(3);
   });
@@ -298,7 +342,7 @@ describe('WebhooksController — WhatsApp coexistence routing', () => {
   it('two history chunks sharing a first message id are not collapsed', async () => {
     await deliver(payload(history('106', 'wamid.A', 1)));
     await deliver(payload(history('106', 'wamid.A', 2)));
-    const [one, two] = ingestCalls();
+    const [one, two] = historyCalls();
     expect(dedupId(one)).not.toBe(dedupId(two));
   });
 
@@ -306,9 +350,12 @@ describe('WebhooksController — WhatsApp coexistence routing', () => {
     const body = payload(messages('106'), echoes('106'), history('106'));
     await deliver(body);
     await deliver(body);
-    const calls = ingestCalls();
-    expect(calls).toHaveLength(6);
-    expect(calls.slice(0, 3).map(dedupId)).toEqual(calls.slice(3).map(dedupId));
+    const live = ingestCalls();
+    const past = historyCalls();
+    expect(live).toHaveLength(4);
+    expect(past).toHaveLength(2);
+    expect(live.slice(0, 2).map(dedupId)).toEqual(live.slice(2).map(dedupId));
+    expect(dedupId(past[0])).toBe(dedupId(past[1]));
   });
 
   it('a template-only delivery enqueues no ingest job and still runs the template handlers', async () => {
@@ -357,6 +404,7 @@ describe('WebhooksController — WhatsApp coexistence routing', () => {
       await deliver(payload(history('999')));
       expect(maestroQueue.add).not.toHaveBeenCalled();
       expect(ingestQueue.add).not.toHaveBeenCalled();
+      expect(historyQueue.add).not.toHaveBeenCalled();
     });
 
     it('messages for it plus an echo for another number: the bridge once and the echo job once', async () => {

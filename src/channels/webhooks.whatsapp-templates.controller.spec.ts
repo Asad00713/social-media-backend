@@ -143,6 +143,7 @@ describe('WebhooksController — WhatsApp template fields', () => {
       [QUEUES.SLACK_INGEST]: { add: jest.fn() },
       [QUEUES.TELEGRAM_INGEST]: { add: jest.fn() },
       [QUEUES.WHATSAPP_INGEST]: ingestQueue,
+      [QUEUES.WHATSAPP_HISTORY]: { add: jest.fn() },
       [QUEUES.MAESTRO_BRIDGE]: maestroQueue,
     };
     const moduleRef = await Test.createTestingModule({

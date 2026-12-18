@@ -34,6 +34,7 @@ import { SlackIngestProcessor } from './processors/slack-ingest.processor';
 import { TelegramIngestProcessor } from './processors/telegram-ingest.processor';
 import { DiscordIngestProcessor } from './processors/discord-ingest.processor';
 import { WhatsAppIngestProcessor } from './processors/whatsapp-ingest.processor';
+import { WhatsAppHistoryProcessor } from './processors/whatsapp-history.processor';
 import { WhatsAppIngestService } from './services/whatsapp-ingest.service';
 import { WhatsAppMediaRehostService } from './services/whatsapp-media-rehost.service';
 import { WhatsAppMessageEditsService } from './services/whatsapp-message-edits.service';
@@ -110,6 +111,7 @@ import { BillingModule } from '../billing/billing.module';
       { name: QUEUES.TELEGRAM_INGEST },
       { name: QUEUES.DISCORD_INGEST },
       { name: QUEUES.WHATSAPP_INGEST },
+      { name: QUEUES.WHATSAPP_HISTORY },
       { name: QUEUES.MAESTRO_BRIDGE },
       { name: QUEUES.INBOX_LATER },
       { name: QUEUES.INBOX_RESYNC },
@@ -160,6 +162,7 @@ import { BillingModule } from '../billing/billing.module';
     WhatsAppContactsRepository,
     WhatsAppDeliveryStatusService,
     WhatsAppIngestProcessor,
+    WhatsAppHistoryProcessor,
     InboxPollProcessor,
     InboxPollScheduler,
     ScheduledMessagesService,

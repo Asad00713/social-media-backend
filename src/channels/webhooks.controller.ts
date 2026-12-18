@@ -93,6 +93,8 @@ export class WebhooksController {
     @InjectQueue(QUEUES.TELEGRAM_INGEST) private readonly telegramQueue: Queue,
     @InjectQueue(QUEUES.WHATSAPP_INGEST)
     private readonly whatsappIngestQueue: Queue,
+    @InjectQueue(QUEUES.WHATSAPP_HISTORY)
+    private readonly whatsappHistoryQueue: Queue,
     @InjectQueue(QUEUES.MAESTRO_BRIDGE)
     private readonly maestroBridgeQueue: Queue,
     // WhatsAppTemplatesModule -> ChannelsModule -> (forwardRef) InboxModule,
@@ -339,15 +341,27 @@ export class WebhooksController {
       // One failing add must not cost the changes after it.
       for (const change of forInbox) {
         try {
+          // History has a queue of its own: one import is thousands of rows
+          // plus serial media downloads, and on the shared queue it held up
+          // every tenant's live messages behind it. Messages, echoes, contacts
+          // and account updates stay together: their order matters.
+          const queue =
+            change.field === 'history'
+              ? this.whatsappHistoryQueue
+              : this.whatsappIngestQueue;
           // The ingest is idempotent on its own keys; the dedup stops a replay
           // redoing the work. The field and every id are in the key, so the
-          // same wamid on two fields stays two jobs.
-          await this.whatsappIngestQueue.add(
+          // same wamid on two fields stays two jobs. The dedup is the TTL'd
+          // kind, so completed jobs are not kept: a history payload is
+          // megabytes, and Redis would hold every one of them.
+          await queue.add(
             WHATSAPP_INGEST_JOB[change.field],
             { payload: change.payload },
             {
               attempts: 3,
               backoff: { type: 'exponential', delay: 5000 },
+              removeOnComplete: true,
+              removeOnFail: 100,
               ...whatsappChangeDedup(change.field, dedupKeysOf(change)),
             },
           );
