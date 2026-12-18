@@ -42,8 +42,7 @@ export type ConversationResyncJob =
     }
   | { type: 'rekey'; workspaceId: string; fromKey: string; toKey: string };
 
-const sha1 = (s: string): string =>
-  createHash('sha1').update(s).digest('hex');
+const sha1 = (s: string): string => createHash('sha1').update(s).digest('hex');
 
 /** Thread keys contain `:`, which BullMQ forbids in a job id, so hash them. */
 export const resyncJobId = (workspaceId: string, threadKey: string): string =>

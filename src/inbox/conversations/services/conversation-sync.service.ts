@@ -405,12 +405,7 @@ export class ConversationSyncService {
           lastOutboundAt: toDate(p.last_outbound_at),
         }
       : null;
-    const { next, reopened } = applyLifecycle(
-      prev,
-      facts,
-      intent,
-      now,
-    );
+    const { next, reopened } = applyLifecycle(prev, facts, intent, now);
 
     const lastSnippet = f.latest_text;
     const lastAuthorLabel = f.latest_author_name ?? f.latest_author_handle;

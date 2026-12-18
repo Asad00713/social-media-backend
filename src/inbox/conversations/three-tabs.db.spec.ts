@@ -77,7 +77,9 @@ function mutations(db: DbType) {
     new ConversationPresenter(db),
     new WorkspaceRoleService(db),
     fake<InboxNotifyService>({ assigned: jest.fn() }),
-    fake<LaterWakeService>({ schedule: jest.fn().mockResolvedValue(undefined) }),
+    fake<LaterWakeService>({
+      schedule: jest.fn().mockResolvedValue(undefined),
+    }),
     realtime,
   );
 }
@@ -120,7 +122,10 @@ describeInboxDb('Inbox tabs All | Later | Scheduled', () => {
       const open = await seedConv(client, workspaceId, ch);
       await seedConv(client, workspaceId, ch, { status: 'later' });
       await seedConv(client, workspaceId, ch, { archived: true });
-      const svc = new ConversationListService(db, new ConversationPresenter(db));
+      const svc = new ConversationListService(
+        db,
+        new ConversationPresenter(db),
+      );
       const res = await svc.list(workspaceId, ownerId, q(), NOW);
       expect(res.rows.map((r) => r.id)).toEqual([open]);
       expect(res.rows[0].status).toBe('open');
@@ -133,7 +138,10 @@ describeInboxDb('Inbox tabs All | Later | Scheduled', () => {
       const legacy = await seedConv(client, workspaceId, ch, {
         status: 'done',
       });
-      const svc = new ConversationListService(db, new ConversationPresenter(db));
+      const svc = new ConversationListService(
+        db,
+        new ConversationPresenter(db),
+      );
       const res = await svc.list(workspaceId, ownerId, q(), NOW);
       expect(res.rows.map((r) => r.id)).toEqual([legacy]);
       expect(res.rows[0]).toMatchObject({
@@ -152,7 +160,10 @@ describeInboxDb('Inbox tabs All | Later | Scheduled', () => {
       const later = await seedConv(client, workspaceId, ch, {
         status: 'later',
       });
-      const svc = new ConversationListService(db, new ConversationPresenter(db));
+      const svc = new ConversationListService(
+        db,
+        new ConversationPresenter(db),
+      );
       const res = await svc.list(
         workspaceId,
         ownerId,

@@ -298,9 +298,7 @@ describe('list_conversations', () => {
   it.each(['done', 'to_reply'])('view %s asks for all', async (view) => {
     const calls: Call[] = [];
     await tool('list_conversations', {}, calls).handler({ view }, CTX);
-    expect(calls[0].args[2]).toEqual(
-      expect.objectContaining({ view: 'all' }),
-    );
+    expect(calls[0].args[2]).toEqual(expect.objectContaining({ view: 'all' }));
   });
 
   it('only an open unread row suggests a reply', async () => {

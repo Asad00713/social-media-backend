@@ -158,14 +158,12 @@ describe('InboxController reply routes', () => {
       .send({ name: 'tpl', language: 'en', markDone: true })
       .expect(201);
     expect(res.body).toEqual({ ...LEGACY_DM, entry: ENTRY, row: ROW });
-    expect(inbox.sendDmTemplate).toHaveBeenCalledWith(
-      WS,
-      'user-1',
-      '7:conv',
-      { name: 'tpl', language: 'en' },
-      {},
-    );
-    expect(arg(inbox.sendDmTemplate, 4)).not.toHaveProperty('markDone');
+    expect(inbox.sendDmTemplate).toHaveBeenCalledWith(WS, 'user-1', '7:conv', {
+      name: 'tpl',
+      language: 'en',
+    });
+    // A send changes no status (0111): no options travel, markDone included.
+    expect(inbox.sendDmTemplate.mock.calls[0]).toHaveLength(4);
   });
 
   describe('template send and the WhatsApp tester gate (R1)', () => {

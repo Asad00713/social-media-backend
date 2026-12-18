@@ -244,9 +244,7 @@ export function createInboxTools(deps: InboxToolDeps): AgentToolDefinition[] {
         view: z
           .enum(VIEWS)
           .optional()
-          .describe(
-            'The Inbox tab: all (default), later or scheduled.',
-          ),
+          .describe('The Inbox tab: all (default), later or scheduled.'),
         type: z
           .enum(TYPES)
           .optional()

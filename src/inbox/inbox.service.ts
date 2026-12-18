@@ -3555,7 +3555,6 @@ export class InboxService {
       language?: string;
       values?: TemplateSendValues;
     },
-    opts: SendOptions = {},
   ): Promise<DmMessageDto> {
     await this.assertWorkspaceAccess(workspaceId, userId);
     const { channelId, conversationId } = this.decodeDmThreadKey(threadKey);

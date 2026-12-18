@@ -10,7 +10,12 @@ import {
   MaxLength,
   Min,
 } from 'class-validator';
-import { LEGACY_VIEWS, type InboxSort, type InboxType, type InboxView } from './contract';
+import {
+  LEGACY_VIEWS,
+  type InboxSort,
+  type InboxType,
+  type InboxView,
+} from './contract';
 
 const VIEWS = ['all', 'later', 'scheduled'] as const;
 

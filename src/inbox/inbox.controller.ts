@@ -378,7 +378,6 @@ export class InboxController {
         language: dto.language,
         values: dto.values,
       },
-      toSendOptions(dto),
     );
     return {
       ...sent,
