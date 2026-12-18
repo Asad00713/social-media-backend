@@ -4357,4 +4357,41 @@ export class InboxService {
     });
     return true;
   }
+
+  /**
+   * Gives the customer's inbound messages in the named DM conversations the
+   * name saved for them in the WhatsApp Business app, so a conversation that
+   * already exists shows the contact's name and not the profile name or the
+   * number. Only inbound rows (`from_me` is false) carry the customer's name,
+   * and a row that already holds `name` is left alone. The threads that changed
+   * are resynced so the list and the header catch up. Returns the rows changed.
+   */
+  async renameDmParticipant(i: {
+    workspaceId: string;
+    channelId: number;
+    conversationIds: string[];
+    name: string;
+  }): Promise<number> {
+    if (i.conversationIds.length === 0) return 0;
+    const rows = await db
+      .update(inboxItems)
+      .set({ authorDisplayName: i.name, updatedAt: new Date() })
+      .where(
+        and(
+          eq(inboxItems.workspaceId, i.workspaceId),
+          eq(inboxItems.channelId, i.channelId),
+          eq(inboxItems.type, 'dm'),
+          eq(inboxItems.fromMe, false),
+          inArray(inboxItems.conversationId, i.conversationIds),
+          sql`${inboxItems.authorDisplayName} IS DISTINCT FROM ${i.name}`,
+        ),
+      )
+      .returning({ threadKey: inboxItems.threadKey });
+    if (rows.length === 0) return 0;
+
+    const keys = new Set<string>();
+    for (const r of rows) if (r.threadKey) keys.add(r.threadKey);
+    if (keys.size > 0) await this.resync.syncOrEnqueue(i.workspaceId, keys);
+    return rows.length;
+  }
 }

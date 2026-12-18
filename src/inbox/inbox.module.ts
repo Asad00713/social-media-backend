@@ -35,6 +35,8 @@ import { TelegramIngestProcessor } from './processors/telegram-ingest.processor'
 import { DiscordIngestProcessor } from './processors/discord-ingest.processor';
 import { WhatsAppIngestProcessor } from './processors/whatsapp-ingest.processor';
 import { WhatsAppIngestService } from './services/whatsapp-ingest.service';
+import { WhatsAppContactsIngestService } from './services/whatsapp-contacts-ingest.service';
+import { WhatsAppContactsRepository } from './repositories/whatsapp-contacts.repository';
 import { WhatsAppDeliveryStatusService } from './services/whatsapp-delivery-status.service';
 import { InboxPollProcessor } from './processors/inbox-poll.processor';
 import { InboxPollScheduler } from './schedulers/inbox-poll.scheduler';
@@ -146,6 +148,8 @@ import { BillingModule } from '../billing/billing.module';
     TelegramIngestProcessor,
     DiscordIngestProcessor,
     WhatsAppIngestService,
+    WhatsAppContactsIngestService,
+    WhatsAppContactsRepository,
     WhatsAppDeliveryStatusService,
     WhatsAppIngestProcessor,
     InboxPollProcessor,

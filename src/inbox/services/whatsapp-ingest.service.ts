@@ -4,6 +4,7 @@ import { ChannelService } from '../../channels/services/channel.service';
 import { WhatsAppService } from '../../channels/services/whatsapp.service';
 import { CloudflareR2Service } from '../../media/cloudflare-r2.service';
 import { parseWhatsAppMessages } from '../../channels/services/whatsapp-webhook.util';
+import { WhatsAppContactsRepository } from '../repositories/whatsapp-contacts.repository';
 
 @Injectable()
 export class WhatsAppIngestService {
@@ -14,19 +15,57 @@ export class WhatsAppIngestService {
     private readonly channelService: ChannelService,
     private readonly whatsapp: WhatsAppService,
     private readonly r2: CloudflareR2Service,
+    private readonly contacts: WhatsAppContactsRepository,
   ) {}
 
   async ingest(payload: any): Promise<void> {
-    for (const m of parseWhatsAppMessages(payload)) {
+    const messages = parseWhatsAppMessages(payload);
+    // One lookup per channel per payload, not one per message.
+    const namesByChannel = new Map<number, Map<string, string>>();
+    const channelOf = new Map<
+      string,
+      Awaited<ReturnType<InboxService['findChannelByPlatformAccount']>>
+    >();
+    for (const m of messages) {
+      if (!channelOf.has(m.phoneNumberId)) {
+        channelOf.set(
+          m.phoneNumberId,
+          await this.inbox.findChannelByPlatformAccount(
+            'whatsapp',
+            m.phoneNumberId,
+          ),
+        );
+      }
+    }
+    const keysByChannel = new Map<number, Set<string>>();
+    for (const m of messages) {
+      const channel = channelOf.get(m.phoneNumberId);
+      if (!channel || !m.fromWaId) continue;
+      const keys = keysByChannel.get(channel.id) ?? new Set<string>();
+      keys.add(m.fromWaId);
+      keysByChannel.set(channel.id, keys);
+    }
+    for (const [channelId, keys] of keysByChannel) {
+      try {
+        namesByChannel.set(
+          channelId,
+          await this.contacts.namesFor(channelId, [...keys]),
+        );
+      } catch (err) {
+        // A name is a nicety: never lose the message because it failed.
+        this.logger.warn(
+          `WhatsApp contact names unavailable for channel ${channelId}: ${(err as Error).message}`,
+        );
+      }
+    }
+
+    for (const m of messages) {
       // Single-channel resolution is intentional here (no cross-workspace
       // fan-out): WhatsApp phone numbers are enforced globally unique at connect
       // time — Embedded Signup rejects a phone_number_id another workspace
       // already owns — so a number maps to exactly one channel. Fanning out would
       // also re-download the same media per channel for zero benefit.
-      const channel = await this.inbox.findChannelByPlatformAccount(
-        'whatsapp',
-        m.phoneNumberId,
-      );
+      const channel = channelOf.get(m.phoneNumberId);
       if (!channel) {
         this.logger.warn(
           `No whatsapp channel for phone_number_id=${m.phoneNumberId}; dropping message ${m.messageId}`,
@@ -42,7 +81,11 @@ export class WhatsAppIngestService {
         platformItemId: m.messageId,
         authorPlatformId: m.fromWaId,
         authorHandle: m.fromWaId ? `+${m.fromWaId}` : undefined,
-        authorDisplayName: m.authorName ?? `+${m.fromWaId}`,
+        // The name saved in the Business app wins over the profile name.
+        authorDisplayName:
+          namesByChannel.get(channel.id)?.get(m.fromWaId) ??
+          m.authorName ??
+          `+${m.fromWaId}`,
         fromMe: false,
         platformCreatedAt: m.timestamp,
         metadata: m.referral ? { referral: m.referral } : undefined,
