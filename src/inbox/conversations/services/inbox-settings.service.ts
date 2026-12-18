@@ -11,7 +11,6 @@ import {
 import type { UpdateInboxSettingsDto } from '../dto/inbox-settings.dto';
 
 export interface InboxSettings {
-  markDoneOnReply: boolean;
   defaultLater: InboxDefaultLater;
   notify: InboxNotify;
   replyWindowWarnings: boolean;
@@ -19,15 +18,14 @@ export interface InboxSettings {
 }
 
 export const DEFAULT_INBOX_SETTINGS: InboxSettings = {
-  markDoneOnReply: true,
   defaultLater: 'tomorrow',
   notify: 'assigned_and_mentions',
   replyWindowWarnings: true,
   aiQuickReplies: true,
 };
 
+/** The keys a PUT writes. `markDoneOnReply` is accepted by the DTO and ignored. */
 const KEYS = [
-  'markDoneOnReply',
   'defaultLater',
   'notify',
   'replyWindowWarnings',
@@ -36,7 +34,6 @@ const KEYS = [
 
 function toSettings(row: InboxUserSettingsRow): InboxSettings {
   return {
-    markDoneOnReply: row.markDoneOnReply,
     defaultLater: row.defaultLater,
     notify: row.notify,
     replyWindowWarnings: row.replyWindowWarnings,

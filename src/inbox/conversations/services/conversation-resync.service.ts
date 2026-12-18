@@ -13,14 +13,15 @@ import { InboxRealtimeService } from './inbox-realtime.service';
 /** The authored outbound intent, JSON-safe (a retried first sync needs it, N5). */
 export interface OutboundIntentPayload {
   userId: string;
-  markDone: boolean;
   at: string;
+  /** @deprecated written by jobs queued before Done was removed; ignored. */
+  markDone?: boolean;
 }
 
 /**
- * An old-route status change (`updateStatus`/`updateThreadStatus`). The status
- * itself lives on the item rows, so only the actor travels. Without it the
- * retry would run a plain refresh and never apply the Done/reopen.
+ * Written only by jobs queued before Done was removed (0111): an old-route
+ * status change. It is replayed as a plain refresh, because no status follows
+ * the item rows any more.
  */
 export interface LegacyStatusIntentPayload {
   kind: 'legacy_status';
@@ -75,16 +76,8 @@ const errMsg = (err: unknown): string =>
 export function intentPayloadOf(
   intent: SyncIntent | undefined,
 ): ResyncIntentPayload | undefined {
-  if (!intent) return undefined;
-  if (intent.kind === 'legacy_status') {
-    return { kind: 'legacy_status', userId: intent.userId };
-  }
-  if (intent.kind !== 'outbound') return undefined;
-  return {
-    userId: intent.userId,
-    markDone: intent.markDone,
-    at: intent.at.toISOString(),
-  };
+  if (!intent || intent.kind !== 'outbound') return undefined;
+  return { userId: intent.userId, at: intent.at.toISOString() };
 }
 
 /**
@@ -199,14 +192,10 @@ export class ConversationResyncService {
 }
 
 function intentOfPayload(p: ResyncIntentPayload | undefined): SyncIntent {
-  if (!p) return { kind: 'refresh' };
-  if ('kind' in p) return { kind: 'legacy_status', userId: p.userId };
-  return {
-    kind: 'outbound',
-    userId: p.userId,
-    markDone: p.markDone,
-    at: new Date(p.at),
-  };
+  // An old legacy_status job: no status follows the item rows any more.
+  if (!p || 'kind' in p) return { kind: 'refresh' };
+  // An old job may still carry markDone; it is not read.
+  return { kind: 'outbound', userId: p.userId, at: new Date(p.at) };
 }
 
 @Processor(QUEUES.INBOX_RESYNC)

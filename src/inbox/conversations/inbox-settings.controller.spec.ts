@@ -90,6 +90,13 @@ describe('InboxSettingsController over HTTP', () => {
     });
   });
 
+  it('accepts markDoneOnReply from the old frontend (ignored)', async () => {
+    await request(app.getHttpServer())
+      .put(url)
+      .send({ markDoneOnReply: false })
+      .expect(200);
+  });
+
   it.each<[Record<string, unknown>, string]>([
     [{ notify: 'loud' }, 'bad enum'],
     [{ defaultLater: 'never' }, 'bad enum'],
