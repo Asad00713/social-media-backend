@@ -3,6 +3,7 @@ import {
   MetaGraphError,
   WhatsAppApiError,
   isMetaGraphError,
+  isTransientMetaGraphError,
   metaGraphErrorFrom,
   metaNetworkError,
   whatsappGraphBase,
@@ -120,5 +121,44 @@ describe('isMetaGraphError', () => {
     expect(isMetaGraphError(metaNetworkError('x'))).toBe(true);
     expect(isMetaGraphError(new WhatsAppApiError('x', 1))).toBe(false);
     expect(isMetaGraphError(new Error('x'))).toBe(false);
+  });
+});
+
+describe('isTransientMetaGraphError', () => {
+  const graphError = (httpStatus: number, code: number | null) =>
+    new MetaGraphError({
+      httpStatus,
+      code,
+      subcode: null,
+      type: null,
+      message: 'x',
+      userTitle: null,
+      userMessage: null,
+      fbtraceId: null,
+    });
+
+  it('is true for a call with no HTTP response (network, timeout)', () => {
+    expect(isTransientMetaGraphError(metaNetworkError('reset'))).toBe(true);
+  });
+  it('is true for a 5xx', () => {
+    expect(isTransientMetaGraphError(graphError(500, null))).toBe(true);
+    expect(isTransientMetaGraphError(graphError(503, 100))).toBe(true);
+  });
+  it.each([1, 2, 4, 17, 341, 613, 80007, 130429, 131000])(
+    'is true for throttling or temporary code %p',
+    (code) => {
+      expect(isTransientMetaGraphError(graphError(400, code))).toBe(true);
+    },
+  );
+  it('is false for a plain bad request (code 100)', () => {
+    expect(isTransientMetaGraphError(graphError(400, 100))).toBe(false);
+    expect(isTransientMetaGraphError(graphError(400, null))).toBe(false);
+  });
+  it('is false for anything that is not a MetaGraphError', () => {
+    expect(isTransientMetaGraphError(new Error('boom'))).toBe(false);
+    expect(isTransientMetaGraphError(new WhatsAppApiError('x', 130429))).toBe(
+      false,
+    );
+    expect(isTransientMetaGraphError(undefined)).toBe(false);
   });
 });

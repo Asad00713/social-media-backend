@@ -133,3 +133,25 @@ export function metaNetworkError(err: unknown): MetaGraphError {
 export function isMetaGraphError(err: unknown): err is MetaGraphError {
   return err instanceof MetaGraphError;
 }
+
+/**
+ * Graph error codes worth retrying: rate limits and throttling (4, 17, 341,
+ * 613, 80007, 130429) and Meta's own temporary faults (1, 2, 131000).
+ */
+export const TRANSIENT_GRAPH_CODES: ReadonlySet<number> = new Set([
+  1, 2, 4, 17, 341, 613, 80007, 130429, 131000,
+]);
+
+/**
+ * True when the same call may succeed later: no HTTP response at all (network,
+ * timeout), a 5xx, or a code in `TRANSIENT_GRAPH_CODES`. Anything else (a bad
+ * request, a permission, an expired token) will fail the same way again.
+ */
+export function isTransientMetaGraphError(err: unknown): boolean {
+  return (
+    isMetaGraphError(err) &&
+    (err.httpStatus === 0 ||
+      err.httpStatus >= 500 ||
+      TRANSIENT_GRAPH_CODES.has(err.code ?? -1))
+  );
+}
