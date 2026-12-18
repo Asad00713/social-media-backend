@@ -42,8 +42,8 @@ function placeholderKindOf(
  *
  * Every row goes through `importDms` / `attachImportedMedia`, never `upsertDm`:
  * history is old, so it must not notify anyone, raise unread, open a reply
- * window or reopen a thread. A history row never overwrites a live row with the
- * same id (`importDms` is DO NOTHING).
+ * window or bring a Later conversation back to All. A history row never
+ * overwrites a live row with the same id (`importDms` is DO NOTHING).
  *
  * Every write is idempotent, so a retried job is safe. Progress is recorded
  * only after the rows are stored, so a failed write is retried before the

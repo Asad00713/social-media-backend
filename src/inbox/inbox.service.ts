@@ -4147,10 +4147,12 @@ export class InboxService {
    * Bulk-insert imported history rows (WhatsApp Business app coexistence).
    *
    * Imported rows are OLD: they never notify, never emit a realtime / timeline
-   * event, never raise unread (stored `done` inbound, `replied` outbound), and
-   * `ON CONFLICT DO NOTHING` means a history row can never overwrite a live row
-   * that already holds the same (channel_id, platform_item_id). One resync per
-   * call, only for the threads that actually gained a row.
+   * event, never raise unread (item status `done` inbound, `replied` outbound:
+   * inbox_items.status, not the conversation's open | later, which this never
+   * writes), and `ON CONFLICT DO NOTHING` means a history row can never
+   * overwrite a live row that already holds the same (channel_id,
+   * platform_item_id). One resync per call, only for the threads that actually
+   * gained a row.
    */
   async importDms(
     workspaceId: string,

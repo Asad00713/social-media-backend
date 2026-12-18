@@ -5,7 +5,9 @@ import { inboxItems } from '../../drizzle/schema/inbox.schema';
  * Imported history (WhatsApp Business app coexistence `history` webhook) is
  * stored as ordinary inbox_items with `metadata.imported = true`. Those rows are
  * old: they must never open a reply window, count as unread / needs-reply, or
- * move or reopen a conversation. `last_message_at` may still move.
+ * move a conversation between All and Later (a newer inbound is what wakes a
+ * Later-until-reply, so they stay out of `last_inbound_at`). `last_message_at`
+ * may still move.
  */
 export const IMPORTED_METADATA_KEY = 'imported';
 
