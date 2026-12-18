@@ -195,8 +195,9 @@ export class WhatsAppOnboardingService {
 
   /**
    * Meta's answer decides; the client's `onboardingType` is only a hint. If Meta
-   * cannot be asked we fall back to the hint, and with no hint to today's path
-   * (`new_number`, which registers). A hint that disagrees with Meta is logged.
+   * cannot be asked, or answers without the `is_on_biz_app` flag (`null`), we
+   * fall back to the hint, and with no hint to today's path (`new_number`,
+   * which registers). A hint that disagrees with Meta is logged.
    */
   private async resolveOnboardingType(
     input: EmbeddedSignupInput,
@@ -209,6 +210,13 @@ export class WhatsAppOnboardingService {
         accessToken,
         phoneNumberId,
       );
+      if (info.isOnBizApp === null) {
+        const fallback: OnboardingType = hint ?? 'new_number';
+        this.logger.warn(
+          `Meta did not say whether phone=${phoneNumberId} is in the Business app; using ${fallback}.`,
+        );
+        return fallback;
+      }
       const fromMeta: OnboardingType = info.isOnBizApp
         ? 'business_app'
         : 'new_number';

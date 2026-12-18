@@ -531,6 +531,31 @@ describe('WhatsAppOnboardingService.completeEmbeddedSignup — Business app numb
     expect(queue.add).toHaveBeenCalledTimes(1);
   });
 
+  // A 200 without the flag (`{}`) is unknown, not "off the app": treated like a
+  // failed lookup, so the hint decides and only no hint falls to register.
+  it('does not register when Meta answers {} and the hint says business_app', async () => {
+    const { service, whatsapp, channels, queue } = makeService({
+      whatsapp: { getPhoneNumberPlatformInfo: jest.fn().mockResolvedValue({ isOnBizApp: null, platformType: null }) },
+    });
+    await service.completeEmbeddedSignup('ws-A', 'u1', { ...input, onboardingType: 'business_app' });
+
+    expect(whatsapp.registerPhoneNumber).not.toHaveBeenCalled();
+    const meta = channels.createChannel.mock.calls[0][2].metadata;
+    expect(meta.onboardingType).toBe('business_app');
+    expect(queue.add).toHaveBeenCalledTimes(1);
+  });
+
+  it('registers when Meta answers {} and no hint was sent', async () => {
+    const { service, whatsapp, channels, queue } = makeService({
+      whatsapp: { getPhoneNumberPlatformInfo: jest.fn().mockResolvedValue({ isOnBizApp: null, platformType: null }) },
+    });
+    await service.completeEmbeddedSignup('ws-A', 'u1', input);
+
+    expect(whatsapp.registerPhoneNumber).toHaveBeenCalledWith('biz', '111', '000000');
+    expect(channels.createChannel.mock.calls[0][2].metadata.onboardingType).toBe('new_number');
+    expect(queue.add).not.toHaveBeenCalled();
+  });
+
   it('falls back to the new_number hint when the platform lookup throws', async () => {
     const { service, whatsapp, queue } = makeService({
       whatsapp: { getPhoneNumberPlatformInfo: jest.fn().mockRejectedValue(new Error('graph down')) },

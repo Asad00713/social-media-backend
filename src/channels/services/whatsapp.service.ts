@@ -313,11 +313,15 @@ export class WhatsAppService {
    * Whether the number is also used in the WhatsApp Business app (coexistence).
    * Read after Embedded Signup when the browser did not tell us which kind of
    * number was connected.
+   *
+   * `isOnBizApp` is `null` when Meta's answer has no boolean flag: a missing
+   * flag is "unknown", not "not on the app". Reading it as false sent a
+   * Business-app number to `/register`.
    */
   async getPhoneNumberPlatformInfo(
     accessToken: string,
     phoneNumberId: string,
-  ): Promise<{ isOnBizApp: boolean; platformType: string | null }> {
+  ): Promise<{ isOnBizApp: boolean | null; platformType: string | null }> {
     const res = await this.graphFetch(
       `${whatsappGraphBase()}/${phoneNumberId}?fields=is_on_biz_app,platform_type`,
       { headers: { Authorization: `Bearer ${accessToken}` } },
@@ -334,7 +338,8 @@ export class WhatsAppService {
       );
     }
     return {
-      isOnBizApp: data?.is_on_biz_app === true,
+      isOnBizApp:
+        typeof data?.is_on_biz_app === 'boolean' ? data.is_on_biz_app : null,
       platformType:
         typeof data?.platform_type === 'string' ? data.platform_type : null,
     };

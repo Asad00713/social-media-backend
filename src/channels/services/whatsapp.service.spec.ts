@@ -427,17 +427,37 @@ describe('WhatsAppService — Business app coexistence calls', () => {
     expect((init as any).headers.Authorization).toBe('Bearer tok');
   });
 
-  it('getPhoneNumberPlatformInfo reads a missing flag as not on the app', async () => {
+  it('getPhoneNumberPlatformInfo reads a missing flag as unknown (null), not as off the app', async () => {
     jest.spyOn(global, 'fetch' as any).mockResolvedValue({
       ok: true,
       json: async () => ({ id: '106' }),
     } as any);
     await expect(svc.getPhoneNumberPlatformInfo('tok', '106')).resolves.toEqual(
       {
-        isOnBizApp: false,
+        isOnBizApp: null,
         platformType: null,
       },
     );
+  });
+
+  it('getPhoneNumberPlatformInfo reads a non-boolean flag as unknown too', async () => {
+    jest.spyOn(global, 'fetch' as any).mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: '106', is_on_biz_app: 'true' }),
+    } as any);
+    await expect(
+      svc.getPhoneNumberPlatformInfo('tok', '106'),
+    ).resolves.toMatchObject({ isOnBizApp: null });
+  });
+
+  it('getPhoneNumberPlatformInfo keeps an explicit false', async () => {
+    jest.spyOn(global, 'fetch' as any).mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: '106', is_on_biz_app: false }),
+    } as any);
+    await expect(
+      svc.getPhoneNumberPlatformInfo('tok', '106'),
+    ).resolves.toMatchObject({ isOnBizApp: false });
   });
 
   it('getPhoneNumberPlatformInfo throws a typed MetaGraphError on a Graph error', async () => {
