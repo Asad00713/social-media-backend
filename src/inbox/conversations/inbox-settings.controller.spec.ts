@@ -33,7 +33,9 @@ describe('InboxSettingsController over HTTP', () => {
         PlanFeatureGuard,
         {
           provide: SubscriptionLookupService,
-          useValue: { findByWorkspaceId: () => Promise.resolve({ planCode: 'MAX' }) },
+          useValue: {
+            findByWorkspaceId: () => Promise.resolve({ planCode: 'MAX' }),
+          },
         },
         WorkspaceRoleGuard,
         { provide: WorkspaceRoleService, useValue: roles },
@@ -88,6 +90,13 @@ describe('InboxSettingsController over HTTP', () => {
     expect(settings.update).toHaveBeenCalledWith('user-1', WS, {
       aiQuickReplies: false,
     });
+  });
+
+  it('accepts markDoneOnReply from the old frontend (ignored)', async () => {
+    await request(app.getHttpServer())
+      .put(url)
+      .send({ markDoneOnReply: false })
+      .expect(200);
   });
 
   it.each<[Record<string, unknown>, string]>([

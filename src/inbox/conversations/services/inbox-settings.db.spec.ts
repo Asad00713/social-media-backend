@@ -76,13 +76,25 @@ describeInboxDb('InboxSettingsService', () => {
       const { workspaceId, ownerId } = await seedWorkspace(client);
       const b = await seedMember(client, workspaceId, 'MEMBER');
       const svc = new InboxSettingsService(db);
-      await svc.update(b, workspaceId, { markDoneOnReply: false });
+      await svc.update(b, workspaceId, { aiQuickReplies: false });
       const map = await svc.getMany([ownerId, b], workspaceId);
       expect(map.get(ownerId)).toEqual(DEFAULT_INBOX_SETTINGS);
       expect(map.get(b)).toEqual({
         ...DEFAULT_INBOX_SETTINGS,
-        markDoneOnReply: false,
+        aiQuickReplies: false,
       });
       expect((await svc.getMany([], workspaceId)).size).toBe(0);
+    }));
+
+  it('markDoneOnReply is ignored and never returned (Done removed)', () =>
+    withInboxDb(async (db, client) => {
+      const { workspaceId, ownerId } = await seedWorkspace(client);
+      const svc = new InboxSettingsService(db);
+      const out = await svc.update(ownerId, workspaceId, {
+        markDoneOnReply: false,
+      });
+      expect(out).toEqual(DEFAULT_INBOX_SETTINGS);
+      expect('markDoneOnReply' in out).toBe(false);
+      expect(await count(client)).toBe(0);
     }));
 });

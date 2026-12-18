@@ -7,7 +7,7 @@ import {
 
 const ID = '11111111-1111-4111-8111-111111111111';
 const good: ConversationCursor = {
-  v: 'to_reply',
+  v: 'all',
   s: 'newest',
   k: '2026-10-26T10:00:00.123456Z',
   id: ID,
@@ -21,25 +21,17 @@ describe('conversation list cursor', () => {
   it('round-trips', () => {
     const raw = encodeConversationCursor(good);
     expect(raw).toMatch(/^[A-Za-z0-9_-]+$/);
-    expect(decodeConversationCursor(raw, 'to_reply', 'newest')).toEqual(good);
+    expect(decodeConversationCursor(raw, 'all', 'newest')).toEqual(good);
   });
 
   it('accepts millisecond keys and the inf key', () => {
     const ms = { ...good, k: '2026-10-26T10:00:00.123Z' };
     expect(
-      decodeConversationCursor(
-        encodeConversationCursor(ms),
-        'to_reply',
-        'newest',
-      ),
+      decodeConversationCursor(encodeConversationCursor(ms), 'all', 'newest'),
     ).toEqual(ms);
     const inf = { ...good, s: 'window' as const, k: 'inf' };
     expect(
-      decodeConversationCursor(
-        encodeConversationCursor(inf),
-        'to_reply',
-        'window',
-      ),
+      decodeConversationCursor(encodeConversationCursor(inf), 'all', 'window'),
     ).toEqual(inf);
   });
 
@@ -54,7 +46,7 @@ describe('conversation list cursor', () => {
     ['sort mismatch', b64({ ...good, s: 'oldest' })],
     ['not an object', b64('"str"')],
   ])('rejects %s', (_n, raw) => {
-    expect(() => decodeConversationCursor(raw, 'to_reply', 'newest')).toThrow(
+    expect(() => decodeConversationCursor(raw, 'all', 'newest')).toThrow(
       BadRequestException,
     );
   });

@@ -552,7 +552,6 @@ describe('CommentActionsService', () => {
       expect(t.resync.enqueue).toHaveBeenCalledWith(WS, '5:page-1:psid-9', {
         kind: 'outbound',
         userId: USER,
-        markDone: false,
         at: sentAt,
       });
     });

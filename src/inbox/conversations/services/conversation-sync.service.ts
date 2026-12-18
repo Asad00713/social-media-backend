@@ -4,8 +4,8 @@ import type { DbType } from '../../../drizzle/db';
 import { DRIZZLE } from '../../../drizzle/drizzle.module';
 import {
   applyLifecycle,
+  normalizeStatus,
   type ConversationStatus,
-  type DoneVia,
   type LifecycleState,
   type SyncIntent,
   type ThreadFacts,
@@ -35,7 +35,6 @@ export interface SyncResult {
   conversationId: string | null;
   created: boolean;
   removed: boolean;
-  markedDone: boolean;
   reopened: boolean;
   status: ConversationStatus | null;
 }
@@ -73,12 +72,10 @@ type FactsRow = {
 
 type PrevRow = {
   id: string;
-  status: ConversationStatus;
+  /** Raw: an old process may still write 'to_reply' / 'done' (0111). */
+  status: string;
   later_until: Ts;
   later_until_reply: boolean;
-  done_by_user_id: string | null;
-  done_at: Ts;
-  done_via: DoneVia | null;
   assignee_user_id: string | null;
   assigned_by_user_id: string | null;
   assigned_at: Ts;
@@ -335,7 +332,6 @@ export class ConversationSyncService {
             conversationId: kept.rows[0].id,
             created: false,
             removed: false,
-            markedDone: false,
             reopened: false,
             status: null,
           },
@@ -353,7 +349,6 @@ export class ConversationSyncService {
           conversationId: removedId,
           created: false,
           removed: removedId !== null,
-          markedDone: false,
           reopened: false,
           status: null,
         },
@@ -390,9 +385,9 @@ export class ConversationSyncService {
 
     // 5. Lifecycle against the stored row, then the upsert.
     const prevRes = await tx.execute<PrevRow>(sql`
-      SELECT id, status, later_until, later_until_reply, done_by_user_id,
-             done_at, done_via, assignee_user_id, assigned_by_user_id,
-             assigned_at, last_inbound_at, last_outbound_at
+      SELECT id, status, later_until, later_until_reply, assignee_user_id,
+             assigned_by_user_id, assigned_at, last_inbound_at,
+             last_outbound_at
         FROM inbox_conversations
        WHERE workspace_id = ${workspaceId}::uuid AND thread_key = ${threadKey}
        FOR UPDATE
@@ -400,12 +395,9 @@ export class ConversationSyncService {
     const p = prevRes.rows[0];
     const prev: LifecycleState | null = p
       ? {
-          status: p.status,
+          status: normalizeStatus(p.status),
           laterUntil: toDate(p.later_until),
           laterUntilReply: p.later_until_reply,
-          doneByUserId: p.done_by_user_id,
-          doneAt: toDate(p.done_at),
-          doneVia: p.done_via,
           assigneeUserId: p.assignee_user_id,
           assignedByUserId: p.assigned_by_user_id,
           assignedAt: toDate(p.assigned_at),
@@ -413,12 +405,7 @@ export class ConversationSyncService {
           lastOutboundAt: toDate(p.last_outbound_at),
         }
       : null;
-    const { next, markedDone, reopened } = applyLifecycle(
-      prev,
-      facts,
-      intent,
-      now,
-    );
+    const { next, reopened } = applyLifecycle(prev, facts, intent, now);
 
     const lastSnippet = f.latest_text;
     const lastAuthorLabel = f.latest_author_name ?? f.latest_author_handle;
@@ -430,8 +417,7 @@ export class ConversationSyncService {
       INSERT INTO inbox_conversations (
         workspace_id, channel_id, platform, kind, thread_key, status,
         later_until, later_until_reply, assignee_user_id, assigned_by_user_id,
-        done_by_user_id, assigned_at, done_at, done_via, unread_count,
-        item_count, last_message_at, last_inbound_at, last_outbound_at,
+        assigned_at, unread_count, item_count, last_message_at, last_inbound_at, last_outbound_at,
         last_snippet, last_author_label, last_from_me, reply_window_closes_at,
         post_id, title, thumbnail_url, participant_handle, participant_name,
         participant_avatar_url, participant_platform_id, search_text,
@@ -440,9 +426,8 @@ export class ConversationSyncService {
         ${workspaceId}::uuid, ${f.latest_channel_id}::int, ${platform}, ${kind},
         ${threadKey}, ${next.status}, ${next.laterUntil}::timestamptz,
         ${next.laterUntilReply}, ${next.assigneeUserId}::uuid,
-        ${next.assignedByUserId}::uuid, ${next.doneByUserId}::uuid,
-        ${next.assignedAt}::timestamptz, ${next.doneAt}::timestamptz,
-        ${next.doneVia}, ${Number(f.unread_count)}::int,
+        ${next.assignedByUserId}::uuid, ${next.assignedAt}::timestamptz,
+        ${Number(f.unread_count)}::int,
         ${Number(f.item_count)}::int, ${toDate(f.last_message_at)}::timestamptz,
         ${lastInboundAt}::timestamptz, ${lastOutboundAt}::timestamptz,
         ${lastSnippet}::text, ${lastAuthorLabel}::text,
@@ -463,10 +448,7 @@ export class ConversationSyncService {
         later_until_reply = EXCLUDED.later_until_reply,
         assignee_user_id = EXCLUDED.assignee_user_id,
         assigned_by_user_id = EXCLUDED.assigned_by_user_id,
-        done_by_user_id = EXCLUDED.done_by_user_id,
         assigned_at = EXCLUDED.assigned_at,
-        done_at = EXCLUDED.done_at,
-        done_via = EXCLUDED.done_via,
         unread_count = EXCLUDED.unread_count,
         item_count = EXCLUDED.item_count,
         last_message_at = EXCLUDED.last_message_at,
@@ -513,7 +495,6 @@ export class ConversationSyncService {
         conversationId: row.id,
         created: row.inserted,
         removed: false,
-        markedDone,
         reopened,
         status: next.status,
       },

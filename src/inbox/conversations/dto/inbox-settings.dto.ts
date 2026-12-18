@@ -8,6 +8,7 @@ import {
 
 /** PUT body: every key optional (undefined only, null is a 400); only the keys sent are written. */
 export class UpdateInboxSettingsDto {
+  /** @deprecated accepted and ignored until FE Part 3 is live (Done removed, 0111). */
   @ValidateIf((_, v) => v !== undefined)
   @IsBoolean()
   markDoneOnReply?: boolean;

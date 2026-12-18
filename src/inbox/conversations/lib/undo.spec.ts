@@ -1,14 +1,14 @@
 import { undoFor, type PatchConversationBody, type PatchState } from './undo';
 
 const L = new Date('2026-10-30T09:00:00.000Z');
-const toReply: PatchState = {
-  status: 'to_reply',
+const open: PatchState = {
+  status: 'open',
   laterUntil: null,
   laterUntilReply: false,
   assigneeUserId: null,
 };
 const later = (o: Partial<PatchState> = {}): PatchState => ({
-  ...toReply,
+  ...open,
   status: 'later',
   laterUntil: L,
   ...o,
@@ -18,25 +18,30 @@ type Row = [string, PatchConversationBody, PatchState, PatchConversationBody];
 
 describe('undoFor', () => {
   it.each<Row>([
-    ['done from to_reply', { status: 'done' }, toReply, { status: 'to_reply' }],
     [
-      'done from later',
-      { status: 'done' },
+      'undo of a Later restores open',
+      { status: 'later', laterUntil: L.toISOString() },
+      open,
+      { status: 'open' },
+    ],
+    [
+      'back to All from a timed Later',
+      { status: 'open' },
       later(),
       { status: 'later', laterUntil: L.toISOString(), laterUntilReply: false },
     ],
-    ['assign', { assigneeUserId: 'u2' }, toReply, { assigneeUserId: null }],
+    ['assign', { assigneeUserId: 'u2' }, open, { assigneeUserId: null }],
     [
       'status + assignee',
-      { status: 'done', assigneeUserId: 'u2' },
-      { ...toReply, assigneeUserId: 'u1' },
-      { status: 'to_reply', assigneeUserId: 'u1' },
+      { status: 'later', laterUntilReply: true, assigneeUserId: 'u2' },
+      { ...open, assigneeUserId: 'u1' },
+      { status: 'open', assigneeUserId: 'u1' },
     ],
     [
       'laterPreset is never copied (D18)',
       { status: 'later', laterPreset: 'tomorrow' },
-      toReply,
-      { status: 'to_reply' },
+      open,
+      { status: 'open' },
     ],
     [
       'laterUntil alone is not a status change',
@@ -59,12 +64,12 @@ describe('undoFor', () => {
     [
       'laterUntilReply is emitted only when prev was later',
       { status: 'later', laterUntilReply: true },
-      toReply,
-      { status: 'to_reply' },
+      open,
+      { status: 'open' },
     ],
     [
       'later prev with no time keeps laterUntil null',
-      { status: 'done' },
+      { status: 'open' },
       later({ laterUntil: null, laterUntilReply: true }),
       { status: 'later', laterUntil: null, laterUntilReply: true },
     ],

@@ -27,8 +27,8 @@ export interface InboxToolDeps {
   detail: Pick<ConversationDetailService, 'getDetail' | 'getDetailByKey'>;
 }
 
-/** The Inbox tabs, by name. `scheduled` is the "Scheduled" tab. */
-const VIEWS = ['to_reply', 'later', 'done', 'scheduled'] as const;
+/** The Inbox tabs, by name: All, Later and Scheduled (Done removed, 0111). */
+const VIEWS = ['all', 'later', 'scheduled'] as const;
 
 /** Which kinds a query can ask for. `message` is a direct message. */
 const TYPES = ['all', 'message', 'comment', 'mention'] as const;
@@ -72,11 +72,11 @@ function chipLabel(who: {
 }
 
 /**
- * The one thing the user would do next. Only a conversation in `to_reply` is
- * waiting on them; `later` and `done` are parked or finished.
+ * The one thing the user would do next. A conversation in All with an unread
+ * message is waiting on them; a `later` one is parked.
  */
-function suggestedAction(status: ConversationRow['status']): string | null {
-  return status === 'to_reply' ? 'send a reply' : null;
+function suggestedAction(r: ConversationRow): string | null {
+  return r.status === 'open' && r.unreadCount > 0 ? 'send a reply' : null;
 }
 
 function snippetText(r: ConversationRow): string {
@@ -86,7 +86,7 @@ function snippetText(r: ConversationRow): string {
 
 /** One row as the model sees it. */
 function summarizeRow(r: ConversationRow) {
-  const action = suggestedAction(r.status);
+  const action = suggestedAction(r);
   return {
     id: r.id,
     kind: r.kind,
@@ -215,12 +215,13 @@ export function createInboxTools(deps: InboxToolDeps): AgentToolDefinition[] {
       name: 'get_inbox_summary',
       description:
         'Counts of what is sitting in the inbox. Use this for "anything waiting for me?", "how is my inbox looking", or as a cheap first check before deciding whether to list anything. Returns counts only — call list_conversations when the user wants to know WHO is waiting.\n\n' +
-        'Every number here is a CONVERSATION count, the same numbers the Inbox tabs show: `toReplyConversations` is the To reply tab, `laterConversations` the Later tab, `scheduledConversations` the Scheduled tab. `answeredToday` is how many conversations were answered today and which teammates answered them. Say "4 conversations need a reply".',
+        'Every number here is a CONVERSATION count, the same numbers the Inbox shows: `allConversations` is the All tab, `unreadConversations` the ones in All with an unread message (the Inbox badge), `laterConversations` the Later tab, `scheduledConversations` the Scheduled tab. `answeredToday` is how many conversations were answered today and which teammates answered them. Say "3 unread conversations".',
       inputSchema: {},
       handler: async (_args, ctx) => {
         const c = await deps.presenter.counts(ctx.workspaceId);
         return {
-          toReplyConversations: c.toReply,
+          allConversations: c.all,
+          unreadConversations: c.unread,
           laterConversations: c.later,
           scheduledConversations: c.scheduled,
           answeredToday: {
@@ -234,8 +235,8 @@ export function createInboxTools(deps: InboxToolDeps): AgentToolDefinition[] {
     {
       name: 'list_conversations',
       description:
-        'List inbox conversations — direct messages, comments on posts and mentions together, newest first. Use this for "who is waiting on me", "what is parked for later", "what came in on Instagram", or before offering to draft a reply.\n\n' +
-        'Pick the Inbox tab with `view`: to_reply (waiting on the user, the default), later (snoozed), done, or scheduled (replies queued to send). Each row is one conversation; `status` is the conversation status (to_reply, later or done).\n\n' +
+        'List inbox conversations — direct messages, comments on posts and mentions together, newest first. Use this with `unread: true` for "who is waiting on me" (the same set as `unreadConversations`), and without it for "what is parked for later", "what came in on Instagram", or before offering to draft a reply.\n\n' +
+        'Pick the Inbox tab with `view`: all (every conversation, the default), later (snoozed) or scheduled (replies queued to send). Each row is one conversation; `status` is the conversation status (open or later), and `unreadCount` says how many messages are unread.\n\n' +
         'COUNT CONVERSATIONS, NOT PEOPLE. Two rows can be the same person, so "5 conversations" is right and "5 people" is a claim the data does not support. NEVER MERGE IDENTITIES ACROSS PLATFORMS: a Threads handle and a Discord name that look alike are different accounts as far as you know.\n\n' +
         'The chip already shows the name, the platform logo and the status. So your prose beside a chip must carry only what the chip CANNOT: what was said (`snippet`; check `snippetFromMe` — when true it is the USER\'S OWN last message, so say "you replied last"). Mention `replyWindow` only when its state is `closing` or `closed`, because it changes what the user can do. One conversation per line, opening with the chip. Use `suggestedAction` instead of writing your own.' +
         REFERENCE_USAGE_HINT,
@@ -243,9 +244,7 @@ export function createInboxTools(deps: InboxToolDeps): AgentToolDefinition[] {
         view: z
           .enum(VIEWS)
           .optional()
-          .describe(
-            'The Inbox tab: to_reply (default), later, done or scheduled.',
-          ),
+          .describe('The Inbox tab: all (default), later or scheduled.'),
         type: z
           .enum(TYPES)
           .optional()
@@ -257,6 +256,12 @@ export function createInboxTools(deps: InboxToolDeps): AgentToolDefinition[] {
           .optional()
           .describe(
             'Optional channel id to restrict to one connected account. Omit for every channel.',
+          ),
+        unread: z
+          .boolean()
+          .optional()
+          .describe(
+            'true lists only conversations with an unread message: the ones waiting on the user, the same set the Inbox badge and `unreadConversations` count. Use it for "who is waiting on me".',
           ),
         limit: z
           .number()
@@ -270,7 +275,7 @@ export function createInboxTools(deps: InboxToolDeps): AgentToolDefinition[] {
           typeof args.view === 'string' &&
           (VIEWS as readonly string[]).includes(args.view)
             ? (args.view as InboxView)
-            : 'to_reply';
+            : 'all';
         const type: InboxType =
           typeof args.type === 'string' &&
           (TYPES as readonly string[]).includes(args.type)
@@ -297,6 +302,7 @@ export function createInboxTools(deps: InboxToolDeps): AgentToolDefinition[] {
           type,
           limit,
           ...(rawChannel !== '' ? { channelIds: [channel] } : {}),
+          ...(args.unread === true ? { unread: true } : {}),
         } as ListConversationsQueryDto;
 
         const res = await deps.list.list(ctx.workspaceId, ctx.userId, query);

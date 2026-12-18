@@ -1,6 +1,6 @@
 import type { ConversationRow, Platform, UserRef } from '../dto/contract';
 import type { ConversationKind } from './thread-key';
-import type { ConversationStatus, DoneVia } from './lifecycle';
+import { normalizeStatus } from './lifecycle';
 import { replyWindowState } from './reply-window';
 
 /** The conversation columns (camelCase) plus the joined display fields. */
@@ -10,7 +10,8 @@ export interface ConversationRecord {
   threadKey: string;
   channelId: number;
   platform: string;
-  status: ConversationStatus;
+  /** Raw: an old process may still write 'to_reply' / 'done' (0111). */
+  status: string;
   title: string | null;
   participantName: string | null;
   participantHandle: string | null;
@@ -24,14 +25,11 @@ export interface ConversationRecord {
   assignedAt: Date | null;
   laterUntil: Date | null;
   laterUntilReply: boolean;
-  doneAt: Date | null;
-  doneVia: DoneVia | null;
   replyWindowClosesAt: Date | null;
   channelUsername: string | null;
   channelAccountName: string;
   assignee: UserRef | null;
   assignedBy: UserRef | null;
-  doneBy: UserRef | null;
   scheduled: {
     id: string;
     sendAt: Date;
@@ -53,7 +51,7 @@ export function presentRow(r: ConversationRecord, now: Date): ConversationRow {
       ? r.channelUsername.replace(/^@/, '')
       : r.channelAccountName,
     platform: r.platform as Platform,
-    status: r.status,
+    status: normalizeStatus(r.status),
     title: r.title ?? r.participantName ?? r.participantHandle ?? '',
     avatarUrl: isThread ? null : r.participantAvatarUrl,
     thumbnailUrl: isThread ? r.thumbnailUrl : null,
@@ -69,9 +67,9 @@ export function presentRow(r: ConversationRecord, now: Date): ConversationRow {
     assignedAt: iso(r.assignedAt),
     laterUntil: iso(r.laterUntil),
     laterUntilReply: r.laterUntilReply,
-    doneBy: r.doneBy,
-    doneAt: iso(r.doneAt),
-    doneVia: r.doneVia,
+    doneBy: null,
+    doneAt: null,
+    doneVia: null,
     replyWindow: {
       closesAt: iso(r.replyWindowClosesAt),
       state: replyWindowState(r.replyWindowClosesAt, now),

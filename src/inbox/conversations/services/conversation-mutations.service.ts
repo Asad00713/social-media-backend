@@ -19,7 +19,7 @@ import type {
 import type { BulkConversationsDto } from '../dto/bulk.dto';
 import type { PatchConversationDto } from '../dto/patch-conversation.dto';
 import { resolveLaterPreset } from '../lib/later-presets';
-import type { ConversationStatus, SyncIntent } from '../lib/lifecycle';
+import { normalizeStatus, type SyncIntent } from '../lib/lifecycle';
 import { undoFor, type PatchState } from '../lib/undo';
 import { ConversationPresenter } from './conversation-presenter.service';
 import { ConversationSyncService } from './conversation-sync.service';
@@ -33,7 +33,8 @@ type Ts = Date | string | null;
 type ConversationRef = {
   id: string;
   thread_key: string;
-  status: ConversationStatus;
+  /** Raw: an old process may still write 'to_reply' / 'done' (0111). */
+  status: string;
   later_until: Ts;
   later_until_reply: boolean;
   assignee_user_id: string | null;
@@ -101,9 +102,10 @@ export class ConversationMutationsService {
         }
         continue;
       }
+      // 'done' is the pre-Part-3 frontend's action: it means back to All.
       const patch: PatchConversationDto =
-        body.action === 'done'
-          ? { status: 'done' }
+        body.action === 'open' || body.action === 'done'
+          ? { status: 'open' }
           : body.action === 'assign'
             ? { assigneeUserId: body.assigneeUserId }
             : {
@@ -212,7 +214,8 @@ export class ConversationMutationsService {
     now: Date,
   ): Promise<MutationResult> {
     const prev: PatchState = {
-      status: conv.status,
+      // Normalised, so an Undo never carries a pre-0111 status.
+      status: normalizeStatus(conv.status),
       laterUntil: toDate(conv.later_until),
       laterUntilReply: conv.later_until_reply,
       assigneeUserId: conv.assignee_user_id,

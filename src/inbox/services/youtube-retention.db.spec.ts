@@ -129,14 +129,11 @@ describeInboxDb('YoutubeRetentionService x conversations', () => {
         assignedAt: null,
         laterUntil: null,
         laterUntilReply: false,
-        doneAt: null,
-        doneVia: null,
         replyWindowClosesAt: null,
         channelUsername: wiped.channel_username,
         channelAccountName: wiped.channel_account_name,
         assignee: null,
         assignedBy: null,
-        doneBy: null,
         scheduled: null,
       };
       expect(presentRow(record, NOW).contentRedacted).toBe(true);

@@ -17,7 +17,6 @@ import {
 } from '../lib/list-cursor';
 import { ConversationPresenter } from './conversation-presenter.service';
 
-const DONE_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 const KIND_OF_TYPE: Record<Exclude<InboxType, 'all'>, string> = {
   message: 'dm',
   comment: 'comment_thread',
@@ -45,7 +44,7 @@ export class ConversationListService {
     q: ListConversationsQueryDto,
     now: Date = new Date(),
   ): Promise<ListConversationsResponse> {
-    const view: InboxView = q.view ?? 'to_reply';
+    const view: InboxView = q.view ?? 'all';
     const type: InboxType = q.type ?? 'all';
     const sortParam: InboxSort = q.sort ?? 'newest';
     const limit = q.limit ?? 30;
@@ -66,15 +65,14 @@ export class ConversationListService {
            AND (coalesce(i.text, '') || ' ' || coalesce(i.author_handle, '')
                 || ' ' || coalesce(i.author_display_name, '')) ILIKE ${pattern}
       ))`);
-    } else if (view === 'done') {
-      where.push(
-        sql`c.status = 'done'`,
-        sql`c.done_at >= ${new Date(now.getTime() - DONE_WINDOW_MS)}`,
-      );
     } else if (view === 'scheduled') {
       where.push(sql`n.next_send_at IS NOT NULL`);
+    } else if (view === 'later') {
+      where.push(sql`c.status = 'later'`);
     } else {
-      where.push(sql`c.status = ${view}`);
+      // All. `<> 'later'`, not `= 'open'`: a row an old process wrote as
+      // 'to_reply' / 'done' during the 0111 deploy still belongs here.
+      where.push(sql`c.status <> 'later'`);
     }
 
     if (type !== 'all') where.push(sql`c.kind = ${KIND_OF_TYPE[type]}`);
