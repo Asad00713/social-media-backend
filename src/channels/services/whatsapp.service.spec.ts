@@ -215,6 +215,9 @@ describe('WhatsAppService — Embedded Signup Graph methods', () => {
   afterEach(() => {
     process.env = OLD_ENV;
     jest.resetAllMocks();
+    // Put the real fetch back: a later describe's `jest.spyOn(global, 'fetch')`
+    // would otherwise wrap this leftover mock and read its calls.
+    global.fetch = REAL_FETCH;
   });
 
   it('exchangeCodeForBusinessToken hits oauth/access_token with app creds + code', async () => {
