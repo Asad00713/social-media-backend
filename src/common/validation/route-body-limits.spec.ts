@@ -7,10 +7,9 @@ import { HttpException } from '@nestjs/common';
 import { verifyMetaSignature } from '../utils/webhook-signature.util';
 import { bodyShapeMiddleware } from './body-shape.middleware';
 import {
-  rawBodyJsonParser,
   ROUTE_JSON_BOUNDS,
-  WHATSAPP_WEBHOOK_BODY_LIMIT,
   WHATSAPP_WEBHOOK_ROUTE,
+  whatsappWebhookBodyParser,
 } from './route-body-limits';
 
 // Only a local in-process server is reached. Both fetches are stubbed so a
@@ -24,18 +23,27 @@ jest.mock('undici', () => ({
   },
 }));
 const originalFetch = global.fetch;
+const SECRET = 'app-secret';
+const originalSecret = process.env.META_APP_SECRET;
 beforeAll(() => {
   global.fetch = jest
     .fn()
     .mockRejectedValue(new Error('fetch is stubbed in this spec')) as never;
 });
+beforeEach(() => {
+  // The route parser reads the secret per request, so each case can set it.
+  process.env.META_APP_SECRET = SECRET;
+});
 afterAll(() => {
   global.fetch = originalFetch;
+  if (originalSecret === undefined) delete process.env.META_APP_SECRET;
+  else process.env.META_APP_SECRET = originalSecret;
 });
-
-const SECRET = 'app-secret';
 const sign = (raw: string) =>
   'sha256=' + createHmac('sha256', SECRET).update(raw).digest('hex');
+
+/** What the WhatsApp handler last saw, so a case can inspect the request. */
+let seen: { body: unknown; rawBody?: Buffer } | null = null;
 
 /**
  * The parser chain main.ts builds, in its order: the route parser first, then
@@ -44,15 +52,24 @@ const sign = (raw: string) =>
  * The WhatsApp handler verifies the signature exactly as the controller does.
  */
 function buildApp() {
+  seen = null;
   const app = express();
+  app.use(WHATSAPP_WEBHOOK_ROUTE, ...whatsappWebhookBodyParser());
   app.use(
-    WHATSAPP_WEBHOOK_ROUTE,
-    rawBodyJsonParser(WHATSAPP_WEBHOOK_BODY_LIMIT),
+    express.json({
+      limit: '256kb',
+      verify: (req: express.Request & { rawBody?: Buffer }, _res, buf) => {
+        req.rawBody = buf;
+      },
+    }),
   );
-  app.use(rawBodyJsonParser('256kb'));
   app.use(bodyShapeMiddleware(ROUTE_JSON_BOUNDS));
+  app.get(WHATSAPP_WEBHOOK_ROUTE, (req, res) => {
+    res.status(200).send(req.query['hub.challenge'] as string);
+  });
   app.post(WHATSAPP_WEBHOOK_ROUTE, (req, res) => {
     const raw = (req as express.Request & { rawBody?: Buffer }).rawBody;
+    seen = { body: req.body, rawBody: raw };
     const ok =
       !!raw &&
       verifyMetaSignature({
@@ -163,16 +180,77 @@ describe('POST /webhooks/whatsapp has its own body ceilings', () => {
     // it through: 4,000 messages is well past 5,000 nodes too.
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ entries: 1 });
+    expect(seen?.rawBody?.equals(Buffer.from(raw))).toBe(true);
+    expect(seen?.body).toEqual(JSON.parse(raw));
   });
 
-  it('a mis-signed history chunk is still refused', async () => {
-    const raw = JSON.stringify(historyDelivery(10));
+  describe('the signature is checked before the body is parsed', () => {
+    const big = JSON.stringify(historyDelivery(4_000));
+    let parseSpy: jest.SpyInstance;
+    beforeEach(() => {
+      parseSpy = jest.spyOn(JSON, 'parse');
+    });
+    afterEach(() => {
+      parseSpy.mockRestore();
+    });
+
+    it('a mis-signed body over 1 MB is refused unparsed', async () => {
+      expect(Buffer.byteLength(big)).toBeGreaterThan(1024 * 1024);
+      const res = await request(buildApp())
+        .post(WHATSAPP_WEBHOOK_ROUTE)
+        .set('Content-Type', 'application/json')
+        .set('X-Hub-Signature-256', sign(big + ' '))
+        .send(big);
+      expect(res.status).toBe(401);
+      expect(res.text).toBe('invalid signature');
+      expect(parseSpy).not.toHaveBeenCalled();
+      expect(seen).toBeNull();
+    });
+
+    it('an unsigned body over 1 MB is refused unparsed', async () => {
+      const res = await request(buildApp())
+        .post(WHATSAPP_WEBHOOK_ROUTE)
+        .set('Content-Type', 'application/json')
+        .send(big);
+      expect(res.status).toBe(401);
+      expect(res.text).toBe('invalid signature');
+      expect(parseSpy).not.toHaveBeenCalled();
+      expect(seen).toBeNull();
+    });
+
+    it('with no META_APP_SECRET every delivery is refused unparsed', async () => {
+      process.env.META_APP_SECRET = '';
+      const raw = JSON.stringify(historyDelivery(10));
+      const res = await request(buildApp())
+        .post(WHATSAPP_WEBHOOK_ROUTE)
+        .set('Content-Type', 'application/json')
+        .set('X-Hub-Signature-256', sign(raw))
+        .send(raw);
+      expect(res.status).toBe(401);
+      expect(parseSpy).not.toHaveBeenCalled();
+      expect(seen).toBeNull();
+    });
+  });
+
+  it('a signed body that is not JSON is a 400', async () => {
+    const raw = '{"object":"whatsapp_business_account",';
     const res = await request(buildApp())
       .post(WHATSAPP_WEBHOOK_ROUTE)
       .set('Content-Type', 'application/json')
-      .set('X-Hub-Signature-256', sign(raw + ' '))
+      .set('X-Hub-Signature-256', sign(raw))
       .send(raw);
-    expect(res.status).toBe(401);
+    expect(res.status).toBe(400);
+    expect(seen).toBeNull();
+  });
+
+  it('the GET hub.challenge handshake still reaches the handler', async () => {
+    const res = await request(buildApp()).get(WHATSAPP_WEBHOOK_ROUTE).query({
+      'hub.mode': 'subscribe',
+      'hub.verify_token': 't',
+      'hub.challenge': '1158201444',
+    });
+    expect(res.status).toBe(200);
+    expect(res.text).toBe('1158201444');
   });
 
   it('the webhook is still bounded past 20 MB and past depth 32', async () => {
@@ -228,7 +306,7 @@ describe('POST /webhooks/whatsapp has its own body ceilings', () => {
   it('main.ts registers the route parser before the global parsers', () => {
     const main = readFileSync(join(__dirname, '../../main.ts'), 'utf8');
     const route = main.indexOf(
-      'rawBodyJsonParser(WHATSAPP_WEBHOOK_BODY_LIMIT)',
+      'app.use(WHATSAPP_WEBHOOK_ROUTE, ...whatsappWebhookBodyParser())',
     );
     const globalParser = main.indexOf("useBodyParser('json'");
     expect(route).toBeGreaterThan(-1);
