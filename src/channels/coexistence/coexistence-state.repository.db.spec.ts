@@ -233,7 +233,7 @@ describeInboxDb('CoexistenceStateRepository', () => {
         });
       }));
 
-    it('does not let a late failure undo a declined history, nor drop its error', () =>
+    it('does not let a late failure undo a declined history, nor write the late error', () =>
       withInboxDb(async (db, client) => {
         const f = await setup(db, client);
         await f.repo.claimStep(f.channelId, 'history', NOW);
@@ -246,6 +246,112 @@ describeInboxDb('CoexistenceStateRepository', () => {
           status: 'declined',
           error: null,
         });
+      }));
+  });
+
+  describe('finishStep with the claim that made the call', () => {
+    const T0 = new Date('2026-12-17T10:00:00Z');
+    const T6 = new Date('2026-12-17T10:06:00Z');
+
+    it('does nothing for a worker whose claim was taken over', () =>
+      withInboxDb(async (db, client) => {
+        const f = await setup(db, client);
+        expect(await f.repo.claimStep(f.channelId, 'stateSync', T0)).toBe(true);
+        expect(await f.repo.claimStep(f.channelId, 'stateSync', T6)).toBe(true);
+
+        await f.repo.finishStep(f.channelId, 'stateSync', {
+          status: 'pending',
+          claimedAt: T0,
+          error: { code: 1, message: 'late' },
+        });
+        expect((await stored(f)).stateSync).toMatchObject({
+          status: 'calling',
+          claimedAt: T6.toISOString(),
+          attempts: 0,
+          error: null,
+        });
+        // A third worker cannot claim while the live call is in flight.
+        expect(
+          await f.repo.claimStep(
+            f.channelId,
+            'stateSync',
+            new Date(T6.getTime() + 60_000),
+          ),
+        ).toBe(false);
+      }));
+
+    it('finishes for the worker that holds the stored claim', () =>
+      withInboxDb(async (db, client) => {
+        const f = await setup(db, client);
+        await f.repo.claimStep(f.channelId, 'stateSync', T0);
+        await f.repo.claimStep(f.channelId, 'stateSync', T6);
+        await f.repo.finishStep(f.channelId, 'stateSync', {
+          status: 'requested',
+          requestId: 'r9',
+          claimedAt: T6,
+        });
+        expect((await stored(f)).stateSync).toMatchObject({
+          status: 'requested',
+          requestId: 'r9',
+        });
+      }));
+
+    it('leaves the live worker request id alone for a stale worker', () =>
+      withInboxDb(async (db, client) => {
+        const f = await setup(db, client);
+        await f.repo.claimStep(f.channelId, 'stateSync', T0);
+        await f.repo.claimStep(f.channelId, 'stateSync', T6);
+        await f.repo.finishStep(f.channelId, 'stateSync', {
+          status: 'requested',
+          requestId: 'r9',
+          claimedAt: T6,
+        });
+        await f.repo.finishStep(f.channelId, 'stateSync', {
+          status: 'requested',
+          requestId: 'rX',
+          claimedAt: T0,
+        });
+        expect((await stored(f)).stateSync.requestId).toBe('r9');
+
+        const g = await setup(db, client);
+        await g.repo.claimStep(g.channelId, 'stateSync', T0);
+        await g.repo.claimStep(g.channelId, 'stateSync', T6);
+        await g.repo.finishStep(g.channelId, 'stateSync', {
+          status: 'requested',
+          requestId: 'rX',
+          claimedAt: T0,
+        });
+        expect((await stored(g)).stateSync).toMatchObject({
+          status: 'calling',
+          requestId: null,
+        });
+      }));
+
+    it('still records the request id when a chunk beat the call, and finishes a pending step with no match', () =>
+      withInboxDb(async (db, client) => {
+        const f = await setup(db, client);
+        await f.repo.claimStep(f.channelId, 'history', T0);
+        await f.repo.recordHistoryProgress(f.channelId, {
+          phase: 0,
+          progress: 10,
+        });
+        await f.repo.finishStep(f.channelId, 'history', {
+          status: 'requested',
+          requestId: 'r2',
+          claimedAt: T0,
+        });
+        expect((await stored(f)).history).toMatchObject({
+          status: 'importing',
+          requestId: 'r2',
+        });
+
+        // `expired` straight from `pending` needs no claim.
+        const g = await setup(db, client);
+        await g.repo.finishStep(g.channelId, 'stateSync', {
+          status: 'expired',
+          claimedAt: T0,
+        });
+        expect((await stored(g)).stateSync.status).toBe('expired');
       }));
   });
 

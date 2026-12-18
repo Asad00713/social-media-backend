@@ -89,11 +89,19 @@ export class CoexistenceStateRepository {
   }
 
   /**
-   * Record how the step's call went. `status` moves only from `calling` or
-   * `pending`: a history chunk that already set `importing`, `complete` or
-   * `declined` beat the call's own write and is kept (and so is the error,
-   * which belongs to that outcome). `requestId` is written whenever given.
-   * A `pending` or `failed` outcome counts as one more attempt.
+   * Record how the step's call went. Pass the `now` given to `claimStep` as
+   * `claimedAt`: a worker whose claim was taken over (it hung past the stale
+   * limit and another worker reclaimed) then changes nothing, so it cannot
+   * flip the live worker's `calling` back to `pending` and let a third worker
+   * make a second call. Without `claimedAt` any `calling` step is finished.
+   *
+   * `status` moves only from `pending`, or from `calling` (on this claim, when
+   * `claimedAt` is given): a history chunk that already set `importing`,
+   * `complete` or `declined` beat the call's own write and is kept, and so is
+   * the error, which belongs to the status outcome. `requestId` is written
+   * whenever given and the status moves, or the stored claim is this caller's
+   * (a chunk that beat the call still gets its request id). A `pending` or
+   * `failed` outcome that moves the status counts as one more attempt.
    */
   async finishStep(
     channelId: number,
@@ -102,6 +110,7 @@ export class CoexistenceStateRepository {
       status: 'requested' | 'pending' | 'failed' | 'expired';
       requestId?: string | null;
       error?: SyncStepError | null;
+      claimedAt?: Date;
     },
   ): Promise<void> {
     const cur = this.step(step);
@@ -109,23 +118,28 @@ export class CoexistenceStateRepository {
     const hasError = outcome.error !== undefined;
     const bumpsAttempts =
       outcome.status === 'pending' || outcome.status === 'failed';
+    const token = outcome.claimedAt?.toISOString() ?? null;
+    // This caller's claim is still the stored one (or no token was given).
+    const owns = sql`(${token}::text IS NULL OR ${cur}->>'claimedAt' = ${token}::text)`;
+    const moves = sql`(${cur}->>'status' = 'pending'
+      OR (${cur}->>'status' = 'calling' AND ${owns}))`;
     await this.run(
       channelId,
       step,
       sql`${cur}
-        || CASE WHEN ${hasRequestId}::boolean
+        || CASE WHEN ${hasRequestId}::boolean AND (${owns} OR ${moves})
              THEN jsonb_build_object('requestId', ${outcome.requestId ?? null}::text)
              ELSE ${NONE} END
-        || CASE WHEN ${cur}->>'status' IN ('calling', 'pending')
+        || CASE WHEN ${moves}
              THEN jsonb_build_object('status', ${outcome.status}::text)
                || CASE WHEN ${hasError}::boolean
                     THEN jsonb_build_object(
                       'error', ${JSON.stringify(outcome.error ?? null)}::jsonb)
                     ELSE ${NONE} END
-             ELSE ${NONE} END
-        || CASE WHEN ${bumpsAttempts}::boolean
-             THEN jsonb_build_object(
-               'attempts', COALESCE((${cur}->>'attempts')::int, 0) + 1)
+               || CASE WHEN ${bumpsAttempts}::boolean
+                    THEN jsonb_build_object(
+                      'attempts', COALESCE((${cur}->>'attempts')::int, 0) + 1)
+                    ELSE ${NONE} END
              ELSE ${NONE} END`,
     );
   }
