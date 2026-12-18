@@ -35,6 +35,9 @@ import { TelegramIngestProcessor } from './processors/telegram-ingest.processor'
 import { DiscordIngestProcessor } from './processors/discord-ingest.processor';
 import { WhatsAppIngestProcessor } from './processors/whatsapp-ingest.processor';
 import { WhatsAppIngestService } from './services/whatsapp-ingest.service';
+import { WhatsAppMediaRehostService } from './services/whatsapp-media-rehost.service';
+import { WhatsAppMessageEditsService } from './services/whatsapp-message-edits.service';
+import { WhatsAppEchoIngestService } from './services/whatsapp-echo-ingest.service';
 import { WhatsAppContactsIngestService } from './services/whatsapp-contacts-ingest.service';
 import { WhatsAppContactsRepository } from './repositories/whatsapp-contacts.repository';
 import { WhatsAppDeliveryStatusService } from './services/whatsapp-delivery-status.service';
@@ -148,6 +151,9 @@ import { BillingModule } from '../billing/billing.module';
     TelegramIngestProcessor,
     DiscordIngestProcessor,
     WhatsAppIngestService,
+    WhatsAppMediaRehostService,
+    WhatsAppMessageEditsService,
+    WhatsAppEchoIngestService,
     WhatsAppContactsIngestService,
     WhatsAppContactsRepository,
     WhatsAppDeliveryStatusService,

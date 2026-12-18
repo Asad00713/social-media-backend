@@ -2,12 +2,16 @@ import { Logger } from '@nestjs/common';
 import type { Job } from 'bullmq';
 import { WhatsAppIngestProcessor } from './whatsapp-ingest.processor';
 import type { WhatsAppIngestService } from '../services/whatsapp-ingest.service';
+import type { WhatsAppEchoIngestService } from '../services/whatsapp-echo-ingest.service';
 import type { WhatsAppContactsIngestService } from '../services/whatsapp-contacts-ingest.service';
 
 // The service is a mock; no database, no network. Both fetches are stubbed so
 // a stray call fails loudly, and the last case proves neither was reached.
 jest.mock('../services/whatsapp-ingest.service', () => ({
   WhatsAppIngestService: class {},
+}));
+jest.mock('../services/whatsapp-echo-ingest.service', () => ({
+  WhatsAppEchoIngestService: class {},
 }));
 jest.mock('../services/whatsapp-contacts-ingest.service', () => ({
   WhatsAppContactsIngestService: class {},
@@ -38,14 +42,17 @@ const job = (name: string, payload: unknown) =>
 describe('WhatsAppIngestProcessor', () => {
   let ingest: { ingest: jest.Mock };
   let contactsIngest: { ingest: jest.Mock };
+  let echoIngest: { ingest: jest.Mock };
   let processor: WhatsAppIngestProcessor;
 
   beforeEach(() => {
     ingest = { ingest: jest.fn().mockResolvedValue(undefined) };
     contactsIngest = { ingest: jest.fn().mockResolvedValue(undefined) };
+    echoIngest = { ingest: jest.fn().mockResolvedValue(undefined) };
     processor = new WhatsAppIngestProcessor(
       ingest as unknown as WhatsAppIngestService,
       contactsIngest as unknown as WhatsAppContactsIngestService,
+      echoIngest as unknown as WhatsAppEchoIngestService,
     );
   });
 
@@ -68,6 +75,17 @@ describe('WhatsAppIngestProcessor', () => {
     expect(contactsIngest.ingest).toHaveBeenCalledTimes(1);
     expect(contactsIngest.ingest).toHaveBeenCalledWith(payload);
     expect(ingest.ingest).not.toHaveBeenCalled();
+  });
+
+  it('whatsapp-echoes hands its payload to the echo ingest only', async () => {
+    const payload = { object: 'whatsapp_business_account', entry: [] };
+    await expect(
+      processor.process(job('whatsapp-echoes', payload)),
+    ).resolves.toEqual({ ok: true });
+    expect(echoIngest.ingest).toHaveBeenCalledTimes(1);
+    expect(echoIngest.ingest).toHaveBeenCalledWith(payload);
+    expect(ingest.ingest).not.toHaveBeenCalled();
+    expect(contactsIngest.ingest).not.toHaveBeenCalled();
   });
 
   it('an unknown job name warns, completes and calls nothing', async () => {

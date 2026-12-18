@@ -3,6 +3,7 @@ import { Logger } from '@nestjs/common';
 import { Job } from 'bullmq';
 import { QUEUES } from '../../queue/queue.module';
 import { WhatsAppIngestService } from '../services/whatsapp-ingest.service';
+import { WhatsAppEchoIngestService } from '../services/whatsapp-echo-ingest.service';
 import { WhatsAppContactsIngestService } from '../services/whatsapp-contacts-ingest.service';
 import { WHATSAPP_INGEST_JOB } from '../../channels/services/whatsapp-coexistence-webhook.util';
 
@@ -13,6 +14,7 @@ export class WhatsAppIngestProcessor extends WorkerHost {
   constructor(
     private readonly ingest: WhatsAppIngestService,
     private readonly contactsIngest: WhatsAppContactsIngestService,
+    private readonly echoIngest: WhatsAppEchoIngestService,
   ) {
     super();
   }
@@ -28,6 +30,9 @@ export class WhatsAppIngestProcessor extends WorkerHost {
     switch (job.name) {
       case WHATSAPP_INGEST_JOB.messages:
         await this.ingest.ingest(job.data.payload);
+        return { ok: true };
+      case WHATSAPP_INGEST_JOB.smb_message_echoes:
+        await this.echoIngest.ingest(job.data.payload);
         return { ok: true };
       case WHATSAPP_INGEST_JOB.smb_app_state_sync:
         await this.contactsIngest.ingest(job.data.payload);

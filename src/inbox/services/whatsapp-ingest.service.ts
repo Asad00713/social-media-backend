@@ -1,10 +1,10 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InboxService } from '../inbox.service';
-import { ChannelService } from '../../channels/services/channel.service';
-import { WhatsAppService } from '../../channels/services/whatsapp.service';
-import { CloudflareR2Service } from '../../media/cloudflare-r2.service';
 import { parseWhatsAppMessages } from '../../channels/services/whatsapp-webhook.util';
+import { splitWhatsAppChanges } from '../../channels/services/whatsapp-coexistence-webhook.util';
 import { WhatsAppContactsRepository } from '../repositories/whatsapp-contacts.repository';
+import { WhatsAppMediaRehostService } from './whatsapp-media-rehost.service';
+import { WhatsAppMessageEditsService } from './whatsapp-message-edits.service';
 
 @Injectable()
 export class WhatsAppIngestService {
@@ -12,10 +12,9 @@ export class WhatsAppIngestService {
 
   constructor(
     private readonly inbox: InboxService,
-    private readonly channelService: ChannelService,
-    private readonly whatsapp: WhatsAppService,
-    private readonly r2: CloudflareR2Service,
     private readonly contacts: WhatsAppContactsRepository,
+    private readonly rehost: WhatsAppMediaRehostService,
+    private readonly edits: WhatsAppMessageEditsService,
   ) {}
 
   async ingest(payload: any): Promise<void> {
@@ -92,36 +91,9 @@ export class WhatsAppIngestService {
       };
 
       if (m.media) {
+        let file: Awaited<ReturnType<WhatsAppMediaRehostService['rehost']>>;
         try {
-          const accessToken = await this.channelService.getAccessToken(
-            channel.id,
-            channel.workspaceId,
-          );
-          const { buffer, contentType } = await this.whatsapp.downloadMedia(
-            accessToken,
-            m.media.mediaId,
-          );
-          // No 'audio' R2 kind — audio shares the 'voice' prefix/limits.
-          const r2Kind =
-            m.media.kind === 'audio' ? 'voice' : m.media.kind;
-          const { publicUrl } = await this.r2.uploadBuffer({
-            kind: r2Kind,
-            workspaceId: channel.workspaceId,
-            buffer,
-            contentType: m.media.mimeType ?? contentType,
-            filename: m.media.filename ?? `whatsapp-${m.media.mediaId}`,
-          });
-          await this.inbox.upsertDm({
-            ...base,
-            text: m.media.caption ?? '',
-            attachments: [
-              {
-                kind: m.media.kind,
-                url: publicUrl,
-                contentType: m.media.mimeType ?? contentType,
-              },
-            ],
-          });
+          file = await this.rehost.rehost(channel, m.media);
         } catch (err) {
           this.logger.warn(
             `WhatsApp media rehost failed for ${m.messageId}: ${(err as Error).message}`,
@@ -130,12 +102,26 @@ export class WhatsAppIngestService {
             ...base,
             text: m.media.caption || '[media unavailable]',
           });
+          continue;
         }
+        await this.inbox.upsertDm({
+          ...base,
+          text: m.media.caption ?? '',
+          attachments: [
+            { kind: file.kind, url: file.url, contentType: file.contentType },
+          ],
+        });
       } else if (m.note) {
         await this.inbox.upsertDm({ ...base, text: m.note });
       } else if (m.isText) {
         await this.inbox.upsertDm({ ...base, text: m.text });
       }
+    }
+
+    // A customer editing or deleting a message changes the row we hold; it
+    // never creates one.
+    for (const change of splitWhatsAppChanges(payload)) {
+      if (change.field === 'messages') await this.edits.apply(change);
     }
   }
 }
