@@ -1,5 +1,14 @@
-import { Injectable, Logger, BadRequestException } from '@nestjs/common';
+import {
+  Injectable,
+  Inject,
+  Logger,
+  BadRequestException,
+} from '@nestjs/common';
 import { REST, Routes } from 'discord.js';
+import { and, eq, sql } from 'drizzle-orm';
+import { DRIZZLE } from '../../drizzle/drizzle.module';
+import { db as sharedDb, type DbType } from '../../drizzle/db';
+import { socialMediaChannels } from '../../drizzle/schema/channels.schema';
 import { fetchPublicMedia } from '../../common/net/public-fetch';
 import { attachmentRefusal } from '../../common/net/attachment-refusal';
 
@@ -12,12 +21,25 @@ export const GUILD_NON_MEMBER_TTL_MS = 60_000;
 export const GUILD_MEMBER_CACHE_MAX = 10_000;
 
 /**
+ * The Discord channels a workspace chose for its inbox, read from a channel
+ * row's metadata. Anything but an array of strings (missing, null, a value
+ * written by hand) counts as none chosen: only DMs and mentions arrive.
+ */
+export function readInboxChannelIds(metadata: unknown): string[] {
+  if (!metadata || typeof metadata !== 'object') return [];
+  const ids = (metadata as Record<string, unknown>).inboxChannelIds;
+  if (!Array.isArray(ids)) return [];
+  return ids.every((id): id is string => typeof id === 'string') ? ids : [];
+}
+
+/**
  * Discord REST client (uses the single shared bot token). Handles the OUTBOUND
  * surface for the Discord inbox: create/delete messages, fetch user profiles,
  * download attachments, and the bot-invite OAuth code exchange.
  *
  * The persistent Gateway connection lives in DiscordGatewayService — this
- * service is stateless request/response only.
+ * service is stateless request/response only. Its one database write is the
+ * inbox channel choice (`saveInboxChannels`), checked against Discord first.
  */
 @Injectable()
 export class DiscordService {
@@ -31,6 +53,10 @@ export class DiscordService {
     string,
     { member: boolean; at: number }
   >();
+
+  // The default serves callers that build the service by hand (specs that
+  // never touch the database); Nest always injects DRIZZLE, the same pool.
+  constructor(@Inject(DRIZZLE) private readonly db: DbType = sharedDb) {}
 
   /**
    * Is `userId` a member of `guildId`? Read with the bot token from
@@ -135,6 +161,55 @@ export class DiscordService {
     return channels
       .filter((c) => c.type === 0 || c.type === 5)
       .map((c) => ({ id: c.id, name: c.name, type: c.type }));
+  }
+
+  /**
+   * Save which text channels of `guildId` reach the inbox of the channel row
+   * `channelRowId`. Every id must be a text channel of that server, as
+   * `listGuildChannels` reads it now: one from another server, a voice
+   * channel or an unknown id is a 400 and nothing is written. Duplicates are
+   * dropped, the order kept. Only `metadata.inboxChannelIds` changes; every
+   * other metadata key is left as it is. Returns the ids saved.
+   */
+  async saveInboxChannels(
+    channelRowId: number,
+    guildId: string,
+    ids: string[],
+  ): Promise<string[]> {
+    const unique = [...new Set(ids)];
+    if (unique.length > 0) {
+      const text = new Set(
+        (await this.listGuildChannels(guildId)).map((c) => c.id),
+      );
+      const unknown = unique.filter((id) => !text.has(id));
+      if (unknown.length > 0) {
+        throw new BadRequestException(
+          `Not a text channel of this Discord server: ${unknown.join(', ')}`,
+        );
+      }
+    }
+
+    const current = socialMediaChannels.metadata;
+    await this.db
+      .update(socialMediaChannels)
+      .set({
+        // A row whose metadata is not an object (SQL NULL, JSON null) starts
+        // from {}: jsonb_set cannot set a key inside a scalar.
+        metadata: sql`jsonb_set(
+          CASE WHEN jsonb_typeof(${current}) = 'object' THEN ${current} ELSE '{}'::jsonb END,
+          '{inboxChannelIds}',
+          ${JSON.stringify(unique)}::jsonb
+        )`,
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(socialMediaChannels.id, channelRowId),
+          eq(socialMediaChannels.platform, 'discord'),
+          eq(socialMediaChannels.platformAccountId, guildId),
+        ),
+      );
+    return unique;
   }
 
   /** Create a new text channel in a guild. Requires the bot to have the

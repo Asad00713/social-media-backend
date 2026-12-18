@@ -59,7 +59,10 @@ import {
   type MentionLookupPlatform,
 } from './services/mention-lookup.service';
 import { SlackService } from './services/slack.service';
-import { DiscordService } from './services/discord.service';
+import {
+  DiscordService,
+  readInboxChannelIds,
+} from './services/discord.service';
 import { GoogleDriveService } from './services/google-drive.service';
 import { GooglePhotosService } from './services/google-photos.service';
 import { GoogleCalendarService } from './services/google-calendar.service';
@@ -81,6 +84,7 @@ import {
   SendDiscordMessageBodyDto,
   CreateDiscordChannelBodyDto,
 } from './dto/discord-browse.dto';
+import { UpdateDiscordInboxChannelsDto } from './dto/discord-inbox-channels.dto';
 import {
   InitiateOAuthDto,
   CreateChannelDto,
@@ -6177,7 +6181,8 @@ export class ChannelsController {
   // decrypt; the guild id is the connected channel's platformAccountId.
   // ==========================================================================
 
-  /** List the text channels of the connected Discord server. */
+  /** List the text channels of the connected Discord server, and which of
+   *  them reach the inbox (`inboxChannelIds`, empty until chosen). */
   @Get('workspaces/:workspaceId/discord/:channelId/channels')
   @RequireCapability('inbox:view')
   @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
@@ -6197,7 +6202,34 @@ export class ChannelsController {
     const channels = await this.discordService.listGuildChannels(
       channel.platformAccountId,
     );
-    return { channels };
+    return { channels, inboxChannelIds: readInboxChannelIds(channel.metadata) };
+  }
+
+  /** Choose which text channels of the connected Discord server send every
+   *  message to the inbox. Ids outside that server are a 400. */
+  @Patch('workspaces/:workspaceId/discord/:channelId/inbox-channels')
+  @RequireCapability('channels:manage')
+  @UseGuards(JwtAuthGuard, WorkspaceRoleGuard)
+  async updateDiscordInboxChannels(
+    @Param('workspaceId') wid: string,
+    @Param('channelId') channelId: string,
+    @Body() body: UpdateDiscordInboxChannelsDto,
+  ) {
+    const channel = await this.channelService.getChannelById(
+      Number(channelId),
+      wid,
+    );
+    if (channel.platform !== 'discord') {
+      throw new ForbiddenException(
+        'Discord channel not found in this workspace',
+      );
+    }
+    const channelIds = await this.discordService.saveInboxChannels(
+      channel.id,
+      channel.platformAccountId,
+      body.channelIds,
+    );
+    return { channelIds };
   }
 
   /** Post a message into a Discord channel of the connected server. */
