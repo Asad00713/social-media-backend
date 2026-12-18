@@ -11,6 +11,7 @@ import {
   WHATSAPP_INGEST_JOB,
   type WhatsAppChange,
 } from './whatsapp-coexistence-webhook.util';
+import { whatsappChangeDedup } from '../utils/webhook-dedup.util';
 
 const PNID = '106540352242922';
 const BIZ = '15550783881';
@@ -731,6 +732,26 @@ describe('parseStateSync', () => {
     ]);
   });
 
+  it('cuts names over 255 characters to 255, so one long name never fails the batch', () => {
+    const change = changeOf('smb_app_state_sync', {
+      metadata,
+      state_sync: [
+        {
+          type: 'contact',
+          contact: {
+            phone_number: '16505551234',
+            full_name: 'F'.repeat(300),
+            first_name: 'N'.repeat(300),
+          },
+          action: 'add',
+        },
+      ],
+    });
+    const [parsed] = parseStateSync(change);
+    expect(parsed.fullName).toBe('F'.repeat(255));
+    expect(parsed.firstName).toBe('N'.repeat(255));
+  });
+
   it('ignores non-contact types and unknown actions', () => {
     const change = changeOf('smb_app_state_sync', {
       metadata,
@@ -800,11 +821,34 @@ describe('parseAccountUpdate', () => {
     ).toBe(WABA);
   });
 
-  it('does not borrow entry.id as the WABA for other events', () => {
+  it('takes the WABA from entry.id for every event without waba_info, PARTNER_REMOVED included', () => {
+    for (const event of ['PARTNER_REMOVED', 'PARTNER_ADDED', 'SOMETHING_NEW']) {
+      expect(
+        parseAccountUpdate(changeOf('account_update', { event })),
+      ).toMatchObject({ event, wabaId: WABA });
+    }
+  });
+
+  it('waba_info wins over entry.id, and no id at all is null', () => {
     expect(
-      parseAccountUpdate(changeOf('account_update', { event: 'PARTNER_ADDED' }))
-        ?.wabaId,
-    ).toBeNull();
+      parseAccountUpdate(
+        changeOf('account_update', {
+          event: 'PARTNER_REMOVED',
+          waba_info: { waba_id: 'W9' },
+        }),
+      )?.wabaId,
+    ).toBe('W9');
+    const noId = splitWhatsAppChanges({
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          changes: [
+            { field: 'account_update', value: { event: 'PARTNER_REMOVED' } },
+          ],
+        },
+      ],
+    })[0];
+    expect(parseAccountUpdate(noId)?.wabaId).toBeNull();
   });
 
   it('returns null without an event or on another field', () => {
@@ -841,6 +885,7 @@ describe('dedupKeysOf', () => {
       'c1',
       'wamid.A',
       'wamid.B',
+      PNID,
     ]);
   });
 
@@ -858,7 +903,7 @@ describe('dedupKeysOf', () => {
         { from: BIZ, to: '16505551234', id: 'wamid.B', type: 'text' },
       ],
     });
-    expect(dedupKeysOf(followUp)).toEqual(['wamid.B']);
+    expect(dedupKeysOf(followUp)).toEqual(['wamid.B', PNID]);
     expect(dedupKeysOf(echo)).toEqual(dedupKeysOf(followUp));
   });
 
@@ -870,7 +915,7 @@ describe('dedupKeysOf', () => {
           messages: [{ id: 'wamid.1' }, { id: 'wamid.2' }, {}],
         }),
       ),
-    ).toEqual(['wamid.1', 'wamid.2']);
+    ).toEqual(['wamid.1', 'wamid.2', PNID]);
     expect(
       dedupKeysOf(
         changeOf('messages', {
@@ -890,7 +935,55 @@ describe('dedupKeysOf', () => {
 
   it('keys contacts on action, contact and timestamp', () => {
     const [change] = splitWhatsAppChanges(stateSyncBody());
-    expect(dedupKeysOf(change)).toEqual(['add:16505551234:1738346006']);
+    expect(dedupKeysOf(change)).toEqual(['add:16505551234:1738346006', PNID]);
+  });
+
+  const idOf = (change: WhatsAppChange) =>
+    whatsappChangeDedup(change.field, dedupKeysOf(change)).deduplication?.id;
+
+  it('the same contact event on two numbers is two dedup ids, a replay on one is one', () => {
+    const onNumber = (pnid: string) =>
+      changeOf('smb_app_state_sync', {
+        metadata: { ...metadata, phone_number_id: pnid },
+        state_sync: [
+          {
+            type: 'contact',
+            contact: { phone_number: '16505551234', full_name: 'Pablo' },
+            action: 'add',
+            metadata: { timestamp: '1738346006' },
+          },
+        ],
+      });
+    expect(idOf(onNumber('106'))).toBeDefined();
+    expect(idOf(onNumber('106'))).not.toBe(idOf(onNumber('107')));
+    expect(idOf(onNumber('106'))).toBe(idOf(onNumber('106')));
+  });
+
+  it('the same history chunk on two numbers is two dedup ids', () => {
+    const onNumber = (pnid: string) =>
+      changeOf('history', {
+        ...historyValue({
+          metadata: { phase: 0, chunk_order: 1, progress: 10 },
+          threads: [],
+        }),
+        metadata: { ...metadata, phone_number_id: pnid },
+      });
+    expect(idOf(onNumber('106'))).toBeDefined();
+    expect(idOf(onNumber('106'))).not.toBe(idOf(onNumber('107')));
+  });
+
+  it('a change without a phone number is scoped by its WABA', () => {
+    const change = changeOf('smb_app_state_sync', {
+      state_sync: [
+        {
+          type: 'contact',
+          contact: { phone_number: '1' },
+          action: 'add',
+          metadata: { timestamp: '5' },
+        },
+      ],
+    });
+    expect(dedupKeysOf(change)).toEqual(['add:1:5', WABA]);
   });
 
   it('keys an account update on event, WABA and entry time', () => {
@@ -899,9 +992,12 @@ describe('dedupKeysOf', () => {
       { event: 'PARTNER_REMOVED', waba_info: { waba_id: 'W9' } },
       { time: 1700000000 },
     );
-    expect(dedupKeysOf(change)).toEqual(['PARTNER_REMOVED:W9:1700000000']);
+    expect(dedupKeysOf(change)).toEqual([
+      'PARTNER_REMOVED:W9:1700000000',
+      WABA,
+    ]);
     expect(
       dedupKeysOf(changeOf('account_update', { event: 'ACCOUNT_OFFBOARDED' })),
-    ).toEqual([`ACCOUNT_OFFBOARDED:${WABA}:`]);
+    ).toEqual([`ACCOUNT_OFFBOARDED:${WABA}:`, WABA]);
   });
 });

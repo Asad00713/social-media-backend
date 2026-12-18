@@ -427,6 +427,12 @@ export interface ParsedContact {
   at: Date;
 }
 
+/** The width of the contact name columns; a longer name would fail the whole batch. */
+const CONTACT_NAME_MAX = 255;
+
+const nameOf = (v: unknown): string | null =>
+  textOrNull(v)?.slice(0, CONTACT_NAME_MAX) ?? null;
+
 /** Contacts of the phone app: the initial dump and later add/edit/remove. */
 export function parseStateSync(change: WhatsAppChange): ParsedContact[] {
   const out: ParsedContact[] = [];
@@ -442,8 +448,8 @@ export function parseStateSync(change: WhatsAppChange): ParsedContact[] {
       contactKey,
       waId: digitsOf(contact.phone_number) || null,
       userId: textOrNull(contact.user_id),
-      fullName: textOrNull(contact.full_name),
-      firstName: textOrNull(contact.first_name),
+      fullName: nameOf(contact.full_name),
+      firstName: nameOf(contact.first_name),
       at: dateOf(item.metadata?.timestamp),
     });
   }
@@ -460,12 +466,6 @@ export interface ParsedAccountUpdate {
   at: Date;
 }
 
-/** Events whose `entry.id` is the WABA when `waba_info` is absent. */
-const ENTRY_IS_WABA_EVENTS = new Set([
-  'ACCOUNT_OFFBOARDED',
-  'ACCOUNT_RECONNECTED',
-]);
-
 /** Connection lifecycle of the number (PARTNER_ADDED / PARTNER_REMOVED / ...). */
 export function parseAccountUpdate(
   change: WhatsAppChange,
@@ -477,9 +477,12 @@ export function parseAccountUpdate(
   const info = isRecord(value?.disconnection_info)
     ? value.disconnection_info
     : {};
+  // `entry.id` of a whatsapp_business_account delivery is the WABA, so it is
+  // the fallback for EVERY event without `waba_info` (a PARTNER_REMOVED
+  // without it was skipped, leaving a dead number looking connected). Only
+  // our own stored WABA ids match a channel, so a wrong id matches nothing.
   const wabaId =
-    textOrNull(value?.waba_info?.waba_id) ??
-    (ENTRY_IS_WABA_EVENTS.has(event) ? textOrNull(change.entryId) : null);
+    textOrNull(value?.waba_info?.waba_id) ?? textOrNull(change.entryId);
   return {
     event,
     wabaId,
@@ -502,8 +505,22 @@ const idsOf = (list: unknown): string[] =>
  * controller (which also mixes in the field). A history chunk is keyed on its
  * phase, chunk order and every message id, so two chunks that share a first
  * message are still different jobs.
+ *
+ * The phone number id (else the WABA) is a key of every field: contact and
+ * chunk keys are not unique across businesses, so two businesses adding the
+ * same customer in the same second shared one dedup id and the second was
+ * dropped for 24 h. A change with no key of its own still gets none: the
+ * number alone would collapse every such change of that number into one.
  */
 export function dedupKeysOf(change: WhatsAppChange): string[] {
+  const keys = ownDedupKeysOf(change);
+  if (keys.length === 0) return keys;
+  const scope = change.phoneNumberId ?? textOrNull(change.entryId);
+  return scope ? [...keys, scope] : keys;
+}
+
+/** The keys of the change itself, before the number is mixed in. */
+function ownDedupKeysOf(change: WhatsAppChange): string[] {
   const value = change.value;
   switch (change.field) {
     case 'messages':
@@ -518,7 +535,6 @@ export function dedupKeysOf(change: WhatsAppChange): string[] {
           const code = numberOrNull(e?.code);
           if (code === null) continue;
           keys.push(`err${code}`);
-          if (change.phoneNumberId) keys.push(change.phoneNumberId);
         }
         const phase = numberOrNull(entry.metadata?.phase);
         const chunkOrder = numberOrNull(entry.metadata?.chunk_order);

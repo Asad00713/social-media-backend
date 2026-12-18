@@ -204,8 +204,36 @@ describe('WhatsAppAccountUpdateService', () => {
     expect(coexistence.recordDisconnection).not.toHaveBeenCalled();
   });
 
+  it('a PARTNER_REMOVED with only entry.id expires the channels of that WABA', async () => {
+    await service.apply(
+      accountUpdate({
+        event: 'PARTNER_REMOVED',
+        disconnection_info: { reason: 'PRIMARY_INACTIVITY' },
+      }),
+    );
+    expect(channels.findLiveWhatsAppChannelsByWabaId).toHaveBeenCalledWith(
+      WABA,
+    );
+    expect(health.markExpired).toHaveBeenCalledTimes(2);
+    expect(coexistence.recordDisconnection).toHaveBeenCalledWith(
+      7,
+      expect.objectContaining({
+        event: 'PARTNER_REMOVED',
+        reason: 'PRIMARY_INACTIVITY',
+      }),
+    );
+  });
+
+  it('a PARTNER_REMOVED with only an entry.id that is not ours writes nothing', async () => {
+    await service.apply(accountUpdate({ event: 'PARTNER_REMOVED' }, '999'));
+    expect(channels.findLiveWhatsAppChannelsByWabaId).toHaveBeenCalledWith(
+      '999',
+    );
+    expect(health.markExpired).not.toHaveBeenCalled();
+  });
+
   it('a PARTNER_REMOVED without any WABA id is skipped', async () => {
-    await service.apply(accountUpdate({ event: 'PARTNER_REMOVED' }));
+    await service.apply(accountUpdate({ event: 'PARTNER_REMOVED' }, ''));
     expect(channels.findLiveWhatsAppChannelsByWabaId).not.toHaveBeenCalled();
     expect(health.markExpired).not.toHaveBeenCalled();
   });
