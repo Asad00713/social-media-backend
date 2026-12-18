@@ -20,6 +20,11 @@ import { SAMPLE_ASSET_ROUTE } from './media-library/samples/sample-content';
 import { sampleAssetsMiddleware } from './media-library/samples/sample-assets';
 import { APP_VERSION_HEADER, appVersionMiddleware } from './common/app-version';
 import { bodyShapeMiddleware } from './common/validation/body-shape.middleware';
+import {
+  ROUTE_JSON_BOUNDS,
+  WHATSAPP_WEBHOOK_ROUTE,
+  whatsappWebhookBodyParser,
+} from './common/validation/route-body-limits';
 import { RedisIoAdapter, redisOptionsFromEnv } from './realtime/redis-io.adapter';
 
 /**
@@ -163,6 +168,15 @@ async function bootstrap() {
     }),
   );
 
+  // `POST /webhooks/whatsapp` carries the WhatsApp Business app history
+  // import: a single chunk is megabytes and thousands of messages deep, and
+  // Meta sends it once only, so a 413 here loses it for good. Its own parser,
+  // registered before the global ones for the same reason as upload/base64,
+  // checks X-Hub-Signature-256 over the raw bytes BEFORE parsing them, so an
+  // unsigned 20mb body is refused unparsed, and keeps the signed bytes on
+  // `rawBody` for the controller's own check. See route-body-limits.ts.
+  app.use(WHATSAPP_WEBHOOK_ROUTE, ...whatsappWebhookBodyParser());
+
   app.useBodyParser('json', { limit: BODY_LIMIT });
   app.useBodyParser('urlencoded', { extended: true, limit: BODY_LIMIT });
 
@@ -170,7 +184,8 @@ async function bootstrap() {
   // Must run after the parsers above and before the global ValidationPipe:
   // class-transformer's `plainToInstance` recurses, so a deep body overflows
   // the stack there rather than failing validation. See the middleware.
-  app.use(bodyShapeMiddleware());
+  // The WhatsApp webhook is still checked, against its own larger bounds.
+  app.use(bodyShapeMiddleware(ROUTE_JSON_BOUNDS));
 
   app.use(cookieParser());
 

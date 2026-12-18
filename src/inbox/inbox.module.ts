@@ -34,7 +34,14 @@ import { SlackIngestProcessor } from './processors/slack-ingest.processor';
 import { TelegramIngestProcessor } from './processors/telegram-ingest.processor';
 import { DiscordIngestProcessor } from './processors/discord-ingest.processor';
 import { WhatsAppIngestProcessor } from './processors/whatsapp-ingest.processor';
+import { WhatsAppHistoryProcessor } from './processors/whatsapp-history.processor';
 import { WhatsAppIngestService } from './services/whatsapp-ingest.service';
+import { WhatsAppMediaRehostService } from './services/whatsapp-media-rehost.service';
+import { WhatsAppMessageEditsService } from './services/whatsapp-message-edits.service';
+import { WhatsAppEchoIngestService } from './services/whatsapp-echo-ingest.service';
+import { WhatsAppContactsIngestService } from './services/whatsapp-contacts-ingest.service';
+import { WhatsAppHistoryIngestService } from './services/whatsapp-history-ingest.service';
+import { WhatsAppContactsRepository } from './repositories/whatsapp-contacts.repository';
 import { WhatsAppDeliveryStatusService } from './services/whatsapp-delivery-status.service';
 import { InboxPollProcessor } from './processors/inbox-poll.processor';
 import { InboxPollScheduler } from './schedulers/inbox-poll.scheduler';
@@ -104,6 +111,7 @@ import { BillingModule } from '../billing/billing.module';
       { name: QUEUES.TELEGRAM_INGEST },
       { name: QUEUES.DISCORD_INGEST },
       { name: QUEUES.WHATSAPP_INGEST },
+      { name: QUEUES.WHATSAPP_HISTORY },
       { name: QUEUES.MAESTRO_BRIDGE },
       { name: QUEUES.INBOX_LATER },
       { name: QUEUES.INBOX_RESYNC },
@@ -146,8 +154,15 @@ import { BillingModule } from '../billing/billing.module';
     TelegramIngestProcessor,
     DiscordIngestProcessor,
     WhatsAppIngestService,
+    WhatsAppMediaRehostService,
+    WhatsAppMessageEditsService,
+    WhatsAppEchoIngestService,
+    WhatsAppContactsIngestService,
+    WhatsAppHistoryIngestService,
+    WhatsAppContactsRepository,
     WhatsAppDeliveryStatusService,
     WhatsAppIngestProcessor,
+    WhatsAppHistoryProcessor,
     InboxPollProcessor,
     InboxPollScheduler,
     ScheduledMessagesService,

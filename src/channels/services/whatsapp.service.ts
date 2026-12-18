@@ -31,6 +31,9 @@ export const TEMPLATE_LIST_FIELDS_PHASE1 =
 const TEMPLATE_LIST_SUMMARY =
   'summary=total_count,message_template_count,message_template_limit';
 
+/** Hard cap on one `smb_app_data` call; under the 5-min sync claim stale window. */
+const SMB_APP_DATA_TIMEOUT_MS = 60_000;
+
 // Moved to ./meta-graph; re-exported so existing importers compile unchanged.
 export { WhatsAppApiError } from './meta-graph';
 
@@ -304,6 +307,86 @@ export class WhatsAppService {
       displayPhoneNumber: p.display_phone_number ?? null,
       verifiedName: p.verified_name ?? null,
     }));
+  }
+
+  /**
+   * Whether the number is also used in the WhatsApp Business app (coexistence).
+   * Read after Embedded Signup when the browser did not tell us which kind of
+   * number was connected.
+   *
+   * `isOnBizApp` is `null` when Meta's answer has no boolean flag: a missing
+   * flag is "unknown", not "not on the app". Reading it as false sent a
+   * Business-app number to `/register`.
+   */
+  async getPhoneNumberPlatformInfo(
+    accessToken: string,
+    phoneNumberId: string,
+  ): Promise<{ isOnBizApp: boolean | null; platformType: string | null }> {
+    const res = await this.graphFetch(
+      `${whatsappGraphBase()}/${phoneNumberId}?fields=is_on_biz_app,platform_type`,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+    );
+    const data = (await this.graphJson(res)) as {
+      is_on_biz_app?: unknown;
+      platform_type?: unknown;
+    };
+    if (!res.ok) {
+      throw metaGraphErrorFrom(
+        res.status,
+        data,
+        `Phone number platform lookup failed (${res.status})`,
+      );
+    }
+    return {
+      isOnBizApp:
+        typeof data?.is_on_biz_app === 'boolean' ? data.is_on_biz_app : null,
+      platformType:
+        typeof data?.platform_type === 'string' ? data.platform_type : null,
+    };
+  }
+
+  /**
+   * Ask Meta to send the Business app's contacts (`smb_app_state_sync`) or its
+   * chat history (`history`). Each succeeds at most ONCE per onboarding and only
+   * within 24 h of it; the data then arrives on webhooks, and `request_id` ties
+   * those webhooks back to this call.
+   *
+   * The call is capped at 60 s so it can never outlive the sync claim's 5-minute
+   * stale window (a still-running call whose claim was taken over would be a
+   * second call). A timeout surfaces as the usual network-class MetaGraphError
+   * (httpStatus 0), which the sync job treats as transient.
+   */
+  async requestSmbAppData(
+    accessToken: string,
+    phoneNumberId: string,
+    syncType: 'smb_app_state_sync' | 'history',
+  ): Promise<{ requestId: string | null }> {
+    const res = await this.graphFetch(
+      `${whatsappGraphBase()}/${phoneNumberId}/smb_app_data`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          sync_type: syncType,
+        }),
+        signal: AbortSignal.timeout(SMB_APP_DATA_TIMEOUT_MS),
+      },
+    );
+    const data = (await this.graphJson(res)) as { request_id?: unknown };
+    if (!res.ok) {
+      throw metaGraphErrorFrom(
+        res.status,
+        data,
+        `smb_app_data ${syncType} request failed (${res.status})`,
+      );
+    }
+    return {
+      requestId: typeof data?.request_id === 'string' ? data.request_id : null,
+    };
   }
 
   /**

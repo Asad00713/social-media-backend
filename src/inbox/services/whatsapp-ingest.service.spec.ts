@@ -1,4 +1,26 @@
 import { WhatsAppIngestService } from './whatsapp-ingest.service';
+import { WhatsAppMediaRehostService } from './whatsapp-media-rehost.service';
+
+// No test here reaches the network: Meta and R2 are mocks, and both fetches
+// are stubbed so a stray call fails loudly.
+const mockUndiciCalls = { n: 0 };
+jest.mock('undici', () => ({
+  ...jest.requireActual<typeof import('undici')>('undici'),
+  fetch: () => {
+    mockUndiciCalls.n++;
+    return Promise.reject(new Error('undici fetch is stubbed in this spec'));
+  },
+}));
+const REAL_FETCH = global.fetch;
+beforeAll(() => {
+  global.fetch = jest
+    .fn()
+    .mockRejectedValue(new Error('fetch is stubbed in this spec')) as never;
+});
+afterAll(() => {
+  global.fetch = REAL_FETCH;
+});
+afterEach(() => expect(mockUndiciCalls.n).toBe(0));
 
 const channel = { id: 7, workspaceId: 'ws' };
 
@@ -11,71 +33,157 @@ function makeDeps(over: Partial<Record<string, any>> = {}) {
   const whatsapp = {
     downloadMedia: jest
       .fn()
-      .mockResolvedValue({ buffer: Buffer.from([1]), contentType: 'image/jpeg' }),
+      .mockResolvedValue({
+        buffer: Buffer.from([1]),
+        contentType: 'image/jpeg',
+      }),
   };
   const r2 = {
     uploadBuffer: jest
       .fn()
       .mockResolvedValue({ key: 'k', publicUrl: 'https://r2/k.jpg' }),
   };
-  return { inbox, channelService, whatsapp, r2, ...over };
+  const contacts = { namesFor: jest.fn().mockResolvedValue(new Map()) };
+  const edits = { apply: jest.fn().mockResolvedValue(undefined) };
+  return { inbox, channelService, whatsapp, r2, contacts, edits, ...over };
+}
+
+// The real rehost service over the mocks, so the download/upload assertions
+// below still prove the same sequence.
+function build(d: ReturnType<typeof makeDeps>) {
+  const rehost = new WhatsAppMediaRehostService(
+    d.channelService as any,
+    d.whatsapp as any,
+    d.r2 as any,
+  );
+  return new WhatsAppIngestService(
+    d.inbox as any,
+    d.contacts as any,
+    rehost,
+    d.edits as any,
+  );
 }
 
 const wrap = (msg: any) => ({
   object: 'whatsapp_business_account',
-  entry: [{ id: 'WABA', changes: [{ field: 'messages', value: {
-    metadata: { phone_number_id: '1010' },
-    contacts: [{ profile: { name: 'Asad' }, wa_id: '15551234567' }],
-    messages: [{ from: '15551234567', id: 'wamid.M', timestamp: '1719400000', ...msg }],
-  } }] }],
+  entry: [
+    {
+      id: 'WABA',
+      changes: [
+        {
+          field: 'messages',
+          value: {
+            metadata: { phone_number_id: '1010' },
+            contacts: [{ profile: { name: 'Asad' }, wa_id: '15551234567' }],
+            messages: [
+              {
+                from: '15551234567',
+                id: 'wamid.M',
+                timestamp: '1719400000',
+                ...msg,
+              },
+            ],
+          },
+        },
+      ],
+    },
+  ],
 });
 
 describe('WhatsAppIngestService.ingest', () => {
   it('upserts a text DM with E.164 handle', async () => {
     const d = makeDeps();
-    await new WhatsAppIngestService(d.inbox as any, d.channelService as any, d.whatsapp as any, d.r2 as any)
-      .ingest(wrap({ type: 'text', text: { body: 'hi' } }));
+    await build(d).ingest(wrap({ type: 'text', text: { body: 'hi' } }));
     expect(d.inbox.upsertDm).toHaveBeenCalledWith(
       expect.objectContaining({
-        channelId: 7, workspaceId: 'ws', platform: 'whatsapp',
-        conversationId: '1010:15551234567', text: 'hi', fromMe: false,
-        authorHandle: '+15551234567', authorDisplayName: 'Asad',
+        channelId: 7,
+        workspaceId: 'ws',
+        platform: 'whatsapp',
+        conversationId: '1010:15551234567',
+        text: 'hi',
+        fromMe: false,
+        authorHandle: '+15551234567',
+        authorDisplayName: 'Asad',
       }),
+    );
+  });
+
+  it('uses the name saved in the Business app over the profile name', async () => {
+    const d = makeDeps();
+    d.contacts.namesFor.mockResolvedValue(
+      new Map([['15551234567', 'Pablo Morales']]),
+    );
+    await build(d).ingest(wrap({ type: 'text', text: { body: 'hi' } }));
+    expect(d.contacts.namesFor).toHaveBeenCalledTimes(1);
+    expect(d.contacts.namesFor).toHaveBeenCalledWith(7, ['15551234567']);
+    expect(d.inbox.upsertDm).toHaveBeenCalledWith(
+      expect.objectContaining({ authorDisplayName: 'Pablo Morales' }),
+    );
+  });
+
+  it('keeps the profile name for a sender with no saved name, and still stores the message when the lookup fails', async () => {
+    const d = makeDeps();
+    d.contacts.namesFor.mockRejectedValue(new Error('db down'));
+    await build(d).ingest(wrap({ type: 'text', text: { body: 'hi' } }));
+    expect(d.inbox.upsertDm).toHaveBeenCalledWith(
+      expect.objectContaining({ authorDisplayName: 'Asad' }),
     );
   });
 
   it('downloads media, rehosts to R2, and upserts attachments', async () => {
     const d = makeDeps();
-    await new WhatsAppIngestService(d.inbox as any, d.channelService as any, d.whatsapp as any, d.r2 as any)
-      .ingest(wrap({ type: 'image', image: { id: 'mid', mime_type: 'image/jpeg', caption: 'look' } }));
+    await build(d).ingest(
+      wrap({
+        type: 'image',
+        image: { id: 'mid', mime_type: 'image/jpeg', caption: 'look' },
+      }),
+    );
     expect(d.whatsapp.downloadMedia).toHaveBeenCalledWith('tok', 'mid');
     expect(d.r2.uploadBuffer).toHaveBeenCalledWith(
-      expect.objectContaining({ kind: 'image', workspaceId: 'ws', contentType: 'image/jpeg' }),
+      expect.objectContaining({
+        kind: 'image',
+        workspaceId: 'ws',
+        contentType: 'image/jpeg',
+      }),
     );
     expect(d.inbox.upsertDm).toHaveBeenCalledWith(
       expect.objectContaining({
         text: 'look',
-        attachments: [{ kind: 'image', url: 'https://r2/k.jpg', contentType: 'image/jpeg' }],
+        attachments: [
+          { kind: 'image', url: 'https://r2/k.jpg', contentType: 'image/jpeg' },
+        ],
       }),
     );
   });
 
   it('maps a voice note to R2 kind voice', async () => {
     const d = makeDeps();
-    d.whatsapp.downloadMedia.mockResolvedValue({ buffer: Buffer.from([1]), contentType: 'audio/ogg' });
-    await new WhatsAppIngestService(d.inbox as any, d.channelService as any, d.whatsapp as any, d.r2 as any)
-      .ingest(wrap({ type: 'audio', audio: { id: 'a1', mime_type: 'audio/ogg', voice: true } }));
-    expect(d.r2.uploadBuffer).toHaveBeenCalledWith(expect.objectContaining({ kind: 'voice' }));
+    d.whatsapp.downloadMedia.mockResolvedValue({
+      buffer: Buffer.from([1]),
+      contentType: 'audio/ogg',
+    });
+    await build(d).ingest(
+      wrap({
+        type: 'audio',
+        audio: { id: 'a1', mime_type: 'audio/ogg', voice: true },
+      }),
+    );
+    expect(d.r2.uploadBuffer).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'voice' }),
+    );
     expect(d.inbox.upsertDm).toHaveBeenCalledWith(
-      expect.objectContaining({ attachments: [expect.objectContaining({ kind: 'voice' })] }),
+      expect.objectContaining({
+        attachments: [expect.objectContaining({ kind: 'voice' })],
+      }),
     );
   });
 
   it('falls back to a text note when media rehost fails', async () => {
     const d = makeDeps();
     d.whatsapp.downloadMedia.mockRejectedValue(new Error('boom'));
-    await new WhatsAppIngestService(d.inbox as any, d.channelService as any, d.whatsapp as any, d.r2 as any)
-      .ingest(wrap({ type: 'image', image: { id: 'mid', mime_type: 'image/jpeg' } }));
+    await build(d).ingest(
+      wrap({ type: 'image', image: { id: 'mid', mime_type: 'image/jpeg' } }),
+    );
     expect(d.inbox.upsertDm).toHaveBeenCalledWith(
       expect.objectContaining({ text: '[media unavailable]' }),
     );
@@ -83,15 +191,46 @@ describe('WhatsAppIngestService.ingest', () => {
 
   it('stores a placeholder note for location', async () => {
     const d = makeDeps();
-    await new WhatsAppIngestService(d.inbox as any, d.channelService as any, d.whatsapp as any, d.r2 as any)
-      .ingest(wrap({ type: 'location', location: { latitude: 1, longitude: 2 } }));
-    expect(d.inbox.upsertDm).toHaveBeenCalledWith(expect.objectContaining({ text: '📍 Location' }));
+    await build(d).ingest(
+      wrap({ type: 'location', location: { latitude: 1, longitude: 2 } }),
+    );
+    expect(d.inbox.upsertDm).toHaveBeenCalledWith(
+      expect.objectContaining({ text: '📍 Location' }),
+    );
   });
 
   it('skips when no channel matches', async () => {
-    const d = makeDeps({ inbox: { findChannelByPlatformAccount: jest.fn().mockResolvedValue(undefined), upsertDm: jest.fn() } });
-    await new WhatsAppIngestService(d.inbox as any, d.channelService as any, d.whatsapp as any, d.r2 as any)
-      .ingest(wrap({ type: 'text', text: { body: 'hi' } }));
+    const d = makeDeps({
+      inbox: {
+        findChannelByPlatformAccount: jest.fn().mockResolvedValue(undefined),
+        upsertDm: jest.fn(),
+      },
+    });
+    await build(d).ingest(wrap({ type: 'text', text: { body: 'hi' } }));
     expect(d.inbox.upsertDm).not.toHaveBeenCalled();
+  });
+
+  it('runs the edits service once for each messages change', async () => {
+    const d = makeDeps();
+    await build(d).ingest(wrap({ type: 'text', text: { body: 'hi' } }));
+    expect(d.edits.apply).toHaveBeenCalledTimes(1);
+    expect(d.edits.apply).toHaveBeenCalledWith(
+      expect.objectContaining({ field: 'messages', phoneNumberId: '1010' }),
+    );
+  });
+
+  it('an edit message never creates a row on the messages field', async () => {
+    const d = makeDeps();
+    await build(d).ingest(
+      wrap({
+        type: 'edit',
+        edit: {
+          original_message_id: 'wamid.ORIG',
+          message: { text: { body: 'new' } },
+        },
+      }),
+    );
+    expect(d.inbox.upsertDm).not.toHaveBeenCalled();
+    expect(d.edits.apply).toHaveBeenCalledTimes(1);
   });
 });

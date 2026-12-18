@@ -675,6 +675,31 @@ export class ChannelService {
   }
 
   /**
+   * Every live WhatsApp channel (across ALL workspaces) on this WABA. An
+   * `account_update` names the WABA, not a phone number, and one WABA can hold
+   * several numbers. A disconnected row is history and is left out.
+   */
+  async findLiveWhatsAppChannelsByWabaId(
+    wabaId: string,
+  ): Promise<Array<{ id: number; workspaceId: string }>> {
+    const rows = await db
+      .select({
+        id: socialMediaChannels.id,
+        workspaceId: socialMediaChannels.workspaceId,
+      })
+      .from(socialMediaChannels)
+      .where(
+        and(
+          eq(socialMediaChannels.platform, 'whatsapp'),
+          sql`${socialMediaChannels.metadata}->>'wabaId' = ${wabaId}`,
+          liveChannel(),
+        ),
+      )
+      .orderBy(asc(socialMediaChannels.id));
+    return rows.map((r) => ({ id: Number(r.id), workspaceId: r.workspaceId }));
+  }
+
+  /**
    * Get all channels for a workspace
    */
   async getWorkspaceChannels(

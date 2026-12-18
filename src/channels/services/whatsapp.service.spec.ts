@@ -215,6 +215,9 @@ describe('WhatsAppService — Embedded Signup Graph methods', () => {
   afterEach(() => {
     process.env = OLD_ENV;
     jest.resetAllMocks();
+    // Put the real fetch back: a later describe's `jest.spyOn(global, 'fetch')`
+    // would otherwise wrap this leftover mock and read its calls.
+    global.fetch = REAL_FETCH;
   });
 
   it('exchangeCodeForBusinessToken hits oauth/access_token with app creds + code', async () => {
@@ -306,6 +309,174 @@ describe('WhatsAppService — Embedded Signup Graph methods', () => {
       { id: '111', displayPhoneNumber: '+1 555', verifiedName: 'Acme' },
       { id: '222', displayPhoneNumber: null, verifiedName: null },
     ]);
+  });
+});
+
+describe('WhatsAppService — Business app coexistence calls', () => {
+  const svc = new WhatsAppService();
+  afterEach(() => jest.restoreAllMocks());
+
+  it('requestSmbAppData POSTs the sync type and returns the request id', async () => {
+    const fetchMock = jest.spyOn(global, 'fetch' as any).mockResolvedValue({
+      ok: true,
+      json: async () => ({ messaging_product: 'whatsapp', request_id: 'R1' }),
+    } as any);
+
+    const res = await svc.requestSmbAppData('tok', '106', 'history');
+
+    expect(res).toEqual({ requestId: 'R1' });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe(`${V}/106/smb_app_data`);
+    expect((init as any).method).toBe('POST');
+    expect((init as any).headers.Authorization).toBe('Bearer tok');
+    expect(JSON.parse((init as any).body)).toEqual({
+      messaging_product: 'whatsapp',
+      sync_type: 'history',
+    });
+  });
+
+  it('requestSmbAppData sends smb_app_state_sync for the contacts call', async () => {
+    const fetchMock = jest.spyOn(global, 'fetch' as any).mockResolvedValue({
+      ok: true,
+      json: async () => ({ request_id: 'R2' }),
+    } as any);
+
+    await svc.requestSmbAppData('tok', '106', 'smb_app_state_sync');
+
+    expect(JSON.parse((fetchMock.mock.calls[0][1] as any).body).sync_type).toBe(
+      'smb_app_state_sync',
+    );
+  });
+
+  it('requestSmbAppData returns a null request id when Meta sends none', async () => {
+    jest.spyOn(global, 'fetch' as any).mockResolvedValue({
+      ok: true,
+      json: async () => ({}),
+    } as any);
+    await expect(
+      svc.requestSmbAppData('tok', '106', 'history'),
+    ).resolves.toEqual({
+      requestId: null,
+    });
+  });
+
+  it('requestSmbAppData reads a literal JSON null body as no request id', async () => {
+    jest.spyOn(global, 'fetch' as any).mockResolvedValue({
+      ok: true,
+      json: async () => null,
+    } as any);
+    await expect(
+      svc.requestSmbAppData('tok', '106', 'history'),
+    ).resolves.toEqual({
+      requestId: null,
+    });
+  });
+
+  it('requestSmbAppData throws a typed MetaGraphError carrying the Meta code', async () => {
+    jest.spyOn(global, 'fetch' as any).mockResolvedValue({
+      ok: false,
+      status: 400,
+      json: async () => ({
+        error: { code: 100, message: 'Invalid parameter' },
+      }),
+    } as any);
+
+    const err: unknown = await svc
+      .requestSmbAppData('tok', '106', 'history')
+      .catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(MetaGraphError);
+    expect((err as MetaGraphError).code).toBe(100);
+    expect((err as MetaGraphError).httpStatus).toBe(400);
+  });
+
+  it('requestSmbAppData caps the call at 60 s and a timeout is a network-class error (httpStatus 0)', async () => {
+    const timeoutSpy = jest.spyOn(AbortSignal, 'timeout');
+    const fetchMock = jest.spyOn(global, 'fetch' as any).mockRejectedValue(
+      Object.assign(new Error('The operation was aborted due to timeout'), {
+        name: 'TimeoutError',
+      }),
+    );
+
+    const err: unknown = await svc
+      .requestSmbAppData('tok', '106', 'history')
+      .catch((e: unknown) => e);
+
+    expect(timeoutSpy).toHaveBeenCalledWith(60_000);
+    expect((fetchMock.mock.calls[0][1] as any).signal).toBeInstanceOf(
+      AbortSignal,
+    );
+    expect(err).toBeInstanceOf(MetaGraphError);
+    expect((err as MetaGraphError).httpStatus).toBe(0);
+    expect((err as MetaGraphError).type).toBe('NETWORK');
+  });
+
+  it('getPhoneNumberPlatformInfo asks for the two fields and maps them', async () => {
+    const fetchMock = jest.spyOn(global, 'fetch' as any).mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        id: '106',
+        is_on_biz_app: true,
+        platform_type: 'CLOUD_API',
+      }),
+    } as any);
+
+    const res = await svc.getPhoneNumberPlatformInfo('tok', '106');
+
+    expect(res).toEqual({ isOnBizApp: true, platformType: 'CLOUD_API' });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toContain(`${V}/106?`);
+    expect(url).toContain('fields=is_on_biz_app,platform_type');
+    expect((init as any).headers.Authorization).toBe('Bearer tok');
+  });
+
+  it('getPhoneNumberPlatformInfo reads a missing flag as unknown (null), not as off the app', async () => {
+    jest.spyOn(global, 'fetch' as any).mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: '106' }),
+    } as any);
+    await expect(svc.getPhoneNumberPlatformInfo('tok', '106')).resolves.toEqual(
+      {
+        isOnBizApp: null,
+        platformType: null,
+      },
+    );
+  });
+
+  it('getPhoneNumberPlatformInfo reads a non-boolean flag as unknown too', async () => {
+    jest.spyOn(global, 'fetch' as any).mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: '106', is_on_biz_app: 'true' }),
+    } as any);
+    await expect(
+      svc.getPhoneNumberPlatformInfo('tok', '106'),
+    ).resolves.toMatchObject({ isOnBizApp: null });
+  });
+
+  it('getPhoneNumberPlatformInfo keeps an explicit false', async () => {
+    jest.spyOn(global, 'fetch' as any).mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: '106', is_on_biz_app: false }),
+    } as any);
+    await expect(
+      svc.getPhoneNumberPlatformInfo('tok', '106'),
+    ).resolves.toMatchObject({ isOnBizApp: false });
+  });
+
+  it('getPhoneNumberPlatformInfo throws a typed MetaGraphError on a Graph error', async () => {
+    jest.spyOn(global, 'fetch' as any).mockResolvedValue({
+      ok: false,
+      status: 400,
+      json: async () => ({
+        error: { code: 100, message: 'Unsupported get request' },
+      }),
+    } as any);
+    await expect(
+      svc.getPhoneNumberPlatformInfo('tok', '106'),
+    ).rejects.toMatchObject({
+      name: 'MetaGraphError',
+      code: 100,
+    });
   });
 });
 

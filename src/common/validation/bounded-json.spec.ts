@@ -10,7 +10,16 @@ import {
   MAX_JSON_DEPTH,
   MAX_JSON_NODES,
 } from './bounded-json';
-import { bodyShapeMiddleware } from './body-shape.middleware';
+import {
+  bodyShapeMiddleware,
+  DEFAULT_JSON_BOUNDS,
+  jsonBoundsFor,
+} from './body-shape.middleware';
+import {
+  ROUTE_JSON_BOUNDS,
+  WHATSAPP_WEBHOOK_JSON_BOUNDS,
+  WHATSAPP_WEBHOOK_ROUTE,
+} from './route-body-limits';
 import { CreatePostDto, PlatformContentDto } from '../../posts/dto/post.dto';
 
 /**
@@ -133,13 +142,89 @@ describe('the depth guard runs as middleware, not as a validator', () => {
   it('is registered in main.ts after the parsers and before the pipe', () => {
     const main = readFileSync(join(__dirname, '../../main.ts'), 'utf8');
     const parser = main.indexOf("useBodyParser('json'");
-    const guard = main.indexOf('bodyShapeMiddleware()');
+    const guard = main.indexOf(
+      'app.use(bodyShapeMiddleware(ROUTE_JSON_BOUNDS))',
+    );
     const pipe = main.indexOf('useGlobalPipes');
     expect(parser).toBeGreaterThan(-1);
     expect({ afterParser: guard > parser, beforePipe: guard < pipe }).toEqual({
       afterParser: true,
       beforePipe: true,
     });
+  });
+});
+
+describe('a route can have bounds of its own', () => {
+  /**
+   * The WhatsApp webhook carries history chunks of thousands of messages, and
+   * a message with `errors[].error_data` sits at depth 14 - past the global
+   * 12. That route is still checked, only against its own ceilings; every
+   * other route keeps the defaults exactly.
+   */
+  const run = (path: string, body: unknown) => {
+    const next = jest.fn();
+    let error: unknown;
+    try {
+      bodyShapeMiddleware(ROUTE_JSON_BOUNDS)(
+        { path, body } as never,
+        {} as never,
+        next,
+      );
+    } catch (err) {
+      error = err;
+    }
+    return { passed: next.mock.calls.length === 1, error };
+  };
+
+  it('the defaults are the old ceilings', () => {
+    expect(DEFAULT_JSON_BOUNDS).toEqual({
+      maxDepth: MAX_JSON_DEPTH,
+      maxNodes: MAX_JSON_NODES,
+    });
+    expect(jsonBoundsFor('/posts', ROUTE_JSON_BOUNDS)).toBe(
+      DEFAULT_JSON_BOUNDS,
+    );
+  });
+
+  it('the WhatsApp webhook, and only it, gets depth 32 and a million nodes', () => {
+    expect(WHATSAPP_WEBHOOK_JSON_BOUNDS).toEqual({
+      maxDepth: 32,
+      maxNodes: 1_000_000,
+    });
+    expect(jsonBoundsFor(WHATSAPP_WEBHOOK_ROUTE, ROUTE_JSON_BOUNDS)).toBe(
+      WHATSAPP_WEBHOOK_JSON_BOUNDS,
+    );
+    // Not a prefix match on the bare string: a sibling route is not covered.
+    expect(jsonBoundsFor('/webhooks/whatsappx', ROUTE_JSON_BOUNDS)).toBe(
+      DEFAULT_JSON_BOUNDS,
+    );
+    expect(jsonBoundsFor('/webhooks/maestro/whatsapp', ROUTE_JSON_BOUNDS)).toBe(
+      DEFAULT_JSON_BOUNDS,
+    );
+  });
+
+  it('a depth-20, 10,000-node body passes on the webhook and fails elsewhere', () => {
+    const deep: unknown = JSON.parse(deepText(20));
+    const wide: Record<string, unknown> = {};
+    for (let i = 0; i < 10_000; i++) wide[`k${i}`] = { a: 1 };
+
+    expect(run(WHATSAPP_WEBHOOK_ROUTE, deep).passed).toBe(true);
+    expect(run(WHATSAPP_WEBHOOK_ROUTE, wide).passed).toBe(true);
+    expect(String(run('/posts', deep).error)).toMatch(
+      /nested too deeply \(depth 13, max 12\)/,
+    );
+    expect(String(run('/posts', wide).error)).toMatch(
+      /too many entries .*max 5000/,
+    );
+  });
+
+  it('the webhook is still bounded: past depth 32 it is refused', () => {
+    const { passed, error } = run(
+      WHATSAPP_WEBHOOK_ROUTE,
+      JSON.parse(deepText(40)),
+    );
+    expect(passed).toBe(false);
+    expect(String(error)).toMatch(/nested too deeply \(depth 33, max 32\)/);
   });
 });
 

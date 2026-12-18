@@ -1,4 +1,5 @@
 import {
+  mediaOf,
   parseWhatsAppMessages,
   parseWhatsAppStatuses,
 } from './whatsapp-webhook.util';
@@ -198,6 +199,103 @@ describe('parseWhatsAppMessages — media', () => {
         wrap({ type: 'reaction', reaction: { emoji: '👍' } }),
       ),
     ).toEqual([]);
+  });
+});
+
+describe('parseWhatsAppMessages — BSUID and edits', () => {
+  const withMessage = (msg: Record<string, unknown>) => {
+    const p = JSON.parse(JSON.stringify(payload));
+    p.entry[0].changes[0].value.messages = [msg];
+    return p;
+  };
+
+  it('falls back to from_user_id when the phone number is absent', () => {
+    const [m] = parseWhatsAppMessages(
+      withMessage({
+        from_user_id: 'US.9',
+        id: 'wamid.U',
+        timestamp: '1719400000',
+        type: 'text',
+        text: { body: 'hi' },
+      }),
+    );
+    expect(m.fromWaId).toBe('US.9');
+  });
+
+  it('prefers the phone number over the BSUID', () => {
+    const [m] = parseWhatsAppMessages(
+      withMessage({
+        from: '15551234567',
+        from_user_id: 'US.9',
+        id: 'wamid.U',
+        timestamp: '1719400000',
+        type: 'text',
+        text: { body: 'hi' },
+      }),
+    );
+    expect(m.fromWaId).toBe('15551234567');
+  });
+
+  it('still skips edit and revoke messages (they are not new messages)', () => {
+    const edit = withMessage({
+      from: '15551234567',
+      id: 'wamid.E',
+      timestamp: '1719400000',
+      type: 'edit',
+      edit: {
+        original_message_id: 'wamid.ORIG',
+        message: { type: 'text', text: { body: 'new' } },
+      },
+    });
+    const revoke = withMessage({
+      from: '15551234567',
+      id: 'wamid.R',
+      timestamp: '1719400000',
+      type: 'revoke',
+      revoke: { original_message_id: 'wamid.ORIG' },
+    });
+    expect(parseWhatsAppMessages(edit)).toEqual([]);
+    expect(parseWhatsAppMessages(revoke)).toEqual([]);
+  });
+});
+
+describe('mediaOf', () => {
+  it('maps each media type to its kind', () => {
+    expect(mediaOf('image', { id: '1' })?.kind).toBe('image');
+    expect(mediaOf('sticker', { id: '1' })?.kind).toBe('image');
+    expect(mediaOf('video', { id: '1' })?.kind).toBe('video');
+    expect(mediaOf('audio', { id: '1' })?.kind).toBe('audio');
+    expect(mediaOf('audio', { id: '1', voice: true })?.kind).toBe('voice');
+    expect(mediaOf('document', { id: '1' })?.kind).toBe('file');
+  });
+
+  it('carries id, mime type, caption and (documents only) filename', () => {
+    expect(
+      mediaOf('document', {
+        id: 'D1',
+        mime_type: 'application/pdf',
+        caption: 'cap',
+        filename: 'a.pdf',
+      }),
+    ).toEqual({
+      mediaId: 'D1',
+      kind: 'file',
+      mimeType: 'application/pdf',
+      caption: 'cap',
+      filename: 'a.pdf',
+    });
+    expect(mediaOf('image', { id: 'I', filename: 'x.png' })?.filename).toBe(
+      undefined,
+    );
+  });
+
+  it('returns null for non-media types and tolerates a missing node', () => {
+    expect(mediaOf('text', { id: '1' })).toBeNull();
+    expect(mediaOf('location', undefined)).toBeNull();
+    expect(mediaOf('image', undefined)).toMatchObject({
+      mediaId: '',
+      kind: 'image',
+    });
   });
 });
 

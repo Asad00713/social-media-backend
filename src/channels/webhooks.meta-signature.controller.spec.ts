@@ -51,6 +51,7 @@ describe('WebhooksController — Meta signature + verify token', () => {
       QUEUES.SLACK_INGEST,
       QUEUES.TELEGRAM_INGEST,
       QUEUES.WHATSAPP_INGEST,
+      QUEUES.WHATSAPP_HISTORY,
       QUEUES.MAESTRO_BRIDGE,
     ];
     whatsappQueue = { add: jest.fn() };

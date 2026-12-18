@@ -6389,6 +6389,7 @@ export class ChannelsController {
         wabaId: dto.wabaId,
         phoneNumberId: dto.phoneNumberId,
         pin: dto.pin,
+        onboardingType: dto.onboardingType,
       },
     );
   }

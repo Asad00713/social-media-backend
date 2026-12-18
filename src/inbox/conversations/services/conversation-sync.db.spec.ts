@@ -996,6 +996,247 @@ describeInboxDb('ConversationSyncService.rekey', () => {
     }));
 });
 
+describeInboxDb('ConversationSyncService.syncThread — imported history', () => {
+  const imported = { imported: true };
+  const DAY_MS = 24 * 60 * 60 * 1000;
+
+  const wa = (
+    workspaceId: string,
+    ch: number,
+    over: Record<string, unknown>,
+  ) => ({
+    workspaceId,
+    channelId: ch,
+    platform: 'whatsapp',
+    type: 'dm' as const,
+    conversationId: 'pn1:4915100',
+    authorHandle: 'maya',
+    platformCreatedAt: T0,
+    ...over,
+  });
+
+  it('an imported-only thread is created open with no unread, inbound or window', () =>
+    withInboxDb(async (db, client) => {
+      const { workspaceId } = await seedWorkspace(client);
+      const ch = await seedChannel(client, workspaceId, 'whatsapp');
+      const inbound = await seedItem(
+        client,
+        wa(workspaceId, ch, {
+          status: 'done',
+          text: 'old question',
+          platformCreatedAt: T0,
+          metadata: imported,
+        }),
+      );
+      await seedItem(
+        client,
+        wa(workspaceId, ch, {
+          fromMe: true,
+          status: 'done',
+          text: 'old answer',
+          platformCreatedAt: at(5),
+          metadata: imported,
+        }),
+      );
+      const { service } = build(db);
+      const r = await service.syncThread(workspaceId, inbound.threadKey!);
+      expect(r).toMatchObject({
+        created: true,
+        reopened: false,
+        status: 'open',
+      });
+      const c = (await conv(client, workspaceId, inbound.threadKey!))!;
+      expect(c).toMatchObject({
+        status: 'open',
+        later_until_reply: false,
+        unread_count: 0,
+        last_inbound_at: null,
+        reply_window_closes_at: null,
+        item_count: 2,
+      });
+      expect(c.later_until).toBeNull();
+      expect(c.last_message_at).toEqual(at(5));
+    }));
+
+  it('an imported inbound never counts as unread or last inbound beside a live one', () =>
+    withInboxDb(async (db, client) => {
+      const { workspaceId } = await seedWorkspace(client);
+      const ch = await seedChannel(client, workspaceId, 'whatsapp');
+      const live = await seedItem(
+        client,
+        wa(workspaceId, ch, {
+          status: 'unread',
+          text: 'live',
+          platformCreatedAt: at(120),
+        }),
+      );
+      // A hand-made worst case: an imported row that claims to be unread.
+      await seedItem(
+        client,
+        wa(workspaceId, ch, {
+          status: 'unread',
+          text: 'imported',
+          platformCreatedAt: at(60),
+          metadata: imported,
+        }),
+      );
+      const { service } = build(db);
+      await service.syncThread(workspaceId, live.threadKey!);
+      const c = (await conv(client, workspaceId, live.threadKey!))!;
+      expect(c).toMatchObject({ status: 'open', unread_count: 1 });
+      expect(c.last_inbound_at).toEqual(at(120));
+      expect(c.reply_window_closes_at).toEqual(
+        new Date(at(120).getTime() + DAY_MS),
+      );
+    }));
+
+  it('an imported inbound dated later does not bring a Later-until-reply conversation back', () =>
+    withInboxDb(async (db, client) => {
+      const { workspaceId, ownerId } = await seedWorkspace(client);
+      const ch = await seedChannel(client, workspaceId, 'whatsapp');
+      const inbound = await seedItem(
+        client,
+        wa(workspaceId, ch, { text: 'help', platformCreatedAt: T0 }),
+      );
+      const key = inbound.threadKey!;
+      const { service } = build(db);
+      await service.syncThread(workspaceId, key);
+      // The live inbound was answered, so its item is 'replied' (not the seed
+      // default 'unread') and carries replied_at: unread_count is 0 before.
+      await client.query(
+        `UPDATE inbox_items SET replied_at = $2, status = 'replied' WHERE id = $1`,
+        [inbound.id, at(1)],
+      );
+      await seedItem(
+        client,
+        wa(workspaceId, ch, {
+          fromMe: true,
+          authoredByUserId: ownerId,
+          text: 'on it',
+          platformCreatedAt: at(1),
+        }),
+      );
+      await service.syncThread(workspaceId, key, {
+        kind: 'outbound',
+        userId: ownerId,
+        at: at(1),
+      });
+      await service.syncThread(workspaceId, key, {
+        kind: 'manual',
+        userId: ownerId,
+        status: 'later',
+        laterUntilReply: true,
+      });
+      expect(await conv(client, workspaceId, key)).toMatchObject({
+        status: 'later',
+        later_until_reply: true,
+        unread_count: 0,
+      });
+
+      // The imported inbound is 'unread' and newer than the stored
+      // last_inbound_at: only the NOT_IMPORTED filters keep it out of the
+      // facts (a newer inbound is what wakes Later-until-reply).
+      await seedItem(
+        client,
+        wa(workspaceId, ch, {
+          status: 'unread',
+          text: 'older history, dated later',
+          platformCreatedAt: at(120),
+          metadata: imported,
+        }),
+      );
+      const r = await service.syncThread(workspaceId, key);
+      expect(r).toMatchObject({ reopened: false, status: 'later' });
+      const c = (await conv(client, workspaceId, key))!;
+      expect(c).toMatchObject({
+        status: 'later',
+        later_until_reply: true,
+        unread_count: 0,
+      });
+      expect(c.last_inbound_at).toEqual(T0);
+    }));
+
+  it('an imported outbound neither answers nor moves an unanswered live inbound', () =>
+    withInboxDb(async (db, client) => {
+      const { workspaceId } = await seedWorkspace(client);
+      const ch = await seedChannel(client, workspaceId, 'whatsapp');
+      const inbound = await seedItem(
+        client,
+        wa(workspaceId, ch, { text: 'question', platformCreatedAt: T0 }),
+      );
+      const key = inbound.threadKey!;
+      const { service } = build(db);
+      await service.syncThread(workspaceId, key);
+
+      await seedItem(
+        client,
+        wa(workspaceId, ch, {
+          fromMe: true,
+          status: 'done',
+          text: 'echoed from the phone long ago',
+          platformCreatedAt: at(30),
+          metadata: imported,
+        }),
+      );
+      const r = await service.syncThread(workspaceId, key);
+      expect(r).toMatchObject({ reopened: false, status: 'open' });
+      const c = (await conv(client, workspaceId, key))!;
+      expect(c).toMatchObject({ status: 'open', unread_count: 1 });
+      expect(c.last_inbound_at).toEqual(T0);
+      expect(c.reply_window_closes_at).toEqual(new Date(T0.getTime() + DAY_MS));
+    }));
+
+  it('a later live inbound wakes an imported-only thread in Later-until-reply and opens the window', () =>
+    withInboxDb(async (db, client) => {
+      const { workspaceId, ownerId } = await seedWorkspace(client);
+      const ch = await seedChannel(client, workspaceId, 'whatsapp');
+      const old = await seedItem(
+        client,
+        wa(workspaceId, ch, {
+          status: 'done',
+          text: 'old',
+          platformCreatedAt: T0,
+          metadata: imported,
+        }),
+      );
+      const key = old.threadKey!;
+      const { service } = build(db);
+      await service.syncThread(workspaceId, key);
+      await service.syncThread(workspaceId, key, {
+        kind: 'manual',
+        userId: ownerId,
+        status: 'later',
+        laterUntilReply: true,
+      });
+      expect(await conv(client, workspaceId, key)).toMatchObject({
+        status: 'later',
+        later_until_reply: true,
+        unread_count: 0,
+        reply_window_closes_at: null,
+      });
+
+      await seedItem(
+        client,
+        wa(workspaceId, ch, {
+          status: 'unread',
+          text: 'hello again',
+          platformCreatedAt: at(180),
+        }),
+      );
+      const r = await service.syncThread(workspaceId, key);
+      expect(r).toMatchObject({ reopened: true, status: 'open' });
+      const c = (await conv(client, workspaceId, key))!;
+      expect(c).toMatchObject({
+        status: 'open',
+        later_until_reply: false,
+        unread_count: 1,
+      });
+      expect(c.reply_window_closes_at).toEqual(
+        new Date(at(180).getTime() + DAY_MS),
+      );
+    }));
+});
+
 describeInboxDb('rollback harness (parked from Task 1)', () => {
   it('a nested error swallowed inside the harness still rolls back the outer writes', async () => {
     let workspaceId = '';

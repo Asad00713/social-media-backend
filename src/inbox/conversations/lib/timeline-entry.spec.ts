@@ -3,6 +3,8 @@ import type { InboxNote } from '../../../drizzle/schema/inbox-notes.schema';
 import type { ScheduledInboxMessage } from '../../../drizzle/schema/scheduled-inbox-messages.schema';
 import {
   deliveryOf,
+  editedAtOf,
+  mediaPlaceholderOf,
   messageEntryOf,
   templateOf,
   noteEntryOf,
@@ -325,5 +327,56 @@ describe('template and delivery on a message entry', () => {
   it('reads nothing from empty or non-object metadata', () => {
     expect(templateOf(null)).toBeUndefined();
     expect(deliveryOf(null)).toBeUndefined();
+  });
+});
+
+describe('mediaPlaceholder and editedAt on a message entry', () => {
+  it('carries a placeholder with an unknown kind', () => {
+    const e = messageEntryOf(
+      row({ metadata: { mediaPlaceholder: { kind: null } } }),
+      null,
+      false,
+    );
+    if (e.kind !== 'message') throw new Error('expected a message entry');
+    expect(e.mediaPlaceholder).toEqual({ kind: null });
+  });
+
+  it('carries a placeholder with a known kind', () => {
+    const e = messageEntryOf(
+      row({ metadata: { mediaPlaceholder: { kind: 'image' } } }),
+      null,
+      false,
+    );
+    if (e.kind !== 'message') throw new Error('expected a message entry');
+    expect(e.mediaPlaceholder).toEqual({ kind: 'image' });
+  });
+
+  it('drops a placeholder with a bogus kind or shape', () => {
+    expect(
+      mediaPlaceholderOf({ mediaPlaceholder: { kind: 'sticker' } }),
+    ).toBeUndefined();
+    expect(mediaPlaceholderOf({ mediaPlaceholder: 'image' })).toBeUndefined();
+    expect(mediaPlaceholderOf(null)).toBeUndefined();
+  });
+
+  it('carries metadata.editedAt', () => {
+    const e = messageEntryOf(
+      row({ metadata: { editedAt: '2026-12-17T10:00:00.000Z' } }),
+      null,
+      false,
+    );
+    if (e.kind !== 'message') throw new Error('expected a message entry');
+    expect(e.editedAt).toBe('2026-12-17T10:00:00.000Z');
+  });
+
+  it('ignores a non-string editedAt', () => {
+    expect(editedAtOf({ editedAt: 12 })).toBeUndefined();
+    expect(editedAtOf({ editedAt: '' })).toBeUndefined();
+  });
+
+  it('leaves both keys out of a plain row', () => {
+    const e = messageEntryOf(row(), null, false);
+    expect('mediaPlaceholder' in e).toBe(false);
+    expect('editedAt' in e).toBe(false);
   });
 });

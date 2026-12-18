@@ -4,6 +4,7 @@ import {
   dedupById,
   telegramUpdateDedup,
   WEBHOOK_DEDUP_TTL_MS,
+  whatsappChangeDedup,
   whatsappDeliveryDedup,
 } from './webhook-dedup.util';
 
@@ -114,30 +115,59 @@ describe('Telegram: update_id', () => {
   });
 });
 
-describe('WhatsApp: the message id', () => {
-  it('uses the first message id in the delivery', () => {
-    expect(whatsappDeliveryDedup(['wamid.AAA', 'wamid.BBB'])).toEqual({
-      deduplication: { id: 'wa-wamid.AAA', ttl: WEBHOOK_DEDUP_TTL_MS },
+describe('WhatsApp: one key per change', () => {
+  it('is wa-<field>-<40 hex chars> with the TTL', () => {
+    const dedup = whatsappChangeDedup('history', ['wamid.A']);
+    expect(dedup).toEqual({
+      deduplication: {
+        id: expect.stringMatching(/^wa-history-[0-9a-f]{40}$/),
+        ttl: WEBHOOK_DEDUP_TTL_MS,
+      },
     });
   });
 
-  it('skips blank ids to find a real one', () => {
-    expect(whatsappDeliveryDedup(['', '  ', 'wamid.CCC'])).toEqual({
-      deduplication: { id: 'wa-wamid.CCC', ttl: WEBHOOK_DEDUP_TTL_MS },
-    });
+  it('keeps the same wamid on different fields apart', () => {
+    const history = whatsappChangeDedup('history', ['wamid.B']);
+    const echo = whatsappChangeDedup('smb_message_echoes', ['wamid.B']);
+    const live = whatsappDeliveryDedup(['wamid.B']);
+    const ids = [history, echo, live].map(
+      (d) => (d as { deduplication: { id: string } }).deduplication.id,
+    );
+    expect(new Set(ids).size).toBe(3);
+    expect(ids[2]).toMatch(/^wa-messages-[0-9a-f]{40}$/);
+  });
+
+  it('does not depend on the order or repeats of the ids', () => {
+    expect(whatsappChangeDedup('messages', ['A', 'B'])).toEqual(
+      whatsappChangeDedup('messages', ['B', 'A', 'A']),
+    );
+  });
+
+  it('is a different key when any id differs, not only the first', () => {
+    // Two deliveries that share their first id are not the same delivery.
+    expect(whatsappChangeDedup('messages', ['A', 'B'])).not.toEqual(
+      whatsappChangeDedup('messages', ['A', 'C']),
+    );
+  });
+
+  it('trims the ids and ignores blanks', () => {
+    expect(whatsappChangeDedup('messages', [' A ', '', '  '])).toEqual(
+      whatsappChangeDedup('messages', ['A']),
+    );
   });
 
   it.each([
-    ['no messages', []],
+    ['no ids', []],
     ['only blanks', ['', '   ']],
   ])('returns no dedup for %s', (_label, ids) => {
-    // A status-only delivery; those are handled before the enqueue anyway.
+    // A status-only delivery has nothing to key on and is left alone.
+    expect(whatsappChangeDedup('messages', ids)).toEqual({});
     expect(whatsappDeliveryDedup(ids)).toEqual({});
   });
 
-  it('is stable for the same delivery', () => {
-    expect(whatsappDeliveryDedup(['wamid.X'])).toEqual(
-      whatsappDeliveryDedup(['wamid.X']),
+  it('whatsappDeliveryDedup is the messages key', () => {
+    expect(whatsappDeliveryDedup(['wamid.X', 'wamid.Y'])).toEqual(
+      whatsappChangeDedup('messages', ['wamid.X', 'wamid.Y']),
     );
   });
 });

@@ -72,7 +72,15 @@ export function presentRow(r: ConversationRecord, now: Date): ConversationRow {
     doneVia: null,
     replyWindow: {
       closesAt: iso(r.replyWindowClosesAt),
-      state: replyWindowState(r.replyWindowClosesAt, now),
+      // WhatsApp lets a business free-text only after the customer writes. With
+      // no live inbound (e.g. an imported-only thread) the window is closed so
+      // the UI offers the template card, not a composer the server rejects.
+      state:
+        r.platform === 'whatsapp' &&
+        r.kind === 'dm' &&
+        r.replyWindowClosesAt === null
+          ? 'closed'
+          : replyWindowState(r.replyWindowClosesAt, now),
     },
     scheduled: r.scheduled
       ? {

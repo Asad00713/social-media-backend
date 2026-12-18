@@ -1,4 +1,5 @@
 import type { WhatsAppTemplateComponent } from '../../drizzle/schema/whatsapp-templates.schema';
+import { WHATSAPP_INGEST_FIELDS } from './whatsapp-coexistence-webhook.util';
 
 export interface MappedMetaTemplate {
   /** Always `String(id)` (spec 2.2). */
@@ -323,6 +324,17 @@ export function parseWhatsAppTemplateWebhook(
 /** Whether the delivery has a `messages` change (inbound messages, statuses). */
 export function hasMessagesField(payload: unknown): boolean {
   return changesOf(payload).some(({ change }) => change.field === 'messages');
+}
+
+/**
+ * Whether the delivery has a change the inbox ingests: a `messages` change or
+ * one of the coexistence fields (echoes, history, contacts, account updates).
+ * Template fields are not ingestable; they have their own handlers.
+ */
+export function hasIngestableField(payload: unknown): boolean {
+  return changesOf(payload).some(({ change }) =>
+    (WHATSAPP_INGEST_FIELDS as readonly unknown[]).includes(change.field),
+  );
 }
 
 /**

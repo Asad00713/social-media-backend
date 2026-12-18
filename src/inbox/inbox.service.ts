@@ -43,6 +43,11 @@ import { ChannelService } from '../channels/services/channel.service';
 import { FacebookService } from '../channels/services/facebook.service';
 import { InstagramService } from '../channels/services/instagram.service';
 import { InboxDispatcher } from './services/inbox-dispatcher.service';
+import {
+  IMPORTED_METADATA_KEY,
+  isImportedMetadata,
+  notImported,
+} from './lib/imported';
 import { InboxRealtimeService } from './conversations/services/inbox-realtime.service';
 import { ConversationSyncService } from './conversations/services/conversation-sync.service';
 import { ConversationResyncService } from './conversations/services/conversation-resync.service';
@@ -514,6 +519,33 @@ const returningWithInserted = {
   ...getTableColumns(inboxItems),
   inserted: sql<boolean>`(xmax = 0)`,
 };
+
+/** What a history row's media placeholder stands for (null = unknown kind). */
+export type MediaPlaceholderKind = 'image' | 'video' | 'audio' | 'file' | null;
+
+/** The `attachments` element `upsertDm` stores (not the adapter's input). */
+export interface ImportedAttachment {
+  kind: 'image' | 'voice' | 'video' | 'file' | 'audio';
+  url: string;
+  contentType?: string;
+}
+
+/** One message of imported history (WhatsApp Business app coexistence). */
+export interface ImportedDmRow {
+  conversationId: string;
+  platformItemId: string;
+  fromMe: boolean;
+  authorPlatformId: string | null;
+  authorHandle: string | null;
+  authorDisplayName: string | null;
+  text: string;
+  platformCreatedAt: Date;
+  metadata?: Record<string, unknown>;
+  attachments?: ImportedAttachment[];
+}
+
+/** 500 rows x ~20 columns stays far below Postgres' 65,535 bind-parameter cap. */
+const IMPORT_BATCH_SIZE = 500;
 
 @Injectable()
 export class InboxService {
@@ -3029,7 +3061,7 @@ export class InboxService {
       const incoming = items.find((i) => !i.fromMe) ?? latest;
       const lastIncomingAt =
         items
-          .filter((i) => !i.fromMe)
+          .filter((i) => !i.fromMe && !isImportedMetadata(i.metadata))
           .map((i) => i.platformCreatedAt)
           .sort((a, b) => b.getTime() - a.getTime())[0] ?? null;
 
@@ -3157,7 +3189,7 @@ export class InboxService {
     ).length;
     const lastIncomingAt =
       items
-        .filter((i) => !i.fromMe)
+        .filter((i) => !i.fromMe && !isImportedMetadata(i.metadata))
         .map((i) => i.platformCreatedAt)
         .sort((a, b) => b.getTime() - a.getTime())[0] ?? null;
 
@@ -3325,6 +3357,7 @@ export class InboxService {
           eq(inboxItems.channelId, channelId),
           eq(inboxItems.conversationId, conversationId),
           eq(inboxItems.fromMe, false),
+          notImported(),
         ),
       )
       .orderBy(desc(inboxItems.platformCreatedAt))
@@ -4108,5 +4141,209 @@ export class InboxService {
     });
     void this.emitCounts(input.workspaceId);
     return true;
+  }
+
+  /**
+   * Bulk-insert imported history rows (WhatsApp Business app coexistence).
+   *
+   * Imported rows are OLD: they never notify, never emit a realtime / timeline
+   * event, never raise unread (item status `done` inbound, `replied` outbound:
+   * inbox_items.status, not the conversation's open | later, which this never
+   * writes), and `ON CONFLICT DO NOTHING` means a history row can never
+   * overwrite a live row that already holds the same (channel_id,
+   * platform_item_id). One resync per call, only for the threads that actually
+   * gained a row.
+   */
+  async importDms(
+    workspaceId: string,
+    channelId: number,
+    rows: ImportedDmRow[],
+  ): Promise<{ inserted: number; threadKeys: string[] }> {
+    const threadKeys = new Set<string>();
+    let inserted = 0;
+
+    for (let i = 0; i < rows.length; i += IMPORT_BATCH_SIZE) {
+      const batch = rows.slice(i, i + IMPORT_BATCH_SIZE);
+      const values: NewInboxItem[] = batch.map((r): NewInboxItem => {
+        const metadata: Record<string, unknown> = {
+          ...(r.metadata ?? {}),
+          [IMPORTED_METADATA_KEY]: true,
+        };
+        if (r.attachments && r.attachments.length > 0) {
+          metadata.attachments = r.attachments;
+        }
+        return {
+          workspaceId,
+          channelId,
+          platform: 'whatsapp',
+          type: 'dm',
+          platformItemId: r.platformItemId,
+          platformParentId: null,
+          platformPostId: null,
+          conversationId: r.conversationId,
+          ourPostId: null,
+          authorPlatformId: r.authorPlatformId,
+          authorHandle: r.authorHandle,
+          authorDisplayName: r.authorDisplayName,
+          authorAvatarUrl: null,
+          text: r.text,
+          status: r.fromMe ? 'replied' : 'done',
+          fromMe: r.fromMe,
+          platformCreatedAt: r.platformCreatedAt,
+          metadata,
+          authoredByUserId: null,
+        };
+      });
+      if (values.length === 0) continue;
+
+      const fresh = await db
+        .insert(inboxItems)
+        .values(values)
+        .onConflictDoNothing({
+          target: [inboxItems.channelId, inboxItems.platformItemId],
+        })
+        .returning({ threadKey: inboxItems.threadKey });
+
+      inserted += fresh.length;
+      for (const f of fresh) if (f.threadKey) threadKeys.add(f.threadKey);
+    }
+
+    const keys = [...threadKeys];
+    if (keys.length > 0) {
+      await this.resync.syncOrEnqueue(workspaceId, keys);
+    }
+    return { inserted, threadKeys: keys };
+  }
+
+  /**
+   * Fill in the media of an imported placeholder row (history media arrives
+   * later, as a separate webhook). Only rows imported by `importDms` match, so
+   * a live row that shares the id is never touched. No notify: the row is old.
+   */
+  async attachImportedMedia(i: {
+    workspaceId: string;
+    channelId: number;
+    platformItemId: string;
+    attachment: ImportedAttachment | null;
+    kind: MediaPlaceholderKind;
+    caption?: string;
+  }): Promise<boolean> {
+    const base = sql`coalesce(${inboxItems.metadata}, '{}'::jsonb)`;
+    const set = i.attachment
+      ? {
+          metadata: sql`(${base} - 'mediaPlaceholder') || ${JSON.stringify({ attachments: [i.attachment] })}::jsonb`,
+          text:
+            i.caption === undefined
+              ? sql`${inboxItems.text}`
+              : sql`CASE WHEN coalesce(${inboxItems.text}, '') = '' THEN ${i.caption} ELSE ${inboxItems.text} END`,
+          updatedAt: new Date(),
+        }
+      : {
+          metadata: sql`${base} || ${JSON.stringify({ mediaPlaceholder: { kind: i.kind } })}::jsonb`,
+          updatedAt: new Date(),
+        };
+
+    const [row] = await db
+      .update(inboxItems)
+      .set(set)
+      .where(
+        and(
+          eq(inboxItems.channelId, i.channelId),
+          eq(inboxItems.platformItemId, i.platformItemId),
+          sql`(${inboxItems.metadata}->>'imported') = 'true'`,
+        ),
+      )
+      .returning({ id: inboxItems.id, threadKey: inboxItems.threadKey });
+    if (!row) return false;
+
+    if (row.threadKey) {
+      await this.resync.syncOrEnqueue(i.workspaceId, [row.threadKey]);
+    }
+    this.emitter.emit(i.workspaceId, 'inbox.item.updated', {
+      id: row.id,
+      workspaceId: i.workspaceId,
+      channelId: i.channelId,
+      changes: {},
+    });
+    return true;
+  }
+
+  /**
+   * A WhatsApp customer or business edit: replace the text and stamp
+   * `metadata.editedAt`. False when the message was never stored, so an edit
+   * can never create a row, and a revoked one (`deletedAt`) is never revived.
+   */
+  async editDmByPlatformItemId(i: {
+    workspaceId: string;
+    channelId: number;
+    platformItemId: string;
+    text: string;
+    editedAt: Date;
+  }): Promise<boolean> {
+    const [row] = await db
+      .update(inboxItems)
+      .set({
+        text: i.text,
+        metadata: sql`coalesce(${inboxItems.metadata}, '{}'::jsonb) || ${JSON.stringify({ editedAt: i.editedAt.toISOString() })}::jsonb`,
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(inboxItems.channelId, i.channelId),
+          eq(inboxItems.platformItemId, i.platformItemId),
+          // A late or retried edit must not bring back a revoked message.
+          sql`(${inboxItems.metadata}->>'deletedAt') IS NULL`,
+        ),
+      )
+      .returning({ id: inboxItems.id, threadKey: inboxItems.threadKey });
+    if (!row) return false;
+
+    if (row.threadKey) {
+      await this.resync.syncOrEnqueue(i.workspaceId, [row.threadKey]);
+    }
+    this.emitter.emit(i.workspaceId, 'inbox.item.updated', {
+      id: row.id,
+      workspaceId: i.workspaceId,
+      channelId: i.channelId,
+      changes: {},
+    });
+    return true;
+  }
+
+  /**
+   * Gives the customer's inbound messages in the named DM conversations the
+   * name saved for them in the WhatsApp Business app, so a conversation that
+   * already exists shows the contact's name and not the profile name or the
+   * number. Only inbound rows (`from_me` is false) carry the customer's name,
+   * and a row that already holds `name` is left alone. The threads that changed
+   * are resynced so the list and the header catch up. Returns the rows changed.
+   */
+  async renameDmParticipant(i: {
+    workspaceId: string;
+    channelId: number;
+    conversationIds: string[];
+    name: string;
+  }): Promise<number> {
+    if (i.conversationIds.length === 0) return 0;
+    const rows = await db
+      .update(inboxItems)
+      .set({ authorDisplayName: i.name, updatedAt: new Date() })
+      .where(
+        and(
+          eq(inboxItems.workspaceId, i.workspaceId),
+          eq(inboxItems.channelId, i.channelId),
+          eq(inboxItems.type, 'dm'),
+          eq(inboxItems.fromMe, false),
+          inArray(inboxItems.conversationId, i.conversationIds),
+          sql`${inboxItems.authorDisplayName} IS DISTINCT FROM ${i.name}`,
+        ),
+      )
+      .returning({ threadKey: inboxItems.threadKey });
+    if (rows.length === 0) return 0;
+
+    const keys = new Set<string>();
+    for (const r of rows) if (r.threadKey) keys.add(r.threadKey);
+    if (keys.size > 0) await this.resync.syncOrEnqueue(i.workspaceId, keys);
+    return rows.length;
   }
 }

@@ -143,6 +143,7 @@ describe('WebhooksController — WhatsApp template fields', () => {
       [QUEUES.SLACK_INGEST]: { add: jest.fn() },
       [QUEUES.TELEGRAM_INGEST]: { add: jest.fn() },
       [QUEUES.WHATSAPP_INGEST]: ingestQueue,
+      [QUEUES.WHATSAPP_HISTORY]: { add: jest.fn() },
       [QUEUES.MAESTRO_BRIDGE]: maestroQueue,
     };
     const moduleRef = await Test.createTestingModule({
@@ -208,7 +209,8 @@ describe('WebhooksController — WhatsApp template fields', () => {
     expect(ingestQueue.add).toHaveBeenCalledTimes(1);
     expect(ingestQueue.add).toHaveBeenCalledWith(
       'whatsapp-ingest',
-      { payload: payload(STATUS_CHANGE, MESSAGE_CHANGE) },
+      // One job per change: it carries its own change, not the template one.
+      { payload: payload(MESSAGE_CHANGE) },
       expect.objectContaining({ attempts: 3 }),
     );
     // ACK first, then the messages enqueue, then the template work: a
