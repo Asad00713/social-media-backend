@@ -256,3 +256,235 @@ describe('DiscordIngestProcessor guild-less DM routing', () => {
     expect(queue.add).not.toHaveBeenCalled();
   });
 });
+
+describe('DiscordIngestProcessor guild channels chosen for the inbox', () => {
+  const ROWS = [
+    {
+      id: 1,
+      workspaceId: 'wA',
+      platformAccountId: 'g1',
+      metadata: { inboxChannelIds: ['general'] },
+    },
+    {
+      id: 2,
+      workspaceId: 'wB',
+      platformAccountId: 'g1',
+      metadata: { inboxChannelIds: ['support'] },
+    },
+  ];
+  const MSG = {
+    id: 'm1',
+    channel_id: 'general',
+    guild_id: 'g1',
+    author: {
+      id: 'u1',
+      bot: false,
+      username: 'asad',
+      global_name: 'Asad',
+      avatar: null,
+    },
+    content: '<@1517> hi',
+    clean_content: '@Schedura hi',
+    channel_name: 'general',
+    guild_name: 'Acme',
+    parent_channel_id: null,
+    mentions_bot: false,
+    edited_timestamp: null,
+    mentions: [],
+    attachments: [],
+    timestamp: '2026-12-18T10:00:00.000Z',
+  };
+
+  const setup = (edited = true) => {
+    dbResults.length = 0;
+    const inbox = {
+      upsertDm: jest.fn(() => Promise.resolve()),
+      editDmByPlatformItemId: jest.fn(() => Promise.resolve(edited)),
+    };
+    const discord = {
+      avatarUrl: () => null,
+      downloadAttachment: jest.fn(() =>
+        Promise.resolve({ buffer: Buffer.from('x'), contentType: 'image/png' }),
+      ),
+    };
+    const r2 = {
+      uploadBuffer: jest.fn(() =>
+        Promise.resolve({ publicUrl: 'https://r2.example/x.png' }),
+      ),
+    };
+    const proc = new DiscordIngestProcessor(
+      inbox as never,
+      discord as never,
+      r2 as never,
+      { add: jest.fn() } as never,
+    );
+    return { proc, inbox, discord, r2 };
+  };
+  const run = (proc: DiscordIngestProcessor, type: string, message: object) =>
+    proc.process({
+      data: { type, message },
+      attemptsMade: 0,
+      opts: { attempts: 3 },
+    } as never);
+
+  it('a guild linked by two workspaces reaches only the one that chose the channel', async () => {
+    const { proc, inbox } = setup();
+    dbResults.push(ROWS);
+    await run(proc, 'create', MSG);
+    expect(inbox.upsertDm).toHaveBeenCalledTimes(1);
+    expect(inbox.upsertDm).toHaveBeenCalledWith(
+      expect.objectContaining({ workspaceId: 'wA', channelId: 1 }),
+    );
+  });
+
+  it('a thread under a chosen channel reaches that workspace', async () => {
+    const { proc, inbox } = setup();
+    dbResults.push(ROWS);
+    await run(proc, 'create', {
+      ...MSG,
+      channel_id: 'thread-9',
+      parent_channel_id: 'support',
+    });
+    expect(inbox.upsertDm).toHaveBeenCalledTimes(1);
+    expect(inbox.upsertDm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        workspaceId: 'wB',
+        conversationId: 'thread-9',
+      }),
+    );
+  });
+
+  it('an unchosen channel without a mention reaches no one, and logs nothing', async () => {
+    const { proc, inbox } = setup();
+    const warn = jest
+      .spyOn(Logger.prototype, 'warn')
+      .mockImplementation(() => undefined);
+    dbResults.push(ROWS);
+    await run(proc, 'create', { ...MSG, channel_id: 'random' });
+    expect(inbox.upsertDm).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it('a mention reaches every workspace of the guild', async () => {
+    const { proc, inbox } = setup();
+    dbResults.push(ROWS);
+    await run(proc, 'create', {
+      ...MSG,
+      channel_id: 'random',
+      mentions_bot: true,
+    });
+    expect(inbox.upsertDm).toHaveBeenCalledTimes(2);
+  });
+
+  it('a job queued by the old gateway (no mentions_bot, no clean_content) still ingests', async () => {
+    const { proc, inbox } = setup();
+    dbResults.push([{ ...ROWS[0], metadata: {} }]);
+    const old = {
+      id: 'm1',
+      channel_id: 'random',
+      guild_id: 'g1',
+      author: MSG.author,
+      content: '<@1517> hi',
+      mentions: [{ id: '1517' }],
+      attachments: [],
+      timestamp: MSG.timestamp,
+    };
+    await run(proc, 'create', old);
+    expect(inbox.upsertDm).toHaveBeenCalledTimes(1);
+    expect(inbox.upsertDm).toHaveBeenCalledWith(
+      expect.objectContaining({ text: '<@1517> hi' }),
+    );
+  });
+
+  it('stores the readable text and keeps the names and the raw text in metadata', async () => {
+    const { proc, inbox } = setup();
+    dbResults.push(ROWS);
+    await run(proc, 'create', MSG);
+    expect(inbox.upsertDm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: '@Schedura hi',
+        metadata: {
+          guildId: 'g1',
+          channelName: 'general',
+          guildName: 'Acme',
+          rawContent: '<@1517> hi',
+        },
+      }),
+    );
+  });
+
+  it('an edit rewrites the stored text', async () => {
+    const { proc, inbox } = setup(true);
+    dbResults.push(ROWS);
+    await run(proc, 'update', {
+      ...MSG,
+      clean_content: '@Schedura hi again',
+      edited_timestamp: '2026-12-18T11:00:00.000Z',
+    });
+    expect(inbox.editDmByPlatformItemId).toHaveBeenCalledTimes(1);
+    expect(inbox.editDmByPlatformItemId).toHaveBeenCalledWith({
+      workspaceId: 'wA',
+      channelId: 1,
+      platformItemId: 'm1',
+      text: '@Schedura hi again',
+      editedAt: new Date('2026-12-18T11:00:00.000Z'),
+    });
+    expect(inbox.upsertDm).not.toHaveBeenCalled();
+  });
+
+  it('an edit of a message never stored is upserted like a create', async () => {
+    const { proc, inbox } = setup(false);
+    dbResults.push(ROWS);
+    await run(proc, 'update', {
+      ...MSG,
+      edited_timestamp: '2026-12-18T11:00:00.000Z',
+    });
+    expect(inbox.upsertDm).toHaveBeenCalledTimes(1);
+    expect(inbox.upsertDm).toHaveBeenCalledWith(
+      expect.objectContaining({ workspaceId: 'wA', text: '@Schedura hi' }),
+    );
+  });
+
+  it('an update that is not an edit (embed resolved) does not stamp an edit, and stores nothing', async () => {
+    const { proc, inbox } = setup(true);
+    dbResults.push(ROWS);
+    await run(proc, 'update', MSG);
+    expect(inbox.editDmByPlatformItemId).not.toHaveBeenCalled();
+    expect(inbox.upsertDm).not.toHaveBeenCalled();
+  });
+
+  it('an update that is not an edit never re-uploads the attachments to R2', async () => {
+    const { proc, inbox, discord, r2 } = setup(true);
+    dbResults.push(ROWS);
+    await run(proc, 'update', {
+      ...MSG,
+      attachments: [
+        {
+          id: 'a1',
+          url: 'https://cdn.discordapp.com/a1.png',
+          filename: 'a1.png',
+          content_type: 'image/png',
+        },
+      ],
+    });
+    expect(discord.downloadAttachment).not.toHaveBeenCalled();
+    expect(r2.uploadBuffer).not.toHaveBeenCalled();
+    expect(inbox.upsertDm).not.toHaveBeenCalled();
+  });
+
+  it('an old-shape update (no edited_timestamp) still rewrites the text', async () => {
+    const { proc, inbox } = setup(true);
+    dbResults.push(ROWS);
+    const old: Record<string, unknown> = { ...MSG, mentions_bot: true };
+    delete old.edited_timestamp;
+    await run(proc, 'update', old);
+    expect(inbox.editDmByPlatformItemId).toHaveBeenCalledTimes(2);
+    expect(inbox.editDmByPlatformItemId).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: '@Schedura hi',
+        editedAt: expect.any(Date) as unknown,
+      }),
+    );
+  });
+});

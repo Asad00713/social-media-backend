@@ -70,6 +70,170 @@ describe('DiscordGatewayService.shouldIngest', () => {
   });
 });
 
+describe('DiscordGatewayService.toRaw', () => {
+  const svc = new DiscordGatewayService(null as any);
+  const BOT = 'bot-1';
+
+  /** A discord.js Message as far as toRaw reads it. */
+  const fakeMessage = (over: Record<string, unknown> = {}) => ({
+    id: 'm1',
+    channelId: 'c1',
+    guildId: 'g1',
+    author: { id: 'u1', bot: false, username: 'asad', globalName: 'Asad' },
+    content: `<@${BOT}> hi`,
+    cleanContent: '@Schedura hi',
+    channel: { name: 'general', isThread: () => false },
+    guild: { name: 'Acme' },
+    mentions: { users: new Map([[BOT, { id: BOT }]]) },
+    attachments: new Map(),
+    createdAt: new Date('2026-12-18T10:00:00.000Z'),
+    editedTimestamp: null,
+    ...over,
+  });
+
+  it('forwards the readable text, the channel and server names', () => {
+    const raw = svc.toRaw(fakeMessage(), BOT);
+    expect(raw).toMatchObject({
+      content: `<@${BOT}> hi`,
+      clean_content: '@Schedura hi',
+      channel_name: 'general',
+      guild_name: 'Acme',
+      parent_channel_id: null,
+      edited_timestamp: null,
+    });
+  });
+
+  it("gives a thread message its parent channel's id", () => {
+    const raw = svc.toRaw(
+      fakeMessage({
+        channelId: 't1',
+        channel: { name: 'help me', isThread: () => true, parentId: 'p1' },
+      }),
+      BOT,
+    );
+    expect(raw.channel_id).toBe('t1');
+    expect(raw.channel_name).toBe('help me');
+    expect(raw.parent_channel_id).toBe('p1');
+  });
+
+  it('sets mentions_bot only when the mentions hold the bot', () => {
+    expect(svc.toRaw(fakeMessage(), BOT).mentions_bot).toBe(true);
+    expect(
+      svc.toRaw(
+        fakeMessage({ mentions: { users: new Map([['u2', { id: 'u2' }]]) } }),
+        BOT,
+      ).mentions_bot,
+    ).toBe(false);
+    expect(
+      svc.toRaw(fakeMessage({ mentions: undefined }), BOT).mentions_bot,
+    ).toBe(false);
+  });
+
+  it('never counts a mention before the bot id is known', () => {
+    expect(svc.toRaw(fakeMessage(), '').mentions_bot).toBe(false);
+  });
+
+  it('falls back to the raw content when cleanContent throws', () => {
+    const m = fakeMessage();
+    Object.defineProperty(m, 'cleanContent', {
+      get() {
+        throw new TypeError(
+          "Cannot read properties of null (reading 'displayName')",
+        );
+      },
+    });
+    expect(svc.toRaw(m, BOT).clean_content).toBe(`<@${BOT}> hi`);
+  });
+
+  it('a DM has no channel, server or parent names', () => {
+    const raw = svc.toRaw(
+      fakeMessage({
+        guildId: null,
+        guild: null,
+        channel: { isThread: () => false },
+        cleanContent: 'hi',
+        content: 'hi',
+        mentions: { users: new Map() },
+      }),
+      BOT,
+    );
+    expect(raw).toMatchObject({
+      guild_id: undefined,
+      channel_name: null,
+      guild_name: null,
+      parent_channel_id: null,
+      mentions_bot: false,
+      clean_content: 'hi',
+    });
+  });
+
+  it('forwards when the text was edited', () => {
+    const at = Date.parse('2026-12-18T11:00:00.000Z');
+    expect(
+      svc.toRaw(fakeMessage({ editedTimestamp: at }), BOT).edited_timestamp,
+    ).toBe('2026-12-18T11:00:00.000Z');
+  });
+});
+
+describe('DiscordGatewayService forward', () => {
+  const BOT = 'bot-1';
+
+  const setup = (ingestAll: boolean) => {
+    const queue = { add: jest.fn(() => Promise.resolve()) };
+    const svc = new DiscordGatewayService(queue as any);
+    Object.assign(svc as any, {
+      botUserId: BOT,
+      ingestChannelMessages: ingestAll,
+    });
+    return { svc, queue };
+  };
+  /** `forward` is private: the listener the client would call. */
+  const forwardOf = (svc: DiscordGatewayService) => {
+    const s = svc as unknown as {
+      forward: (type: 'create' | 'update', m: object) => Promise<void>;
+    };
+    return (type: 'create' | 'update', m: object) => s.forward(type, m);
+  };
+  const plain = {
+    id: 'm2',
+    channelId: 'c1',
+    guildId: 'g1',
+    author: { id: 'u1', bot: false, username: 'asad' },
+    content: 'no mention here',
+    cleanContent: 'no mention here',
+    channel: { name: 'general', isThread: () => false },
+    guild: { name: 'Acme' },
+    mentions: { users: new Map() },
+    attachments: new Map(),
+    createdAt: new Date('2026-12-18T10:00:00.000Z'),
+  };
+
+  it('with the flag on, forwards a guild message without a mention', async () => {
+    const { svc, queue } = setup(true);
+    await forwardOf(svc)('create', plain);
+    expect(queue.add).toHaveBeenCalledWith(
+      'create',
+      {
+        type: 'create',
+        message: expect.objectContaining({
+          id: 'm2',
+          clean_content: 'no mention here',
+          channel_name: 'general',
+          guild_name: 'Acme',
+          mentions_bot: false,
+        }) as unknown,
+      },
+      expect.anything(),
+    );
+  });
+
+  it('with the flag off, a guild message without a mention stays out', async () => {
+    const { svc, queue } = setup(false);
+    await forwardOf(svc)('create', plain);
+    expect(queue.add).not.toHaveBeenCalled();
+  });
+});
+
 describe('DiscordGatewayService.onModuleInit', () => {
   const env = process.env.DISCORD_GATEWAY_ENABLED;
 

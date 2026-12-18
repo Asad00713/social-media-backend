@@ -236,6 +236,13 @@ export interface ConversationDetail {
     likes: number | null;
     replies: number | null;
   } | null;
+  /**
+   * A Discord guild channel conversation (its latest guild item has
+   * metadata.guildId): many people, one channel. serverName = the guild name,
+   * else the connected channel's account name, else ''. null for a Discord DM
+   * and every other platform.
+   */
+  channelChat: { channelName: string | null; serverName: string } | null;
   comments: CommentNode[] | null;
   timeline: TimelineEntry[];
   latestSendLaterAt: string | null;

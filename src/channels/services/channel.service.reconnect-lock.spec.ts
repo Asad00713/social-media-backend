@@ -275,3 +275,45 @@ describe('reconnecting a must-delete channel its finalize is deleting', () => {
     expect(heldPosts.releaseAfterReconnect).not.toHaveBeenCalled();
   });
 });
+
+describe('reconnecting keeps the Discord channels chosen for the inbox', () => {
+  const reconnectWith = (svc: ChannelService, metadata: object) =>
+    svc.createChannel('ws', 'u1', {
+      platform: 'discord',
+      accountType: 'server',
+      platformAccountId: 'acc',
+      accountName: 'Acme',
+      accessToken: 'new-token',
+      metadata,
+    } as never);
+
+  it('a reconnect with new metadata keeps the chosen inboxChannelIds', async () => {
+    existing = row({
+      platform: 'discord',
+      metadata: { guildIcon: 'old', inboxChannelIds: ['c1', 'c2'] },
+    });
+    const { svc } = make();
+    await reconnectWith(svc, { guildIcon: 'new' });
+    expect(writes[0].metadata).toEqual({
+      guildIcon: 'new',
+      inboxChannelIds: ['c1', 'c2'],
+    });
+  });
+
+  it('a reconnect whose metadata sets inboxChannelIds uses its own', async () => {
+    existing = row({
+      platform: 'discord',
+      metadata: { inboxChannelIds: ['c1', 'c2'] },
+    });
+    const { svc } = make();
+    await reconnectWith(svc, { inboxChannelIds: ['c3'] });
+    expect(writes[0].metadata).toEqual({ inboxChannelIds: ['c3'] });
+  });
+
+  it('a row that never chose channels gets the new metadata as is', async () => {
+    existing = row({ platform: 'discord', metadata: { guildIcon: 'old' } });
+    const { svc } = make();
+    await reconnectWith(svc, { guildIcon: 'new' });
+    expect(writes[0].metadata).toEqual({ guildIcon: 'new' });
+  });
+});

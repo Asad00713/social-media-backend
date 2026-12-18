@@ -53,6 +53,7 @@ function detail(over: Partial<ConversationDetail> = {}): ConversationDetail {
     participant: null,
     post: null,
     mention: null,
+    channelChat: null,
     comments: null,
     timeline: [],
     latestSendLaterAt: null,

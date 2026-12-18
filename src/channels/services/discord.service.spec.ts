@@ -1,5 +1,10 @@
+import { BadRequestException } from '@nestjs/common';
+import type { SQL } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
+import type { DbType } from '../../drizzle/db';
 import {
   DiscordService,
+  readInboxChannelIds,
   GUILD_MEMBER_CACHE_MAX,
   GUILD_MEMBER_TTL_MS,
   GUILD_NON_MEMBER_TTL_MS,
@@ -90,5 +95,84 @@ describe('DiscordService.isGuildMember', () => {
     expect(get).not.toHaveBeenCalled();
     await svc.isGuildMember('g1', 'u0', 1);
     expect(get).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('readInboxChannelIds', () => {
+  it.each([
+    ['missing metadata', null, []],
+    ['no key', { guildIconUrl: 'x' }, []],
+    ['a string', { inboxChannelIds: 'c1' }, []],
+    ['an array holding a number', { inboxChannelIds: ['c1', 2] }, []],
+    ['saved ids', { inboxChannelIds: ['c1', 'c2'] }, ['c1', 'c2']],
+  ])('%s', (_what, metadata, expected) => {
+    expect(readInboxChannelIds(metadata)).toEqual(expected);
+  });
+});
+
+describe('DiscordService.saveInboxChannels', () => {
+  const build = () => {
+    const sets: Record<string, unknown>[] = [];
+    const where = jest.fn().mockResolvedValue(undefined);
+    const db = {
+      update: jest.fn(() => ({
+        set: (set: Record<string, unknown>) => {
+          sets.push(set);
+          return { where };
+        },
+      })),
+    };
+    const svc = new DiscordService(db as unknown as DbType);
+    const get = jest.fn().mockResolvedValue([
+      { id: 'c-general', name: 'general', type: 0 },
+      { id: 'c-news', name: 'news', type: 5 },
+      { id: 'c-voice', name: 'Lounge', type: 2 },
+    ]);
+    (svc as unknown as { rest: unknown }).rest = { get };
+    return { svc, db, sets, where, get };
+  };
+
+  it('saves the text channels of the server, without duplicates', async () => {
+    const { svc, sets, where, get } = build();
+    await expect(
+      svc.saveInboxChannels(7, 'g1', ['c-news', 'c-general', 'c-news']),
+    ).resolves.toEqual(['c-news', 'c-general']);
+    expect(get).toHaveBeenCalledWith('/guilds/g1/channels');
+    expect(sets).toHaveLength(1);
+    expect(where).toHaveBeenCalledTimes(1);
+    // Only the one key is set, inside the current metadata (jsonb_set).
+    const { sql, params } = new PgDialect().sqlToQuery(sets[0].metadata as SQL);
+    expect(sql).toContain('jsonb_set(');
+    expect(sql).toContain("'{inboxChannelIds}'");
+    expect(params).toEqual([JSON.stringify(['c-news', 'c-general'])]);
+  });
+
+  it.each([
+    ['an id from another server', ['c-general', 'c-elsewhere']],
+    ['a voice channel', ['c-voice']],
+  ])('%s is a 400 and nothing is written', async (_what, ids) => {
+    const { svc, db } = build();
+    await expect(svc.saveInboxChannels(7, 'g1', ids)).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
+    expect(db.update).not.toHaveBeenCalled();
+  });
+
+  it('an empty list clears the choice without asking Discord', async () => {
+    const { svc, sets, get } = build();
+    await expect(svc.saveInboxChannels(7, 'g1', [])).resolves.toEqual([]);
+    expect(get).not.toHaveBeenCalled();
+    expect(sets).toHaveLength(1);
+  });
+
+  it('a Discord error is passed on and nothing is written', async () => {
+    const { svc, db, get } = build();
+    get.mockRejectedValueOnce(
+      Object.assign(new Error('Missing Access'), { status: 403 }),
+    );
+    await expect(svc.saveInboxChannels(7, 'g1', ['c-general'])).rejects.toThrow(
+      'Missing Access',
+    );
+    expect(db.update).not.toHaveBeenCalled();
   });
 });

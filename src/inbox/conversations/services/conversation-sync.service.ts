@@ -13,6 +13,7 @@ import {
 import { replyWindowClosesAt } from '../lib/reply-window';
 import { NOT_IMPORTED_RAW } from '../../lib/imported';
 import { kindOfItem, type ConversationKind } from '../lib/thread-key';
+import { discordChannelTitle } from '../lib/discord-title';
 import { InboxRealtimeService } from './inbox-realtime.service';
 
 type Tx = Parameters<Parameters<DbType['transaction']>[0]>[0];
@@ -69,6 +70,11 @@ type FactsRow = {
   inbound_avatar: string | null;
   inbound_platform_id: string | null;
   latest_outbound_author: string | null;
+  /** Discord guild facts (dg): null for a DM or an item stored before them. */
+  discord_guild_id: string | null;
+  discord_channel_name: string | null;
+  discord_guild_name: string | null;
+  discord_account_name: string | null;
 };
 
 type PrevRow = {
@@ -222,7 +228,7 @@ export class ConversationSyncService {
     // 1. Serialise every sync of this thread, including the first insert.
     await tx.execute(lockOf(workspaceId, threadKey));
 
-    // 2. Facts, in one aggregate plus three "latest row" subselects.
+    // 2. Facts, in one aggregate plus the "latest row" subselects.
     const factsRes = await tx.execute<FactsRow>(sql`
       WITH agg AS (
         SELECT count(*)::int AS item_count,
@@ -284,13 +290,33 @@ export class ConversationSyncService {
            AND from_me
          ORDER BY platform_created_at DESC, id DESC
          LIMIT 1
+      ),
+      -- A Discord guild channel: the latest guild item carrying a name wins,
+      -- else the latest guild item (latestDiscordGuildMeta mirrors this). A
+      -- /ask question carries its guildId but lives in the asker's DM: skip it.
+      dg AS (
+        SELECT i.metadata->>'guildId' AS discord_guild_id,
+               NULLIF(btrim(i.metadata->>'channelName'), '') AS discord_channel_name,
+               NULLIF(btrim(i.metadata->>'guildName'), '') AS discord_guild_name,
+               ch.account_name AS discord_account_name
+          FROM inbox_items i
+          LEFT JOIN social_media_channels ch ON ch.id = i.channel_id
+         WHERE i.workspace_id = ${workspaceId}::uuid AND i.thread_key = ${threadKey}
+           AND i.platform = 'discord'
+           AND NULLIF(i.metadata->>'guildId', '') IS NOT NULL
+           AND (i.metadata->>'source') IS DISTINCT FROM 'slash:ask'
+         ORDER BY (NULLIF(btrim(i.metadata->>'channelName'), '') IS NULL
+                   AND NULLIF(btrim(i.metadata->>'guildName'), '') IS NULL),
+                  i.platform_created_at DESC, i.id DESC
+         LIMIT 1
       )
-      SELECT agg.*, latest.*, snap.*, inb.*, lo.*
+      SELECT agg.*, latest.*, snap.*, inb.*, lo.*, dg.*
         FROM agg
         LEFT JOIN latest ON true
         LEFT JOIN snap ON true
         LEFT JOIN inb ON true
         LEFT JOIN lo ON true
+        LEFT JOIN dg ON true
     `);
     const f = factsRes.rows[0];
 
@@ -370,10 +396,27 @@ export class ConversationSyncService {
     const participantName = kind === 'comment_thread' ? null : f.inbound_name;
     const participantHandle =
       kind === 'comment_thread' ? null : f.inbound_handle;
+    // A Discord guild channel holds many people: once its channel name is
+    // known it is titled by the channel (`#general · Acme`). Without a channel
+    // name (an item stored before names were kept, or a guild name alone) it
+    // keeps the person's name: the bare server name would give every channel
+    // of that server the same title. A real DM (no guildId) and a /ask DM keep
+    // the person's name too.
+    const discordTitle =
+      platform === 'discord' &&
+      kind !== 'comment_thread' &&
+      f.discord_guild_id &&
+      f.discord_channel_name
+        ? discordChannelTitle({
+            channelName: f.discord_channel_name,
+            guildName: f.discord_guild_name,
+            accountName: f.discord_account_name,
+          })
+        : null;
     const title =
       kind === 'comment_thread'
         ? f.snapshot_caption
-        : (participantName ?? participantHandle);
+        : (discordTitle ?? participantName ?? participantHandle);
     const closesAt = replyWindowClosesAt(platform, kind, lastInboundAt);
     const archivedAt = f.all_archived ? toDate(f.max_archived_at) : null;
 

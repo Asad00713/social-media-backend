@@ -11,6 +11,7 @@ import { DiscordService } from '../../channels/services/discord.service';
 import { CloudflareR2Service } from '../../media/cloudflare-r2.service';
 import type { R2MediaKind } from '../../media/cloudflare-r2.service';
 import { pickDmRows } from './discord-dm-routing';
+import { keepsGuildMessage } from './discord-inbox-filter';
 
 /** How long a delete that found no message waits before its one retry. The
  *  create it raced may still be rehosting attachments (concurrency 5). */
@@ -29,15 +30,26 @@ export function classifyDiscordAttachment(contentType?: string): {
   return { r2Kind: 'file', dmKind: 'file' };
 }
 
+/** The edit time the gateway forwarded; now when absent (an old-shape job)
+ *  or unreadable. */
+function editedAtOf(v: unknown): Date {
+  const at = typeof v === 'string' ? new Date(v) : null;
+  return at && !Number.isNaN(at.getTime()) ? at : new Date();
+}
+
 /**
  * Consumes `DISCORD_INGEST` jobs enqueued by `DiscordGatewayService`.
  *
- * Phase 1 handles:
- *   - `create` / `update` → upsert the message into `inbox_items`. (Discord's
- *     own text edits are not separately reflected — consistent with Slack /
- *     Telegram which treat ingested messages as immutable. `update` is a safe
- *     no-op for text via the upsert.)
+ * Handles:
+ *   - `create` → upsert the message into `inbox_items`, its text as Discord
+ *     shows it (`clean_content`), the raw text kept in `metadata.rawContent`.
+ *   - `update` → an edit rewrites the stored text (and stamps `editedAt`); an
+ *     update of a message never stored upserts it like a create.
  *   - `delete` → soft-delete the matching row.
+ *   - `ask` → the /ask slash command, threaded as a DM.
+ *
+ * A guild message reaches a workspace only when its row chose the channel (or
+ * the thread's parent), or the message mentions the bot ({@link keepsGuildMessage}).
  *
  * Discord uses the single shared bot token (via `DiscordService`) for all REST
  * calls, so there is no per-channel token to decrypt here.
@@ -65,10 +77,10 @@ export class DiscordIngestProcessor extends WorkerHost {
     // During process(), attemptsMade counts only the attempts that already
     // failed, so this run is the last when one more reaches the limit.
     const lastTry = job.attemptsMade + 1 >= (job.opts?.attempts ?? 1);
-    const channels = await this.resolveChannels(msg, type, lastTry);
+    const resolved = await this.resolveChannels(msg, type, lastTry);
     const retried = (msg as { retried?: boolean }).retried === true;
     const guildId = (msg as { guild_id?: string }).guild_id;
-    if (channels.length === 0) {
+    if (resolved.length === 0) {
       // The first message of a new DM thread can be deleted before its create
       // lands: no row holds the conversation yet. Retry like any missed delete.
       if (type === 'delete' && !guildId && !retried) {
@@ -82,6 +94,18 @@ export class DiscordIngestProcessor extends WorkerHost {
       }
       return;
     }
+
+    // Each workspace linked to the guild keeps only the channels it chose (or
+    // a mention of the bot). A DM is routed by resolveDmChannels instead.
+    const channels = guildId
+      ? resolved.filter((row) =>
+          keepsGuildMessage(
+            row as { metadata: Record<string, unknown> | null },
+            msg,
+            type,
+          ),
+        )
+      : resolved;
 
     // Fan out to EVERY workspace this guild is connected to (a guild can be
     // linked by more than one workspace); a single-row lookup would drop the
@@ -154,6 +178,30 @@ export class DiscordIngestProcessor extends WorkerHost {
       return;
     }
 
+    // `clean_content` reads `@Schedura`, not `<@1517…>`. A job queued by the
+    // gateway before the field existed falls back to the raw text.
+    const text: string = msg.clean_content ?? msg.content ?? '';
+
+    // Not an edit (`edited_timestamp: null` — an embed resolved, a pin): the
+    // stored message is unchanged, so stop before the attachments are rehosted
+    // to R2 again (the upsert would never store them: orphaned objects). A job
+    // from the old gateway has no edited_timestamp at all and keeps the path
+    // below.
+    if (type === 'update' && msg.edited_timestamp === null) return;
+
+    // An edit rewrites the stored text. A message never stored (or deleted):
+    // fall through to the upsert, which leaves a stored text alone.
+    if (type === 'update') {
+      const edited = await this.inbox.editDmByPlatformItemId({
+        workspaceId: channel.workspaceId,
+        channelId: channel.id,
+        platformItemId: msg.id,
+        text,
+        editedAt: editedAtOf(msg.edited_timestamp),
+      });
+      if (edited) return;
+    }
+
     const author = msg.author ?? {};
     const avatarUrl = this.discord.avatarUrl(author.id, author.avatar ?? null);
 
@@ -200,10 +248,15 @@ export class DiscordIngestProcessor extends WorkerHost {
       authorHandle: author.username ?? null,
       authorDisplayName: author.global_name ?? author.username ?? null,
       authorAvatarUrl: avatarUrl,
-      text: msg.content ?? '',
+      text,
       fromMe: false,
       platformCreatedAt: new Date(msg.timestamp),
-      metadata: { guildId: msg.guild_id ?? null },
+      metadata: {
+        guildId: msg.guild_id ?? null,
+        channelName: msg.channel_name ?? null,
+        guildName: msg.guild_name ?? null,
+        rawContent: msg.content ?? '',
+      },
       attachments: rehosted.length > 0 ? rehosted : undefined,
     });
   }

@@ -7,7 +7,10 @@ import {
 import { and, asc, eq, inArray, sql } from 'drizzle-orm';
 import type { DbType } from '../../../drizzle/db';
 import { DRIZZLE } from '../../../drizzle/drizzle.module';
-import { PLATFORM_CONFIG } from '../../../drizzle/schema/channels.schema';
+import {
+  PLATFORM_CONFIG,
+  socialMediaChannels,
+} from '../../../drizzle/schema/channels.schema';
 import { inboxConversations } from '../../../drizzle/schema/inbox-conversations.schema';
 import { inboxNotes } from '../../../drizzle/schema/inbox-notes.schema';
 import { inboxItems } from '../../../drizzle/schema/inbox.schema';
@@ -29,6 +32,10 @@ import type {
   UserRef,
 } from '../dto/contract';
 import { commentActions } from '../lib/comment-actions';
+import {
+  discordServerName,
+  latestDiscordGuildMeta,
+} from '../lib/discord-title';
 import { buildCommentTree } from '../lib/comment-tree';
 import { sendLaterCap } from '../lib/reply-window';
 import {
@@ -90,7 +97,8 @@ const asDate = (v: Date | string): Date =>
  * Query budget, independent of thread size: conversation row (1), presenter
  * row (1), items of the thread (1), every referenced user (1), notes (1),
  * queued replies (1), post + latest snapshot + campaign (1, only when it is a
- * comment thread), plus the viewer's role lookup.
+ * comment thread), the channel's account name (1, only for a Discord guild
+ * channel), plus the viewer's role lookup.
  */
 @Injectable()
 export class ConversationDetailService {
@@ -286,12 +294,15 @@ export class ConversationDetailService {
           }
         : null;
 
+    const channelChat = await this.channelChat(conv, items);
+
     const cap = sendLaterCap(conv.replyWindowClosesAt, now);
     return {
       row,
       participant,
       post,
       mention,
+      channelChat,
       comments,
       timeline,
       latestSendLaterAt: cap.latestSendLaterAt,
@@ -372,6 +383,38 @@ export class ConversationDetailService {
         at: asDate(r.at).toISOString(),
         conversationId: r.conversation_id,
       })),
+    };
+  }
+
+  /**
+   * A Discord guild channel (its latest guild item has metadata.guildId): the
+   * channel and server names. null for a Discord DM, an old item stored
+   * before names were kept, and every other platform.
+   */
+  private async channelChat(
+    conv: { platform: string; kind: string; channelId: number },
+    items: InboxItem[],
+  ): Promise<ConversationDetail['channelChat']> {
+    if (conv.platform !== 'discord' || conv.kind === 'comment_thread') {
+      return null;
+    }
+    const meta = latestDiscordGuildMeta(
+      items.filter((i) => i.platform === 'discord'),
+    );
+    if (!meta) return null;
+    let accountName: string | null = null;
+    if (!meta.guildName) {
+      const [ch] = await this.db
+        .select({ accountName: socialMediaChannels.accountName })
+        .from(socialMediaChannels)
+        .where(eq(socialMediaChannels.id, conv.channelId))
+        .limit(1);
+      accountName = ch?.accountName ?? null;
+    }
+    return {
+      channelName: meta.channelName,
+      serverName:
+        discordServerName({ guildName: meta.guildName, accountName }) ?? '',
     };
   }
 
