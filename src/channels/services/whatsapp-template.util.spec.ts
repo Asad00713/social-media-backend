@@ -1,4 +1,5 @@
 import {
+  hasIngestableField,
   hasMessagesField,
   mapMetaTemplateRow,
   parseWhatsAppTemplateWebhook,
@@ -476,6 +477,40 @@ describe('hasMessagesField', () => {
     ).toBe(true);
     expect(hasMessagesField(null)).toBe(false);
     expect(hasMessagesField({ object: 'page', entry: [] })).toBe(false);
+  });
+});
+
+describe('hasIngestableField', () => {
+  it.each([
+    'messages',
+    'smb_message_echoes',
+    'history',
+    'smb_app_state_sync',
+    'account_update',
+  ])('is true for a %s change', (field) => {
+    expect(hasIngestableField(delivery([field, {}]))).toBe(true);
+  });
+
+  it('is false for template-only and unknown fields, and for junk', () => {
+    expect(
+      hasIngestableField(
+        delivery(['message_template_status_update', { ...KEYS, event: 'X' }]),
+      ),
+    ).toBe(false);
+    expect(hasIngestableField(delivery(['calls', {}]))).toBe(false);
+    expect(hasIngestableField(null)).toBe(false);
+    expect(hasIngestableField({ object: 'page', entry: [] })).toBe(false);
+  });
+
+  it('is true when one ingestable change sits next to a template one', () => {
+    expect(
+      hasIngestableField(
+        delivery(
+          ['message_template_status_update', { ...KEYS, event: 'APPROVED' }],
+          ['history', {}],
+        ),
+      ),
+    ).toBe(true);
   });
 });
 

@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 /**
  * Replay keys for inbound webhook deliveries.
  *
@@ -94,17 +96,37 @@ export function telegramUpdateDedup(
 }
 
 /**
- * The first WhatsApp message id in a delivery (`wamid...`), which Meta keeps
- * stable across its retries.
+ * The dedup option for one WhatsApp change: the field plus every id that
+ * identifies it, or `{}` when it has no id at all.
  *
- * One delivery can carry several messages; the first id identifies the
- * delivery, which is the unit being enqueued. A payload with no messages (a
- * status-only delivery) has no id and is left alone — those are handled
- * before this point anyway.
+ * The field is part of the key because Meta reuses one wamid across fields: a
+ * history media follow-up, an echo and a live message can all carry
+ * `wamid.B`, and they are three different jobs. Every id is part of it (not
+ * just the first) because a history chunk or a multi-message delivery that
+ * shares its first id with another is still a different job. The ids are
+ * trimmed, de-duplicated and sorted, so the order Meta lists them in does not
+ * matter. Hashed because a history chunk can hold thousands of ids and BullMQ
+ * keeps the key in Redis.
+ */
+export function whatsappChangeDedup(
+  field: string,
+  keys: readonly string[],
+): WebhookDedup | Record<string, never> {
+  const unique = [
+    ...new Set(keys.map((k) => String(k ?? '').trim()).filter((k) => k !== '')),
+  ].sort();
+  if (unique.length === 0) return {};
+  const digest = createHash('sha256').update(unique.join('\n')).digest('hex');
+  return dedupById(`wa-${field}-${digest.slice(0, 40)}`);
+}
+
+/**
+ * The dedup option for a `messages` change, keyed on every message id (the
+ * bridge doors call this). A payload with no messages (a status-only
+ * delivery) has no id and is left alone.
  */
 export function whatsappDeliveryDedup(
   messageIds: readonly string[],
 ): WebhookDedup | Record<string, never> {
-  const first = messageIds.find((id) => id && id.trim().length > 0);
-  return dedupById(first === undefined ? undefined : `wa-${first}`);
+  return whatsappChangeDedup('messages', messageIds);
 }

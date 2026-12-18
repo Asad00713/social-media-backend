@@ -3,6 +3,7 @@ import { Logger } from '@nestjs/common';
 import { Job } from 'bullmq';
 import { QUEUES } from '../../queue/queue.module';
 import { WhatsAppIngestService } from '../services/whatsapp-ingest.service';
+import { WHATSAPP_INGEST_JOB } from '../../channels/services/whatsapp-coexistence-webhook.util';
 
 @Processor(QUEUES.WHATSAPP_INGEST)
 export class WhatsAppIngestProcessor extends WorkerHost {
@@ -12,9 +13,23 @@ export class WhatsAppIngestProcessor extends WorkerHost {
     super();
   }
 
-  async process(job: Job<{ payload: any }>): Promise<{ ok: boolean }> {
-    this.logger.debug(`Processing WhatsApp ingest job ${job.id}`);
-    await this.ingest.ingest(job.data.payload);
-    return { ok: true };
+  /**
+   * One job per change, named for its field (WHATSAPP_INGEST_JOB). Each
+   * coexistence field adds one case here; an unknown name is logged and
+   * completes, so a job from a newer deploy never retries forever on an
+   * older worker.
+   */
+  async process(job: Job<{ payload: unknown }>): Promise<{ ok: boolean }> {
+    this.logger.debug(`Processing WhatsApp job ${job.id} (${job.name})`);
+    switch (job.name) {
+      case WHATSAPP_INGEST_JOB.messages:
+        await this.ingest.ingest(job.data.payload);
+        return { ok: true };
+      default:
+        this.logger.warn(
+          `Unknown WhatsApp ingest job name "${job.name}" (job ${job.id}); skipped`,
+        );
+        return { ok: true };
+    }
   }
 }

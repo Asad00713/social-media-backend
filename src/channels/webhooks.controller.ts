@@ -35,12 +35,19 @@ import {
 import {
   dedupById,
   telegramUpdateDedup,
+  whatsappChangeDedup,
   whatsappDeliveryDedup,
 } from './utils/webhook-dedup.util';
 import {
-  hasMessagesField,
+  hasIngestableField,
   parseWhatsAppTemplateWebhook,
 } from './services/whatsapp-template.util';
+import {
+  dedupKeysOf,
+  splitWhatsAppChanges,
+  WHATSAPP_INGEST_JOB,
+  type WhatsAppChange,
+} from './services/whatsapp-coexistence-webhook.util';
 import { InboxService } from '../inbox/inbox.service';
 import { TemplateWebhooksService } from '../whatsapp-templates/template-webhooks.service';
 import { WhatsAppDeliveryStatusService } from '../inbox/services/whatsapp-delivery-status.service';
@@ -266,9 +273,9 @@ export class WebhooksController {
     }
     // ACK fast, then process async.
     res.status(200).send('EVENT_RECEIVED');
-    // Messages first: once the ACK is out, Meta will not resend, so the
+    // Ingest first: once the ACK is out, Meta will not resend, so the
     // enqueue must not wait behind template DB work that may stall.
-    await this.enqueueWhatsAppMessages(req.body);
+    await this.enqueueWhatsAppChanges(req.body);
     // Then the template fields; one payload can carry several fields, so this
     // never throws (spec 5.12).
     await this.applyWhatsAppTemplateUpdates(req.body);
@@ -280,24 +287,37 @@ export class WebhooksController {
   }
 
   /**
-   * Hands a `messages` change (inbound messages, delivery statuses) to the
-   * inbox ingest, or to the Maestro bridge for the dedicated Maestro number.
-   * Nothing else in a delivery is for them. Never throws.
+   * Hands every change the inbox ingests (`messages` and the coexistence
+   * fields) to a queue, one job per change so each is deduplicated and retried
+   * on its own. A `messages` change for the dedicated Maestro number goes to
+   * the Maestro bridge instead; the other fields of that number belong to
+   * nobody here and are dropped. The divert keys only on the change's own
+   * `phone_number_id`, so a delivery that mixes numbers still sends the
+   * other number's changes to the inbox. Never throws.
    */
-  private async enqueueWhatsAppMessages(body: unknown): Promise<void> {
-    if (!hasMessagesField(body)) return;
+  private async enqueueWhatsAppChanges(body: unknown): Promise<void> {
+    if (!hasIngestableField(body)) return;
     try {
-      // One Meta app = one webhook URL. If this payload is for the dedicated
-      // Maestro number, divert it to the bridge instead of the inbox ingest so a
-      // single callback URL can serve both.
+      // One Meta app = one webhook URL. A `messages` change for the dedicated
+      // Maestro number is diverted to the bridge so a single callback URL can
+      // serve both.
       const maestroPnid = process.env.MAESTRO_WHATSAPP_PHONE_NUMBER_ID;
-      const forMaestro =
-        !!maestroPnid &&
-        parseWhatsAppMessages(body).some(
-          (m) => m.phoneNumberId === maestroPnid,
-        );
-      if (forMaestro) {
-        // Keyed on the message id so a replayed delivery does not make
+      const forInbox: WhatsAppChange[] = [];
+      const forMaestro: WhatsAppChange[] = [];
+      for (const change of splitWhatsAppChanges(body)) {
+        if (!!maestroPnid && change.phoneNumberId === maestroPnid) {
+          if (change.field === 'messages') forMaestro.push(change);
+          else {
+            this.logger.debug(
+              `Dropping WhatsApp ${change.field} change for the Maestro number`,
+            );
+          }
+          continue;
+        }
+        forInbox.push(change);
+      }
+      if (forMaestro.length > 0) {
+        // Keyed on the message ids so a replayed delivery does not make
         // Maestro answer the same message twice - real token spend, and the
         // person receives the reply again. `removeOnComplete` frees a
         // `jobId`, so dedup has to be the TTL'd kind. See webhook-dedup.util.
@@ -309,26 +329,34 @@ export class WebhooksController {
             removeOnFail: 100,
             attempts: 2,
             ...whatsappDeliveryDedup(
-              parseWhatsAppMessages(body).map((m) => m.messageId),
+              parseWhatsAppMessages(body)
+                .filter((m) => m.phoneNumberId === maestroPnid)
+                .map((m) => m.messageId),
             ),
           },
         );
-        return;
       }
-      // The ingest upserts on `(channelId, platformItemId)`, so a replay
-      // cannot duplicate a row - this stops it redoing the work and the
-      // profile lookups inside it.
-      await this.whatsappIngestQueue.add(
-        'whatsapp-ingest',
-        { payload: body },
-        {
-          attempts: 3,
-          backoff: { type: 'exponential', delay: 5000 },
-          ...whatsappDeliveryDedup(
-            parseWhatsAppMessages(body).map((m) => m.messageId),
-          ),
-        },
-      );
+      // One failing add must not cost the changes after it.
+      for (const change of forInbox) {
+        try {
+          // The ingest is idempotent on its own keys; the dedup stops a replay
+          // redoing the work. The field and every id are in the key, so the
+          // same wamid on two fields stays two jobs.
+          await this.whatsappIngestQueue.add(
+            WHATSAPP_INGEST_JOB[change.field],
+            { payload: change.payload },
+            {
+              attempts: 3,
+              backoff: { type: 'exponential', delay: 5000 },
+              ...whatsappChangeDedup(change.field, dedupKeysOf(change)),
+            },
+          );
+        } catch (err) {
+          this.logger.error(
+            `WhatsApp ${change.field} enqueue failed: ${(err as Error).message}`,
+          );
+        }
+      }
     } catch (err) {
       this.logger.error(
         `WhatsApp webhook enqueue failed: ${(err as Error).message}`,

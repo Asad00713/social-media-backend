@@ -208,7 +208,8 @@ describe('WebhooksController — WhatsApp template fields', () => {
     expect(ingestQueue.add).toHaveBeenCalledTimes(1);
     expect(ingestQueue.add).toHaveBeenCalledWith(
       'whatsapp-ingest',
-      { payload: payload(STATUS_CHANGE, MESSAGE_CHANGE) },
+      // One job per change: it carries its own change, not the template one.
+      { payload: payload(MESSAGE_CHANGE) },
       expect.objectContaining({ attempts: 3 }),
     );
     // ACK first, then the messages enqueue, then the template work: a
