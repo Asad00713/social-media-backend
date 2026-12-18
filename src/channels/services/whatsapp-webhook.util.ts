@@ -21,6 +21,49 @@ export interface ParsedWhatsAppMessage {
   referral?: Record<string, any>;
 }
 
+/** Placeholder text for a non-media, non-text message we cannot render. */
+export function noteOf(type: string): string | undefined {
+  if (type === 'location') return '📍 Location';
+  if (type === 'contacts') return '👤 Contact';
+  return undefined;
+}
+
+/**
+ * The media node of a WhatsApp message (`msg[type]`) as a `ParsedWhatsAppMedia`,
+ * or null when `type` is not a media type. Shared by inbound messages, echoes
+ * and history so all three map `type` to `kind` identically.
+ */
+export function mediaOf(type: string, node: any): ParsedWhatsAppMedia | null {
+  if (
+    type !== 'image' &&
+    type !== 'video' &&
+    type !== 'audio' &&
+    type !== 'document' &&
+    type !== 'sticker'
+  ) {
+    return null;
+  }
+  const n = node ?? {};
+  const kind: ParsedWhatsAppMedia['kind'] =
+    type === 'image' || type === 'sticker'
+      ? 'image'
+      : type === 'video'
+        ? 'video'
+        : type === 'document'
+          ? 'file'
+          : n?.voice === true
+            ? 'voice'
+            : 'audio';
+  return {
+    mediaId: String(n?.id ?? ''),
+    kind,
+    mimeType: n?.mime_type ? String(n.mime_type) : undefined,
+    caption: typeof n?.caption === 'string' ? n.caption : undefined,
+    filename:
+      type === 'document' && n?.filename ? String(n.filename) : undefined,
+  };
+}
+
 /** Flatten a WhatsApp Cloud API webhook into inbound message rows. Ignores
  *  status callbacks (delivery/read) and keeps non-text as isText=false. */
 export function parseWhatsAppMessages(payload: any): ParsedWhatsAppMessage[] {
@@ -41,7 +84,7 @@ export function parseWhatsAppMessages(payload: any): ParsedWhatsAppMessage[] {
       for (const msg of messages) {
         const base = {
           phoneNumberId: String(phoneNumberId),
-          fromWaId: String(msg?.from ?? ''),
+          fromWaId: String(msg?.from || msg?.from_user_id || ''),
           messageId: String(msg?.id ?? ''),
           timestamp: msg?.timestamp
             ? new Date(Number(msg.timestamp) * 1000)
@@ -50,48 +93,20 @@ export function parseWhatsAppMessages(payload: any): ParsedWhatsAppMessage[] {
           referral: msg?.referral,
         };
         const type = msg?.type as string | undefined;
+        const mediaNode = type ? mediaOf(type, msg?.[type]) : null;
+        const note = type ? noteOf(type) : undefined;
 
         if (type === 'text' && typeof msg?.text?.body === 'string') {
           out.push({ ...base, text: String(msg.text.body), isText: true });
-        } else if (
-          type === 'image' ||
-          type === 'video' ||
-          type === 'audio' ||
-          type === 'document' ||
-          type === 'sticker'
-        ) {
-          const node = msg[type] ?? {};
-          const kind: ParsedWhatsAppMedia['kind'] =
-            type === 'image' || type === 'sticker'
-              ? 'image'
-              : type === 'video'
-                ? 'video'
-                : type === 'document'
-                  ? 'file'
-                  : node?.voice === true
-                    ? 'voice'
-                    : 'audio';
-          const caption =
-            typeof node?.caption === 'string' ? node.caption : undefined;
+        } else if (mediaNode) {
           out.push({
             ...base,
-            text: caption ?? '',
+            text: mediaNode.caption ?? '',
             isText: false,
-            media: {
-              mediaId: String(node?.id ?? ''),
-              kind,
-              mimeType: node?.mime_type ? String(node.mime_type) : undefined,
-              caption,
-              filename:
-                type === 'document' && node?.filename
-                  ? String(node.filename)
-                  : undefined,
-            },
+            media: mediaNode,
           });
-        } else if (type === 'location') {
-          out.push({ ...base, text: '', isText: false, note: '📍 Location' });
-        } else if (type === 'contacts') {
-          out.push({ ...base, text: '', isText: false, note: '👤 Contact' });
+        } else if (note) {
+          out.push({ ...base, text: '', isText: false, note });
         }
         // else: unsupported (reaction/button/system/...) — skip
       }
