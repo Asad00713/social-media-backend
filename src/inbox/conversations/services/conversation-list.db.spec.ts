@@ -14,7 +14,6 @@ import { ConversationPresenter } from './conversation-presenter.service';
 
 const NOW = new Date('2026-10-26T12:00:00Z');
 const HOUR = 3_600_000;
-const DAY = 86_400_000;
 let seq = 0;
 
 interface Over {
@@ -24,7 +23,6 @@ interface Over {
   assignee?: string | null;
   unread?: number;
   archived?: boolean;
-  doneAt?: string | null;
   windowAt?: string | null;
   threadKey?: string;
   searchText?: string;
@@ -41,21 +39,19 @@ async function seedConv(
     `INSERT INTO inbox_conversations
        (workspace_id, channel_id, platform, kind, thread_key, status,
         assignee_user_id, unread_count, last_message_at, last_snippet,
-        archived_at, done_at, reply_window_closes_at, search_text,
-        later_until_reply)
-     VALUES ($1,$2,'facebook',$3,$4,$5,$6,$7,$8,'hello',$9,$10,$11,$12,$13)
+        archived_at, reply_window_closes_at, search_text, later_until_reply)
+     VALUES ($1,$2,'facebook',$3,$4,$5,$6,$7,$8,'hello',$9,$10,$11,$12)
      RETURNING id`,
     [
       workspaceId,
       channelId,
       o.kind ?? 'dm',
       o.threadKey ?? `${channelId}:t${seq}`,
-      o.status ?? 'to_reply',
+      o.status ?? 'open',
       o.assignee ?? null,
       o.unread ?? 0,
       o.lastMessageAt ?? '2026-10-26T10:00:00Z',
       o.archived ? '2026-10-20T00:00:00Z' : null,
-      o.doneAt ?? null,
       o.windowAt ?? null,
       o.searchText ?? '',
       o.status === 'later',
@@ -82,7 +78,7 @@ async function seedScheduled(
 }
 
 const q = (o: Partial<ListConversationsQueryDto> = {}) =>
-  ({ view: 'to_reply', ...o }) as ListConversationsQueryDto;
+  ({ view: 'all', ...o }) as ListConversationsQueryDto;
 
 async function setup(db: DbType, client: PoolClient) {
   const { workspaceId, ownerId } = await seedWorkspace(client);
@@ -153,35 +149,6 @@ describeInboxDb('ConversationListService', () => {
       const page = await svc.list(workspaceId, ownerId, q({ limit: 3 }), NOW);
       expect(page.rows).toHaveLength(3);
       expect(page.total).toBe(6);
-    }));
-
-  it('done view keeps 30 days; a search finds older done ones with status done', () =>
-    withInboxDb(async (db, client) => {
-      const { workspaceId, ownerId, ch, svc } = await setup(db, client);
-      const recent = await seedConv(client, workspaceId, ch, {
-        status: 'done',
-        doneAt: new Date(NOW.getTime() - 29 * DAY).toISOString(),
-      });
-      const old = await seedConv(client, workspaceId, ch, {
-        status: 'done',
-        doneAt: new Date(NOW.getTime() - 31 * DAY).toISOString(),
-        searchText: 'refund request',
-      });
-      const done = await svc.list(
-        workspaceId,
-        ownerId,
-        q({ view: 'done' }),
-        NOW,
-      );
-      expect(done.rows.map((r) => r.id)).toEqual([recent]);
-      const found = await svc.list(
-        workspaceId,
-        ownerId,
-        q({ view: 'to_reply', q: 'refund' }),
-        NOW,
-      );
-      expect(found.rows.map((r) => r.id)).toEqual([old]);
-      expect(found.rows[0].status).toBe('done');
     }));
 
   it('scheduled view lists only pending/failed, ordered by send time', () =>
@@ -273,12 +240,11 @@ describeInboxDb('ConversationListService', () => {
       const c = await seedConv(client, workspaceId, ch, {
         searchText: 'about 500 things',
       });
-      // A DONE conversation containing "a": it is outside the to_reply view,
+      // A LATER conversation containing "a": it is outside the All view,
       // so it only shows up if the one-letter query were (wrongly) applied.
-      const doneA = await seedConv(client, workspaceId, ch, {
-        status: 'done',
-        doneAt: new Date(NOW.getTime() - DAY).toISOString(),
-        searchText: 'a done thread',
+      const laterA = await seedConv(client, workspaceId, ch, {
+        status: 'later',
+        searchText: 'a snoozed thread',
       });
       const ids = async (s: string) =>
         (await svc.list(workspaceId, ownerId, q({ q: s }), NOW)).rows
@@ -287,7 +253,7 @@ describeInboxDb('ConversationListService', () => {
       expect(await ids('pumpkin')).toEqual([a]);
       expect(await ids('50%')).toEqual([b]);
       expect(await ids('a')).toEqual([a, b, c].sort());
-      expect(await ids('a')).not.toContain(doneA);
+      expect(await ids('a')).not.toContain(laterA);
     }));
 
   it('stays inside its workspace for list, total and search', () =>

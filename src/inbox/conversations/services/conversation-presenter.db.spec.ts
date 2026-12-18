@@ -22,6 +22,7 @@ async function seedConv(
     assignee?: string;
     doneBy?: string;
     threadKey?: string;
+    unread?: number;
   } = {},
 ): Promise<string> {
   seq += 1;
@@ -29,19 +30,20 @@ async function seedConv(
     `INSERT INTO inbox_conversations
        (workspace_id, channel_id, platform, kind, thread_key, status,
         later_until_reply, assignee_user_id, done_by_user_id, last_message_at,
-        last_snippet, archived_at)
+        last_snippet, archived_at, unread_count)
      VALUES ($1,$2,'facebook','dm',$3,$4,$5,$6,$7,
-             '2026-10-26T10:00:00Z','hello', $8)
+             '2026-10-26T10:00:00Z','hello', $8, $9)
      RETURNING id`,
     [
       workspaceId,
       channelId,
       over.threadKey ?? `${channelId}:t${seq}`,
-      over.status ?? 'to_reply',
+      over.status ?? 'open',
       over.laterUntilReply ?? over.status === 'later',
       over.assignee ?? null,
       over.doneBy ?? null,
       over.archived ? new Date('2026-10-20T00:00:00Z') : null,
+      over.unread ?? 0,
     ],
   );
   return r.rows[0].id;
@@ -87,6 +89,8 @@ describeInboxDb('ConversationPresenter', () => {
           other.workspaceId,
           'facebook',
         );
+        // A legacy row an old process wrote during the 0111 deploy: the
+        // status reads as open and the stale done_by is never shown.
         const a = await seedConv(client, workspaceId, ch, {
           assignee: mate,
           doneBy: ownerId,
@@ -143,11 +147,10 @@ describeInboxDb('ConversationPresenter', () => {
           name: 'Mate',
           avatarUrl: 'https://a/mate.png',
         });
-        expect(rows[1].doneBy).toEqual({
-          id: ownerId,
-          name: 'Owner',
-          avatarUrl: null,
-        });
+        expect(rows[1].status).toBe('open');
+        expect(rows[1].doneBy).toBeNull();
+        expect(rows[1].doneAt).toBeNull();
+        expect(rows[1].doneVia).toBeNull();
         expect(rows[1].assignedBy).toBeNull();
       }));
 
@@ -201,15 +204,17 @@ describeInboxDb('ConversationPresenter', () => {
   });
 
   describe('counts', () => {
-    it('counts to_reply, later and scheduled, skipping archived', () =>
+    it('counts all, later, unread and scheduled, skipping archived', () =>
       withInboxDb(async (db, client) => {
         const { workspaceId, ownerId } = await seedWorkspace(client);
         const ch = await seedChannel(client, workspaceId, 'facebook');
-        const first = await seedConv(client, workspaceId, ch);
-        await seedConv(client, workspaceId, ch);
-        await seedConv(client, workspaceId, ch, { archived: true });
-        await seedConv(client, workspaceId, ch, { status: 'later' });
-        await seedConv(client, workspaceId, ch, { status: 'done' });
+        const first = await seedConv(client, workspaceId, ch, { unread: 2 });
+        // legacy values an old process may still write count as All (0111)
+        await seedConv(client, workspaceId, ch, { status: 'to_reply' });
+        await seedConv(client, workspaceId, ch, { status: 'done', unread: 1 });
+        // archived and Later rows never count as unread
+        await seedConv(client, workspaceId, ch, { archived: true, unread: 4 });
+        await seedConv(client, workspaceId, ch, { status: 'later', unread: 3 });
         // a failed-only reply counts; an archived conversation's never does
         const failedOnly = await seedConv(client, workspaceId, ch);
         const archived = await seedConv(client, workspaceId, ch, {
@@ -240,7 +245,9 @@ describeInboxDb('ConversationPresenter', () => {
           other.workspaceId,
           'facebook',
         );
-        const o1 = await seedConv(client, other.workspaceId, otherCh);
+        const o1 = await seedConv(client, other.workspaceId, otherCh, {
+          unread: 5,
+        });
         await seedConv(client, other.workspaceId, otherCh, { status: 'later' });
         await seedScheduled(
           client,
@@ -274,8 +281,15 @@ describeInboxDb('ConversationPresenter', () => {
           workspaceId,
           new Date('2026-10-26T12:00:00Z'),
         );
-        expect(counts).toMatchObject({ toReply: 3, later: 1, scheduled: 2 });
-        expect(counts.answeredToday).toEqual({ total: 0, by: [] });
+        // All: first, to_reply, done, failedOnly. Unread: first, done.
+        expect(counts).toEqual({
+          all: 4,
+          later: 1,
+          unread: 2,
+          scheduled: 2,
+          answeredToday: { total: 0, by: [] },
+          toReply: 2,
+        });
       }));
 
     it('answeredToday uses the workspace day, only authored replies, ranked by count', () =>

@@ -77,10 +77,10 @@ describeInboxDb('LaterWakeService', () => {
       await sync.syncThread(workspaceId, key, {
         kind: 'manual',
         userId: ownerId,
-        status: 'to_reply',
+        status: 'open',
       });
       await wake.wake(id, T.toISOString());
-      expect((await statusOf(client, id)).status).toBe('to_reply');
+      expect((await statusOf(client, id)).status).toBe('open');
 
       // Re-snoozed to T2: the stale T job must not wake it.
       await snooze(T2);
@@ -90,7 +90,9 @@ describeInboxDb('LaterWakeService', () => {
       expect(still.later_until?.getTime()).toBe(T2.getTime());
 
       await wake.wake(id, T2.toISOString());
-      expect((await statusOf(client, id)).status).toBe('to_reply');
+      const woken = await statusOf(client, id);
+      expect(woken.status).toBe('open');
+      expect(woken.later_until).toBeNull();
 
       // Unknown conversation: no-op.
       await expect(
@@ -98,7 +100,7 @@ describeInboxDb('LaterWakeService', () => {
       ).resolves.toBeUndefined();
     }));
 
-  it('an inbound moves a later-until-reply conversation to to_reply; the wake then leaves it', () =>
+  it('an inbound moves a later-until-reply conversation to open; the wake then leaves it', () =>
     withInboxDb(async (db, client) => {
       const { workspaceId, ownerId } = await seedWorkspace(client);
       const ch = await seedChannel(client, workspaceId, 'instagram');
@@ -116,12 +118,12 @@ describeInboxDb('LaterWakeService', () => {
       ).conversationId!;
       await dm(client, workspaceId, ch, 'r', at(10));
       await sync.syncThread(workspaceId, key);
-      expect((await statusOf(client, id)).status).toBe('to_reply');
+      expect((await statusOf(client, id)).status).toBe('open');
       await wake.wake(id, T.toISOString());
-      expect((await statusOf(client, id)).status).toBe('to_reply');
+      expect((await statusOf(client, id)).status).toBe('open');
     }));
 
-  it('sweep wakes due conversations only, and skips ones that are done', () =>
+  it('sweep wakes due conversations only, and skips ones that are no longer in Later', () =>
     withInboxDb(async (db, client) => {
       const { workspaceId, ownerId } = await seedWorkspace(client);
       const ch = await seedChannel(client, workspaceId, 'instagram');
@@ -139,18 +141,18 @@ describeInboxDb('LaterWakeService', () => {
       const a = await snooze(keyA, at(60));
       const b = await snooze(keyB, at(60));
       const c = await snooze(keyC, at(600));
-      // B is marked done meanwhile.
-      await sync.syncThread(workspaceId, keyB, {
-        kind: 'manual',
-        userId: ownerId,
-        status: 'done',
-      });
+      // B is back in All meanwhile, with a stale later_until left behind: the
+      // sweep goes by status, not by the leftover time.
+      await client.query(
+        `UPDATE inbox_conversations SET status = 'open' WHERE id = $1`,
+        [b.conversationId],
+      );
 
       expect(await wake.sweep(at(90))).toBe(1);
-      expect((await statusOf(client, a.conversationId!)).status).toBe(
-        'to_reply',
-      );
-      expect((await statusOf(client, b.conversationId!)).status).toBe('done');
+      expect((await statusOf(client, a.conversationId!)).status).toBe('open');
+      const stillB = await statusOf(client, b.conversationId!);
+      expect(stillB.status).toBe('open');
+      expect(stillB.later_until?.getTime()).toBe(at(60).getTime());
       expect((await statusOf(client, c.conversationId!)).status).toBe('later');
     }));
 
@@ -208,7 +210,7 @@ describeInboxDb('LaterWakeService', () => {
       jest.spyOn(sync, 'syncThread').mockRejectedValueOnce(new Error('boom'));
       expect(await wake.sweep(at(90))).toBe(2);
       expect((await statusOf(client, ids[0])).status).toBe('later');
-      expect((await statusOf(client, ids[1])).status).toBe('to_reply');
-      expect((await statusOf(client, ids[2])).status).toBe('to_reply');
+      expect((await statusOf(client, ids[1])).status).toBe('open');
+      expect((await statusOf(client, ids[2])).status).toBe('open');
     }));
 });

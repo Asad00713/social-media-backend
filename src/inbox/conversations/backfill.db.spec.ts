@@ -12,18 +12,15 @@ import {
 } from '../testing/inbox-db';
 import { ConversationSyncService } from './services/conversation-sync.service';
 
-const BACKFILL_SQL = readFileSync(
-  join(
-    __dirname,
-    '..',
-    '..',
-    '..',
-    'drizzle',
-    'migrations',
-    '0052_inbox_conversations_backfill.sql',
-  ),
-  'utf8',
-);
+const migration = (file: string): string =>
+  readFileSync(
+    join(__dirname, '..', '..', '..', 'drizzle', 'migrations', file),
+    'utf8',
+  );
+
+const BACKFILL_SQL = migration('0052_inbox_conversations_backfill.sql');
+/** 0111 turns the 0052 statuses 'to_reply' / 'done' into 'open'. */
+const OPEN_STATUS_SQL = migration('0111_inbox_open_status.sql');
 
 const T0 = new Date('2026-10-26T10:00:00.000Z');
 const at = (minutes: number) => new Date(T0.getTime() + minutes * 60_000);
@@ -32,6 +29,12 @@ type Row = Record<string, unknown>;
 
 async function runBackfill(client: PoolClient): Promise<void> {
   await client.query(BACKFILL_SQL);
+}
+
+/** The state prod is in after the deploy: 0052, then 0111 on top of it. */
+async function runBackfillThenOpenStatus(client: PoolClient): Promise<void> {
+  await runBackfill(client);
+  await client.query(OPEN_STATUS_SQL);
 }
 
 async function convOf(
@@ -58,6 +61,16 @@ async function allConvs(client: PoolClient, workspaceId: string) {
 /** Everything but the bookkeeping timestamps, which a refresh legitimately bumps. */
 const stable = (row: Row): Row =>
   Object.fromEntries(Object.entries(row).filter(([k]) => k !== 'updated_at'));
+
+/**
+ * done_by_user_id / done_at / done_via are kept since 0111 but no longer
+ * written by the sync, so a parity check leaves them out.
+ */
+const DONE_COLUMNS = ['done_by_user_id', 'done_at', 'done_via'];
+const withoutDone = (row: Row): Row =>
+  Object.fromEntries(
+    Object.entries(row).filter(([k]) => !DONE_COLUMNS.includes(k)),
+  );
 
 function syncOf(db: DbType): ConversationSyncService {
   const rt = {
@@ -463,17 +476,19 @@ describeInboxDb('0052 inbox conversations backfill', () => {
       expect(link(f.scheduledNested)).toBe(native.id);
     }));
 
-  it('parity: a syncThread refresh after the backfill changes nothing, for every fixture conversation', () =>
+  it('parity: a syncThread refresh after the backfill and 0111 changes nothing, for every fixture conversation', () =>
     withInboxDb(async (db, client) => {
       const f = await seedFixtures(client);
-      await runBackfill(client);
-      const before = (await allConvs(client, f.workspaceId)).map(stable);
+      await runBackfillThenOpenStatus(client);
+      const parity = (row: Row) => withoutDone(stable(row));
+      const before = (await allConvs(client, f.workspaceId)).map(parity);
       expect(before).toHaveLength(Object.keys(f.keys).length);
+      expect(before.every((r) => r.status === 'open')).toBe(true);
       const service = syncOf(db);
       for (const key of Object.values(f.keys)) {
         await service.syncThread(f.workspaceId, key);
       }
-      const after = (await allConvs(client, f.workspaceId)).map(stable);
+      const after = (await allConvs(client, f.workspaceId)).map(parity);
       expect(after).toEqual(before);
     }));
 
@@ -613,14 +628,14 @@ describeInboxDb('0052 inbox conversations backfill', () => {
       expect(Number(r.rows[0].us) % 1000).toBe(0);
     }));
 
-  it('parity: a deleted-then-recreated conversation gets the same state from syncThread as from the backfill', () =>
+  it('parity: a deleted-then-recreated conversation gets the same state from syncThread as from the backfill and 0111', () =>
     withInboxDb(async (db, client) => {
       const f = await seedFixtures(client);
-      await runBackfill(client);
+      await runBackfillThenOpenStatus(client);
       const service = syncOf(db);
       const bookkeeping = (row: Row): Row =>
         Object.fromEntries(
-          Object.entries(row).filter(
+          Object.entries(withoutDone(row)).filter(
             ([k]) => !['updated_at', 'id', 'created_at'].includes(k),
           ),
         );
