@@ -232,7 +232,7 @@ interface Internals {
   upsertDm: jest.Mock;
 }
 
-function build(opts: { markDoneOnReply?: boolean } = {}) {
+function build() {
   const adapter = {
     replyToComment: jest.fn(() => Promise.resolve(CREATED)),
     commentOnPost: jest.fn(() => Promise.resolve(CREATED)),
@@ -255,13 +255,10 @@ function build(opts: { markDoneOnReply?: boolean } = {}) {
     }),
   };
   const resync = { enqueue: jest.fn(() => Promise.resolve(undefined)) };
+  // A send never reads the inbox settings (Done was removed in 0111); the
+  // mock is here only so a test can prove it is not called.
   const settings = {
-    get: jest.fn(() =>
-      Promise.resolve({
-        ...DEFAULT_INBOX_SETTINGS,
-        markDoneOnReply: opts.markDoneOnReply ?? true,
-      }),
-    ),
+    get: jest.fn(() => Promise.resolve({ ...DEFAULT_INBOX_SETTINGS })),
   };
   const redis = new FakeSendLockRedis();
   const service = new InboxService(
@@ -296,14 +293,12 @@ function build(opts: { markDoneOnReply?: boolean } = {}) {
 }
 type Ctx = ReturnType<typeof build>;
 
-const outbound = (markDone: boolean): SyncIntent => ({
+const outbound: SyncIntent = {
   kind: 'outbound',
   userId: USER,
-  markDone,
   at: AT,
-});
+};
 const refresh: SyncIntent = { kind: 'refresh' };
-const legacy: SyncIntent = { kind: 'legacy_status', userId: USER };
 
 interface Row {
   name: string;
@@ -316,31 +311,24 @@ interface Row {
 
 const ROWS: Row[] = [
   {
-    name: 'reply (settings markDoneOnReply: true)',
+    name: 'reply',
     item: { ...ROW, fromMe: false },
     run: (c) => c.service.reply(WS, USER, 'row-1', 'hi'),
     key: `${CH}:p1`,
-    intent: outbound(true),
-  },
-  {
-    name: 'reply with opts.markDone false',
-    item: { ...ROW, fromMe: false },
-    run: (c) => c.service.reply(WS, USER, 'row-1', 'hi', { markDone: false }),
-    key: `${CH}:p1`,
-    intent: outbound(false),
+    intent: outbound,
   },
   {
     name: 'sendDm',
     item: DM_ROW,
     run: (c) => c.service.sendDm(WS, USER, `${CH}:conv`, 'hi'),
     key: `${CH}:conv`,
-    intent: outbound(true),
+    intent: outbound,
   },
   {
     name: 'commentOnPost',
     run: (c) => c.service.commentOnPost(WS, USER, `${CH}:p1`, 'hi'),
     key: `${CH}:p1`,
-    intent: outbound(false),
+    intent: outbound,
   },
   {
     name: 'sendDmTemplate',
@@ -352,8 +340,7 @@ const ROWS: Row[] = [
         language: 'en',
       }),
     key: `${CH}:conv`,
-    // No per-send markDone: the sender's setting (default true here) decides.
-    intent: outbound(true),
+    intent: outbound,
   },
   {
     name: 'markThreadRead',
@@ -371,13 +358,13 @@ const ROWS: Row[] = [
     name: "updateThreadStatus('done')",
     run: (c) => c.service.updateThreadStatus(WS, USER, `${CH}:p1`, 'done'),
     key: `${CH}:p1`,
-    intent: legacy,
+    intent: refresh,
   },
   {
     name: 'updateStatus',
     run: (c) => c.service.updateStatus(WS, USER, 'row-1', 'done'),
     key: `${CH}:p1`,
-    intent: legacy,
+    intent: refresh,
   },
   {
     name: 'archiveCommentThread',
@@ -444,23 +431,38 @@ describe('InboxService user actions end in syncThread (R1)', () => {
     expect(c.sync.syncThread).toHaveBeenCalledWith(WS, r.key, r.intent);
   });
 
-  it('reply: settings markDoneOnReply false is the default', async () => {
-    script.item = { ...ROW, fromMe: false };
-    const c = build({ markDoneOnReply: false });
-    await c.service.reply(WS, USER, 'row-1', 'hi');
-    expect(c.sync.syncThread).toHaveBeenCalledWith(
-      WS,
-      `${CH}:p1`,
-      outbound(false),
-    );
-  });
-
-  it('reply: an explicit opts.markDone skips the settings read', async () => {
-    script.item = { ...ROW, fromMe: false };
-    const c = build();
-    await c.service.reply(WS, USER, 'row-1', 'hi', { markDone: true });
-    expect(c.settings.get).not.toHaveBeenCalled();
-  });
+  it.each([
+    [
+      'reply',
+      { ...ROW, fromMe: false },
+      (c: Ctx) => c.service.reply(WS, USER, 'row-1', 'hi'),
+    ],
+    [
+      'sendDm',
+      DM_ROW,
+      (c: Ctx) => c.service.sendDm(WS, USER, `${CH}:conv`, 'hi'),
+    ],
+    [
+      'commentOnPost',
+      ROW,
+      (c: Ctx) => c.service.commentOnPost(WS, USER, `${CH}:p1`, 'hi'),
+    ],
+  ] as const)(
+    '%s: the outbound intent carries no markDone and the inbox settings are never read',
+    async (_n, item, run) => {
+      script.item = item;
+      const c = build();
+      await run(c);
+      expect(c.sync.syncThread).toHaveBeenCalledTimes(1);
+      const intent = c.sync.syncThread.mock.calls[0][2] as Record<
+        string,
+        unknown
+      >;
+      expect(intent).toEqual(outbound);
+      expect(intent).not.toHaveProperty('markDone');
+      expect(c.settings.get).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     ['reply', ROW, (c: Ctx) => c.service.reply(WS, USER, 'row-1', 'hi')],
@@ -517,25 +519,7 @@ describe('InboxService user actions end in syncThread (R1)', () => {
     await expect(
       c.service.reply(WS, USER, 'row-1', 'hi'),
     ).resolves.toBeDefined();
-    expect(c.resync.enqueue).toHaveBeenCalledWith(
-      WS,
-      `${CH}:p1`,
-      outbound(true),
-    );
-  });
-
-  it('a failed settings read falls back to keep-open (markDone false) instead of failing the reply', async () => {
-    script.item = { ...ROW, fromMe: false };
-    const c = build();
-    c.settings.get.mockRejectedValueOnce(new Error('settings down'));
-    await expect(
-      c.service.reply(WS, USER, 'row-1', 'hi'),
-    ).resolves.toBeDefined();
-    expect(c.sync.syncThread).toHaveBeenCalledWith(
-      WS,
-      `${CH}:p1`,
-      outbound(false),
-    );
+    expect(c.resync.enqueue).toHaveBeenCalledWith(WS, `${CH}:p1`, outbound);
   });
 
   it('a legacy row with no thread key skips the sync and says so at debug', async () => {
@@ -561,9 +545,12 @@ describe('InboxService user actions end in syncThread (R1)', () => {
     expect(c.sync.syncThread).toHaveBeenCalledTimes(1);
   });
 
-  it('exports SendOptions with the Task 18 fields', () => {
-    const o: SendOptions = { markDone: true, typingStartedAt: AT, force: true };
+  it('exports SendOptions with the Task 18 fields, and no markDone', () => {
+    const o: SendOptions = { typingStartedAt: AT, force: true };
     expect(o.force).toBe(true);
+    // @ts-expect-error markDone was removed from SendOptions (0111)
+    const removed: SendOptions = { markDone: true };
+    expect(removed).toBeDefined();
   });
 });
 
@@ -810,7 +797,7 @@ describe('mention replies', () => {
     expect(c.sync.syncThread).toHaveBeenCalledWith(
       WS,
       `${CH}:mention:m1`,
-      outbound(true),
+      outbound,
     );
   });
 
@@ -1024,41 +1011,23 @@ describe('sendDmTemplate template lookup', () => {
   });
 });
 
-describe('sendDmTemplate markDone', () => {
-  it('opts.markDone true syncs with markDone true and skips the settings read', async () => {
+describe('sendDmTemplate never marks Done', () => {
+  it('the outbound intent carries no markDone and the inbox settings are never read', async () => {
     script.item = DM_ROW;
     script.channel = { ...script.channel, platform: 'whatsapp' };
-    const c = build({ markDoneOnReply: false });
-    await c.service.sendDmTemplate(
-      WS,
-      USER,
-      `${CH}:conv`,
-      { name: 'tpl', language: 'en' },
-      {
-        markDone: true,
-      },
-    );
-    expect(c.sync.syncThread).toHaveBeenCalledWith(
-      WS,
-      `${CH}:conv`,
-      outbound(true),
-    );
-    expect(c.settings.get).not.toHaveBeenCalled();
-  });
-
-  it('without markDone it follows the sender setting', async () => {
-    script.item = DM_ROW;
-    script.channel = { ...script.channel, platform: 'whatsapp' };
-    const c = build({ markDoneOnReply: false });
+    const c = build();
     await c.service.sendDmTemplate(WS, USER, `${CH}:conv`, {
       name: 'tpl',
       language: 'en',
     });
-    expect(c.sync.syncThread).toHaveBeenCalledWith(
-      WS,
-      `${CH}:conv`,
-      outbound(false),
-    );
+    expect(c.sync.syncThread).toHaveBeenCalledTimes(1);
+    expect(c.sync.syncThread).toHaveBeenCalledWith(WS, `${CH}:conv`, outbound);
+    const intent = c.sync.syncThread.mock.calls[0][2] as Record<
+      string,
+      unknown
+    >;
+    expect(intent).not.toHaveProperty('markDone');
+    expect(c.settings.get).not.toHaveBeenCalled();
   });
 });
 
@@ -1163,7 +1132,7 @@ describe('a delivered send never fails (I1)', () => {
       run: (c) => c.service.reply(WS, USER, 'row-1', 'hi'),
       sent: (c) => c.adapter.replyToComment,
       key: `${CH}:p1`,
-      intent: outbound(true),
+      intent: outbound,
     },
     {
       name: 'reply on a mention: the mention-row upsert throws',
@@ -1181,7 +1150,7 @@ describe('a delivered send never fails (I1)', () => {
       run: (c) => c.service.reply(WS, USER, 'row-1', 'hi'),
       sent: (c) => c.adapter.replyToComment,
       key: `${CH}:mention:m1`,
-      intent: outbound(true),
+      intent: outbound,
     },
     {
       name: 'commentOnPost: the comment-row upsert throws',
@@ -1190,7 +1159,7 @@ describe('a delivered send never fails (I1)', () => {
       run: (c) => c.service.commentOnPost(WS, USER, `${CH}:p1`, 'hi'),
       sent: (c) => c.adapter.commentOnPost,
       key: `${CH}:p1`,
-      intent: outbound(false),
+      intent: outbound,
     },
     {
       name: 'commentOnPost: findOurPostId throws',
@@ -1199,7 +1168,7 @@ describe('a delivered send never fails (I1)', () => {
       run: (c) => c.service.commentOnPost(WS, USER, `${CH}:p1`, 'hi'),
       sent: (c) => c.adapter.commentOnPost,
       key: `${CH}:p1`,
-      intent: outbound(false),
+      intent: outbound,
     },
     {
       name: 'sendDm: the DM-row upsert throws',
@@ -1209,7 +1178,7 @@ describe('a delivered send never fails (I1)', () => {
       run: (c) => c.service.sendDm(WS, USER, `${CH}:conv`, 'hi'),
       sent: (c) => c.adapter.sendDm,
       key: `${CH}:conv`,
-      intent: outbound(true),
+      intent: outbound,
     },
     {
       name: 'sendDmTemplate: the DM-row upsert throws',
@@ -1224,7 +1193,7 @@ describe('a delivered send never fails (I1)', () => {
         }),
       sent: (c) => c.adapter.sendTemplateDm,
       key: `${CH}:conv`,
-      intent: outbound(true),
+      intent: outbound,
     },
   ];
 

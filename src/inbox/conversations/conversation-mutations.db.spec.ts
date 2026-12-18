@@ -136,28 +136,40 @@ const archivedAt = async (client: PoolClient, id: string) =>
   ).rows[0].archived_at;
 
 describeInboxDb('ConversationMutationsService', () => {
-  it('PATCH done, then the returned undo restores to_reply', () =>
+  it('PATCH later, then the returned undo restores open', () =>
     withInboxDb(async (db, client) => {
       const { workspaceId, ownerId } = await seedWorkspace(client);
       const ch = await seedChannel(client, workspaceId, 'instagram');
       const id = await seedConversation(client, db, workspaceId, ch, 'a');
       const { svc } = build(db);
 
-      const done = await svc.patch(workspaceId, id, ownerId, {
-        status: 'done',
-      });
-      expect(done.row.status).toBe('done');
-      expect(done.row.doneVia).toBe('manual');
-      expect(done.undo).toEqual({ status: 'to_reply' });
+      const later = await svc.patch(
+        workspaceId,
+        id,
+        ownerId,
+        { status: 'later', laterUntil: '2026-11-01T08:00:00.000Z' },
+        NOW,
+      );
+      expect(later.row.status).toBe('later');
+      expect(later.row.doneVia).toBeNull();
+      expect(later.undo).toEqual({ status: 'open' });
 
       const back = await svc.patch(
         workspaceId,
         id,
         ownerId,
-        done.undo as PatchConversationDto,
+        later.undo as PatchConversationDto,
+        NOW,
       );
-      expect(back.row.status).toBe('to_reply');
+      expect(back.row.status).toBe('open');
+      expect(back.row.laterUntil).toBeNull();
+      expect(back.row.laterUntilReply).toBe(false);
       expect(back.row.doneVia).toBeNull();
+      const stored = await client.query<{ status: string }>(
+        `SELECT status FROM inbox_conversations WHERE id = $1`,
+        [id],
+      );
+      expect(stored.rows[0].status).toBe('open');
     }));
 
   it('answers 404 for a conversation of another workspace', () =>
@@ -168,10 +180,10 @@ describeInboxDb('ConversationMutationsService', () => {
       const id = await seedConversation(client, db, a.workspaceId, ch, 'a');
       const { svc } = build(db);
       await expect(
-        svc.patch(b.workspaceId, id, b.ownerId, { status: 'done' }),
+        svc.patch(b.workspaceId, id, b.ownerId, { status: 'open' }),
       ).rejects.toBeInstanceOf(NotFoundException);
       await expect(
-        svc.patch(a.workspaceId, OTHER_WS_CONV, a.ownerId, { status: 'done' }),
+        svc.patch(a.workspaceId, OTHER_WS_CONV, a.ownerId, { status: 'open' }),
       ).rejects.toBeInstanceOf(NotFoundException);
     }));
 
@@ -303,7 +315,7 @@ describeInboxDb('ConversationMutationsService', () => {
       expect(assigned).toHaveBeenCalledTimes(1);
     }));
 
-  it('bulk done skips ids of another workspace and records undo per id', () =>
+  it('bulk open skips ids of another workspace and records undo per id', () =>
     withInboxDb(async (db, client) => {
       const a = await seedWorkspace(client);
       const b = await seedWorkspace(client);
@@ -319,21 +331,37 @@ describeInboxDb('ConversationMutationsService', () => {
         'b1',
       );
       const { svc } = build(db);
+      const X = '2026-11-01T08:00:00.000Z';
+      // c1 and the foreign one are in Later, so a bulk open has work to do.
+      await client.query(
+        `UPDATE inbox_conversations SET status = 'later', later_until = $2
+          WHERE id = ANY($1::uuid[])`,
+        [[c1, foreign], X],
+      );
 
       const res = await svc.bulk(a.workspaceId, a.ownerId, {
         ids: [c1, foreign, c2],
-        action: 'done',
+        action: 'open',
       });
       expect(res.rows.map((r) => r.id).sort()).toEqual([c1, c2].sort());
-      expect(res.rows.every((r) => r.status === 'done')).toBe(true);
+      expect(res.rows.every((r) => r.status === 'open')).toBe(true);
+      expect(res.rows.every((r) => r.laterUntil === null)).toBe(true);
       expect(Object.keys(res.undo.previous).sort()).toEqual([c1, c2].sort());
-      expect(res.undo.previous[c1]).toEqual({ status: 'to_reply' });
+      expect(res.undo.previous[c1]).toEqual({
+        status: 'later',
+        laterUntil: X,
+        laterUntilReply: false,
+      });
+      expect(res.undo.previous[c2]).toEqual({ status: 'open' });
       expect(res.undo.ids.sort()).toEqual([c1, c2].sort());
-      const untouched = await client.query<{ status: string }>(
-        `SELECT status FROM inbox_conversations WHERE id = $1`,
-        [foreign],
-      );
-      expect(untouched.rows[0].status).toBe('to_reply');
+      const untouched = await client.query<{
+        status: string;
+        later_until: Date | null;
+      }>(`SELECT status, later_until FROM inbox_conversations WHERE id = $1`, [
+        foreign,
+      ]);
+      expect(untouched.rows[0].status).toBe('later');
+      expect(untouched.rows[0].later_until?.toISOString()).toBe(X);
     }));
 
   it('bulk later, assign and unread act on EVERY row', () =>
@@ -362,7 +390,7 @@ describeInboxDb('ConversationMutationsService', () => {
       expect(schedule).toHaveBeenCalledTimes(3);
       expect([...later.undo.ids].sort()).toEqual([...ids].sort());
       for (const id of ids) {
-        expect(later.undo.previous[id]).toEqual({ status: 'to_reply' });
+        expect(later.undo.previous[id]).toEqual({ status: 'open' });
       }
 
       const assign = await svc.bulk(workspaceId, ownerId, {
@@ -495,9 +523,9 @@ describeInboxDb('ConversationMutationsService', () => {
       const id = await seedConversation(client, db, workspaceId, ch, 'a');
       const { svc, list, removed } = build(db);
       const ids = async () =>
-        (
-          await list.list(workspaceId, ownerId, { view: 'to_reply' }, NOW)
-        ).rows.map((r) => r.id);
+        (await list.list(workspaceId, ownerId, { view: 'all' }, NOW)).rows.map(
+          (r) => r.id,
+        );
       expect(await ids()).toEqual([id]);
 
       expect(await svc.remove(workspaceId, id)).toEqual({ ok: true });
@@ -556,26 +584,26 @@ describeInboxDb('ConversationMutationsService', () => {
         NOW,
       );
 
-      const done = await svc.patch(
+      const opened = await svc.patch(
         workspaceId,
         id,
         ownerId,
-        { status: 'done' },
+        { status: 'open' },
         NOW,
       );
-      expect(done.row.status).toBe('done');
+      expect(opened.row.status).toBe('open');
+      expect(opened.row.laterUntil).toBeNull();
       schedule.mockClear();
       const back = await svc.patch(
         workspaceId,
         id,
         ownerId,
-        done.undo as PatchConversationDto,
+        opened.undo as PatchConversationDto,
         NOW,
       );
       expect(back.row.status).toBe('later');
       expect(back.row.laterUntil).toBe(X);
       expect(back.row.laterUntilReply).toBe(false);
-      expect(back.row.doneVia).toBeNull();
       expect(schedule).toHaveBeenCalledTimes(1);
       expect(schedule.mock.calls[0][1].toISOString()).toBe(X);
 
@@ -587,18 +615,18 @@ describeInboxDb('ConversationMutationsService', () => {
         { status: 'later', laterUntilReply: true },
         NOW,
       );
-      const done2 = await svc.patch(
+      const opened2 = await svc.patch(
         workspaceId,
         id,
         ownerId,
-        { status: 'done' },
+        { status: 'open' },
         NOW,
       );
       const back2 = await svc.patch(
         workspaceId,
         id,
         ownerId,
-        done2.undo as PatchConversationDto,
+        opened2.undo as PatchConversationDto,
         NOW,
       );
       expect(back2.row.status).toBe('later');
@@ -656,7 +684,7 @@ describeInboxDb('ConversationMutationsService', () => {
         { laterUntil: '2026-11-02T08:00:00.000Z' },
         { laterPreset: 'tomorrow' },
         { laterUntilReply: true },
-        { status: 'done', laterUntil: '2026-11-02T08:00:00.000Z' },
+        { status: 'open', laterUntil: '2026-11-02T08:00:00.000Z' },
       ];
       for (const body of bodies) {
         await expect(
@@ -712,7 +740,7 @@ describeInboxDb('ConversationMutationsService', () => {
         NOW,
       );
       expect(res.row.status).toBe('later');
-      expect(res.undo).toEqual({ status: 'to_reply' });
+      expect(res.undo).toEqual({ status: 'open' });
     }));
 
   it('every single-conversation mutation answers 404 across workspaces and changes nothing', () =>

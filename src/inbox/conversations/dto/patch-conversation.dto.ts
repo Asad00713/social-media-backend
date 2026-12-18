@@ -1,3 +1,4 @@
+import { Transform } from 'class-transformer';
 import {
   IsBoolean,
   IsIn,
@@ -9,13 +10,21 @@ import {
 import type { ConversationStatus } from '../lib/lifecycle';
 import type { LaterPreset } from '../lib/later-presets';
 
-export const PATCH_STATUSES = ['to_reply', 'later', 'done'] as const;
+export const PATCH_STATUSES = ['open', 'later'] as const;
+
+/**
+ * @deprecated a pre-Part-3 status ('to_reply' / 'done') means 'open' (Done
+ * removed, 0111), until the new frontend is live everywhere.
+ */
+export const toPatchStatus = ({ value }: { value: unknown }): unknown =>
+  value === 'to_reply' || value === 'done' ? 'open' : value;
 export const LATER_PRESETS = ['later_today', 'tomorrow', 'next_week'] as const;
 
 const isSet = (v: unknown) => v !== null && v !== undefined;
 
 export class PatchConversationDto {
   @IsOptional()
+  @Transform(toPatchStatus)
   @IsIn(PATCH_STATUSES)
   status?: ConversationStatus;
 

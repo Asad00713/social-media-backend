@@ -12,7 +12,14 @@ import {
 import type { LaterPreset } from '../lib/later-presets';
 import { LATER_PRESETS } from './patch-conversation.dto';
 
-export const BULK_ACTIONS = ['done', 'later', 'assign', 'unread'] as const;
+/** 'done' is @deprecated and means 'open' (Done removed, 0111). */
+export const BULK_ACTIONS = [
+  'open',
+  'later',
+  'assign',
+  'unread',
+  'done',
+] as const;
 export type BulkAction = (typeof BULK_ACTIONS)[number];
 
 const isSet = (v: unknown) => v !== null && v !== undefined;

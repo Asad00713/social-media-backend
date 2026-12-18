@@ -281,7 +281,6 @@ export class CommentActionsService {
     const intent: SyncIntent = {
       kind: 'outbound',
       userId,
-      markDone: false,
       at: sent.platformCreatedAt ?? now,
     };
     let conversationId: string | null = null;

@@ -6,18 +6,24 @@
  * redeclared (D14, D15).
  */
 import type { ConversationKind } from '../lib/thread-key';
-import type { ConversationStatus, DoneVia } from '../lib/lifecycle';
+import type { ConversationStatus } from '../lib/lifecycle';
 import type { PatchConversationBody } from '../lib/undo';
 import type { LaterPreset } from '../lib/later-presets';
 import type { InboxSettings } from '../services/inbox-settings.service';
 import type { TemplateCategory } from '../../../whatsapp-templates/types/template-spec.types';
 
-export type { ConversationKind, ConversationStatus, DoneVia };
+export type { ConversationKind, ConversationStatus };
 export type { PatchConversationBody };
 export type { InboxSettings };
 export { DEFAULT_INBOX_SETTINGS } from '../services/inbox-settings.service';
 
-export type InboxView = 'to_reply' | 'later' | 'done' | 'scheduled';
+/** The Inbox tabs: All, Later and Scheduled (Done removed, 0111). */
+export type InboxView = 'all' | 'later' | 'scheduled';
+/**
+ * @deprecated views of the frontend before Part 3, read as 'all' until it is
+ * live everywhere.
+ */
+export const LEGACY_VIEWS = ['to_reply', 'done'] as const;
 export type InboxType = 'all' | 'message' | 'comment' | 'mention'; // message = dm
 export type InboxSort = 'newest' | 'oldest' | 'window'; // window = closing first
 export type Platform =
@@ -71,9 +77,12 @@ export interface ConversationRow {
   assignedAt: string | null;
   laterUntil: string | null;
   laterUntilReply: boolean;
-  doneBy: UserRef | null;
-  doneAt: string | null;
-  doneVia: DoneVia | null;
+  /** @deprecated always null (Done removed, 0111); dropped once FE Part 3 is live. */
+  doneBy: null;
+  /** @deprecated always null (Done removed, 0111). */
+  doneAt: null;
+  /** @deprecated always null (Done removed, 0111). */
+  doneVia: null;
   replyWindow: ReplyWindow;
   scheduled: {
     id: string;
@@ -103,10 +112,15 @@ export interface ListConversationsResponse {
 }
 
 export interface InboxCounts {
-  toReply: number;
+  /** Every conversation in All (not Later, not archived). */
+  all: number;
   later: number;
+  /** Conversations in All with an unread message: the Inbox badge. */
+  unread: number;
   scheduled: number;
   answeredToday: { total: number; by: UserRef[] };
+  /** @deprecated equals `unread`, for the frontend before Part 3. */
+  toReply: number;
 }
 
 export interface CommentActions {
@@ -235,7 +249,8 @@ export interface MutationResult {
 
 export interface BulkBody {
   ids: string[];
-  action: 'done' | 'later' | 'assign' | 'unread';
+  /** 'done' is @deprecated and means 'open' (Done removed, 0111). */
+  action: 'open' | 'later' | 'assign' | 'unread' | 'done';
   laterUntil?: string;
   laterPreset?: LaterPreset;
   laterUntilReply?: boolean;

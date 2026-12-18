@@ -42,7 +42,7 @@ export class SendDmTemplateDto {
   @Type(() => TemplateSendValuesDto)
   values?: TemplateSendValuesDto;
 
-  /** Mark the conversation Done with this send; omitted = the sender's setting. */
+  /** @deprecated accepted and ignored until FE Part 3 is live (Done removed, 0111). */
   @IsOptional()
   @IsBoolean()
   markDone?: boolean;

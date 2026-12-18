@@ -21,6 +21,8 @@ export const INBOX_MIGRATIONS: string[] = [
   // The channel columns every full `social_media_channels` select reads.
   '0063_channel_pause_and_network_requests.sql',
   '0064_channel_nickname_sidebar.sql',
+  // Statuses 'open' | 'later' (Done removed).
+  '0111_inbox_open_status.sql',
 ];
 
 export const describeInboxDb = describeDb;

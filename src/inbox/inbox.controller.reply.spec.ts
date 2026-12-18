@@ -152,19 +152,18 @@ describe('InboxController reply routes', () => {
     expect(built.forDm).toHaveBeenCalledWith(WS, 'user-1', LEGACY_DM);
   });
 
-  it('a template send returns legacy + entry + row', async () => {
+  it('a template send returns legacy + entry + row, accepting and ignoring a deprecated markDone', async () => {
     const res = await http()
       .post(`${base}/dms/7:conv/template`)
       .send({ name: 'tpl', language: 'en', markDone: true })
       .expect(201);
     expect(res.body).toEqual({ ...LEGACY_DM, entry: ENTRY, row: ROW });
-    expect(inbox.sendDmTemplate).toHaveBeenCalledWith(
-      WS,
-      'user-1',
-      '7:conv',
-      { name: 'tpl', language: 'en' },
-      { markDone: true },
-    );
+    expect(inbox.sendDmTemplate).toHaveBeenCalledWith(WS, 'user-1', '7:conv', {
+      name: 'tpl',
+      language: 'en',
+    });
+    // A send changes no status (0111): no options travel, markDone included.
+    expect(inbox.sendDmTemplate.mock.calls[0]).toHaveLength(4);
   });
 
   describe('template send and the WhatsApp tester gate (R1)', () => {
@@ -247,7 +246,7 @@ describe('InboxController reply routes', () => {
     });
   });
 
-  it('forwards { markDone, typingStartedAt: Date, force } to the service', async () => {
+  it('forwards { typingStartedAt: Date, force } to the service and drops a deprecated markDone', async () => {
     await http()
       .post(`${base}/comments/${ITEM}/reply`)
       .send({
@@ -258,15 +257,14 @@ describe('InboxController reply routes', () => {
       })
       .expect(201);
     const opts = arg(inbox.reply, 4) as {
-      markDone: boolean;
       typingStartedAt: Date;
       force: boolean;
     };
     expect(opts).toEqual({
-      markDone: false,
       typingStartedAt: new Date(SENT_AT),
       force: true,
     });
+    expect(opts).not.toHaveProperty('markDone');
     expect(opts.typingStartedAt).toBeInstanceOf(Date);
 
     await http()
@@ -279,18 +277,18 @@ describe('InboxController reply routes', () => {
       })
       .expect(201);
     expect(arg(inbox.sendDm, 5)).toEqual({
-      markDone: false,
       typingStartedAt: new Date(SENT_AT),
       force: true,
     });
+    expect(arg(inbox.sendDm, 5)).not.toHaveProperty('markDone');
   });
 
-  it('sends no opts keys the client did not send (the sender setting decides markDone)', async () => {
+  it('sends no opts keys the client did not send', async () => {
     await http()
       .post(`${base}/comments/${ITEM}/reply`)
       .send({ text: 'hi' })
       .expect(201);
-    expect(arg(inbox.reply, 4)).toEqual({});
+    expect(arg(inbox.reply, 4)).toStrictEqual({});
   });
 
   it.each([
@@ -370,7 +368,7 @@ describe('InboxController reply routes', () => {
       .post(`${base}/comments/${ITEM}/reply`)
       .send({ text: 'hi', typingStartedAt: null, markDone: null, force: null })
       .expect(201);
-    expect(arg(inbox.reply, 4)).toEqual({});
+    expect(arg(inbox.reply, 4)).toStrictEqual({});
   });
 
   it.each([

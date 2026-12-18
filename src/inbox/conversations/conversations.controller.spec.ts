@@ -16,6 +16,15 @@ import { SubscriptionLookupService } from '../../billing/services/subscription-l
 
 const WS = '11111111-1111-4111-8111-111111111111';
 
+const COUNTS = {
+  all: 3,
+  later: 1,
+  unread: 2,
+  scheduled: 0,
+  answeredToday: 4,
+  toReply: 2,
+};
+
 describe('ConversationsController over HTTP', () => {
   let app: INestApplication<App>;
   const roles = { getRole: jest.fn(), isPlatformSuperAdmin: jest.fn() };
@@ -89,7 +98,7 @@ describe('ConversationsController over HTTP', () => {
     roles.getRole.mockResolvedValue('GUEST');
     roles.isPlatformSuperAdmin.mockResolvedValue(false);
     list.list.mockResolvedValue(empty);
-    presenter.counts.mockResolvedValue({ toReply: 1 });
+    presenter.counts.mockResolvedValue(COUNTS);
     for (const m of Object.values(mutations)) m.mockResolvedValue({ ok: true });
     for (const m of Object.values(detail))
       m.mockResolvedValue({ ok: 'detail' });
@@ -104,7 +113,7 @@ describe('ConversationsController over HTTP', () => {
     expect(ws).toBe(WS);
     expect(user).toBe('user-1');
     expect(query).toMatchObject({
-      view: 'to_reply',
+      view: 'all',
       type: 'all',
       sort: 'newest',
       channelIds: [3, 5],
@@ -112,6 +121,21 @@ describe('ConversationsController over HTTP', () => {
       limit: 10,
       q: 'hi',
     });
+  });
+
+  it.each(['to_reply', 'done'])(
+    'reads the legacy view=%s as All',
+    async (view) => {
+      await request(app.getHttpServer()).get(`${url}?view=${view}`).expect(200);
+      expect((list.list.mock.calls[0] as unknown[])[2]).toMatchObject({
+        view: 'all',
+      });
+    },
+  );
+
+  it.each(['later', 'scheduled'])('keeps view=%s', async (view) => {
+    await request(app.getHttpServer()).get(`${url}?view=${view}`).expect(200);
+    expect((list.list.mock.calls[0] as unknown[])[2]).toMatchObject({ view });
   });
 
   it('accepts one channel id and unread=false', async () => {
@@ -127,7 +151,7 @@ describe('ConversationsController over HTTP', () => {
   it.each([
     ['limit=51', 'limit too big'],
     ['limit=0', 'limit too small'],
-    ['view=all', 'bad view'],
+    ['view=closed', 'bad view'],
     ['foo=1', 'unknown key'],
     ['unread=maybe', 'bad boolean'],
     ['channelIds=abc', 'bad channel id'],
@@ -146,9 +170,7 @@ describe('ConversationsController over HTTP', () => {
   });
 
   it('lets a GUEST read counts without touching the list service', async () => {
-    await request(app.getHttpServer())
-      .get(`${url}/counts`)
-      .expect(200, { toReply: 1 });
+    await request(app.getHttpServer()).get(`${url}/counts`).expect(200, COUNTS);
     expect(presenter.counts).toHaveBeenCalledWith(WS);
     expect(list.list).not.toHaveBeenCalled();
   });
@@ -225,8 +247,8 @@ describe('ConversationsController over HTTP', () => {
   describe('mutations', () => {
     const base = `${url}/${CONV}`;
     const guestCalls: Array<[string, string, object | null]> = [
-      ['patch', base, { status: 'done' }],
-      ['post', `${url}/bulk`, { ids: [CONV], action: 'done' }],
+      ['patch', base, { status: 'open' }],
+      ['post', `${url}/bulk`, { ids: [CONV], action: 'open' }],
       ['post', `${base}/unread`, null],
       ['delete', base, null],
       ['post', `${base}/restore`, null],
@@ -295,6 +317,23 @@ describe('ConversationsController over HTTP', () => {
       expect(mutations.markUnread).toHaveBeenCalledWith(WS, CONV, 'user-1');
     });
 
+    it.each(['done', 'to_reply'])(
+      'PATCH reads the legacy status %s as open',
+      async (status) => {
+        roles.getRole.mockResolvedValue('MEMBER');
+        await request(app.getHttpServer())
+          .patch(base)
+          .send({ status })
+          .expect(200);
+        expect(mutations.patch).toHaveBeenCalledWith(
+          WS,
+          CONV,
+          'user-1',
+          expect.objectContaining({ status: 'open' }),
+        );
+      },
+    );
+
     it.each([
       ['status snoozed', { status: 'snoozed' }],
       ['bad laterUntil', { status: 'later', laterUntil: 'tomorrow-ish' }],
@@ -318,9 +357,9 @@ describe('ConversationsController over HTTP', () => {
       roles.getRole.mockResolvedValue('MEMBER');
       const many = Array.from({ length: 101 }, () => CONV);
       for (const body of [
-        { ids: many, action: 'done' },
-        { ids: [], action: 'done' },
-        { ids: ['x'], action: 'done' },
+        { ids: many, action: 'open' },
+        { ids: [], action: 'open' },
+        { ids: ['x'], action: 'open' },
         { ids: [CONV], action: 'archive' },
       ]) {
         await request(app.getHttpServer())
@@ -331,7 +370,12 @@ describe('ConversationsController over HTTP', () => {
       expect(mutations.bulk).not.toHaveBeenCalled();
       await request(app.getHttpServer())
         .post(`${url}/bulk`)
-        .send({ ids: Array.from({ length: 100 }, () => CONV), action: 'done' })
+        .send({ ids: Array.from({ length: 100 }, () => CONV), action: 'open' })
+        .expect(200);
+      // 'done' is deprecated but still accepted (it means 'open').
+      await request(app.getHttpServer())
+        .post(`${url}/bulk`)
+        .send({ ids: [CONV], action: 'done' })
         .expect(200);
     });
 

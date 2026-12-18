@@ -10,7 +10,6 @@ import {
 import type { ConversationRow, InboxCounts, UserRef } from '../dto/contract';
 import { presentRow, type ConversationRecord } from '../lib/present-row';
 import type { ConversationKind } from '../lib/thread-key';
-import type { ConversationStatus, DoneVia } from '../lib/lifecycle';
 
 /** One result row of the conversation query, column names as selected. */
 type RawRow = {
@@ -19,7 +18,7 @@ type RawRow = {
   thread_key: string;
   channel_id: number;
   platform: string;
-  status: ConversationStatus;
+  status: string;
   title: string | null;
   participant_name: string | null;
   participant_handle: string | null;
@@ -33,8 +32,6 @@ type RawRow = {
   assigned_at: Date | string | null;
   later_until: Date | string | null;
   later_until_reply: boolean;
-  done_at: Date | string | null;
-  done_via: DoneVia | null;
   reply_window_closes_at: Date | string | null;
   channel_username: string | null;
   channel_account_name: string;
@@ -44,9 +41,6 @@ type RawRow = {
   assigner_id: string | null;
   assigner_name: string | null;
   assigner_avatar: string | null;
-  doner_id: string | null;
-  doner_name: string | null;
-  doner_avatar: string | null;
   sched_id: string | null;
   sched_at: Date | string | null;
   sched_status: 'pending' | 'failed' | null;
@@ -88,14 +82,11 @@ function toRecord(r: RawRow): ConversationRecord {
     assignedAt: dateOrNull(r.assigned_at),
     laterUntil: dateOrNull(r.later_until),
     laterUntilReply: r.later_until_reply,
-    doneAt: dateOrNull(r.done_at),
-    doneVia: r.done_via,
     replyWindowClosesAt: dateOrNull(r.reply_window_closes_at),
     channelUsername: r.channel_username,
     channelAccountName: r.channel_account_name,
     assignee: userRef(r.assignee_id, r.assignee_name, r.assignee_avatar),
     assignedBy: userRef(r.assigner_id, r.assigner_name, r.assigner_avatar),
-    doneBy: userRef(r.doner_id, r.doner_name, r.doner_avatar),
     scheduled:
       r.sched_id !== null && r.sched_at !== null && r.sched_status !== null
         ? {
@@ -151,20 +142,29 @@ export class ConversationPresenter {
     return records.length ? presentRow(records[0], now) : null;
   }
 
-  /** Two queries: the three status counts plus the zone, then replies today. */
+  /**
+   * Two queries: the tab counts plus the zone, then replies today. All is
+   * `status <> 'later'` (a legacy 'to_reply' / 'done' an old process wrote
+   * during the 0111 deploy still counts there); unread is All with an
+   * unread message, which leaves a snoozed conversation out.
+   */
   async counts(
     workspaceId: string,
     now: Date = new Date(),
   ): Promise<InboxCounts> {
     const head = await this.db.execute<{
-      to_reply: number;
+      all_count: number;
       later: number;
+      unread: number;
       scheduled: number;
       timezone: string | null;
     }>(sql`
       SELECT
-        count(*) FILTER (WHERE c.status = 'to_reply')::int AS to_reply,
+        count(*) FILTER (WHERE c.status <> 'later')::int AS all_count,
         count(*) FILTER (WHERE c.status = 'later')::int AS later,
+        count(*) FILTER (
+          WHERE c.status <> 'later' AND c.unread_count > 0
+        )::int AS unread,
         count(*) FILTER (WHERE EXISTS (
           SELECT 1 FROM scheduled_inbox_messages s
            WHERE s.inbox_conversation_id = c.id
@@ -206,13 +206,15 @@ export class ConversationPresenter {
       avatarUrl: a.avatar_url,
     }));
     return {
-      toReply: Number(h?.to_reply ?? 0),
+      all: Number(h?.all_count ?? 0),
       later: Number(h?.later ?? 0),
+      unread: Number(h?.unread ?? 0),
       scheduled: Number(h?.scheduled ?? 0),
       answeredToday: {
         total: answered.rows.length ? Number(answered.rows[0].total) : 0,
         by,
       },
+      toReply: Number(h?.unread ?? 0),
     };
   }
 
@@ -222,16 +224,14 @@ export class ConversationPresenter {
              c.title, c.participant_name, c.participant_handle,
              c.participant_avatar_url, c.thumbnail_url, c.last_author_label,
              c.last_snippet, c.last_from_me, c.unread_count, c.last_message_at,
-             c.assigned_at, c.later_until, c.later_until_reply, c.done_at,
-             c.done_via, c.reply_window_closes_at,
+             c.assigned_at, c.later_until, c.later_until_reply,
+             c.reply_window_closes_at,
              ch.username AS channel_username,
              ch.account_name AS channel_account_name,
              ua.id AS assignee_id, ua.name AS assignee_name,
              ua.avatar_url AS assignee_avatar,
              ub.id AS assigner_id, ub.name AS assigner_name,
              ub.avatar_url AS assigner_avatar,
-             ud.id AS doner_id, ud.name AS doner_name,
-             ud.avatar_url AS doner_avatar,
              s.id AS sched_id, s.scheduled_at AS sched_at,
              s.status AS sched_status,
              us.id AS sched_by_id, us.name AS sched_by_name,
@@ -240,7 +240,6 @@ export class ConversationPresenter {
         JOIN social_media_channels ch ON ch.id = c.channel_id
         LEFT JOIN users ua ON ua.id = c.assignee_user_id
         LEFT JOIN users ub ON ub.id = c.assigned_by_user_id
-        LEFT JOIN users ud ON ud.id = c.done_by_user_id
         LEFT JOIN LATERAL (
           SELECT m.id, m.scheduled_at, m.status, m.created_by_user_id
             FROM scheduled_inbox_messages m

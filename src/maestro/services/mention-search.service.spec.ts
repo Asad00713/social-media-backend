@@ -27,7 +27,7 @@ function makeService(
       members: unknown[];
     };
     conversationRows?: Record<string, unknown>[];
-    /** Rows per Inbox view; `conversationRows` is shorthand for to_reply. */
+    /** Rows per Inbox view; `conversationRows` is shorthand for all. */
     rowsByView?: Record<string, Record<string, unknown>[]>;
     failing?: string[];
   } = {},
@@ -88,7 +88,7 @@ function makeService(
         guard('inbox', {
           rows:
             data.rowsByView?.[(q as { view: string }).view] ??
-            ((q as { view: string }).view === 'to_reply'
+            ((q as { view: string }).view === 'all'
               ? (data.conversationRows ?? [])
               : []),
           nextCursor: null,
@@ -317,7 +317,7 @@ describe('MentionSearchService', () => {
           id: '11111111-1111-4111-8111-111111111111',
           threadKey: '2:conv-b',
           platform: 'facebook',
-          status: 'to_reply',
+          status: 'open',
           title: 'Omar Hassan',
         },
       ],
@@ -333,7 +333,7 @@ describe('MentionSearchService', () => {
     // `id` is the conversation uuid — the Inbox opens it with ?c=<id>, never
     // the legacy thread key.
     expect(conv.id).toBe('11111111-1111-4111-8111-111111111111');
-    expect(conv.status).toBe('to_reply');
+    expect(conv.status).toBe('open');
     expect(conv.label).toBe('Omar Hassan');
   });
 
@@ -358,7 +358,7 @@ describe('MentionSearchService', () => {
       id,
       title,
       platform: 'facebook',
-      status: 'to_reply',
+      status: 'open',
       lastMessageAt: at,
       snippet: { authorLabel: null, text: '', fromMe: false },
       ...over,
@@ -371,27 +371,27 @@ describe('MentionSearchService', () => {
         type: 'conversation',
       });
 
-    it('finds DMs parked in Later and finished in Done, not only To reply', async () => {
+    it('finds DMs parked in Later, not only those in All, and never reads Scheduled', async () => {
       const calls: Call[] = [];
       const service = makeService(
         {
           rowsByView: {
-            to_reply: [conv('a', 'Ann', '2026-08-01T00:00:00Z')],
+            all: [conv('a', 'Ann', '2026-08-01T00:00:00Z')],
             later: [
               conv('b', 'Bea', '2026-08-02T00:00:00Z', { status: 'later' }),
             ],
-            done: [conv('c', 'Cy', '2026-08-03T00:00:00Z', { status: 'done' })],
+            scheduled: [conv('c', 'Cy', '2026-08-03T00:00:00Z')],
           },
         },
         calls,
       );
       const { results } = await search(service);
-      expect(results.map((r) => r.id)).toEqual(['c', 'b', 'a']);
+      expect(results.map((r) => r.id)).toEqual(['b', 'a']);
       const views = calls
         .filter((c) => c.source === 'inbox')
         .map((c) => (c.arg as { q: { view: string } }).q.view)
         .sort();
-      expect(views).toEqual(['done', 'later', 'to_reply']);
+      expect(views).toEqual(['all', 'later']);
       expect(
         calls
           .filter((c) => c.source === 'inbox')
@@ -402,7 +402,7 @@ describe('MentionSearchService', () => {
     it('returns a conversation once when two views report it', async () => {
       const service = makeService({
         rowsByView: {
-          to_reply: [conv('a', 'Ann', '2026-08-01T00:00:00Z')],
+          all: [conv('a', 'Ann', '2026-08-01T00:00:00Z')],
           later: [conv('a', 'Ann', '2026-08-01T00:00:00Z')],
         },
       });
@@ -413,15 +413,15 @@ describe('MentionSearchService', () => {
     it('caps the merged result at the per-type limit, keeping the newest', async () => {
       const service = makeService({
         rowsByView: {
-          to_reply: [
+          all: [
             conv('a', 'Ann', '2026-08-01T00:00:00Z'),
             conv('e', 'Eve', '2026-08-05T00:00:00Z'),
+            conv('c', 'Cy', '2026-08-03T00:00:00Z'),
           ],
           later: [
             conv('b', 'Bea', '2026-08-02T00:00:00Z'),
             conv('d', 'Dee', '2026-08-04T00:00:00Z'),
           ],
-          done: [conv('c', 'Cy', '2026-08-03T00:00:00Z')],
         },
       });
       const { results } = await search(service);

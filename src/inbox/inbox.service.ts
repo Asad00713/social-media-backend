@@ -98,10 +98,10 @@ import { liveWorkspaces } from '../posts/soft-delete/soft-delete';
 
 /**
  * Per-send options. `typingStartedAt` (set, with no `force`) turns on the
- * REPLIED_FIRST collision check; `markDone` overrides the sender's setting.
+ * REPLIED_FIRST collision check. A send never changes the conversation's
+ * status (Done was removed in 0111).
  */
 export interface SendOptions {
-  markDone?: boolean;
   typingStartedAt?: Date;
   force?: boolean;
 }
@@ -612,25 +612,6 @@ export class InboxService {
       this.logger.error(
         `author stamp failed for item ${rowId}: ${errMsg(err)}`,
       );
-    }
-  }
-
-  /** Per-send override, else the sender's "mark Done on reply" setting. */
-  private async resolveMarkDone(
-    workspaceId: string,
-    userId: string,
-    opts: SendOptions,
-  ): Promise<boolean> {
-    if (opts.markDone !== undefined) return opts.markDone;
-    try {
-      return (await this.inboxSettings.get(userId, workspaceId))
-        .markDoneOnReply;
-    } catch (err) {
-      this.logger.error(
-        `inbox settings read failed for user ${userId}, keeping the thread open: ${errMsg(err)}`,
-      );
-      // Fail safe: never silently mark a thread Done on a transient error.
-      return false;
     }
   }
 
@@ -1712,7 +1693,6 @@ export class InboxService {
     const intent: SyncIntent = {
       kind: 'outbound',
       userId,
-      markDone: await this.resolveMarkDone(workspaceId, userId, opts),
       at: created.platformCreatedAt,
     };
     const row =
@@ -1791,7 +1771,6 @@ export class InboxService {
     const intent: SyncIntent = {
       kind: 'outbound',
       userId,
-      markDone: false,
       at: created.platformCreatedAt,
     };
     const row =
@@ -1898,10 +1877,8 @@ export class InboxService {
     }
 
     void this.emitCounts(workspaceId);
-    await this.syncAfterAction(workspaceId, threadKey, {
-      kind: 'legacy_status',
-      userId,
-    });
+    // No status follows the item rows any more (0111): a plain refresh.
+    await this.syncAfterAction(workspaceId, threadKey, { kind: 'refresh' });
 
     return { updatedCount: updated.length };
   }
@@ -1933,9 +1910,9 @@ export class InboxService {
 
     // Counts shifted — emit refreshed counts so the channels pane updates.
     void this.emitCounts(workspaceId);
+    // No status follows the item rows any more (0111): a plain refresh.
     await this.syncAfterAction(workspaceId, updated.threadKey, {
-      kind: 'legacy_status',
-      userId,
+      kind: 'refresh',
     });
 
     return updated;
@@ -2238,16 +2215,12 @@ export class InboxService {
     try {
       // A row a teammate authored (a NEW Slack start-DM or Maestro send, or an
       // authored send that just merged onto its own webhook echo) is an
-      // outbound by that teammate, not a reply made on the platform: a thread
-      // with nothing inbound is then Done via reply, not via platform.
+      // outbound by that teammate, not a reply made on the platform.
       const gainedAuthor = !isInsert && !!before && !before.authoredByUserId;
       if (row.fromMe && row.authoredByUserId && (isInsert || gainedAuthor)) {
         intent = {
           kind: 'outbound',
           userId: row.authoredByUserId,
-          // Merged onto an echo that already closed a thread nobody wrote to:
-          // close it as a reply. A thread with inbound keeps the user's choice.
-          markDone: gainedAuthor && !(await this.threadHasInbound(row, key)),
           at: row.platformCreatedAt,
         };
       }
@@ -2309,26 +2282,6 @@ export class InboxService {
         `new-inbound notification failed for item ${row.id}: ${errMsg(err)}`,
       );
     }
-  }
-
-  /** True when the thread has a visible inbound row (same rule as the sync facts). */
-  private async threadHasInbound(
-    row: InboxItem,
-    key: string,
-  ): Promise<boolean> {
-    const found = await db
-      .select({ id: inboxItems.id })
-      .from(inboxItems)
-      .where(
-        and(
-          eq(inboxItems.workspaceId, row.workspaceId),
-          sql`${inboxItems.threadKey} = ${key}`,
-          eq(inboxItems.fromMe, false),
-          eq(inboxItems.isHidden, false),
-        ),
-      )
-      .limit(1);
-    return found.length > 0;
   }
 
   private async markRepliedOnPlatform(row: InboxItem): Promise<void> {
@@ -3558,7 +3511,7 @@ export class InboxService {
 
     void this.emitCounts(workspaceId);
 
-    return this.finishDmSend(workspaceId, userId, opts, {
+    return this.finishDmSend(workspaceId, userId, {
       channelId,
       conversationId,
       created,
@@ -3576,7 +3529,6 @@ export class InboxService {
   private async finishDmSend(
     workspaceId: string,
     userId: string,
-    opts: SendOptions,
     sent: {
       channelId: number;
       conversationId: string;
@@ -3591,7 +3543,6 @@ export class InboxService {
     const intent: SyncIntent = {
       kind: 'outbound',
       userId,
-      markDone: await this.resolveMarkDone(workspaceId, userId, opts),
       at: created.platformCreatedAt,
     };
     const row =
@@ -3637,7 +3588,6 @@ export class InboxService {
       language?: string;
       values?: TemplateSendValues;
     },
-    opts: SendOptions = {},
   ): Promise<DmMessageDto> {
     await this.assertWorkspaceAccess(workspaceId, userId);
     const { channelId, conversationId } = this.decodeDmThreadKey(threadKey);
@@ -3798,7 +3748,7 @@ export class InboxService {
 
     void this.emitCounts(workspaceId);
 
-    return this.finishDmSend(workspaceId, userId, opts, {
+    return this.finishDmSend(workspaceId, userId, {
       channelId,
       conversationId,
       created,

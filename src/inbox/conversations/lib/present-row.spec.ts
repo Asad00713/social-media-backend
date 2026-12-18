@@ -9,7 +9,7 @@ function rec(over: Partial<ConversationRecord> = {}): ConversationRecord {
     threadKey: '1:abc',
     channelId: 1,
     platform: 'instagram',
-    status: 'to_reply',
+    status: 'open',
     title: null,
     participantName: 'Sam',
     participantHandle: 'sam',
@@ -23,20 +23,28 @@ function rec(over: Partial<ConversationRecord> = {}): ConversationRecord {
     assignedAt: null,
     laterUntil: null,
     laterUntilReply: false,
-    doneAt: null,
-    doneVia: null,
     replyWindowClosesAt: null,
     channelUsername: '@daybreak.coffee',
     channelAccountName: 'Daybreak Coffee',
     assignee: null,
     assignedBy: null,
-    doneBy: null,
     scheduled: null,
     ...over,
   };
 }
 
 describe('presentRow', () => {
+  it('status is normalised and the done fields are null', () => {
+    const row = presentRow(rec({ status: 'done' }), NOW);
+    expect(row).toMatchObject({
+      status: 'open',
+      doneBy: null,
+      doneAt: null,
+      doneVia: null,
+    });
+    expect(presentRow(rec({ status: 'later' }), NOW).status).toBe('later');
+  });
+
   it('strips the leading @ from the channel username', () => {
     expect(presentRow(rec(), NOW).channelLabel).toBe('daybreak.coffee');
   });

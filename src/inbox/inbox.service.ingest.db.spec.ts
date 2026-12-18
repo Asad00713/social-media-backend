@@ -309,7 +309,8 @@ describeInboxDb('InboxService ingest: from_me flip on a merge (I2)', () => {
           WHERE workspace_id = $1 AND thread_key = $2`,
         [workspaceId, `${ch}:p1`],
       );
-      expect(conv.rows[0].status).not.toBe('to_reply');
+      // Nothing sets a status on its own since 0111: the thread stays in All.
+      expect(conv.rows[0].status).toBe('open');
     }));
 
   it('an authored send merging onto its echo gains its author; an existing author is never wiped', () =>
@@ -423,7 +424,7 @@ describeInboxDb('InboxService ingest: mention becomes a comment (R3)', () => {
 });
 
 describeInboxDb('InboxService ingest: Slack start-DM authorship (I4)', () => {
-  it('a teammate-authored first message is not a platform reply: the new DM is not done via platform', () =>
+  it('a teammate-authored first message keeps its author, and the new DM is open either way', () =>
     withInboxDb(async (db, client) => {
       const { workspaceId, ownerId } = await seedWorkspace(client);
       const authoredCh = await seedChannel(client, workspaceId, 'slack');
@@ -446,31 +447,46 @@ describeInboxDb('InboxService ingest: Slack start-DM authorship (I4)', () => {
 
       const read = async (channelId: number) =>
         (
-          await client.query<{ status: string; done_via: string | null }>(
-            `SELECT status, done_via FROM inbox_conversations
+          await client.query<{
+            status: string;
+            done_via: string | null;
+            done_by_user_id: string | null;
+            last_from_me: boolean;
+          }>(
+            `SELECT status, done_via, done_by_user_id, last_from_me
+               FROM inbox_conversations
               WHERE workspace_id = $1 AND thread_key = $2`,
             [workspaceId, `${channelId}:D1`],
           )
         ).rows[0];
-      expect(await read(authoredCh)).toMatchObject({
-        status: 'done',
-        done_via: 'reply',
-      });
-      // Contrast: the same row without an author IS treated as answered on the platform.
-      expect((await read(nativeCh)).done_via).toBe('platform');
-      const owner = await client.query<{ done_by_user_id: string | null }>(
-        `SELECT done_by_user_id FROM inbox_conversations
-          WHERE workspace_id = $1 AND thread_key = $2`,
-        [workspaceId, `${authoredCh}:D1`],
+      // Authored or not, a send never sets a status (0111).
+      for (const channelId of [authoredCh, nativeCh]) {
+        expect(await read(channelId)).toEqual({
+          status: 'open',
+          done_via: null,
+          done_by_user_id: null,
+          last_from_me: true,
+        });
+      }
+      const authors = await client.query<{
+        channel_id: number;
+        authored_by_user_id: string | null;
+      }>(
+        `SELECT channel_id, authored_by_user_id FROM inbox_items
+          WHERE workspace_id = $1 ORDER BY channel_id`,
+        [workspaceId],
       );
-      expect(owner.rows[0].done_by_user_id).toBe(ownerId);
+      expect(authors.rows).toEqual([
+        { channel_id: authoredCh, authored_by_user_id: ownerId },
+        { channel_id: nativeCh, authored_by_user_id: null },
+      ]);
     }));
 });
 
 describeInboxDb(
   'InboxService ingest: our own DM echo lands before the authored row (N1)',
   () => {
-    it('the authored merge resyncs and the new thread ends Done via reply, not via platform', () =>
+    it('the authored merge gains its author and the new thread stays open', () =>
       withInboxDb(async (db, client) => {
         const { workspaceId, ownerId } = await seedWorkspace(client);
         const ch = await seedChannel(client, workspaceId, 'instagram');
@@ -500,15 +516,27 @@ describeInboxDb(
               [workspaceId, `${ch}:new-contact`],
             )
           ).rows[0];
-        expect((await read()).done_via).toBe('platform');
+        expect(await read()).toEqual({
+          status: 'open',
+          done_via: null,
+          done_by_user_id: null,
+        });
 
         await send(ownerId); // sendDm's upsert merges the author
 
-        expect(await read()).toMatchObject({
-          status: 'done',
-          done_via: 'reply',
-          done_by_user_id: ownerId,
+        expect(await read()).toEqual({
+          status: 'open',
+          done_via: null,
+          done_by_user_id: null,
         });
+        const items = await client.query<{
+          authored_by_user_id: string | null;
+        }>(
+          `SELECT authored_by_user_id FROM inbox_items
+            WHERE workspace_id = $1 AND channel_id = $2`,
+          [workspaceId, ch],
+        );
+        expect(items.rows).toEqual([{ authored_by_user_id: ownerId }]);
       }));
   },
 );

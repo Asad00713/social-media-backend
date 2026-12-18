@@ -87,15 +87,24 @@ async function seedConversation(
   client: PoolClient,
   ws: string,
   channelId: number,
-  status: string,
+  status: 'open' | 'later',
+  unreadCount: number,
 ) {
   convSeq += 1;
   await client.query(
     `INSERT INTO inbox_conversations
        (workspace_id, channel_id, platform, kind, thread_key, status,
         unread_count, last_message_at, last_snippet, search_text, later_until_reply)
-     VALUES ($1, $2, 'instagram', 'dm', $3, $4, 1, $5, 'hi', '', false)`,
-    [ws, channelId, `${channelId}:c${convSeq}`, status, ago(convSeq / 100)],
+     VALUES ($1, $2, 'instagram', 'dm', $3, $4, $5, $6, 'hi', '', $7)`,
+    [
+      ws,
+      channelId,
+      `${channelId}:c${convSeq}`,
+      status,
+      unreadCount,
+      ago(convSeq / 100),
+      status === 'later',
+    ],
   );
 }
 
@@ -226,11 +235,13 @@ describeDb('ChannelPageService (database)', () => {
         targets: [IG()],
       });
 
-      // Needs reply: 5 waiting on this channel; done and other channels not.
+      // Needs reply: this channel's 5 unread conversations in All. A read
+      // one, an unread one in Later and other channels' are not.
       for (let i = 0; i < 5; i++)
-        await seedConversation(client, ws, ig, 'to_reply');
-      await seedConversation(client, ws, ig, 'done');
-      await seedConversation(client, ws, other, 'to_reply');
+        await seedConversation(client, ws, ig, 'open', 1);
+      await seedConversation(client, ws, ig, 'open', 0);
+      await seedConversation(client, ws, ig, 'later', 2);
+      await seedConversation(client, ws, other, 'open', 1);
 
       const { svc, insights } = build(db);
       const page = await svc.getPage(ws, ig, ownerId, NOW);
@@ -315,6 +326,11 @@ describeDb('ChannelPageService (database)', () => {
       expect(page.needsReply?.total).toBe(5);
       expect(page.needsReply?.rows).toHaveLength(4);
       expect(page.needsReply?.rows.every((r) => r.channelId === ig)).toBe(true);
+      expect(
+        page.needsReply?.rows.every(
+          (r) => r.status === 'open' && r.unreadCount > 0,
+        ),
+      ).toBe(true);
     }));
 
   it('reach is not reported where the platform has none; no inbox is null', () =>

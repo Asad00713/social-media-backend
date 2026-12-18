@@ -61,7 +61,7 @@ const queryText = (call: unknown[]): string => {
 };
 
 describeInboxDb('ConversationSyncService.syncThread', () => {
-  it('turns one inbound IG dm into a to_reply conversation', () =>
+  it('turns one inbound IG dm into an open conversation', () =>
     withInboxDb(async (db, client) => {
       const { workspaceId } = await seedWorkspace(client);
       const ch = await seedChannel(client, workspaceId, 'instagram');
@@ -87,14 +87,14 @@ describeInboxDb('ConversationSyncService.syncThread', () => {
       expect(res).toMatchObject({
         created: true,
         removed: false,
-        status: 'to_reply',
+        status: 'open',
       });
       const c = (await conv(client, workspaceId, item.threadKey!))!;
       expect(c).toMatchObject({
         id: res.conversationId,
         kind: 'dm',
         platform: 'instagram',
-        status: 'to_reply',
+        status: 'open',
         unread_count: 1,
         item_count: 1,
         last_snippet: 'hello there',
@@ -197,7 +197,7 @@ describeInboxDb('ConversationSyncService.syncThread', () => {
       });
     }));
 
-  it('marks done on an authored reply with outbound(markDone), then reopens on a newer inbound', () =>
+  it('an authored reply leaves the thread open, and a newer inbound does not count as a reopen', () =>
     withInboxDb(async (db, client) => {
       const { workspaceId, ownerId } = await seedWorkspace(client);
       const ch = await seedChannel(client, workspaceId, 'instagram');
@@ -230,17 +230,19 @@ describeInboxDb('ConversationSyncService.syncThread', () => {
         text: 'on it',
         platformCreatedAt: at(1),
       });
-      const done = await service.syncThread(workspaceId, key, {
+      const replied = await service.syncThread(workspaceId, key, {
         kind: 'outbound',
         userId: ownerId,
-        markDone: true,
         at: at(1),
       });
-      expect(done).toMatchObject({ markedDone: true, status: 'done' });
+      expect(replied).toMatchObject({ reopened: false, status: 'open' });
+      expect(replied).not.toHaveProperty('markedDone');
       expect(await conv(client, workspaceId, key)).toMatchObject({
-        status: 'done',
-        done_via: 'reply',
-        done_by_user_id: ownerId,
+        status: 'open',
+        done_via: null,
+        done_by_user_id: null,
+        done_at: null,
+        last_from_me: true,
       });
 
       await seedItem(client, {
@@ -253,13 +255,14 @@ describeInboxDb('ConversationSyncService.syncThread', () => {
         authorHandle: 'maya',
         platformCreatedAt: at(60),
       });
-      const reopened = await service.syncThread(workspaceId, key);
-      expect(reopened).toMatchObject({ reopened: true, status: 'to_reply' });
+      const again = await service.syncThread(workspaceId, key);
+      expect(again).toMatchObject({ reopened: false, status: 'open' });
       expect(await conv(client, workspaceId, key)).toMatchObject({
-        status: 'to_reply',
+        status: 'open',
         done_via: null,
         done_by_user_id: null,
         unread_count: 2,
+        last_from_me: false,
       });
     }));
 
@@ -307,7 +310,7 @@ describeInboxDb('ConversationSyncService.syncThread', () => {
       );
     }));
 
-  it('does not treat our own authored reply as a platform reply (keep-open stays open)', () =>
+  it('does not treat our own authored reply as a platform reply (stays open, no done_via)', () =>
     withInboxDb(async (db, client) => {
       const { workspaceId, ownerId } = await seedWorkspace(client);
       const ch = await seedChannel(client, workspaceId, 'instagram');
@@ -342,17 +345,18 @@ describeInboxDb('ConversationSyncService.syncThread', () => {
       const res = await service.syncThread(workspaceId, key, {
         kind: 'outbound',
         userId: ownerId,
-        markDone: false,
         at: at(1),
       });
-      expect(res.status).toBe('to_reply');
+      expect(res.status).toBe('open');
       expect(await conv(client, workspaceId, key)).toMatchObject({
-        status: 'to_reply',
+        status: 'open',
         done_via: null,
+        done_by_user_id: null,
+        done_at: null,
       });
     }));
 
-  it('a new thread with no visible inbound lands done via reply by the author of the latest outbound, platform when unauthored', () =>
+  it('a new thread with no visible inbound lands open, authored or not, and leaves the done columns null', () =>
     withInboxDb(async (db, client) => {
       const { workspaceId } = await seedWorkspace(client);
       const teammate = await seedMember(client, workspaceId, 'MEMBER');
@@ -386,21 +390,23 @@ describeInboxDb('ConversationSyncService.syncThread', () => {
 
       const a = (await conv(client, workspaceId, authored.threadKey!))!;
       expect(a).toMatchObject({
-        status: 'done',
-        done_via: 'reply',
-        done_by_user_id: teammate,
+        status: 'open',
+        done_via: null,
+        done_by_user_id: null,
+        done_at: null,
+        last_from_me: true,
       });
-      expect((a.done_at as Date).getTime()).toBe(at(1).getTime());
       const n = (await conv(client, workspaceId, native.threadKey!))!;
       expect(n).toMatchObject({
-        status: 'done',
-        done_via: 'platform',
+        status: 'open',
+        done_via: null,
         done_by_user_id: null,
+        done_at: null,
+        last_from_me: true,
       });
-      expect((n.done_at as Date).getTime()).toBe(at(2).getTime());
     }));
 
-  it('a hidden unanswered comment does not keep the thread open after the others are answered', () =>
+  it('a platform-side reply leaves a thread with a hidden unanswered comment open, and the hidden comment is not unread', () =>
     withInboxDb(async (db, client) => {
       const { workspaceId } = await seedWorkspace(client);
       const ch = await seedChannel(client, workspaceId, 'threads');
@@ -436,14 +442,16 @@ describeInboxDb('ConversationSyncService.syncThread', () => {
       });
       const { service } = build(db);
       const res = await service.syncThread(workspaceId, `${ch}:p1`);
-      expect(res.status).toBe('done');
+      expect(res.status).toBe('open');
       expect(await conv(client, workspaceId, `${ch}:p1`)).toMatchObject({
-        status: 'done',
-        done_via: 'platform',
+        status: 'open',
+        done_via: null,
+        done_at: null,
+        unread_count: 1,
       });
     }));
 
-  it('a hidden inbound does not count as unread or inbound activity and never reopens a Done thread', () =>
+  it('a hidden inbound does not count as unread or inbound activity and never wakes a Later-until-reply thread', () =>
     withInboxDb(async (db, client) => {
       const { workspaceId, ownerId } = await seedWorkspace(client);
       const ch = await seedChannel(client, workspaceId, 'instagram');
@@ -475,11 +483,20 @@ describeInboxDb('ConversationSyncService.syncThread', () => {
       await service.syncThread(workspaceId, key, {
         kind: 'outbound',
         userId: ownerId,
-        markDone: true,
         at: at(1),
       });
+      await service.syncThread(workspaceId, key, {
+        kind: 'manual',
+        userId: ownerId,
+        status: 'later',
+        laterUntilReply: true,
+      });
       const before = await conv(client, workspaceId, key);
-      expect(before).toMatchObject({ status: 'done' });
+      expect(before).toMatchObject({
+        status: 'later',
+        later_until_reply: true,
+        unread_count: 0,
+      });
 
       const spam = await seedItem(client, {
         workspaceId,
@@ -496,9 +513,13 @@ describeInboxDb('ConversationSyncService.syncThread', () => {
         [spam.id],
       );
       const res = await service.syncThread(workspaceId, key);
-      expect(res).toMatchObject({ reopened: false, status: 'done' });
+      expect(res).toMatchObject({ reopened: false, status: 'later' });
       const after = await conv(client, workspaceId, key);
-      expect(after).toMatchObject({ status: 'done', unread_count: 0 });
+      expect(after).toMatchObject({
+        status: 'later',
+        later_until_reply: true,
+        unread_count: 0,
+      });
       expect(after!.last_inbound_at).toEqual(before!.last_inbound_at);
     }));
 

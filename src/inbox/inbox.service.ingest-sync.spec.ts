@@ -309,7 +309,6 @@ describe('InboxService ingest -> syncThread (R1)', () => {
     expect(sync.syncThread).toHaveBeenCalledWith(WS, `${CH}:conv`, {
       kind: 'outbound',
       userId: 'u1',
-      markDone: false,
       at: NOW,
     });
     expect(realtime.timelineAppended).toHaveBeenCalledWith(
@@ -577,7 +576,6 @@ describe('authorship gained on a merge (N1) and retried first syncs (N3, N5)', (
     expect(sync.syncThread).toHaveBeenCalledWith(WS, `${CH}:p1`, {
       kind: 'outbound',
       userId: 'u1',
-      markDone: false,
       at: NOW,
     });
   });
@@ -586,11 +584,14 @@ describe('authorship gained on a merge (N1) and retried first syncs (N3, N5)', (
     const { service, sync, resync } = build();
     sync.syncThread.mockRejectedValueOnce(new Error('boom'));
     upserted = [dmRow({ fromMe: true, authoredByUserId: 'u1' })];
-    await service.upsertDm({ ...dmInput, fromMe: true, authoredByUserId: 'u1' });
+    await service.upsertDm({
+      ...dmInput,
+      fromMe: true,
+      authoredByUserId: 'u1',
+    });
     expect(resync.enqueue).toHaveBeenCalledWith(WS, `${CH}:conv`, {
       kind: 'outbound',
       userId: 'u1',
-      markDone: false,
       at: NOW,
     });
   });

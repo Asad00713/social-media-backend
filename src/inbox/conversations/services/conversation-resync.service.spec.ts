@@ -131,7 +131,6 @@ describe('ConversationResyncService.enqueue', () => {
     await service.enqueue(WS, '7:D1', {
       kind: 'outbound',
       userId: 'u1',
-      markDone: false,
       at: AT,
     });
     expect(queue.add).toHaveBeenCalledWith(
@@ -140,22 +139,7 @@ describe('ConversationResyncService.enqueue', () => {
         type: 'sync',
         workspaceId: WS,
         threadKey: '7:D1',
-        intent: { userId: 'u1', markDone: false, at: AT.toISOString() },
-      },
-      expect.anything(),
-    );
-  });
-
-  it('carries a legacy_status intent in the job payload', async () => {
-    const { service, queue } = build();
-    await service.enqueue(WS, '7:p1', { kind: 'legacy_status', userId: 'u1' });
-    expect(queue.add).toHaveBeenCalledWith(
-      'resync',
-      {
-        type: 'sync',
-        workspaceId: WS,
-        threadKey: '7:p1',
-        intent: { kind: 'legacy_status', userId: 'u1' },
+        intent: { userId: 'u1', at: AT.toISOString() },
       },
       expect.anything(),
     );
@@ -324,23 +308,37 @@ describe('ConversationResyncProcessor', () => {
     });
   });
 
-  it('replays the authored outbound intent so the retry is not Done via platform', async () => {
+  it('replays the authored outbound intent', async () => {
     const { sync, go } = run({
       type: 'sync',
       workspaceId: WS,
       threadKey: '7:D1',
-      intent: { userId: 'u1', markDone: false, at: AT.toISOString() },
+      intent: { userId: 'u1', at: AT.toISOString() },
     });
     await go();
     expect(sync.syncThread).toHaveBeenCalledWith(WS, '7:D1', {
       kind: 'outbound',
       userId: 'u1',
-      markDone: false,
       at: AT,
     });
   });
 
-  it('replays a legacy_status intent so an old-route Done is applied on retry', async () => {
+  it('an old outbound job with markDone is read without it', async () => {
+    const { sync, go } = run({
+      type: 'sync',
+      workspaceId: WS,
+      threadKey: '7:D1',
+      intent: { userId: 'u1', markDone: true, at: AT.toISOString() },
+    });
+    await go();
+    expect(sync.syncThread).toHaveBeenCalledWith(WS, '7:D1', {
+      kind: 'outbound',
+      userId: 'u1',
+      at: AT,
+    });
+  });
+
+  it('an old legacy_status job runs as a refresh', async () => {
     const { sync, go } = run({
       type: 'sync',
       workspaceId: WS,
@@ -349,8 +347,7 @@ describe('ConversationResyncProcessor', () => {
     });
     await go();
     expect(sync.syncThread).toHaveBeenCalledWith(WS, '7:p1', {
-      kind: 'legacy_status',
-      userId: 'u1',
+      kind: 'refresh',
     });
   });
 

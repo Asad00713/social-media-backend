@@ -52,7 +52,7 @@ const RECENT_PER_TYPE = 4;
 const SEARCH_PER_TYPE = 6;
 
 /** The Inbox tabs a conversation mention can come from. */
-const CONVERSATION_MENTION_VIEWS = ['to_reply', 'later', 'done'] as const;
+const CONVERSATION_MENTION_VIEWS = ['all', 'later'] as const;
 
 /** How many rows per tab to fetch when a short query is filtered here. */
 const SHORT_QUERY_FETCH = 50;
@@ -328,9 +328,9 @@ export class MentionSearchService {
     // off, so mentioning one would read as mentioning the post — @-ing the post
     // itself is the clearer gesture, and it is already in the list.
     //
-    // Every tab but Scheduled is searched: a DM parked in Later or finished in
-    // Done is still someone the user may want to point at. Scheduled rows are
-    // the same conversations again, queued to send.
+    // All and Later are searched: a DM parked in Later is still someone the
+    // user may want to point at. Scheduled rows are the same conversations
+    // again, queued to send.
     const term = q.trim();
     // The list service ignores a query shorter than its minimum, so a short
     // one would come back unfiltered. Fetch a wider page without it and filter

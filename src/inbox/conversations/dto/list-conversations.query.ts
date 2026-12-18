@@ -10,16 +10,26 @@ import {
   MaxLength,
   Min,
 } from 'class-validator';
-import type { InboxSort, InboxType, InboxView } from './contract';
+import {
+  LEGACY_VIEWS,
+  type InboxSort,
+  type InboxType,
+  type InboxView,
+} from './contract';
 
-const VIEWS = ['to_reply', 'later', 'done', 'scheduled'] as const;
+const VIEWS = ['all', 'later', 'scheduled'] as const;
+
+/** A pre-Part-3 view ('to_reply' / 'done') lists All. */
+const toView = ({ value }: { value: unknown }): unknown =>
+  (LEGACY_VIEWS as readonly unknown[]).includes(value) ? 'all' : value;
 const TYPES = ['all', 'message', 'comment', 'mention'] as const;
 const SORTS = ['newest', 'oldest', 'window'] as const;
 
 export class ListConversationsQueryDto {
   @IsOptional()
+  @Transform(toView)
   @IsIn(VIEWS)
-  view?: InboxView = 'to_reply';
+  view?: InboxView = 'all';
 
   @IsOptional()
   @IsIn(TYPES)
