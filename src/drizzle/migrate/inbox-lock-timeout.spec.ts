@@ -62,6 +62,9 @@ import { readMigrations } from './runner';
  * social_media_channels.
  * 0115 adds is_group and last_attachment_kind to inbox_conversations (ACCESS
  * EXCLUSIVE, catalog-only) and backfills both under that lock.
+ * 0116 takes SHARE ROW EXCLUSIVE on workspace, users and social_media_channels
+ * (FKs of two new tables), plus ACCESS EXCLUSIVE on whatsapp_contact_consents
+ * (catalog-only ADD COLUMNs and a CHECK).
  */
 const FILES = [
   '0046_inbox_items_thread_key.sql',
@@ -97,6 +100,7 @@ const FILES = [
   '0111_inbox_open_status.sql',
   '0113_whatsapp_contacts.sql',
   '0115_inbox_conversations_is_group.sql',
+  '0116_contacts.sql',
 ];
 
 const firstStatement = (sql: string): string =>
