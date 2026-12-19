@@ -161,4 +161,35 @@ describe('WhatsAppDmAdapter.sendTemplateDm', () => {
     const { result } = run();
     expect((await result).text).toBe('[template] order_confirmation');
   });
+
+  describe('canonical wa_id from Meta', () => {
+    const send = (waId: string | null, typed = '1010:551187654321') => {
+      const wa = {
+        sendTemplate: jest
+          .fn()
+          .mockResolvedValue({ messageId: 'wamid.T', waId }),
+      } as any;
+      return new WhatsAppDmAdapter(wa).sendTemplateDm(
+        channel(),
+        typed,
+        'order_confirmation',
+        'en_US',
+      );
+    };
+
+    it('moves the conversation to the wa_id Meta returned when it differs', async () => {
+      const res = await send('5511987654321');
+      expect(res.conversationId).toBe('1010:5511987654321');
+    });
+
+    it('keeps the typed conversation when Meta returned no wa_id', async () => {
+      const res = await send(null);
+      expect(res.conversationId).toBe('1010:551187654321');
+    });
+
+    it('keeps the typed conversation when Meta returned the same wa_id', async () => {
+      const res = await send('551187654321');
+      expect(res.conversationId).toBe('1010:551187654321');
+    });
+  });
 });
