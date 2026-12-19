@@ -230,6 +230,39 @@ export function messageEntryOf(
   return entry;
 }
 
+const REPLY_QUOTE_MAX = 140;
+
+/**
+ * The quote strip of a message that answers another one (Discord
+ * `referenced_message_id`, stored as platform_parent_id). `undefined` when
+ * the item answers nothing (or names itself, as a Slack thread root does);
+ * `null` when the answered message is not in `byPlatformId`.
+ */
+export function replyToOf(
+  item: InboxItem,
+  byPlatformId: ReadonlyMap<string, InboxItem>,
+): MessageEntry['replyTo'] {
+  const parentId = item.platformParentId;
+  if (!parentId || parentId === item.platformItemId) return undefined;
+  const parent = byPlatformId.get(parentId);
+  if (!parent) return null;
+  const authorName = parent.fromMe
+    ? 'You'
+    : (parent.authorDisplayName ?? parent.authorHandle ?? '');
+  const text = (parent.text ?? '').trim();
+  const chars = Array.from(text);
+  return {
+    authorName,
+    text:
+      chars.length > REPLY_QUOTE_MAX
+        ? `${chars
+            .slice(0, REPLY_QUOTE_MAX - 1)
+            .join('')
+            .trimEnd()}…`
+        : text,
+  };
+}
+
 /** One internal note as a timeline entry; only its author may delete it. */
 export function noteEntryOf(
   note: InboxNote,

@@ -1495,3 +1495,139 @@ describeInboxDb('rollback harness (parked from Task 1)', () => {
     });
   });
 });
+
+describeInboxDb(
+  'ConversationSyncService.syncThread — is_group and last attachment kind',
+  () => {
+    const dItem = (
+      workspaceId: string,
+      channelId: number,
+      conversationId: string,
+      minutes: number,
+      metadata: Record<string, unknown>,
+      platform = 'discord',
+    ) => ({
+      workspaceId,
+      channelId,
+      platform,
+      type: 'dm' as const,
+      conversationId,
+      text: `msg ${minutes}`,
+      authorHandle: 'asad',
+      authorDisplayName: 'Asad',
+      platformCreatedAt: at(minutes),
+      metadata,
+    });
+
+    it('a Discord guild channel is a group; a DM, a /ask DM and another platform are not; a refresh changes nothing', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId } = await seedWorkspace(client);
+        const ch = await seedChannel(client, workspaceId, 'discord');
+        const ig = await seedChannel(client, workspaceId, 'instagram');
+        const guild = await seedItem(
+          client,
+          dItem(workspaceId, ch, 'g', 0, { guildId: 'g1' }),
+        );
+        const dm = await seedItem(
+          client,
+          dItem(workspaceId, ch, 'd', 0, { guildId: null }),
+        );
+        const ask = await seedItem(
+          client,
+          dItem(workspaceId, ch, 'a', 0, {
+            guildId: 'g1',
+            source: 'slash:ask',
+          }),
+        );
+        const other = await seedItem(
+          client,
+          dItem(workspaceId, ig, 'i', 0, { guildId: 'g1' }, 'instagram'),
+        );
+        const { service } = build(db);
+        const expected: Array<[string, boolean]> = [
+          [guild.threadKey!, true],
+          [dm.threadKey!, false],
+          [ask.threadKey!, false],
+          [other.threadKey!, false],
+        ];
+        for (const [key] of expected)
+          await service.syncThread(workspaceId, key);
+        for (const [key, isGroup] of expected) {
+          expect((await conv(client, workspaceId, key))!.is_group).toBe(
+            isGroup,
+          );
+        }
+
+        const first = {
+          ...(await conv(client, workspaceId, guild.threadKey!))!,
+        };
+        await service.syncThread(workspaceId, guild.threadKey!);
+        const after = {
+          ...(await conv(client, workspaceId, guild.threadKey!))!,
+        };
+        delete first.updated_at;
+        delete after.updated_at;
+        expect(after).toEqual(first);
+      }));
+
+    it('writes the first valid attachment kind of the latest item, a media placeholder kind, else null', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId } = await seedWorkspace(client);
+        const ch = await seedChannel(client, workspaceId, 'whatsapp');
+        const wa = (
+          cid: string,
+          min: number,
+          metadata: Record<string, unknown>,
+        ) =>
+          seedItem(client, {
+            ...dItem(workspaceId, ch, cid, min, metadata, 'whatsapp'),
+            text: null,
+          });
+        // Older image, newer text: the latest decides.
+        await wa('t', 0, {
+          attachments: [{ kind: 'image', url: 'https://x/a.jpg' }],
+        });
+        const text = await seedItem(client, {
+          ...dItem(workspaceId, ch, 't', 1, {}, 'whatsapp'),
+          text: 'hello',
+        });
+        // An entry without a url and an unknown kind are skipped.
+        const voice = await wa('v', 0, {
+          attachments: [
+            { kind: 'image' },
+            { kind: 'sticker', url: 'https://x/s.webp' },
+            { kind: 'voice', url: 'https://x/v.ogg' },
+          ],
+        });
+        const placeholder = await wa('p', 0, {
+          mediaPlaceholder: { kind: 'video' },
+        });
+        const bad = await wa('b', 0, { attachments: { kind: 'image' } });
+        const { service } = build(db);
+        const expected: Array<[string, string | null]> = [
+          [text.threadKey!, null],
+          [voice.threadKey!, 'voice'],
+          [placeholder.threadKey!, 'video'],
+          [bad.threadKey!, null],
+        ];
+        for (const [key] of expected)
+          await service.syncThread(workspaceId, key);
+        for (const [key, kind] of expected) {
+          expect(
+            (await conv(client, workspaceId, key))!.last_attachment_kind,
+          ).toBe(kind);
+        }
+
+        // A newer image-only message moves the kind; a refresh keeps it.
+        await wa('t', 2, {
+          attachments: [{ kind: 'image', url: 'https://x/b.jpg' }],
+        });
+        await service.syncThread(workspaceId, text.threadKey!);
+        await service.syncThread(workspaceId, text.threadKey!);
+        expect(
+          (await conv(client, workspaceId, text.threadKey!))!
+            .last_attachment_kind,
+        ).toBe('image');
+      }));
+  },
+);

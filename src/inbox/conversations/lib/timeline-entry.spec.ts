@@ -8,6 +8,7 @@ import {
   messageEntryOf,
   templateOf,
   noteEntryOf,
+  replyToOf,
   scheduledEntryOf,
 } from './timeline-entry';
 
@@ -378,5 +379,56 @@ describe('mediaPlaceholder and editedAt on a message entry', () => {
     const e = messageEntryOf(row(), null, false);
     expect('mediaPlaceholder' in e).toBe(false);
     expect('editedAt' in e).toBe(false);
+  });
+});
+
+describe('replyToOf', () => {
+  const parent = row({
+    id: 'p1',
+    platformItemId: 'm-1',
+    text: '  the question  ',
+  });
+  const map = new Map([['m-1', parent]]);
+
+  it('quotes the answered message by its author', () => {
+    expect(replyToOf(row({ platformParentId: 'm-1' }), map)).toEqual({
+      authorName: 'Ana',
+      text: 'the question',
+    });
+  });
+
+  it('names our own message You, falls back to the handle', () => {
+    const mine = new Map([
+      ['m-1', row({ fromMe: true, platformItemId: 'm-1' })],
+    ]);
+    expect(replyToOf(row({ platformParentId: 'm-1' }), mine)?.authorName).toBe(
+      'You',
+    );
+    const handleOnly = new Map([
+      ['m-1', row({ authorDisplayName: null, platformItemId: 'm-1' })],
+    ]);
+    expect(
+      replyToOf(row({ platformParentId: 'm-1' }), handleOnly)?.authorName,
+    ).toBe('ana');
+  });
+
+  it('cuts a long quote to 140 characters with an ellipsis', () => {
+    const long = new Map([
+      ['m-1', row({ platformItemId: 'm-1', text: 'x'.repeat(300) })],
+    ]);
+    const q = replyToOf(row({ platformParentId: 'm-1' }), long)!;
+    expect(Array.from(q.text)).toHaveLength(140);
+    expect(q.text.endsWith('…')).toBe(true);
+  });
+
+  it('is null when the answered message is not in the thread', () => {
+    expect(replyToOf(row({ platformParentId: 'gone' }), map)).toBeNull();
+  });
+
+  it('is undefined when the message answers nothing or names itself', () => {
+    expect(replyToOf(row({ platformParentId: null }), map)).toBeUndefined();
+    expect(
+      replyToOf(row({ platformItemId: 'm-1', platformParentId: 'm-1' }), map),
+    ).toBeUndefined();
   });
 });

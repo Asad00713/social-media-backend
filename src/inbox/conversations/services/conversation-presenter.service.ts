@@ -27,6 +27,8 @@ type RawRow = {
   last_author_label: string | null;
   last_snippet: string | null;
   last_from_me: boolean;
+  last_attachment_kind: string | null;
+  is_group: boolean;
   unread_count: number;
   last_message_at: Date | string;
   assigned_at: Date | string | null;
@@ -77,6 +79,8 @@ function toRecord(r: RawRow): ConversationRecord {
     lastAuthorLabel: r.last_author_label,
     lastSnippet: r.last_snippet,
     lastFromMe: r.last_from_me,
+    lastAttachmentKind: r.last_attachment_kind,
+    isGroup: r.is_group,
     unreadCount: r.unread_count,
     lastMessageAt: date(r.last_message_at),
     assignedAt: dateOrNull(r.assigned_at),
@@ -224,6 +228,7 @@ export class ConversationPresenter {
              c.title, c.participant_name, c.participant_handle,
              c.participant_avatar_url, c.thumbnail_url, c.last_author_label,
              c.last_snippet, c.last_from_me, c.unread_count, c.last_message_at,
+             c.last_attachment_kind, c.is_group,
              c.assigned_at, c.later_until, c.later_until_reply,
              c.reply_window_closes_at,
              ch.username AS channel_username,

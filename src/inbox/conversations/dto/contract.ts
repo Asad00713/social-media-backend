@@ -69,7 +69,15 @@ export interface ConversationRow {
   title: string;
   avatarUrl: string | null;
   thumbnailUrl: string | null;
-  snippet: { authorLabel: string | null; text: string; fromMe: boolean };
+  snippet: {
+    authorLabel: string | null;
+    text: string;
+    fromMe: boolean;
+    /** Kind of the latest message's first attachment ("📷 Photo"). */
+    attachment: Attachment['kind'] | null;
+  };
+  /** Several people in one conversation (today: a Discord server channel). */
+  isGroup: boolean;
   unreadCount: number;
   lastMessageAt: string;
   assignee: UserRef | null;
@@ -188,6 +196,12 @@ export type TimelineEntry =
       mediaPlaceholder?: MediaPlaceholder;
       /** ISO time of the last WhatsApp edit of this message. */
       editedAt?: string;
+      /**
+       * The message this one answers, when it is in the thread (Discord
+       * reply); null when the answered message is not there. Absent when the
+       * message answers nothing.
+       */
+      replyTo?: { authorName: string; text: string } | null;
     }
   | {
       kind: 'note';

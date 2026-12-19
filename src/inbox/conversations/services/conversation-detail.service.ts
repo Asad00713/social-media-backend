@@ -41,6 +41,7 @@ import { sendLaterCap } from '../lib/reply-window';
 import {
   messageEntryOf,
   noteEntryOf,
+  replyToOf,
   scheduledEntryOf,
 } from '../lib/timeline-entry';
 import { ConversationPresenter } from './conversation-presenter.service';
@@ -233,17 +234,23 @@ export class ConversationDetailService {
 
     const timeline: TimelineEntry[] = [];
     if (isDm) {
+      // A reply quotes the message it answers when that one is loaded here.
+      const dmByPlatformId = new Map<string, InboxItem>();
+      for (const it of items) {
+        if (it.type === 'dm') dmByPlatformId.set(it.platformItemId, it);
+      }
       for (const it of items) {
         if (it.type !== 'dm') continue;
-        timeline.push(
-          messageEntryOf(
-            it,
-            refOf(it.authoredByUserId),
-            canReply &&
-              it.fromMe &&
-              DELETABLE_MESSAGE_PLATFORMS.has(conv.platform),
-          ),
+        const entry = messageEntryOf(
+          it,
+          refOf(it.authoredByUserId),
+          canReply &&
+            it.fromMe &&
+            DELETABLE_MESSAGE_PLATFORMS.has(conv.platform),
         );
+        const replyTo = replyToOf(it, dmByPlatformId);
+        if (replyTo !== undefined) entry.replyTo = replyTo;
+        timeline.push(entry);
       }
     }
     for (const n of notes) {

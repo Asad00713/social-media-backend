@@ -1065,3 +1065,73 @@ describeInboxDb('ConversationDetailService', () => {
       }));
   });
 });
+
+describeInboxDb('ConversationDetailService — replyTo', () => {
+  it('quotes the answered message of the thread; a missing parent is null; others carry no key', () =>
+    withInboxDb(async (db, client) => {
+      const { workspaceId, ownerId } = await seedWorkspace(client);
+      const ch = await seedChannel(client, workspaceId, 'discord');
+      const conv = await seedConv(
+        client,
+        workspaceId,
+        ch,
+        'discord',
+        'dm',
+        `${ch}:r1`,
+      );
+      const base = {
+        workspaceId,
+        channelId: ch,
+        platform: 'discord',
+        type: 'dm' as const,
+        conversationId: 'r1',
+        metadata: { guildId: 'g1', channelName: 'general' },
+      };
+      const q = await seedItem(client, {
+        ...base,
+        platformItemId: 'd-1',
+        text: 'Is the shop open on Sunday?',
+        authorHandle: 'maya',
+        authorDisplayName: 'Maya',
+        platformCreatedAt: at(1),
+      });
+      const ours = await seedItem(client, {
+        ...base,
+        platformItemId: 'd-2',
+        fromMe: true,
+        text: 'Yes, 10 to 4.',
+        platformParentId: 'd-1',
+        platformCreatedAt: at(2),
+      });
+      const thanks = await seedItem(client, {
+        ...base,
+        platformItemId: 'd-3',
+        text: 'Thanks!',
+        authorHandle: 'maya',
+        platformParentId: 'd-2',
+        platformCreatedAt: at(3),
+      });
+      const orphan = await seedItem(client, {
+        ...base,
+        platformItemId: 'd-4',
+        text: 'answering something old',
+        authorHandle: 'sam',
+        platformParentId: 'd-not-stored',
+        platformCreatedAt: at(4),
+      });
+      const d = await service(db).getDetail(workspaceId, conv, ownerId, NOW);
+      const byId = new Map(
+        d.timeline
+          .filter((e) => e.kind === 'message')
+          .map((e) => [e.id, e] as const),
+      );
+      expect(byId.get(q.id)).not.toHaveProperty('replyTo');
+      expect(byId.get(ours.id)).toMatchObject({
+        replyTo: { authorName: 'Maya', text: 'Is the shop open on Sunday?' },
+      });
+      expect(byId.get(thanks.id)).toMatchObject({
+        replyTo: { authorName: 'You', text: 'Yes, 10 to 4.' },
+      });
+      expect(byId.get(orphan.id)).toMatchObject({ replyTo: null });
+    }));
+});

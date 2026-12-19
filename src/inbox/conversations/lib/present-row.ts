@@ -1,4 +1,9 @@
-import type { ConversationRow, Platform, UserRef } from '../dto/contract';
+import type {
+  Attachment,
+  ConversationRow,
+  Platform,
+  UserRef,
+} from '../dto/contract';
 import type { ConversationKind } from './thread-key';
 import { normalizeStatus } from './lifecycle';
 import { replyWindowState } from './reply-window';
@@ -20,6 +25,9 @@ export interface ConversationRecord {
   lastAuthorLabel: string | null;
   lastSnippet: string | null;
   lastFromMe: boolean;
+  /** Raw column (0115); anything outside the five kinds reads as none. */
+  lastAttachmentKind: string | null;
+  isGroup: boolean;
   unreadCount: number;
   lastMessageAt: Date;
   assignedAt: Date | null;
@@ -40,6 +48,20 @@ export interface ConversationRecord {
 
 const iso = (d: Date | null): string | null => (d ? d.toISOString() : null);
 
+const ATTACHMENT_KINDS: ReadonlySet<string> = new Set([
+  'image',
+  'video',
+  'audio',
+  'voice',
+  'file',
+]);
+
+function attachmentKindOf(raw: string | null): Attachment['kind'] | null {
+  return raw !== null && ATTACHMENT_KINDS.has(raw)
+    ? (raw as Attachment['kind'])
+    : null;
+}
+
 export function presentRow(r: ConversationRecord, now: Date): ConversationRow {
   const isThread = r.kind === 'comment_thread';
   return {
@@ -59,7 +81,9 @@ export function presentRow(r: ConversationRecord, now: Date): ConversationRow {
       authorLabel: r.lastAuthorLabel,
       text: r.lastSnippet ?? '',
       fromMe: r.lastFromMe,
+      attachment: attachmentKindOf(r.lastAttachmentKind),
     },
+    isGroup: r.isGroup,
     unreadCount: r.unreadCount,
     lastMessageAt: r.lastMessageAt.toISOString(),
     assignee: r.assignee,

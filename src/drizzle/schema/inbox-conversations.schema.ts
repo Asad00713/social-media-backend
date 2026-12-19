@@ -97,6 +97,12 @@ export const inboxConversations = pgTable(
     lastSnippet: text('last_snippet'),
     lastAuthorLabel: text('last_author_label'),
     lastFromMe: boolean('last_from_me').notNull().default(false),
+    /** Kind of the latest message's first attachment (0115). */
+    lastAttachmentKind: text('last_attachment_kind').$type<
+      'image' | 'video' | 'audio' | 'voice' | 'file'
+    >(),
+    /** Several people in one conversation: a Discord server channel (0115). */
+    isGroup: boolean('is_group').notNull().default(false),
     replyWindowClosesAt: tz('reply_window_closes_at'),
     postId: uuid('post_id').references(() => posts.id, {
       onDelete: 'set null',
