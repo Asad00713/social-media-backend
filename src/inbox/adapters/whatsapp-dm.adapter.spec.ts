@@ -187,6 +187,12 @@ describe('WhatsAppDmAdapter.sendTemplateDm', () => {
       expect(res.conversationId).toBe('1010:551187654321');
     });
 
+    it('keeps a BSUID-typed conversation: a phone number never replaces it', async () => {
+      const typed = '1010:US.13491208655302741918';
+      const res = await send('923001234567', typed);
+      expect(res.conversationId).toBe(typed);
+    });
+
     it('keeps the typed conversation when Meta returned the same wa_id', async () => {
       const res = await send('551187654321');
       expect(res.conversationId).toBe('1010:551187654321');

@@ -40,7 +40,8 @@ export type TemplateErrorCode =
   | 'META_REJECTED_REQUEST'
   | 'TEMPLATE_NOT_SENDABLE'
   | 'RATE_LIMITED'
-  | 'CONSENT_REQUIRED';
+  | 'CONSENT_REQUIRED'
+  | 'CHAT_ALREADY_STARTED';
 
 /** Placeholders: {name} {date} {time} {count} {limit} {file} {TYPE} {size}
  *  (and {reason} for META_REJECTED_REQUEST), filled by `templateError`. */
@@ -148,6 +149,12 @@ export const TEMPLATE_ERRORS: Record<
   CONSENT_REQUIRED: {
     status: 422,
     message: 'Confirm this person agreed to get WhatsApp messages from you.',
+  },
+  // NEW (New message): someone else's first template to this number won the
+  // send lock first, so this one would be a second billed message.
+  CHAT_ALREADY_STARTED: {
+    status: 409,
+    message: 'A teammate just messaged this person. Open the chat.',
   },
 };
 

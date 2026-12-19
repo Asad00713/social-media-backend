@@ -28,6 +28,8 @@ const script: {
   failLastSent: boolean;
   /** The conversation already has an item (false: a chat we are starting). */
   hasItems: boolean;
+  /** What the read inside the send lock (the 2nd one) sees; null = as hasItems. */
+  hasItemsInLock: boolean | null;
   /** The stored opt-in of the contact, if any. */
   consent: { at: Date; byUserId: string | null } | null;
   /** The Business app contact's full name, if the number is a contact. */
@@ -37,6 +39,7 @@ const script: {
   onSelect: () => [],
   failLastSent: false,
   hasItems: true,
+  hasItemsInLock: null,
   consent: null,
   contactName: null,
 };
@@ -79,7 +82,12 @@ jest.mock('../drizzle/db', () => ({
       const keys = Object.keys(fields ?? {});
       if (keys.join() === 'itemId') {
         newChatReads.push(keys);
-        return chain(() => (script.hasItems ? [{ itemId: 'item-1' }] : []));
+        const nth = newChatReads.filter((k) => k.join() === 'itemId').length;
+        const has =
+          nth >= 2 && script.hasItemsInLock !== null
+            ? script.hasItemsInLock
+            : script.hasItems;
+        return chain(() => (has ? [{ itemId: 'item-1' }] : []));
       }
       if (keys.join() === 'at,byUserId') {
         newChatReads.push(keys);
@@ -263,6 +271,7 @@ beforeEach(() => {
   script.failLastSent = false;
   script.onSelect = () => [];
   script.hasItems = true;
+  script.hasItemsInLock = null;
   script.consent = null;
   script.contactName = null;
   script.channel = {
@@ -852,6 +861,42 @@ describe('sendDmTemplate: a chat we start (no item yet)', () => {
       values: VALUES,
     });
     expect(recipientOf(c)).toEqual({ handle: '+923001234567', name: null });
+  });
+
+  it('a chat a teammate started while we waited for the lock is 409 CHAT_ALREADY_STARTED: no Meta call, no row', async () => {
+    script.hasItems = false;
+    script.hasItemsInLock = true;
+    script.consent = CONSENT;
+    const c = build();
+    const err = await failureOf(
+      c.service.sendDmTemplate(WS, USER, PK_THREAD, {
+        templateId: TPL,
+        values: VALUES,
+      }),
+    );
+    expect((err as HttpException).getStatus()).toBe(409);
+    expect(bodyOf(err)).toEqual({
+      statusCode: 409,
+      code: 'CHAT_ALREADY_STARTED',
+      message: 'A teammate just messaged this person. Open the chat.',
+    });
+    expect(c.adapter.sendTemplateDm).not.toHaveBeenCalled();
+    expect(c.upsertDm).not.toHaveBeenCalled();
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it('a new chat nobody else started still sends exactly once', async () => {
+    script.hasItems = false;
+    script.hasItemsInLock = false;
+    script.consent = CONSENT;
+    const c = build();
+    c.adapter.sendTemplateDm.mockResolvedValueOnce(PK_CREATED);
+    await c.service.sendDmTemplate(WS, USER, PK_THREAD, {
+      templateId: TPL,
+      values: VALUES,
+    });
+    expect(c.adapter.sendTemplateDm).toHaveBeenCalledTimes(1);
+    expect(newChatReads.filter((k) => k.join() === 'itemId')).toHaveLength(2);
   });
 
   it('a thread with an item needs no opt-in and stores no recipient, as before', async () => {

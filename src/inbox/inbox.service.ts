@@ -3697,6 +3697,15 @@ export class InboxService {
       `${channelId}:${conversationId}`,
       userId,
       async () => {
+        // A double submit, or a teammate, may have started this chat while we
+        // waited for the lock: a second first template is a second billed
+        // message. Refuse before any Meta call.
+        if (
+          isNewThread &&
+          (await this.hasDmItems(workspaceId, channelId, conversationId))
+        ) {
+          throw templateError('CHAT_ALREADY_STARTED');
+        }
         const created = await this.sendStep(async () => {
           try {
             // The stored row's language: Meta matches `en_US`, never `en-US`.
