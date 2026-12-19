@@ -1,9 +1,10 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { and, desc, eq, sql } from 'drizzle-orm';
+import { and, desc, eq, isNull, sql } from 'drizzle-orm';
 import { socialMediaChannels } from '../../drizzle/schema/channels.schema';
 import type { DbType } from '../../drizzle/db';
 import { DRIZZLE } from '../../drizzle/drizzle.module';
 import { inboxItems } from '../../drizzle/schema/inbox.schema';
+import { whatsappContacts } from '../../drizzle/schema/whatsapp-contacts.schema';
 import {
   whatsappMessageTemplates,
   type WhatsAppMessageTemplate,
@@ -287,6 +288,27 @@ export class TemplatePickerService {
       .orderBy(desc(inboxItems.platformCreatedAt))
       .limit(1);
 
+    // A chat we are starting has no inbound row: the Business app's own
+    // contact name (never a removed contact's) says who it is.
+    const contactKey = conversationId.slice(
+      conversationId.lastIndexOf(':') + 1,
+    );
+    let savedFullName: string | null = null;
+    if (!latestInbound) {
+      const [saved] = await this.db
+        .select({ fullName: whatsappContacts.fullName })
+        .from(whatsappContacts)
+        .where(
+          and(
+            eq(whatsappContacts.channelId, channelId),
+            eq(whatsappContacts.contactKey, contactKey),
+            isNull(whatsappContacts.removedAt),
+          ),
+        )
+        .limit(1);
+      savedFullName = saved?.fullName ?? null;
+    }
+
     // Newest first: the first row to name a language is the latest send, and
     // the first row to name a template id is that template's latest send.
     const sent = await this.db
@@ -318,14 +340,16 @@ export class TemplatePickerService {
         lastTemplateLanguage = row.language.replace(/-/g, '_');
     }
 
-    const first = latestInbound?.displayName?.trim().split(/\s+/)[0];
+    const first = latestInbound
+      ? latestInbound.displayName?.trim().split(/\s+/)[0] ||
+        latestInbound.handle?.trim()
+      : savedFullName?.trim().split(/\s+/)[0];
     return {
       wabaId: rawWaba,
       used,
       contact: {
-        firstName:
-          first || latestInbound?.handle?.trim() || FALLBACK_FIRST_NAME,
-        phone: `+${conversationId.slice(conversationId.lastIndexOf(':') + 1)}`,
+        firstName: first || FALLBACK_FIRST_NAME,
+        phone: `+${contactKey}`,
         lastTemplateLanguage,
       },
     };
