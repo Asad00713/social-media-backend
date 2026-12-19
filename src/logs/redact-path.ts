@@ -17,8 +17,9 @@ const TOKEN_IN_PATH: Array<[RegExp, string]> = [
     '$1[redacted]',
   ],
   // WhatsApp thread keys (<channel>:<phone number id>:<digits>, or its
-  // %3A-encoded form) carry the contact's number: /dms/<key>[/template]
-  [/(\/dms\/)[^/?#\s]+/gi, '$1[redacted]'],
+  // %3A-encoded form) carry the contact's number: /dms/<key>[/template], and the delete route
+  // /dms/conversation/<key>
+  [/(\/dms\/(?:conversation\/)?)[^/?#\s]+/gi, '$1[redacted]'],
   // ...and so does the contact search: /whatsapp/channels/:id/contacts?q=<digits>
   [
     /(\/whatsapp\/channels\/\d+\/contacts\?(?:[^#\s]*&)?q=)[^&#\s]+/gi,

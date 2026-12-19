@@ -76,6 +76,14 @@ describe('redactSensitivePath', () => {
       ).toBe('/inbox/workspaces/w1/dms/[redacted]/template');
     });
 
+    it('redacts the key in the conversation delete route', () => {
+      expect(
+        redactSensitivePath(
+          '/inbox/workspaces/w/dms/conversation/7%3A106%3A923001234567',
+        ),
+      ).toBe('/inbox/workspaces/w/dms/conversation/[redacted]');
+    });
+
     it('keeps the suffix and query after the key', () => {
       expect(
         redactSensitivePath(
