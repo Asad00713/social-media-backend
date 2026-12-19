@@ -230,6 +230,74 @@ export function messageEntryOf(
   return entry;
 }
 
+const REPLY_QUOTE_MAX = 140;
+
+/**
+ * Platforms where a dm's platform_parent_id is a message the user chose to
+ * answer (Discord reply, Telegram reply_to_message, Messenger / Instagram
+ * reply_to). Mastodon chains every status to the previous one and a Slack
+ * parent is the thread root, so a quote there would only repeat the line
+ * above (or the root on every reply).
+ */
+export const REPLY_QUOTE_PLATFORMS: ReadonlySet<string> = new Set([
+  'discord',
+  'telegram',
+  'facebook',
+  'instagram',
+]);
+
+type ReplyAttachment = NonNullable<MessageEntry['replyTo']>['attachment'];
+
+/**
+ * The kind the quote names for a parent with media: its first valid
+ * attachment, else the kind of an imported message whose media has not
+ * arrived. The sync's last_attachment_kind follows the same rule (0115). A
+ * deleted message keeps its attachments but names none.
+ */
+function replyAttachmentOf(item: InboxItem): ReplyAttachment {
+  if (isStr(metadataKey(item.metadata, 'deletedAt'))) return null;
+  const first = attachmentsOf(item.metadata)[0];
+  if (first) return first.kind;
+  return mediaPlaceholderOf(item.metadata)?.kind ?? null;
+}
+
+/**
+ * The quote strip of a message that answers another one (Discord
+ * `referenced_message_id`, stored as platform_parent_id). `undefined` when
+ * the platform has no chosen replies (REPLY_QUOTE_PLATFORMS), or the item
+ * answers nothing or names itself; `null` when the answered message is not
+ * in `byPlatformId`.
+ */
+export function replyToOf(
+  item: InboxItem,
+  byPlatformId: ReadonlyMap<string, InboxItem>,
+  platform: string,
+): MessageEntry['replyTo'] {
+  if (!REPLY_QUOTE_PLATFORMS.has(platform)) return undefined;
+  const parentId = item.platformParentId;
+  if (!parentId || parentId === item.platformItemId) return undefined;
+  const parent = byPlatformId.get(parentId);
+  if (!parent) return null;
+  const authorName = parent.fromMe
+    ? 'You'
+    : parent.authorDisplayName?.trim() ||
+      parent.authorHandle?.trim() ||
+      'Someone';
+  const text = (parent.text ?? '').trim();
+  const chars = Array.from(text);
+  return {
+    authorName,
+    text:
+      chars.length > REPLY_QUOTE_MAX
+        ? `${chars
+            .slice(0, REPLY_QUOTE_MAX - 1)
+            .join('')
+            .trimEnd()}…`
+        : text,
+    attachment: replyAttachmentOf(parent),
+  };
+}
+
 /** One internal note as a timeline entry; only its author may delete it. */
 export function noteEntryOf(
   note: InboxNote,

@@ -1065,3 +1065,154 @@ describeInboxDb('ConversationDetailService', () => {
       }));
   });
 });
+
+describeInboxDb('ConversationDetailService — replyTo', () => {
+  it('quotes the answered message of the thread; a missing parent is null; others carry no key', () =>
+    withInboxDb(async (db, client) => {
+      const { workspaceId, ownerId } = await seedWorkspace(client);
+      const ch = await seedChannel(client, workspaceId, 'discord');
+      const conv = await seedConv(
+        client,
+        workspaceId,
+        ch,
+        'discord',
+        'dm',
+        `${ch}:r1`,
+      );
+      const base = {
+        workspaceId,
+        channelId: ch,
+        platform: 'discord',
+        type: 'dm' as const,
+        conversationId: 'r1',
+        metadata: { guildId: 'g1', channelName: 'general' },
+      };
+      const q = await seedItem(client, {
+        ...base,
+        platformItemId: 'd-1',
+        text: 'Is the shop open on Sunday?',
+        authorHandle: 'maya',
+        authorDisplayName: 'Maya',
+        platformCreatedAt: at(1),
+      });
+      const ours = await seedItem(client, {
+        ...base,
+        platformItemId: 'd-2',
+        fromMe: true,
+        text: 'Yes, 10 to 4.',
+        platformParentId: 'd-1',
+        platformCreatedAt: at(2),
+      });
+      const thanks = await seedItem(client, {
+        ...base,
+        platformItemId: 'd-3',
+        text: 'Thanks!',
+        authorHandle: 'maya',
+        platformParentId: 'd-2',
+        platformCreatedAt: at(3),
+      });
+      const orphan = await seedItem(client, {
+        ...base,
+        platformItemId: 'd-4',
+        text: 'answering something old',
+        authorHandle: 'sam',
+        platformParentId: 'd-not-stored',
+        platformCreatedAt: at(4),
+      });
+      const d = await service(db).getDetail(workspaceId, conv, ownerId, NOW);
+      const byId = new Map(
+        d.timeline
+          .filter((e) => e.kind === 'message')
+          .map((e) => [e.id, e] as const),
+      );
+      expect(byId.get(q.id)).not.toHaveProperty('replyTo');
+      expect(byId.get(ours.id)).toMatchObject({
+        replyTo: { authorName: 'Maya', text: 'Is the shop open on Sunday?' },
+      });
+      expect(byId.get(thanks.id)).toMatchObject({
+        replyTo: { authorName: 'You', text: 'Yes, 10 to 4.' },
+      });
+      expect(byId.get(orphan.id)).toMatchObject({ replyTo: null });
+    }));
+
+  /** A two-message dm thread where the second names the first as parent. */
+  async function parentAndReply(
+    client: PoolClient,
+    workspaceId: string,
+    platform: string,
+    parentMeta: Record<string, unknown> = {},
+    parentOver: { text?: string | null; handle?: string | null } = {},
+  ) {
+    const ch = await seedChannel(client, workspaceId, platform);
+    const base = {
+      workspaceId,
+      channelId: ch,
+      platform,
+      type: 'dm' as const,
+      conversationId: `c-${platform}`,
+    };
+    const parent = await seedItem(client, {
+      ...base,
+      platformItemId: `${platform}-1`,
+      text: parentOver.text === undefined ? 'first' : parentOver.text,
+      authorHandle: parentOver.handle === undefined ? 'ana' : parentOver.handle,
+      platformCreatedAt: at(1),
+      metadata: parentMeta,
+    });
+    const reply = await seedItem(client, {
+      ...base,
+      platformItemId: `${platform}-2`,
+      text: 'second',
+      authorHandle: 'ana',
+      platformParentId: `${platform}-1`,
+      platformCreatedAt: at(2),
+    });
+    const conv = await seedConv(
+      client,
+      workspaceId,
+      ch,
+      platform,
+      'dm',
+      parent.threadKey!,
+    );
+    return { conv, reply };
+  }
+
+  it('quotes only where a reply is a chosen answer: Discord and Telegram yes, Mastodon and Slack never', () =>
+    withInboxDb(async (db, client) => {
+      const { workspaceId, ownerId } = await seedWorkspace(client);
+      const seen: Record<string, boolean> = {};
+      for (const platform of ['discord', 'telegram', 'mastodon', 'slack']) {
+        const { conv, reply } = await parentAndReply(
+          client,
+          workspaceId,
+          platform,
+        );
+        const d = await service(db).getDetail(workspaceId, conv, ownerId, NOW);
+        const entry = d.timeline.find((e) => e.id === reply.id)!;
+        seen[platform] = 'replyTo' in entry;
+      }
+      expect(seen).toEqual({
+        discord: true,
+        telegram: true,
+        mastodon: false,
+        slack: false,
+      });
+    }));
+
+  it('a reply to an image-only message names the image; a blank author reads Someone', () =>
+    withInboxDb(async (db, client) => {
+      const { workspaceId, ownerId } = await seedWorkspace(client);
+      const { conv, reply } = await parentAndReply(
+        client,
+        workspaceId,
+        'discord',
+        { attachments: [{ kind: 'image', url: 'https://x/a.jpg' }] },
+        { text: null, handle: null },
+      );
+      const d = await service(db).getDetail(workspaceId, conv, ownerId, NOW);
+      expect(d.timeline.find((e) => e.id === reply.id)).toMatchObject({
+        replyTo: { authorName: 'Someone', text: '', attachment: 'image' },
+      });
+    }));
+});

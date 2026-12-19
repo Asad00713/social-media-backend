@@ -63,6 +63,8 @@ type FactsRow = {
   latest_channel_id: number | null;
   latest_type: string | null;
   latest_platform_post_id: string | null;
+  /** First valid attachment kind of the latest item (attachmentsOf's rule). */
+  latest_attachment_kind: string | null;
   snapshot_caption: string | null;
   snapshot_thumbnail: string | null;
   inbound_handle: string | null;
@@ -256,7 +258,26 @@ export class ConversationSyncService {
                author_display_name AS latest_author_name,
                author_handle AS latest_author_handle,
                platform AS latest_platform, channel_id AS latest_channel_id,
-               type AS latest_type, platform_post_id AS latest_platform_post_id
+               type AS latest_type, platform_post_id AS latest_platform_post_id,
+               -- The first attachment the timeline would show, else the kind
+               -- of an imported message whose media has not arrived (0115).
+               -- A deleted message keeps its attachments but is no photo.
+               CASE WHEN metadata->>'deletedAt' IS NULL THEN COALESCE(
+                 (SELECT a->>'kind'
+                    FROM jsonb_array_elements(
+                           CASE WHEN jsonb_typeof(metadata->'attachments') = 'array'
+                                THEN metadata->'attachments'
+                                ELSE '[]'::jsonb END
+                         ) WITH ORDINALITY AS e(a, n)
+                   WHERE jsonb_typeof(a) = 'object'
+                     AND a->>'kind' IN ('image', 'video', 'audio', 'voice', 'file')
+                     AND jsonb_typeof(a->'url') = 'string'
+                   ORDER BY n
+                   LIMIT 1),
+                 CASE WHEN metadata->'mediaPlaceholder'->>'kind'
+                           IN ('image', 'video', 'audio', 'file')
+                      THEN metadata->'mediaPlaceholder'->>'kind' END
+               ) END AS latest_attachment_kind
           FROM inbox_items
          WHERE workspace_id = ${workspaceId}::uuid AND thread_key = ${threadKey}
          ORDER BY is_hidden, platform_created_at DESC, id DESC
@@ -333,6 +354,7 @@ export class ConversationSyncService {
       const kept = await tx.execute<{ id: string }>(sql`
         UPDATE inbox_conversations c
            SET last_snippet = NULL,
+               last_attachment_kind = NULL,
                last_author_label = NULL,
                title = NULL,
                thumbnail_url = NULL,
@@ -459,6 +481,9 @@ export class ConversationSyncService {
     const isPersonThread = kind !== 'comment_thread';
     const participantAvatar = isPersonThread ? f.inbound_avatar : null;
     const participantPlatformId = isPersonThread ? f.inbound_platform_id : null;
+    // Several people: a Discord server channel (the dg row exists; /ask DMs
+    // and real DMs have none).
+    const isGroup = isPersonThread && f.discord_guild_id !== null;
 
     const up = await tx.execute<{ id: string; inserted: boolean }>(sql`
       INSERT INTO inbox_conversations (
@@ -468,7 +493,7 @@ export class ConversationSyncService {
         last_snippet, last_author_label, last_from_me, reply_window_closes_at,
         post_id, title, thumbnail_url, participant_handle, participant_name,
         participant_avatar_url, participant_platform_id, search_text,
-        archived_at
+        archived_at, is_group, last_attachment_kind
       ) VALUES (
         ${workspaceId}::uuid, ${f.latest_channel_id}::int, ${platform}, ${kind},
         ${threadKey}, ${next.status}, ${next.laterUntil}::timestamptz,
@@ -484,7 +509,8 @@ export class ConversationSyncService {
         ${participantAvatar}::text, ${participantPlatformId}::text,
         lower(concat_ws(' ', ${title}::text, ${participantName}::text,
                         ${participantHandle}::text, ${lastSnippet}::text)),
-        ${archivedAt}::timestamptz
+        ${archivedAt}::timestamptz, ${isGroup},
+        ${f.latest_attachment_kind}::text
       )
       ON CONFLICT (workspace_id, thread_key) DO UPDATE SET
         channel_id = EXCLUDED.channel_id,
@@ -514,6 +540,8 @@ export class ConversationSyncService {
         participant_platform_id = EXCLUDED.participant_platform_id,
         search_text = EXCLUDED.search_text,
         archived_at = EXCLUDED.archived_at,
+        is_group = EXCLUDED.is_group,
+        last_attachment_kind = EXCLUDED.last_attachment_kind,
         updated_at = now()
       RETURNING id, (xmax = 0) AS inserted
     `);

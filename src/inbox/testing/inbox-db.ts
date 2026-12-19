@@ -23,6 +23,8 @@ export const INBOX_MIGRATIONS: string[] = [
   '0064_channel_nickname_sidebar.sql',
   // Statuses 'open' | 'later' (Done removed).
   '0111_inbox_open_status.sql',
+  // is_group + last_attachment_kind (chat polish).
+  '0115_inbox_conversations_is_group.sql',
 ];
 
 export const describeInboxDb = describeDb;

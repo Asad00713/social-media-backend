@@ -18,6 +18,8 @@ function rec(over: Partial<ConversationRecord> = {}): ConversationRecord {
     lastAuthorLabel: 'Sam',
     lastSnippet: 'hi',
     lastFromMe: false,
+    lastAttachmentKind: null,
+    isGroup: false,
     unreadCount: 2,
     lastMessageAt: new Date('2026-10-26T11:00:00.000Z'),
     assignedAt: null,
@@ -34,6 +36,31 @@ function rec(over: Partial<ConversationRecord> = {}): ConversationRecord {
 }
 
 describe('presentRow', () => {
+  it('snippet.attachment carries the latest attachment kind, else null', () => {
+    for (const kind of ['image', 'video', 'audio', 'voice', 'file'] as const) {
+      expect(
+        presentRow(rec({ lastAttachmentKind: kind, lastSnippet: null }), NOW)
+          .snippet,
+      ).toEqual({
+        authorLabel: 'Sam',
+        text: '',
+        fromMe: false,
+        attachment: kind,
+      });
+    }
+    expect(presentRow(rec(), NOW).snippet.attachment).toBeNull();
+    // A value outside the five kinds never reaches the client.
+    expect(
+      presentRow(rec({ lastAttachmentKind: 'sticker' }), NOW).snippet
+        .attachment,
+    ).toBeNull();
+  });
+
+  it('isGroup is passed through', () => {
+    expect(presentRow(rec(), NOW).isGroup).toBe(false);
+    expect(presentRow(rec({ isGroup: true }), NOW).isGroup).toBe(true);
+  });
+
   it('status is normalised and the done fields are null', () => {
     const row = presentRow(rec({ status: 'done' }), NOW);
     expect(row).toMatchObject({
@@ -144,6 +171,7 @@ describe('presentRow', () => {
       authorLabel: null,
       text: '',
       fromMe: true,
+      attachment: null,
     });
   });
 });

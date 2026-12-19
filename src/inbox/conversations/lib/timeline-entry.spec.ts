@@ -8,6 +8,7 @@ import {
   messageEntryOf,
   templateOf,
   noteEntryOf,
+  replyToOf,
   scheduledEntryOf,
 } from './timeline-entry';
 
@@ -378,5 +379,160 @@ describe('mediaPlaceholder and editedAt on a message entry', () => {
     const e = messageEntryOf(row(), null, false);
     expect('mediaPlaceholder' in e).toBe(false);
     expect('editedAt' in e).toBe(false);
+  });
+});
+
+describe('replyToOf', () => {
+  const parent = row({
+    id: 'p1',
+    platformItemId: 'm-1',
+    text: '  the question  ',
+  });
+  const map = new Map([['m-1', parent]]);
+
+  it('quotes the answered message by its author', () => {
+    expect(replyToOf(row({ platformParentId: 'm-1' }), map, 'discord')).toEqual(
+      {
+        authorName: 'Ana',
+        text: 'the question',
+        attachment: null,
+      },
+    );
+  });
+
+  it('names our own message You, falls back to the handle', () => {
+    const mine = new Map([
+      ['m-1', row({ fromMe: true, platformItemId: 'm-1' })],
+    ]);
+    expect(
+      replyToOf(row({ platformParentId: 'm-1' }), mine, 'discord')?.authorName,
+    ).toBe('You');
+    const handleOnly = new Map([
+      ['m-1', row({ authorDisplayName: null, platformItemId: 'm-1' })],
+    ]);
+    expect(
+      replyToOf(row({ platformParentId: 'm-1' }), handleOnly, 'discord')
+        ?.authorName,
+    ).toBe('ana');
+  });
+
+  it('cuts a long quote to 140 characters with an ellipsis', () => {
+    const long = new Map([
+      ['m-1', row({ platformItemId: 'm-1', text: 'x'.repeat(300) })],
+    ]);
+    const q = replyToOf(row({ platformParentId: 'm-1' }), long, 'discord')!;
+    expect(Array.from(q.text)).toHaveLength(140);
+    expect(q.text.endsWith('…')).toBe(true);
+  });
+
+  it('is null when the answered message is not in the thread', () => {
+    expect(
+      replyToOf(row({ platformParentId: 'gone' }), map, 'discord'),
+    ).toBeNull();
+  });
+
+  it('is undefined when the message answers nothing or names itself', () => {
+    expect(
+      replyToOf(row({ platformParentId: null }), map, 'discord'),
+    ).toBeUndefined();
+    expect(
+      replyToOf(
+        row({ platformItemId: 'm-1', platformParentId: 'm-1' }),
+        map,
+        'discord',
+      ),
+    ).toBeUndefined();
+  });
+
+  it('quotes on Discord, Telegram, Facebook and Instagram only', () => {
+    const reply = row({ platformParentId: 'm-1' });
+    for (const p of ['discord', 'telegram', 'facebook', 'instagram'])
+      expect(replyToOf(reply, map, p)).toMatchObject({ text: 'the question' });
+    // Mastodon chains every status to the previous one; a Slack parent is
+    // the thread root. Neither is a message the user chose to answer.
+    for (const p of ['mastodon', 'slack', 'whatsapp'])
+      expect(replyToOf(reply, map, p)).toBeUndefined();
+    expect(replyToOf(row({ platformParentId: 'gone' }), map, 'slack')).toBe(
+      undefined,
+    );
+  });
+
+  it('names the first valid attachment of an image-only parent', () => {
+    const img = new Map([
+      [
+        'm-1',
+        row({
+          platformItemId: 'm-1',
+          text: null,
+          metadata: {
+            attachments: [
+              { kind: 'image' },
+              { kind: 'sticker', url: 'https://x/s.webp' },
+              { kind: 'image', url: 'https://x/a.jpg' },
+              { kind: 'file', url: 'https://x/f.pdf' },
+            ],
+          },
+        }),
+      ],
+    ]);
+    expect(replyToOf(row({ platformParentId: 'm-1' }), img, 'discord')).toEqual(
+      { authorName: 'Ana', text: '', attachment: 'image' },
+    );
+  });
+
+  it('falls back to a media placeholder kind; a deleted parent shows none', () => {
+    const ph = new Map([
+      [
+        'm-1',
+        row({
+          platformItemId: 'm-1',
+          metadata: { mediaPlaceholder: { kind: 'video' } },
+        }),
+      ],
+    ]);
+    expect(
+      replyToOf(row({ platformParentId: 'm-1' }), ph, 'discord')?.attachment,
+    ).toBe('video');
+    const gone = new Map([
+      [
+        'm-1',
+        row({
+          platformItemId: 'm-1',
+          metadata: {
+            deletedAt: '2026-12-19T10:00:00.000Z',
+            attachments: [{ kind: 'image', url: 'https://x/a.jpg' }],
+          },
+        }),
+      ],
+    ]);
+    expect(
+      replyToOf(row({ platformParentId: 'm-1' }), gone, 'discord')?.attachment,
+    ).toBeNull();
+  });
+
+  it('never leaves the author blank', () => {
+    const nameless = new Map([
+      [
+        'm-1',
+        row({
+          platformItemId: 'm-1',
+          authorDisplayName: null,
+          authorHandle: null,
+        }),
+      ],
+    ]);
+    expect(
+      replyToOf(row({ platformParentId: 'm-1' }), nameless, 'discord')
+        ?.authorName,
+    ).toBe('Someone');
+    const empty = new Map([
+      [
+        'm-1',
+        row({ platformItemId: 'm-1', authorDisplayName: '', authorHandle: '' }),
+      ],
+    ]);
+    expect(
+      replyToOf(row({ platformParentId: 'm-1' }), empty, 'discord')?.authorName,
+    ).toBe('Someone');
   });
 });
