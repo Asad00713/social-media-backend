@@ -70,10 +70,11 @@ UPDATE inbox_conversations c
    );
 
 -- The latest item (the sync's order) and its first valid attachment kind,
--- else the kind of an imported message whose media has not arrived.
+-- else the kind of an imported message whose media has not arrived. A
+-- deleted message (soft delete keeps its attachments) has no kind.
 WITH k AS (
   SELECT c.id,
-         (SELECT COALESCE(
+         (SELECT CASE WHEN i.metadata->>'deletedAt' IS NULL THEN COALESCE(
                    (SELECT a->>'kind'
                       FROM jsonb_array_elements(
                              CASE WHEN jsonb_typeof(i.metadata->'attachments') = 'array'
@@ -88,7 +89,7 @@ WITH k AS (
                    CASE WHEN i.metadata->'mediaPlaceholder'->>'kind'
                              IN ('image', 'video', 'audio', 'file')
                         THEN i.metadata->'mediaPlaceholder'->>'kind' END
-                 )
+                 ) END
             FROM inbox_items i
            WHERE i.workspace_id = c.workspace_id
              AND i.thread_key = c.thread_key

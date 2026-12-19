@@ -261,7 +261,8 @@ export class ConversationSyncService {
                type AS latest_type, platform_post_id AS latest_platform_post_id,
                -- The first attachment the timeline would show, else the kind
                -- of an imported message whose media has not arrived (0115).
-               COALESCE(
+               -- A deleted message keeps its attachments but is no photo.
+               CASE WHEN metadata->>'deletedAt' IS NULL THEN COALESCE(
                  (SELECT a->>'kind'
                     FROM jsonb_array_elements(
                            CASE WHEN jsonb_typeof(metadata->'attachments') = 'array'
@@ -276,7 +277,7 @@ export class ConversationSyncService {
                  CASE WHEN metadata->'mediaPlaceholder'->>'kind'
                            IN ('image', 'video', 'audio', 'file')
                       THEN metadata->'mediaPlaceholder'->>'kind' END
-               ) AS latest_attachment_kind
+               ) END AS latest_attachment_kind
           FROM inbox_items
          WHERE workspace_id = ${workspaceId}::uuid AND thread_key = ${threadKey}
          ORDER BY is_hidden, platform_created_at DESC, id DESC

@@ -57,6 +57,11 @@ import { readMigrations } from './runner';
  * 0105 updates up to five rows of plans (ROW EXCLUSIVE).
  * 0106 ALTERs users (ACCESS EXCLUSIVE, catalog-only ADD COLUMN and a NOT
  * VALID CHECK) and creates two tables without foreign keys.
+ * 0111 swaps the status CHECK of inbox_conversations (ACCESS EXCLUSIVE).
+ * 0113 creates whatsapp_contacts; its FK takes SHARE ROW EXCLUSIVE on
+ * social_media_channels.
+ * 0115 adds is_group and last_attachment_kind to inbox_conversations (ACCESS
+ * EXCLUSIVE, catalog-only) and backfills both under that lock.
  */
 const FILES = [
   '0046_inbox_items_thread_key.sql',
@@ -89,6 +94,9 @@ const FILES = [
   '0101_brand_voice.sql',
   '0105_plan_insights_history_days.sql',
   '0106_marketing_sender_sync.sql',
+  '0111_inbox_open_status.sql',
+  '0113_whatsapp_contacts.sql',
+  '0115_inbox_conversations_is_group.sql',
 ];
 
 const firstStatement = (sql: string): string =>

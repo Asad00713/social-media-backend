@@ -234,7 +234,8 @@ export class ConversationDetailService {
 
     const timeline: TimelineEntry[] = [];
     if (isDm) {
-      // A reply quotes the message it answers when that one is loaded here.
+      // A reply quotes the message it answers when that one is loaded here,
+      // on platforms where a parent is a chosen reply (REPLY_QUOTE_PLATFORMS).
       const dmByPlatformId = new Map<string, InboxItem>();
       for (const it of items) {
         if (it.type === 'dm') dmByPlatformId.set(it.platformItemId, it);
@@ -248,7 +249,7 @@ export class ConversationDetailService {
             it.fromMe &&
             DELETABLE_MESSAGE_PLATFORMS.has(conv.platform),
         );
-        const replyTo = replyToOf(it, dmByPlatformId);
+        const replyTo = replyToOf(it, dmByPlatformId, conv.platform);
         if (replyTo !== undefined) entry.replyTo = replyTo;
         timeline.push(entry);
       }

@@ -197,11 +197,20 @@ export type TimelineEntry =
       /** ISO time of the last WhatsApp edit of this message. */
       editedAt?: string;
       /**
-       * The message this one answers, when it is in the thread (Discord
-       * reply); null when the answered message is not there. Absent when the
-       * message answers nothing.
+       * The message this one answers, when it is in the thread (Discord,
+       * Telegram, Messenger, Instagram reply); null when the answered message
+       * is not there. Absent when the message answers nothing, and always on
+       * Mastodon and Slack (their parent is the previous status / the thread
+       * root, not a chosen reply). `authorName` is never blank ('You' for
+       * ours, else 'Someone' when nameless); `attachment` is the kind of the
+       * answered message's first attachment (null when none or deleted), so
+       * an image-only message can read "Photo".
        */
-      replyTo?: { authorName: string; text: string } | null;
+      replyTo?: {
+        authorName: string;
+        text: string;
+        attachment: 'image' | 'video' | 'audio' | 'voice' | 'file' | null;
+      } | null;
     }
   | {
       kind: 'note';

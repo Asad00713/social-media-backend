@@ -1629,5 +1629,24 @@ describeInboxDb(
             .last_attachment_kind,
         ).toBe('image');
       }));
+
+    it('a deleted latest message is not a photo: its kept attachments give no kind', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId } = await seedWorkspace(client);
+        const ch = await seedChannel(client, workspaceId, 'discord');
+        const gone = await seedItem(client, {
+          ...dItem(workspaceId, ch, 'x', 0, {
+            deletedAt: '2026-12-19T10:00:00.000Z',
+            attachments: [{ kind: 'image', url: 'https://x/a.jpg' }],
+          }),
+          text: '[deleted]',
+        });
+        const { service } = build(db);
+        await service.syncThread(workspaceId, gone.threadKey!);
+        expect(
+          (await conv(client, workspaceId, gone.threadKey!))!
+            .last_attachment_kind,
+        ).toBeNull();
+      }));
   },
 );

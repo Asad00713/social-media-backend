@@ -178,6 +178,11 @@ describeInboxDb('migration 0115 inbox conversations is_group', () => {
       });
       // Has text: left for its next sync.
       const captioned = await wa('c', 0, img);
+      // Deleted: soft delete keeps the attachments, but it is no photo.
+      const deleted = await wa('d', 0, {
+        ...img,
+        deletedAt: '2026-12-19T10:00:00.000Z',
+      });
 
       const ids = {
         photo: await seedConv(client, w, ch, 'whatsapp', photo.threadKey!, {
@@ -202,6 +207,9 @@ describeInboxDb('migration 0115 inbox conversations is_group', () => {
           captioned.threadKey!,
           { snippet: 'look at this' },
         ),
+        deleted: await seedConv(client, w, ch, 'whatsapp', deleted.threadKey!, {
+          snippet: null,
+        }),
       };
 
       await client.query(FILE_0115);
@@ -214,6 +222,7 @@ describeInboxDb('migration 0115 inbox conversations is_group', () => {
         older: null,
         placeholder: 'audio',
         captioned: null,
+        deleted: null,
       });
     }));
 
