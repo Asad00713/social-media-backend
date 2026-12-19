@@ -144,13 +144,9 @@ describe('WhatsAppNewMessageController', () => {
   it('requires inbox:reply on every handler, behind the plan gate and the launch guard, in order', () => {
     const proto = WhatsAppNewMessageController.prototype;
     for (const name of ['resolve', 'consent', 'contacts', 'health'] as const) {
-      expect(
-        Reflect.getMetadata(
-          REQUIRE_CAPABILITY,
-          // eslint-disable-next-line @typescript-eslint/unbound-method
-          proto[name],
-        ),
-      ).toBe('inbox:reply');
+      expect(Reflect.getMetadata(REQUIRE_CAPABILITY, proto[name])).toBe(
+        'inbox:reply',
+      );
     }
     expect(
       Reflect.getMetadata(REQUIRES_FEATURE, WhatsAppNewMessageController),

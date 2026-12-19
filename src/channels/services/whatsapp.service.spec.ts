@@ -483,10 +483,11 @@ describe('WhatsAppService — Business app coexistence calls', () => {
     it('returns Meta’s canonical wa_id next to the message id', async () => {
       jest.spyOn(global, 'fetch' as any).mockResolvedValue({
         ok: true,
-        json: async () => ({
-          contacts: [{ input: '+551187654321', wa_id: '5511987654321' }],
-          messages: [{ id: 'wamid.A' }],
-        }),
+        json: () =>
+          Promise.resolve({
+            contacts: [{ input: '+551187654321', wa_id: '5511987654321' }],
+            messages: [{ id: 'wamid.A' }],
+          }),
       } as any);
       await expect(
         svc.sendTemplate('tok', '106', '551187654321', 'n', 'en'),
@@ -496,7 +497,7 @@ describe('WhatsAppService — Business app coexistence calls', () => {
     it('returns waId null when the answer has no contacts', async () => {
       jest.spyOn(global, 'fetch' as any).mockResolvedValue({
         ok: true,
-        json: async () => ({ messages: [{ id: 'wamid.A' }] }),
+        json: () => Promise.resolve({ messages: [{ id: 'wamid.A' }] }),
       } as any);
       await expect(
         svc.sendTemplate('tok', '106', '551187654321', 'n', 'en'),
@@ -506,10 +507,11 @@ describe('WhatsAppService — Business app coexistence calls', () => {
     it('returns waId null when the wa_id is not a digit string', async () => {
       jest.spyOn(global, 'fetch' as any).mockResolvedValue({
         ok: true,
-        json: async () => ({
-          contacts: [{ wa_id: '' }],
-          messages: [{ id: 'wamid.A' }],
-        }),
+        json: () =>
+          Promise.resolve({
+            contacts: [{ wa_id: '' }],
+            messages: [{ id: 'wamid.A' }],
+          }),
       } as any);
       await expect(
         svc.sendTemplate('tok', '106', '551187654321', 'n', 'en'),
@@ -523,11 +525,12 @@ describe('WhatsAppService — Business app coexistence calls', () => {
     it('asks for rating and limit and maps both', async () => {
       const fetchMock = jest.spyOn(global, 'fetch' as any).mockResolvedValue({
         ok: true,
-        json: async () => ({
-          id: '106',
-          quality_rating: 'GREEN',
-          whatsapp_business_manager_messaging_limit: 'TIER_2K',
-        }),
+        json: () =>
+          Promise.resolve({
+            id: '106',
+            quality_rating: 'GREEN',
+            whatsapp_business_manager_messaging_limit: 'TIER_2K',
+          }),
       } as any);
 
       await expect(svc.getMessagingHealth('tok', '106')).resolves.toEqual({
@@ -538,7 +541,9 @@ describe('WhatsAppService — Business app coexistence calls', () => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
       const [url, init] = fetchMock.mock.calls[0];
       expect(url).toBe(`${V}/106?fields=${FIELDS}`);
-      expect((init as any).headers.Authorization).toBe('Bearer tok');
+      expect(
+        (init as { headers: Record<string, string> }).headers.Authorization,
+      ).toBe('Bearer tok');
     });
 
     it('retries once for the rating alone on a code-100 error', async () => {
@@ -547,13 +552,14 @@ describe('WhatsAppService — Business app coexistence calls', () => {
         .mockResolvedValueOnce({
           ok: false,
           status: 400,
-          json: async () => ({
-            error: { code: 100, message: 'nonexisting field' },
-          }),
+          json: () =>
+            Promise.resolve({
+              error: { code: 100, message: 'nonexisting field' },
+            }),
         } as any)
         .mockResolvedValueOnce({
           ok: true,
-          json: async () => ({ id: '106', quality_rating: 'YELLOW' }),
+          json: () => Promise.resolve({ id: '106', quality_rating: 'YELLOW' }),
         } as any);
 
       await expect(svc.getMessagingHealth('tok', '106')).resolves.toEqual({
@@ -570,10 +576,12 @@ describe('WhatsAppService — Business app coexistence calls', () => {
       const fetchMock = jest.spyOn(global, 'fetch' as any).mockResolvedValue({
         ok: false,
         status: 500,
-        json: async () => ({ error: { code: 1, message: 'boom' } }),
+        json: () => Promise.resolve({ error: { code: 1, message: 'boom' } }),
       } as any);
 
-      const err = await svc.getMessagingHealth('tok', '106').catch((e) => e);
+      const err = await svc
+        .getMessagingHealth('tok', '106')
+        .catch((e: unknown) => e);
       expect(err).toBeInstanceOf(MetaGraphError);
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
@@ -582,7 +590,7 @@ describe('WhatsAppService — Business app coexistence calls', () => {
       const fetchMock = jest.spyOn(global, 'fetch' as any).mockResolvedValue({
         ok: false,
         status: 400,
-        json: async () => ({ error: { code: 100, message: 'nope' } }),
+        json: () => Promise.resolve({ error: { code: 100, message: 'nope' } }),
       } as any);
 
       await expect(svc.getMessagingHealth('tok', '106')).rejects.toBeInstanceOf(

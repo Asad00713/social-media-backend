@@ -773,8 +773,11 @@ describe('sendDmTemplate: a chat we start (no item yet)', () => {
   const CONSENT = { at: AT, byUserId: USER };
   type Internal = { finishDmSend: (...a: unknown[]) => Promise<unknown> };
   const recipientOf = (c: ReturnType<typeof build>): unknown =>
-    (c.upsertDm.mock.calls[0][0] as { metadata: Record<string, unknown> })
-      .metadata.recipient;
+    (
+      (c.upsertDm.mock.calls[0] as unknown[])[0] as {
+        metadata: Record<string, unknown>;
+      }
+    ).metadata.recipient;
 
   it('with no opt-in on record is 422 CONSENT_REQUIRED: no lock, no Meta call, no row', async () => {
     script.hasItems = false;
@@ -929,8 +932,10 @@ describe('sendDmTemplate: the conversation Meta delivered to', () => {
       values: VALUES,
     });
     // Sent to what was typed; Meta decides where it lands.
-    expect(c.adapter.sendTemplateDm.mock.calls[0][1]).toBe('1010:551187654321');
-    const row = c.upsertDm.mock.calls[0][0] as {
+    expect((c.adapter.sendTemplateDm.mock.calls[0] as unknown[])[1]).toBe(
+      '1010:551187654321',
+    );
+    const row = (c.upsertDm.mock.calls[0] as unknown[])[0] as {
       conversationId: string;
       metadata: { recipient: unknown };
     };

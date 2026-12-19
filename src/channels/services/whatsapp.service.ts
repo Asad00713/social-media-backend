@@ -658,7 +658,10 @@ export class WhatsAppService {
         }),
       },
     );
-    const data = await this.graphJson(res);
+    const data = (await this.graphJson(res)) as {
+      contacts?: Array<{ wa_id?: unknown }>;
+      messages?: Array<{ id?: string }>;
+    } | null;
     if (!res.ok) {
       throw metaGraphErrorFrom(
         res.status,

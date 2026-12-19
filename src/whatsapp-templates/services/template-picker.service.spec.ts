@@ -1,3 +1,4 @@
+import type { SQL } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import type { WhatsAppMessageTemplate } from '../../drizzle/schema/whatsapp-templates.schema';
 import type { TemplateSpec } from '../types/template-spec.types';
@@ -374,7 +375,9 @@ describe('TemplatePickerService', () => {
       const out = await service.forThread(WS, THREAD, 'MEMBER', NOW);
       expect(out.contact.firstName).toBe('Pablo');
       // The contact read is the 3rd select: this channel's live contact by key.
-      const query = new PgDialect().sqlToQuery(where.mock.calls[2][0]);
+      const query = new PgDialect().sqlToQuery(
+        (where.mock.calls[2] as [SQL])[0],
+      );
       expect(query.sql).toContain('"whatsapp_contacts"."contact_key"');
       expect(query.sql).toContain('"removed_at" is null');
       expect(query.params).toEqual([41, '15550188']);

@@ -168,7 +168,7 @@ describe('WhatsAppDmAdapter.sendTemplateDm', () => {
         sendTemplate: jest
           .fn()
           .mockResolvedValue({ messageId: 'wamid.T', waId }),
-      } as any;
+      } as unknown as ConstructorParameters<typeof WhatsAppDmAdapter>[0];
       return new WhatsAppDmAdapter(wa).sendTemplateDm(
         channel(),
         typed,
