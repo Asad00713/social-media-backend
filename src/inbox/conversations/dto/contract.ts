@@ -69,7 +69,15 @@ export interface ConversationRow {
   title: string;
   avatarUrl: string | null;
   thumbnailUrl: string | null;
-  snippet: { authorLabel: string | null; text: string; fromMe: boolean };
+  snippet: {
+    authorLabel: string | null;
+    text: string;
+    fromMe: boolean;
+    /** Kind of the latest message's first attachment ("📷 Photo"). */
+    attachment: Attachment['kind'] | null;
+  };
+  /** Several people in one conversation (today: a Discord server channel). */
+  isGroup: boolean;
   unreadCount: number;
   lastMessageAt: string;
   assignee: UserRef | null;
@@ -188,6 +196,21 @@ export type TimelineEntry =
       mediaPlaceholder?: MediaPlaceholder;
       /** ISO time of the last WhatsApp edit of this message. */
       editedAt?: string;
+      /**
+       * The message this one answers, when it is in the thread (Discord,
+       * Telegram, Messenger, Instagram reply); null when the answered message
+       * is not there. Absent when the message answers nothing, and always on
+       * Mastodon and Slack (their parent is the previous status / the thread
+       * root, not a chosen reply). `authorName` is never blank ('You' for
+       * ours, else 'Someone' when nameless); `attachment` is the kind of the
+       * answered message's first attachment (null when none or deleted), so
+       * an image-only message can read "Photo".
+       */
+      replyTo?: {
+        authorName: string;
+        text: string;
+        attachment: 'image' | 'video' | 'audio' | 'voice' | 'file' | null;
+      } | null;
     }
   | {
       kind: 'note';

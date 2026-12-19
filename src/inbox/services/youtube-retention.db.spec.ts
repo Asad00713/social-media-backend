@@ -31,6 +31,8 @@ interface ConvDbRow {
   last_author_label: string | null;
   last_snippet: string | null;
   last_from_me: boolean;
+  last_attachment_kind: string | null;
+  is_group: boolean;
   unread_count: number;
   last_message_at: Date;
   search_text: string;
@@ -124,6 +126,8 @@ describeInboxDb('YoutubeRetentionService x conversations', () => {
         lastAuthorLabel: wiped.last_author_label,
         lastSnippet: wiped.last_snippet,
         lastFromMe: wiped.last_from_me,
+        lastAttachmentKind: wiped.last_attachment_kind,
+        isGroup: wiped.is_group,
         unreadCount: wiped.unread_count,
         lastMessageAt: wiped.last_message_at,
         assignedAt: null,
