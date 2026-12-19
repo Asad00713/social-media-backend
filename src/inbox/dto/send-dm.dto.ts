@@ -31,6 +31,17 @@ export class DmAttachmentDto {
   @IsString()
   @MaxLength(255)
   contentType: string;
+
+  /**
+   * Accepted and ignored. The Inbox builds every attachment with the same
+   * shape it reads back (`thumbnailUrl` included) and sends it as is; without
+   * this field forbidNonWhitelisted made every attachment send a 400.
+   */
+  @IsOptional()
+  @IsString()
+  @IsUrl({ protocols: ['http', 'https'], require_protocol: true })
+  @MaxLength(2000)
+  thumbnailUrl?: string | null;
 }
 
 export class SendDmDto extends SendOptionsDto {
