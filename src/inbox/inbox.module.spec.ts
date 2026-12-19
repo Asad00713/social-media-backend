@@ -1,6 +1,10 @@
 import { MODULE_METADATA } from '@nestjs/common/constants';
+import { WhatsAppService } from '../channels/services/whatsapp.service';
 import { QUEUES } from '../queue/queue.module';
 import { InboxModule } from './inbox.module';
+import { WhatsAppContactConsentsRepository } from './repositories/whatsapp-contact-consents.repository';
+import { WhatsAppNewMessageController } from './whatsapp-new-message/whatsapp-new-message.controller';
+import { WhatsAppNewMessageService } from './whatsapp-new-message/whatsapp-new-message.service';
 import { ConversationSyncService } from './conversations/services/conversation-sync.service';
 import {
   CONVERSATION_API_CONTROLLERS,
@@ -50,5 +54,18 @@ describe('InboxModule lane seams', () => {
 
   it('exports ConversationSyncService for the channels module (YouTube data deletion)', () => {
     expect(meta(MODULE_METADATA.EXPORTS)).toContain(ConversationSyncService);
+  });
+
+  it('provides the WhatsApp New message routes and everything the service needs', () => {
+    expect(meta(MODULE_METADATA.CONTROLLERS)).toContain(
+      WhatsAppNewMessageController,
+    );
+    expect(meta(MODULE_METADATA.PROVIDERS)).toEqual(
+      expect.arrayContaining([
+        WhatsAppNewMessageService,
+        WhatsAppContactConsentsRepository,
+        WhatsAppService,
+      ]),
+    );
   });
 });
