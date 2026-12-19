@@ -117,7 +117,60 @@ describe('sendErrorOf', () => {
     expect(sendErrorOf({ code: 131026 }, ctx())).toMatchObject({
       code: 'UNDELIVERABLE',
       title: 'Not delivered: this number can’t receive WhatsApp messages.',
-      detail: 'Meta error 131026.',
+      detail:
+        'Meta error 131026. The number may not be on WhatsApp, or its WhatsApp needs an update.',
+    });
+  });
+
+  it.each([
+    [
+      131048,
+      'MESSAGING_LIMIT',
+      'Not sent: Meta is limiting messages from this number.',
+      'Meta error 131048. Too many recent messages were blocked or reported. Check the quality rating in WhatsApp Manager.',
+    ],
+    [
+      131064,
+      'MESSAGING_LIMIT',
+      'Not sent: Meta has limited new messages from this account.',
+      'Meta error 131064. Some templates had the wrong category. The limit lifts on its own after a while.',
+    ],
+    [
+      131042,
+      'PAYMENT_ISSUE',
+      'Not sent: there’s a problem with the WhatsApp payment method.',
+      'Meta error 131042. Add or fix the payment method in WhatsApp Manager, then try again.',
+    ],
+    [
+      368,
+      'ACCOUNT_RESTRICTED',
+      'Not sent: Meta has restricted this WhatsApp account.',
+      'Meta error 368. See Account quality in WhatsApp Manager.',
+    ],
+    [
+      131031,
+      'ACCOUNT_RESTRICTED',
+      'Not sent: Meta has restricted this WhatsApp account.',
+      'Meta error 131031. See Account quality in WhatsApp Manager.',
+    ],
+  ])('%i is %s, 422, not retryable', (metaCode, code, title, detail) => {
+    expect(sendErrorOf({ code: metaCode }, ctx())).toEqual({
+      code,
+      title,
+      detail,
+      httpStatus: 422,
+      retryable: false,
+      metaCode,
+    });
+  });
+
+  it('an unmapped code (portfolio limit) falls to PLATFORM_ERROR with Meta’s words', () => {
+    expect(
+      sendErrorOf({ code: 131999, title: 'Something Meta said' }, ctx()),
+    ).toMatchObject({
+      code: 'PLATFORM_ERROR',
+      metaCode: 131999,
+      detail: 'Meta error 131999: Something Meta said.',
     });
   });
 
@@ -173,7 +226,7 @@ describe('sendErrorOf', () => {
   it('every refusal other than rate and platform is 422 and not retryable', () => {
     const refusals = [
       131049, 131050, 132015, 132016, 132001, 132000, 132005, 132007, 132012,
-      132018, 131026,
+      132018, 131026, 131048, 131064, 131042, 368, 131031,
     ];
     for (const code of refusals) {
       const mapped = sendErrorOf({ code }, ctx());

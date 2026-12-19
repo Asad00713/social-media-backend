@@ -145,7 +145,7 @@ export class WhatsAppDmAdapter implements PlatformDmAdapter {
       channel.metadata?.phoneNumberId ?? channel.platformAccountId,
     );
     const toWaId = conversationId.slice(conversationId.lastIndexOf(':') + 1);
-    const { messageId } = await this.whatsapp.sendTemplate(
+    const { messageId, waId } = await this.whatsapp.sendTemplate(
       channel.accessToken,
       phoneNumberId,
       toWaId,
@@ -153,8 +153,16 @@ export class WhatsAppDmAdapter implements PlatformDmAdapter {
       language,
       components,
     );
+    // Meta's canonical wa_id wins over the digits we typed, so the thread the
+    // customer's replies land in is the one this message is stored under. Only
+    // for a number typed as digits: a BSUID-typed key (US.…) keeps its id, a
+    // phone number must not replace it.
+    const canonicalConversationId =
+      waId && waId !== toWaId && /^\d+$/.test(toWaId)
+        ? `${phoneNumberId}:${waId}`
+        : conversationId;
     return {
-      conversationId,
+      conversationId: canonicalConversationId,
       platformItemId: messageId,
       text: renderedText ?? `[template] ${name}`,
       platformCreatedAt: new Date(),

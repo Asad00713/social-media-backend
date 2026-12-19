@@ -55,4 +55,67 @@ describe('redactSensitivePath', () => {
     );
     expect(redactSensitivePath('/auth/me')).toBe('/auth/me');
   });
+
+  describe('WhatsApp numbers', () => {
+    const KEY = '106:1234567890:923001234567';
+
+    it('redacts the whole thread key of a DM route', () => {
+      expect(
+        redactSensitivePath(`/inbox/workspaces/w1/dms/${KEY}/template`),
+      ).toBe('/inbox/workspaces/w1/dms/[redacted]/template');
+      expect(redactSensitivePath(`/inbox/workspaces/w1/dms/${KEY}`)).toBe(
+        '/inbox/workspaces/w1/dms/[redacted]',
+      );
+    });
+
+    it('redacts the %3A-encoded key', () => {
+      expect(
+        redactSensitivePath(
+          '/inbox/workspaces/w1/dms/106%3A1234567890%3A923001234567/template',
+        ),
+      ).toBe('/inbox/workspaces/w1/dms/[redacted]/template');
+    });
+
+    it('redacts the key in the conversation delete route', () => {
+      expect(
+        redactSensitivePath(
+          '/inbox/workspaces/w/dms/conversation/7%3A106%3A923001234567',
+        ),
+      ).toBe('/inbox/workspaces/w/dms/conversation/[redacted]');
+    });
+
+    it('keeps the suffix and query after the key', () => {
+      expect(
+        redactSensitivePath(
+          `/inbox/workspaces/w1/dms/${KEY}/whatsapp-templates?x=1`,
+        ),
+      ).toBe('/inbox/workspaces/w1/dms/[redacted]/whatsapp-templates?x=1');
+    });
+
+    it('redacts the contacts search term, wherever it sits', () => {
+      expect(
+        redactSensitivePath(
+          '/inbox/workspaces/w1/whatsapp/channels/7/contacts?q=300',
+        ),
+      ).toBe('/inbox/workspaces/w1/whatsapp/channels/7/contacts?q=[redacted]');
+      expect(
+        redactSensitivePath(
+          '/inbox/workspaces/w1/whatsapp/channels/7/contacts?foo=1&q=300&limit=5',
+        ),
+      ).toBe(
+        '/inbox/workspaces/w1/whatsapp/channels/7/contacts?foo=1&q=[redacted]&limit=5',
+      );
+    });
+
+    it('leaves unrelated URLs alone', () => {
+      expect(
+        redactSensitivePath(
+          '/inbox/workspaces/w1/whatsapp/channels/7/contacts',
+        ),
+      ).toBe('/inbox/workspaces/w1/whatsapp/channels/7/contacts');
+      expect(redactSensitivePath('/workspaces/abc/posts?q=300')).toBe(
+        '/workspaces/abc/posts?q=300',
+      );
+    });
+  });
 });

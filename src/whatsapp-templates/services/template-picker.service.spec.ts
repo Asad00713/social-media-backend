@@ -1,3 +1,4 @@
+import type { SQL } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import type { WhatsAppMessageTemplate } from '../../drizzle/schema/whatsapp-templates.schema';
 import type { TemplateSpec } from '../types/template-spec.types';
@@ -24,6 +25,10 @@ beforeAll(() => {
 });
 afterAll(() => {
   global.fetch = originalFetch;
+});
+afterEach(() => {
+  expect(mockUndiciCalls.n).toBe(0);
+  expect(mockFetchCalls.n).toBe(0);
 });
 
 const WS = '11111111-1111-4111-8111-111111111111';
@@ -164,11 +169,14 @@ const WHATSAPP_CHANNEL = {
 interface Seed {
   channel?: unknown;
   inbound?: unknown;
+  /** The Business app contact, read only when there is no inbound row. */
+  contact?: unknown;
   sent?: unknown[];
   templates?: WhatsAppMessageTemplate[];
 }
 
-/** A db whose `select()` calls answer, in order: channel, inbound, sends, templates. */
+/** A db whose `select()` calls answer, in order: channel, inbound, (the
+ *  contact, with no inbound row), sends, templates. */
 function build(seed: Seed = {}) {
   const answers: unknown[][] = [
     seed.channel === null ? [] : [seed.channel ?? WHATSAPP_CHANNEL],
@@ -177,6 +185,7 @@ function build(seed: Seed = {}) {
       : seed.inbound === null
         ? []
         : [seed.inbound],
+    ...(seed.inbound === null ? [seed.contact ? [seed.contact] : []] : []),
     seed.sent ?? [
       {
         templateId: ORDER.id,
@@ -355,6 +364,38 @@ describe('TemplatePickerService', () => {
       const { service } = build({ inbound: null });
       const out = await service.forThread(WS, THREAD, 'MEMBER', NOW);
       expect(out.contact.firstName).toBe('This contact');
+    });
+
+    it('a new chat takes the first word of the Business app contact’s full name', async () => {
+      const { service, where } = build({
+        inbound: null,
+        sent: [],
+        contact: { fullName: 'Pablo Morales' },
+      });
+      const out = await service.forThread(WS, THREAD, 'MEMBER', NOW);
+      expect(out.contact.firstName).toBe('Pablo');
+      // The contact read is the 3rd select: this channel's live contact by key.
+      const query = new PgDialect().sqlToQuery(
+        (where.mock.calls[2] as [SQL])[0],
+      );
+      expect(query.sql).toContain('"whatsapp_contacts"."contact_key"');
+      expect(query.sql).toContain('"removed_at" is null');
+      expect(query.params).toEqual([41, '15550188']);
+    });
+
+    it('a new chat whose number is no contact is "This contact"', async () => {
+      const { service } = build({ inbound: null, sent: [] });
+      const out = await service.forThread(WS, THREAD, 'MEMBER', NOW);
+      expect(out.contact.firstName).toBe('This contact');
+    });
+
+    it('an inbound row wins over the contact name, which is then never read', async () => {
+      const { service, select } = build({
+        inbound: { displayName: 'Amy Flores', handle: 'amy' },
+      });
+      const out = await service.forThread(WS, THREAD, 'MEMBER', NOW);
+      expect(out.contact.firstName).toBe('Amy');
+      expect(select).toHaveBeenCalledTimes(4);
     });
 
     it('lastTemplateLanguage is the newest send’s, in Meta’s form, and null with no send', async () => {

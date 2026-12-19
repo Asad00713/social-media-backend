@@ -1447,6 +1447,134 @@ describeInboxDb('ConversationSyncService.syncThread — imported history', () =>
     }));
 });
 
+describeInboxDb(
+  'ConversationSyncService.syncThread — a chat we started',
+  () => {
+    // Our first template to a new contact names its recipient; the customer's
+    // own inbound row always wins once it arrives.
+    const ours = (
+      workspaceId: string,
+      ch: number,
+      recipient: Record<string, unknown> | undefined,
+      over: Record<string, unknown> = {},
+    ) => ({
+      workspaceId,
+      channelId: ch,
+      platform: 'whatsapp',
+      type: 'dm' as const,
+      conversationId: 'pn1:923001234567',
+      fromMe: true,
+      status: 'done',
+      text: 'Hi Pablo, your table is booked.',
+      authorHandle: 'our-shop',
+      authorDisplayName: 'Our Shop',
+      platformCreatedAt: T0,
+      metadata: recipient === undefined ? {} : { recipient },
+      ...over,
+    });
+
+    it('an outbound-only thread is named by its recipient', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId } = await seedWorkspace(client);
+        const ch = await seedChannel(client, workspaceId, 'whatsapp');
+        const sent = await seedItem(
+          client,
+          ours(workspaceId, ch, { handle: '+923001234567', name: 'Pablo' }),
+        );
+        await build(db).service.syncThread(workspaceId, sent.threadKey!);
+        const c = (await conv(client, workspaceId, sent.threadKey!))!;
+        expect(c).toMatchObject({
+          participant_name: 'Pablo',
+          participant_handle: '+923001234567',
+          title: 'Pablo',
+        });
+        expect(c.search_text).toContain('pablo');
+      }));
+
+    it('a recipient with no name is titled by the number', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId } = await seedWorkspace(client);
+        const ch = await seedChannel(client, workspaceId, 'whatsapp');
+        const sent = await seedItem(
+          client,
+          ours(workspaceId, ch, { handle: '+923001234567', name: null }),
+        );
+        await build(db).service.syncThread(workspaceId, sent.threadKey!);
+        const c = (await conv(client, workspaceId, sent.threadKey!))!;
+        expect(c).toMatchObject({
+          participant_name: null,
+          participant_handle: '+923001234567',
+          title: '+923001234567',
+        });
+      }));
+
+    it('the latest of our items naming a recipient is the one used; one without it never names the chat', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId } = await seedWorkspace(client);
+        const ch = await seedChannel(client, workspaceId, 'whatsapp');
+        const sent = await seedItem(
+          client,
+          ours(workspaceId, ch, { handle: '+923001234567', name: 'Pablo' }),
+        );
+        await seedItem(
+          client,
+          ours(workspaceId, ch, undefined, { platformCreatedAt: at(5) }),
+        );
+        await build(db).service.syncThread(workspaceId, sent.threadKey!);
+        const c = (await conv(client, workspaceId, sent.threadKey!))!;
+        expect(c).toMatchObject({ participant_name: 'Pablo', title: 'Pablo' });
+      }));
+
+    it('after the customer writes back, their inbound row wins', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId } = await seedWorkspace(client);
+        const ch = await seedChannel(client, workspaceId, 'whatsapp');
+        const sent = await seedItem(
+          client,
+          ours(workspaceId, ch, { handle: '+923001234567', name: 'Pablo' }),
+        );
+        const { service } = build(db);
+        await service.syncThread(workspaceId, sent.threadKey!);
+        await seedItem(client, {
+          workspaceId,
+          channelId: ch,
+          platform: 'whatsapp',
+          type: 'dm',
+          conversationId: 'pn1:923001234567',
+          text: 'Thanks!',
+          authorHandle: '923001234567',
+          authorDisplayName: 'Pablo M.',
+          platformCreatedAt: at(10),
+        });
+        await service.syncThread(workspaceId, sent.threadKey!);
+        const c = (await conv(client, workspaceId, sent.threadKey!))!;
+        expect(c).toMatchObject({
+          participant_name: 'Pablo M.',
+          participant_handle: '923001234567',
+          title: 'Pablo M.',
+        });
+      }));
+
+    it('a recipient on an inbound row is ignored', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId } = await seedWorkspace(client);
+        const ch = await seedChannel(client, workspaceId, 'whatsapp');
+        const sent = await seedItem(
+          client,
+          ours(
+            workspaceId,
+            ch,
+            { handle: '+923001234567', name: 'Pablo' },
+            { fromMe: false, authorHandle: null, authorDisplayName: null },
+          ),
+        );
+        await build(db).service.syncThread(workspaceId, sent.threadKey!);
+        const c = (await conv(client, workspaceId, sent.threadKey!))!;
+        expect(c).toMatchObject({ participant_name: null, title: null });
+      }));
+  },
+);
+
 describeInboxDb('rollback harness (parked from Task 1)', () => {
   it('a nested error swallowed inside the harness still rolls back the outer writes', async () => {
     let workspaceId = '';

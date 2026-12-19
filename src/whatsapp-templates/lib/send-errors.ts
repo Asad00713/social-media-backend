@@ -140,7 +140,31 @@ export function sendErrorOf(
     return refused(
       'UNDELIVERABLE',
       'Not delivered: this number can’t receive WhatsApp messages.',
-      'Meta error 131026.',
+      'Meta error 131026. The number may not be on WhatsApp, or its WhatsApp needs an update.',
+    );
+  if (code === 131048)
+    return refused(
+      'MESSAGING_LIMIT',
+      'Not sent: Meta is limiting messages from this number.',
+      'Meta error 131048. Too many recent messages were blocked or reported. Check the quality rating in WhatsApp Manager.',
+    );
+  if (code === 131064)
+    return refused(
+      'MESSAGING_LIMIT',
+      'Not sent: Meta has limited new messages from this account.',
+      'Meta error 131064. Some templates had the wrong category. The limit lifts on its own after a while.',
+    );
+  if (code === 131042)
+    return refused(
+      'PAYMENT_ISSUE',
+      'Not sent: there’s a problem with the WhatsApp payment method.',
+      'Meta error 131042. Add or fix the payment method in WhatsApp Manager, then try again.',
+    );
+  if (code === 368 || code === 131031)
+    return refused(
+      'ACCOUNT_RESTRICTED',
+      'Not sent: Meta has restricted this WhatsApp account.',
+      `Meta error ${code}. See Account quality in WhatsApp Manager.`,
     );
   if (code !== null && RATE_LIMITED.has(code))
     return {

@@ -34,6 +34,16 @@ const TEMPLATE_LIST_SUMMARY =
 /** Hard cap on one `smb_app_data` call; under the 5-min sync claim stale window. */
 const SMB_APP_DATA_TIMEOUT_MS = 60_000;
 
+/**
+ * Meta's raw words for a number's health. `limitFieldSupported` is false when
+ * Meta rejected the limit field (code 100), so "unknown" is not read as "none".
+ */
+export interface RawMessagingHealth {
+  qualityRating: string | null;
+  messagingLimit: string | null;
+  limitFieldSupported: boolean;
+}
+
 // Moved to ./meta-graph; re-exported so existing importers compile unchanged.
 export { WhatsAppApiError } from './meta-graph';
 
@@ -346,6 +356,59 @@ export class WhatsAppService {
   }
 
   /**
+   * The number's quality rating and messaging-limit tier, for the New message
+   * screen. `whatsapp_business_manager_messaging_limit` is not exposed on every
+   * app/version: Meta answers code 100 ("nonexisting field") then, and we retry
+   * once for the rating alone and say the limit is unsupported, so the caller
+   * can tell "no limit data" from "no limit".
+   */
+  async getMessagingHealth(
+    accessToken: string,
+    phoneNumberId: string,
+  ): Promise<RawMessagingHealth> {
+    const read = async (fields: string) => {
+      const res = await this.graphFetch(
+        `${whatsappGraphBase()}/${phoneNumberId}?fields=${fields}`,
+        { headers: { Authorization: `Bearer ${accessToken}` } },
+      );
+      const data = (await this.graphJson(res)) as {
+        quality_rating?: unknown;
+        whatsapp_business_manager_messaging_limit?: unknown;
+      };
+      return { res, data };
+    };
+    const fail = (res: Response, data: unknown): never => {
+      throw metaGraphErrorFrom(
+        res.status,
+        data,
+        `Messaging health lookup failed (${res.status})`,
+      );
+    };
+
+    let { res, data } = await read(
+      'quality_rating,whatsapp_business_manager_messaging_limit',
+    );
+    let limitFieldSupported = true;
+    if (!res.ok) {
+      const code = (data as { error?: { code?: unknown } })?.error?.code;
+      if (code !== 100) fail(res, data);
+      limitFieldSupported = false;
+      ({ res, data } = await read('quality_rating'));
+      if (!res.ok) fail(res, data);
+    }
+    return {
+      qualityRating:
+        typeof data?.quality_rating === 'string' ? data.quality_rating : null,
+      messagingLimit:
+        limitFieldSupported &&
+        typeof data?.whatsapp_business_manager_messaging_limit === 'string'
+          ? data.whatsapp_business_manager_messaging_limit
+          : null,
+      limitFieldSupported,
+    };
+  }
+
+  /**
    * Ask Meta to send the Business app's contacts (`smb_app_state_sync`) or its
    * chat history (`history`). Each succeeds at most ONCE per onboarding and only
    * within 24 h of it; the data then arrives on webhooks, and `request_id` ties
@@ -573,7 +636,7 @@ export class WhatsAppService {
     name: string,
     language: string,
     components?: Array<Record<string, any>>,
-  ): Promise<{ messageId: string }> {
+  ): Promise<{ messageId: string; waId: string | null }> {
     const res = await this.graphFetch(
       `${whatsappGraphBase()}/${phoneNumberId}/messages`,
       {
@@ -595,7 +658,10 @@ export class WhatsAppService {
         }),
       },
     );
-    const data = await this.graphJson(res);
+    const data = (await this.graphJson(res)) as {
+      contacts?: Array<{ wa_id?: unknown }>;
+      messages?: Array<{ id?: string }>;
+    } | null;
     if (!res.ok) {
       throw metaGraphErrorFrom(
         res.status,
@@ -603,6 +669,12 @@ export class WhatsAppService {
         `WhatsApp template send failed (${res.status})`,
       );
     }
-    return { messageId: data?.messages?.[0]?.id ?? '' };
+    // Meta answers with the number's canonical wa_id, which can differ from the
+    // digits we typed (Brazil/Mexico/Argentina mobile prefixes). Only a plain
+    // digit string is trusted.
+    const rawWaId = data?.contacts?.[0]?.wa_id;
+    const waId =
+      typeof rawWaId === 'string' && /^\d+$/.test(rawWaId) ? rawWaId : null;
+    return { messageId: data?.messages?.[0]?.id ?? '', waId };
   }
 }

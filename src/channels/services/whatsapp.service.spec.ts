@@ -478,6 +478,127 @@ describe('WhatsAppService — Business app coexistence calls', () => {
       code: 100,
     });
   });
+
+  describe('sendTemplate wa_id', () => {
+    it('returns Meta’s canonical wa_id next to the message id', async () => {
+      jest.spyOn(global, 'fetch' as any).mockResolvedValue({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            contacts: [{ input: '+551187654321', wa_id: '5511987654321' }],
+            messages: [{ id: 'wamid.A' }],
+          }),
+      } as any);
+      await expect(
+        svc.sendTemplate('tok', '106', '551187654321', 'n', 'en'),
+      ).resolves.toEqual({ messageId: 'wamid.A', waId: '5511987654321' });
+    });
+
+    it('returns waId null when the answer has no contacts', async () => {
+      jest.spyOn(global, 'fetch' as any).mockResolvedValue({
+        ok: true,
+        json: () => Promise.resolve({ messages: [{ id: 'wamid.A' }] }),
+      } as any);
+      await expect(
+        svc.sendTemplate('tok', '106', '551187654321', 'n', 'en'),
+      ).resolves.toEqual({ messageId: 'wamid.A', waId: null });
+    });
+
+    it('returns waId null when the wa_id is not a digit string', async () => {
+      jest.spyOn(global, 'fetch' as any).mockResolvedValue({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            contacts: [{ wa_id: '' }],
+            messages: [{ id: 'wamid.A' }],
+          }),
+      } as any);
+      await expect(
+        svc.sendTemplate('tok', '106', '551187654321', 'n', 'en'),
+      ).resolves.toMatchObject({ waId: null });
+    });
+  });
+
+  describe('getMessagingHealth', () => {
+    const FIELDS = 'quality_rating,whatsapp_business_manager_messaging_limit';
+
+    it('asks for rating and limit and maps both', async () => {
+      const fetchMock = jest.spyOn(global, 'fetch' as any).mockResolvedValue({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            id: '106',
+            quality_rating: 'GREEN',
+            whatsapp_business_manager_messaging_limit: 'TIER_2K',
+          }),
+      } as any);
+
+      await expect(svc.getMessagingHealth('tok', '106')).resolves.toEqual({
+        qualityRating: 'GREEN',
+        messagingLimit: 'TIER_2K',
+        limitFieldSupported: true,
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchMock.mock.calls[0];
+      expect(url).toBe(`${V}/106?fields=${FIELDS}`);
+      expect(
+        (init as { headers: Record<string, string> }).headers.Authorization,
+      ).toBe('Bearer tok');
+    });
+
+    it('retries once for the rating alone on a code-100 error', async () => {
+      const fetchMock = jest
+        .spyOn(global, 'fetch' as any)
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 400,
+          json: () =>
+            Promise.resolve({
+              error: { code: 100, message: 'nonexisting field' },
+            }),
+        } as any)
+        .mockResolvedValueOnce({
+          ok: true,
+          json: () => Promise.resolve({ id: '106', quality_rating: 'YELLOW' }),
+        } as any);
+
+      await expect(svc.getMessagingHealth('tok', '106')).resolves.toEqual({
+        qualityRating: 'YELLOW',
+        messagingLimit: null,
+        limitFieldSupported: false,
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock.mock.calls[0][0]).toBe(`${V}/106?fields=${FIELDS}`);
+      expect(fetchMock.mock.calls[1][0]).toBe(`${V}/106?fields=quality_rating`);
+    });
+
+    it('throws MetaGraphError on a 500 without retrying', async () => {
+      const fetchMock = jest.spyOn(global, 'fetch' as any).mockResolvedValue({
+        ok: false,
+        status: 500,
+        json: () => Promise.resolve({ error: { code: 1, message: 'boom' } }),
+      } as any);
+
+      const err = await svc
+        .getMessagingHealth('tok', '106')
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(MetaGraphError);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('throws when the retry fails too', async () => {
+      const fetchMock = jest.spyOn(global, 'fetch' as any).mockResolvedValue({
+        ok: false,
+        status: 400,
+        json: () => Promise.resolve({ error: { code: 100, message: 'nope' } }),
+      } as any);
+
+      await expect(svc.getMessagingHealth('tok', '106')).rejects.toBeInstanceOf(
+        MetaGraphError,
+      );
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+  });
 });
 
 describe('WhatsAppService.listMessageTemplates', () => {

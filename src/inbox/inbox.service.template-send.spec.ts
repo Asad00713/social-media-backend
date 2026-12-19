@@ -5,12 +5,15 @@
 // the adapter is a stub, so no request can leave this spec.
 import { HttpException, Logger } from '@nestjs/common';
 
-// No real request may leave a test: both fetches are stubbed.
+// No real request may leave a test: both fetches are stubbed, and undici's
+// calls are counted on a plain counter (restoreAllMocks can't wipe it).
+const mockUndiciCalls = { n: 0 };
 jest.mock('undici', () => ({
   ...jest.requireActual<typeof import('undici')>('undici'),
-  fetch: jest.fn(() =>
-    Promise.reject(new Error('undici fetch is stubbed in this spec')),
-  ),
+  fetch: () => {
+    mockUndiciCalls.n++;
+    return Promise.reject(new Error('undici fetch is stubbed in this spec'));
+  },
 }));
 
 interface UpdateLog {
@@ -23,11 +26,25 @@ const script: {
   /** Result of a select, by its projected column names. */
   onSelect: (keys: string[]) => Array<Record<string, unknown>>;
   failLastSent: boolean;
+  /** The conversation already has an item (false: a chat we are starting). */
+  hasItems: boolean;
+  /** What the read inside the send lock (the 2nd one) sees; null = as hasItems. */
+  hasItemsInLock: boolean | null;
+  /** The stored opt-in of the contact, if any. */
+  consent: { at: Date; byUserId: string | null } | null;
+  /** The Business app contact's full name, if the number is a contact. */
+  contactName: string | null;
 } = {
   channel: {},
   onSelect: () => [],
   failLastSent: false,
+  hasItems: true,
+  hasItemsInLock: null,
+  consent: null,
+  contactName: null,
 };
+/** Selects the new-chat rules make, by their projection. */
+const newChatReads: string[][] = [];
 
 function chain(
   result: () => unknown,
@@ -63,6 +80,25 @@ jest.mock('../drizzle/db', () => ({
   db: {
     select: jest.fn((fields?: object) => {
       const keys = Object.keys(fields ?? {});
+      if (keys.join() === 'itemId') {
+        newChatReads.push(keys);
+        const nth = newChatReads.filter((k) => k.join() === 'itemId').length;
+        const has =
+          nth >= 2 && script.hasItemsInLock !== null
+            ? script.hasItemsInLock
+            : script.hasItems;
+        return chain(() => (has ? [{ itemId: 'item-1' }] : []));
+      }
+      if (keys.join() === 'at,byUserId') {
+        newChatReads.push(keys);
+        return chain(() => (script.consent ? [script.consent] : []));
+      }
+      if (keys.join() === 'fullName') {
+        newChatReads.push(keys);
+        return chain(() =>
+          script.contactName ? [{ fullName: script.contactName }] : [],
+        );
+      }
       return chain(() => script.onSelect(keys));
     }),
     update: jest.fn(() => {
@@ -179,6 +215,7 @@ function build() {
   };
   const dispatcher = { getDm: jest.fn(() => adapter), supportsDm: jest.fn() };
   const sync = { syncThread: jest.fn(() => Promise.resolve({})) };
+  const resync = { enqueue: jest.fn(() => Promise.resolve(undefined)) };
   const settings = {
     get: jest.fn(() =>
       Promise.resolve({ ...DEFAULT_INBOX_SETTINGS, markDoneOnReply: true }),
@@ -193,7 +230,7 @@ function build() {
     {} as never,
     { countsChanged: jest.fn() } as never,
     sync as never,
-    { enqueue: jest.fn(() => Promise.resolve(undefined)) } as never,
+    resync as never,
     settings as never,
     { newInbound: jest.fn() } as never,
     new SendLockService(new FakeSendLockRedis()),
@@ -210,7 +247,7 @@ function build() {
     Promise.resolve({ id: 'new-row', threadKey: THREAD }),
   );
   i.stampAuthor = jest.fn(() => Promise.resolve(undefined));
-  return { service, adapter, upsertDm: i.upsertDm };
+  return { service, adapter, sync, resync, upsertDm: i.upsertDm };
 }
 
 async function failureOf(p: Promise<unknown>): Promise<unknown> {
@@ -228,9 +265,15 @@ const bodyOf = (e: unknown): Record<string, unknown> => {
 };
 
 beforeEach(() => {
+  mockUndiciCalls.n = 0;
   updates.length = 0;
+  newChatReads.length = 0;
   script.failLastSent = false;
   script.onSelect = () => [];
+  script.hasItems = true;
+  script.hasItemsInLock = null;
+  script.consent = null;
+  script.contactName = null;
   script.channel = {
     id: CH,
     workspaceId: WS,
@@ -244,7 +287,10 @@ beforeEach(() => {
     .spyOn(global, 'fetch')
     .mockRejectedValue(new Error('global fetch is stubbed in this spec'));
 });
-afterEach(() => jest.restoreAllMocks());
+afterEach(() => {
+  jest.restoreAllMocks();
+  expect(mockUndiciCalls.n).toBe(0);
+});
 
 describe('sendDmTemplate: finding the template', () => {
   it('finds a row stored on another number of the same WABA, by the channel WABA and never the channel', async () => {
@@ -718,5 +764,209 @@ describe('sendDmTemplate: Meta refuses', () => {
       status: 502,
       body: { code: 'PLATFORM_ERROR', retryable: true },
     });
+  });
+});
+
+describe('sendDmTemplate: a chat we start (no item yet)', () => {
+  const PK_THREAD = `${CH}:1010:923001234567`;
+  const PK_CREATED = { ...CREATED, conversationId: '1010:923001234567' };
+  const CONSENT = { at: AT, byUserId: USER };
+  type Internal = { finishDmSend: (...a: unknown[]) => Promise<unknown> };
+  const recipientOf = (c: ReturnType<typeof build>): unknown =>
+    (
+      (c.upsertDm.mock.calls[0] as unknown[])[0] as {
+        metadata: Record<string, unknown>;
+      }
+    ).metadata.recipient;
+
+  it('with no opt-in on record is 422 CONSENT_REQUIRED: no lock, no Meta call, no row', async () => {
+    script.hasItems = false;
+    const lock = jest.spyOn(SendLockService.prototype, 'withSendLock');
+    const c = build();
+    const err = await failureOf(
+      c.service.sendDmTemplate(WS, USER, PK_THREAD, {
+        templateId: TPL,
+        values: VALUES,
+      }),
+    );
+    expect((err as HttpException).getStatus()).toBe(422);
+    expect(bodyOf(err)).toEqual({
+      statusCode: 422,
+      code: 'CONSENT_REQUIRED',
+      message: 'Confirm this person agreed to get WhatsApp messages from you.',
+    });
+    expect(c.adapter.sendTemplateDm).not.toHaveBeenCalled();
+    expect(lock).not.toHaveBeenCalled();
+    expect(c.upsertDm).not.toHaveBeenCalled();
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it('a BSUID thread with no item and no opt-in is refused the same way', async () => {
+    script.hasItems = false;
+    const c = build();
+    const err = await failureOf(
+      c.service.sendDmTemplate(WS, USER, `${CH}:1010:US.7`, {
+        templateId: TPL,
+        values: VALUES,
+      }),
+    );
+    expect(bodyOf(err)).toMatchObject({ code: 'CONSENT_REQUIRED' });
+    expect(c.adapter.sendTemplateDm).not.toHaveBeenCalled();
+  });
+
+  it('an AUTHENTICATION template is still 422 send.authentication, before the opt-in check', async () => {
+    script.hasItems = false;
+    byId.mockResolvedValue({ ...ORDER, category: 'AUTHENTICATION' });
+    const c = build();
+    const err = await failureOf(
+      c.service.sendDmTemplate(WS, USER, PK_THREAD, { templateId: TPL }),
+    );
+    expect((err as HttpException).getStatus()).toBe(422);
+    expect(bodyOf(err)).toMatchObject({
+      code: 'VALIDATION_FAILED',
+      details: {
+        issues: [{ path: 'templateId', rule: 'send.authentication' }],
+      },
+    });
+    expect(c.adapter.sendTemplateDm).not.toHaveBeenCalled();
+    expect(newChatReads).toEqual([]);
+  });
+
+  it('with an opt-in it sends and names the recipient: +number and the Business app name', async () => {
+    script.hasItems = false;
+    script.consent = CONSENT;
+    script.contactName = 'Pablo Morales';
+    const c = build();
+    c.adapter.sendTemplateDm.mockResolvedValueOnce(PK_CREATED);
+    const finish = jest.spyOn(c.service as unknown as Internal, 'finishDmSend');
+    await c.service.sendDmTemplate(WS, USER, PK_THREAD, {
+      templateId: TPL,
+      values: VALUES,
+    });
+    expect(c.adapter.sendTemplateDm).toHaveBeenCalledTimes(1);
+    expect(recipientOf(c)).toEqual({
+      handle: '+923001234567',
+      name: 'Pablo Morales',
+    });
+    expect(finish.mock.calls[0][2]).toMatchObject({
+      channelId: CH,
+      conversationId: '1010:923001234567',
+    });
+  });
+
+  it('a number that is not a Business app contact is named by its number alone', async () => {
+    script.hasItems = false;
+    script.consent = CONSENT;
+    const c = build();
+    c.adapter.sendTemplateDm.mockResolvedValueOnce(PK_CREATED);
+    await c.service.sendDmTemplate(WS, USER, PK_THREAD, {
+      templateId: TPL,
+      values: VALUES,
+    });
+    expect(recipientOf(c)).toEqual({ handle: '+923001234567', name: null });
+  });
+
+  it('a chat a teammate started while we waited for the lock is 409 CHAT_ALREADY_STARTED: no Meta call, no row', async () => {
+    script.hasItems = false;
+    script.hasItemsInLock = true;
+    script.consent = CONSENT;
+    const c = build();
+    const err = await failureOf(
+      c.service.sendDmTemplate(WS, USER, PK_THREAD, {
+        templateId: TPL,
+        values: VALUES,
+      }),
+    );
+    expect((err as HttpException).getStatus()).toBe(409);
+    expect(bodyOf(err)).toEqual({
+      statusCode: 409,
+      code: 'CHAT_ALREADY_STARTED',
+      message: 'A teammate just messaged this person. Open the chat.',
+    });
+    expect(c.adapter.sendTemplateDm).not.toHaveBeenCalled();
+    expect(c.upsertDm).not.toHaveBeenCalled();
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it('a new chat nobody else started still sends exactly once', async () => {
+    script.hasItems = false;
+    script.hasItemsInLock = false;
+    script.consent = CONSENT;
+    const c = build();
+    c.adapter.sendTemplateDm.mockResolvedValueOnce(PK_CREATED);
+    await c.service.sendDmTemplate(WS, USER, PK_THREAD, {
+      templateId: TPL,
+      values: VALUES,
+    });
+    expect(c.adapter.sendTemplateDm).toHaveBeenCalledTimes(1);
+    expect(newChatReads.filter((k) => k.join() === 'itemId')).toHaveLength(2);
+  });
+
+  it('a thread with an item needs no opt-in and stores no recipient, as before', async () => {
+    script.hasItems = true;
+    const c = build();
+    await c.service.sendDmTemplate(WS, USER, THREAD, {
+      templateId: TPL,
+      values: VALUES,
+    });
+    expect(c.adapter.sendTemplateDm).toHaveBeenCalledTimes(1);
+    expect(recipientOf(c)).toBeUndefined();
+    expect(newChatReads).toEqual([['itemId']]);
+  });
+});
+
+describe('sendDmTemplate: the conversation Meta delivered to', () => {
+  // Typed without Brazil's ninth digit; Meta answers with the canonical wa_id.
+  const TYPED = `${CH}:1010:551187654321`;
+  const CANONICAL = { ...CREATED, conversationId: '1010:5511987654321' };
+  type Internal = { finishDmSend: (...a: unknown[]) => Promise<unknown> };
+
+  it('stores, syncs and answers with the canonical conversation, not the typed one', async () => {
+    script.hasItems = false;
+    script.consent = { at: AT, byUserId: USER };
+    const c = build();
+    c.adapter.sendTemplateDm.mockResolvedValueOnce(CANONICAL);
+    const finish = jest.spyOn(c.service as unknown as Internal, 'finishDmSend');
+    await c.service.sendDmTemplate(WS, USER, TYPED, {
+      templateId: TPL,
+      values: VALUES,
+    });
+    // Sent to what was typed; Meta decides where it lands.
+    expect((c.adapter.sendTemplateDm.mock.calls[0] as unknown[])[1]).toBe(
+      '1010:551187654321',
+    );
+    const row = (c.upsertDm.mock.calls[0] as unknown[])[0] as {
+      conversationId: string;
+      metadata: { recipient: unknown };
+    };
+    expect(row.conversationId).toBe('1010:5511987654321');
+    expect(row.metadata.recipient).toEqual({
+      handle: '+5511987654321',
+      name: null,
+    });
+    expect(finish.mock.calls[0][2]).toMatchObject({
+      conversationId: '1010:5511987654321',
+    });
+  });
+
+  it('with no row recorded, the resync it queues is for the canonical thread', async () => {
+    const c = build();
+    c.upsertDm.mockResolvedValueOnce(null);
+    c.adapter.sendTemplateDm.mockResolvedValueOnce(CANONICAL);
+    const res = (await c.service.sendDmTemplate(WS, USER, TYPED, {
+      templateId: TPL,
+      values: VALUES,
+    })) as { id: string };
+    expect(res.id).toBeDefined();
+    expect(c.resync.enqueue).toHaveBeenCalledWith(
+      WS,
+      `${CH}:1010:5511987654321`,
+      expect.objectContaining({ kind: 'outbound' }),
+    );
+    expect(c.resync.enqueue).not.toHaveBeenCalledWith(
+      WS,
+      TYPED,
+      expect.anything(),
+    );
   });
 });

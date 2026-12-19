@@ -42,6 +42,9 @@ import { WhatsAppEchoIngestService } from './services/whatsapp-echo-ingest.servi
 import { WhatsAppContactsIngestService } from './services/whatsapp-contacts-ingest.service';
 import { WhatsAppHistoryIngestService } from './services/whatsapp-history-ingest.service';
 import { WhatsAppContactsRepository } from './repositories/whatsapp-contacts.repository';
+import { WhatsAppContactConsentsRepository } from './repositories/whatsapp-contact-consents.repository';
+import { WhatsAppNewMessageController } from './whatsapp-new-message/whatsapp-new-message.controller';
+import { WhatsAppNewMessageService } from './whatsapp-new-message/whatsapp-new-message.service';
 import { WhatsAppDeliveryStatusService } from './services/whatsapp-delivery-status.service';
 import { InboxPollProcessor } from './processors/inbox-poll.processor';
 import { InboxPollScheduler } from './schedulers/inbox-poll.scheduler';
@@ -122,6 +125,7 @@ import { BillingModule } from '../billing/billing.module';
     InboxAdminController,
     InboxSettingsController,
     WebhooksController,
+    WhatsAppNewMessageController,
     ...CONVERSATION_API_CONTROLLERS,
     ...MESSAGING_CONTROLLERS,
   ],
@@ -160,6 +164,8 @@ import { BillingModule } from '../billing/billing.module';
     WhatsAppContactsIngestService,
     WhatsAppHistoryIngestService,
     WhatsAppContactsRepository,
+    WhatsAppContactConsentsRepository,
+    WhatsAppNewMessageService,
     WhatsAppDeliveryStatusService,
     WhatsAppIngestProcessor,
     WhatsAppHistoryProcessor,

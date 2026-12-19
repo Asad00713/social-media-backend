@@ -70,6 +70,8 @@ import {
   findTemplateById,
 } from '../whatsapp-templates/whatsapp-template-lookup';
 import { whatsappMessageTemplates } from '../drizzle/schema/whatsapp-templates.schema';
+import { whatsappContacts } from '../drizzle/schema/whatsapp-contacts.schema';
+import { findConsent } from './repositories/whatsapp-contact-consents.repository';
 import type { WhatsAppMessageTemplate } from '../drizzle/schema/whatsapp-templates.schema';
 import { isMetaGraphError } from '../channels/services/meta-graph';
 import { formatTemplateDate } from '../whatsapp-templates/lib/template-dates';
@@ -460,6 +462,10 @@ export async function findOurPostIdRows(
 
 const errMsg = (err: unknown): string =>
   err instanceof Error ? err.message : String(err);
+
+/** A WhatsApp conversation `<pnid>:<contactKey>`'s contact key (digits or a BSUID). */
+const lastSegmentOf = (conversationId: string): string =>
+  conversationId.slice(conversationId.lastIndexOf(':') + 1);
 
 interface IngestFingerprint {
   threadKey: string | null;
@@ -3660,6 +3666,21 @@ export class InboxService {
       });
     }
 
+    // A chat we start (no item of this conversation at all, imported or echoed
+    // ones included) needs the person's opt-in on record. Checked before any
+    // Meta call and before the send lock, so a refusal sends nothing.
+    const isNewThread = !(await this.hasDmItems(
+      workspaceId,
+      channelId,
+      conversationId,
+    ));
+    if (
+      isNewThread &&
+      !(await findConsent(db, channelId, lastSegmentOf(conversationId)))
+    ) {
+      throw templateError('CONSENT_REQUIRED');
+    }
+
     // A legacy body carries no values: a template without variables compiles
     // to no components, one with variables is refused here, naming them.
     const values: TemplateSendValues = input.values ?? { variables: [] };
@@ -3676,6 +3697,15 @@ export class InboxService {
       `${channelId}:${conversationId}`,
       userId,
       async () => {
+        // A double submit, or a teammate, may have started this chat while we
+        // waited for the lock: a second first template is a second billed
+        // message. Refuse before any Meta call.
+        if (
+          isNewThread &&
+          (await this.hasDmItems(workspaceId, channelId, conversationId))
+        ) {
+          throw templateError('CHAT_ALREADY_STARTED');
+        }
         const created = await this.sendStep(async () => {
           try {
             // The stored row's language: Meta matches `en_US`, never `en-US`.
@@ -3704,6 +3734,11 @@ export class InboxService {
           (await this.afterDelivery('DM identity read', () =>
             this.loadMyDmIdentity(channelId),
           )) ?? dmIdentityOfChannel(channel);
+        // A new chat names its recipient until they write back. The number
+        // is Meta's canonical one, the conversation the message is stored in.
+        const recipient = isNewThread
+          ? await this.recipientOfNewChat(channelId, created.conversationId)
+          : null;
 
         const newRow = await this.afterDelivery('DM row write', () =>
           this.upsertDm({
@@ -3727,6 +3762,7 @@ export class InboxService {
                 at: created.platformCreatedAt.toISOString(),
                 error: null,
               },
+              ...(recipient ? { recipient } : {}),
             },
           }),
         );
@@ -3748,13 +3784,64 @@ export class InboxService {
 
     void this.emitCounts(workspaceId);
 
+    // The conversation Meta delivered to, not the one typed: a number typed
+    // without Brazil's ninth digit lands in Meta's canonical wa_id, and that is
+    // the thread to sync and answer with.
     return this.finishDmSend(workspaceId, userId, {
       channelId,
-      conversationId,
+      conversationId: created.conversationId,
       created,
       newRow,
       myIdentity,
     });
+  }
+
+  /** Whether any item of this DM conversation is stored, imported ones too. */
+  private async hasDmItems(
+    workspaceId: string,
+    channelId: number,
+    conversationId: string,
+  ): Promise<boolean> {
+    const [row] = await db
+      .select({ itemId: inboxItems.id })
+      .from(inboxItems)
+      .where(
+        and(
+          eq(inboxItems.workspaceId, workspaceId),
+          eq(inboxItems.channelId, channelId),
+          eq(inboxItems.conversationId, conversationId),
+        ),
+      )
+      .limit(1);
+    return row !== undefined;
+  }
+
+  /**
+   * Who a new WhatsApp chat is with: `+<digits>` and the Business app's
+   * contact name, when the number is a live contact. A failed read never
+   * fails the delivered send (I1): the chat is named by its number.
+   */
+  private async recipientOfNewChat(
+    channelId: number,
+    conversationId: string,
+  ): Promise<{ handle: string; name: string | null }> {
+    const key = lastSegmentOf(conversationId);
+    const handle = /^\d+$/.test(key) ? `+${key}` : key;
+    const saved = await this.afterDelivery('recipient name read', async () => {
+      const [row] = await db
+        .select({ fullName: whatsappContacts.fullName })
+        .from(whatsappContacts)
+        .where(
+          and(
+            eq(whatsappContacts.channelId, channelId),
+            eq(whatsappContacts.contactKey, key),
+            isNull(whatsappContacts.removedAt),
+          ),
+        )
+        .limit(1);
+      return row ?? null;
+    });
+    return { handle, name: saved?.fullName?.trim() || null };
   }
 
   /**

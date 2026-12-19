@@ -71,6 +71,9 @@ type FactsRow = {
   inbound_name: string | null;
   inbound_avatar: string | null;
   inbound_platform_id: string | null;
+  /** A first WhatsApp template's recipient (rcp): null once nothing carries one. */
+  recipient_handle: string | null;
+  recipient_name: string | null;
   latest_outbound_author: string | null;
   /** Discord guild facts (dg): null for a DM or an item stored before them. */
   discord_guild_id: string | null;
@@ -304,6 +307,20 @@ export class ConversationSyncService {
          ORDER BY is_hidden, platform_created_at DESC, id DESC
          LIMIT 1
       ),
+      -- Who a new chat was started with: the latest of OUR items that names
+      -- its recipient (a first WhatsApp template). It only fills in what no
+      -- inbound row says: the customer's own row always wins.
+      rcp AS (
+        SELECT NULLIF(btrim(metadata->'recipient'->>'handle'), '') AS recipient_handle,
+               NULLIF(btrim(metadata->'recipient'->>'name'), '') AS recipient_name
+          FROM inbox_items
+         WHERE workspace_id = ${workspaceId}::uuid AND thread_key = ${threadKey}
+           AND from_me
+           AND jsonb_typeof(metadata) = 'object'
+           AND metadata ? 'recipient'
+         ORDER BY platform_created_at DESC, id DESC
+         LIMIT 1
+      ),
       lo AS (
         SELECT authored_by_user_id AS latest_outbound_author
           FROM inbox_items
@@ -331,11 +348,12 @@ export class ConversationSyncService {
                   i.platform_created_at DESC, i.id DESC
          LIMIT 1
       )
-      SELECT agg.*, latest.*, snap.*, inb.*, lo.*, dg.*
+      SELECT agg.*, latest.*, snap.*, inb.*, rcp.*, lo.*, dg.*
         FROM agg
         LEFT JOIN latest ON true
         LEFT JOIN snap ON true
         LEFT JOIN inb ON true
+        LEFT JOIN rcp ON true
         LEFT JOIN lo ON true
         LEFT JOIN dg ON true
     `);
@@ -415,9 +433,14 @@ export class ConversationSyncService {
       type: f.latest_type!,
       platformPostId: f.latest_platform_post_id,
     });
-    const participantName = kind === 'comment_thread' ? null : f.inbound_name;
+    // A chat we started (a first WhatsApp template) has no inbound row yet:
+    // its recipient names it until the customer writes back.
+    const participantName =
+      kind === 'comment_thread' ? null : (f.inbound_name ?? f.recipient_name);
     const participantHandle =
-      kind === 'comment_thread' ? null : f.inbound_handle;
+      kind === 'comment_thread'
+        ? null
+        : (f.inbound_handle ?? f.recipient_handle);
     // A Discord guild channel holds many people: once its channel name is
     // known it is titled by the channel (`#general · Acme`). Without a channel
     // name (an item stored before names were kept, or a guild name alone) it
