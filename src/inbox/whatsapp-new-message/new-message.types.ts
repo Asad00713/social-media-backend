@@ -27,7 +27,8 @@ export interface WaContactItem {
   key: string;
   name: string | null;
   phone: string | null;
-  source: 'inbox' | 'business_app';
+  /** For `contacts`, `key` is the saved contact's id. */
+  source: 'inbox' | 'business_app' | 'contacts';
   conversationId: string | null;
 }
 
