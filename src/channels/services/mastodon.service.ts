@@ -1651,15 +1651,27 @@ export class MastodonService {
     let first: { id: string; content?: string; created_at: string } | null =
       null;
     let replyTo = conversation.last_status.id;
+    let sentFiles = 0;
     for (let g = 0; g < groups.length; g++) {
       const body = g === 0 ? statusBody || mentions : mentions;
-      const posted = await this.postDirectStatus(
-        instanceUrl,
-        channel.accessToken,
-        { status: body, inReplyToId: replyTo, mediaIds: groups[g] },
-      );
+      let posted: { id: string; content?: string; created_at: string };
+      try {
+        posted = await this.postDirectStatus(instanceUrl, channel.accessToken, {
+          status: body,
+          inReplyToId: replyTo,
+          mediaIds: groups[g],
+        });
+      } catch (err) {
+        if (!first) throw err;
+        // Part of it is out: say exactly how much, not a bare failure.
+        const reason = err instanceof Error ? err.message : String(err);
+        throw new BadRequestException(
+          `Mastodon sent the message with ${sentFiles} of ${mediaIds.length} files, then refused the rest: ${reason.replace(/^Failed to send Mastodon DM with attachments: /, '')}`,
+        );
+      }
       first ??= posted;
       replyTo = posted.id;
+      sentFiles += groups[g].length;
     }
 
     return {

@@ -153,6 +153,35 @@ describe('Telegram voice notes', () => {
   });
 });
 
+describe('Telegram voice notes, converted before anything goes', () => {
+  it('sends nothing when a later voice note cannot be converted', async () => {
+    mockedFetch.mockImplementation(() =>
+      Promise.resolve(new Response('bytes')),
+    );
+    const sendPhoto = jest.fn();
+    const sendVoice = jest.fn();
+    const notes = voiceNotes();
+    notes.toOggOpus.mockRejectedValue(
+      new BadRequestException('This voice note could not be read.'),
+    );
+    const adapter = new TelegramDmAdapter(
+      {
+        forToken: () => ({ sendPhoto, sendVoice }),
+      } as unknown as TelegramService,
+      notes as unknown as VoiceNoteService,
+    );
+
+    await expect(
+      adapter.sendDmWithAttachments(channel('telegram'), '42', '', [
+        { kind: 'image', url: 'https://r2/a.jpg', contentType: 'image/jpeg' },
+        voiceNote,
+      ]),
+    ).rejects.toThrow(/could not be read/);
+    expect(sendPhoto).not.toHaveBeenCalled();
+    expect(sendVoice).not.toHaveBeenCalled();
+  });
+});
+
 describe('Instagram documents', () => {
   function igAdapter() {
     const sendDirectAttachmentMessage = jest.fn().mockResolvedValue({
@@ -179,6 +208,21 @@ describe('Instagram documents', () => {
     expect(argOf(sendDirectAttachmentMessage, 0, 3)).toEqual({
       kind: 'file',
       url: 'https://r2/menu.pdf',
+    });
+  });
+
+  it('knows a PDF by its .pdf name when the type is unknown (a scheduled send)', async () => {
+    const { adapter, sendDirectAttachmentMessage } = igAdapter();
+    await adapter.sendDmWithAttachments(channel('instagram'), '1010:9', '', [
+      {
+        kind: 'file',
+        url: 'https://r2/inbox/files/ws/u/1-Price%20List.PDF',
+        contentType: 'application/octet-stream',
+      },
+    ]);
+    expect(argOf(sendDirectAttachmentMessage, 0, 3)).toEqual({
+      kind: 'file',
+      url: 'https://r2/inbox/files/ws/u/1-Price%20List.PDF',
     });
   });
 

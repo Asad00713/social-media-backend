@@ -1,6 +1,14 @@
 import { createHash } from 'crypto';
-import { fetchPublicMedia } from '../common/net/public-fetch';
-import { transcodeToOggOpus } from './audio-tools';
+import {
+  BadRequestException,
+  InternalServerErrorException,
+} from '@nestjs/common';
+import { ATTACHMENT_TOO_LARGE } from '../common/net/attachment-refusal';
+import {
+  fetchPublicMedia,
+  UnsafeMediaUrlError,
+} from '../common/net/public-fetch';
+import { RecordingUnreadableError, transcodeToOggOpus } from './audio-tools';
 import type { CloudflareR2Service } from './cloudflare-r2.service';
 import { VOICE_OGG_PREFIX, VoiceNoteService } from './voice-note.service';
 
@@ -84,15 +92,27 @@ describe('VoiceNoteService.ensureOggUrl', () => {
     expect(r2.putObject).not.toHaveBeenCalled();
   });
 
-  it('says the voice note could not be converted when ffmpeg fails, and stores nothing', async () => {
+  it('stores nothing when the conversion fails', async () => {
     const { service, r2 } = make();
     mockedFetch.mockResolvedValue(new Response(new Uint8Array(WAV)));
     mockedTranscode.mockRejectedValue(new Error('ffmpeg is not installed'));
 
-    await expect(service.ensureOggUrl(WAV_URL)).rejects.toThrow(
-      /voice note could not be converted: ffmpeg is not installed/i,
+    await expect(service.ensureOggUrl(WAV_URL)).rejects.toBeInstanceOf(
+      InternalServerErrorException,
     );
     expect(r2.putObject).not.toHaveBeenCalled();
+  });
+
+  it('turns a too-large or unreachable recording into the plain attachment 400', async () => {
+    const { service } = make();
+    mockedFetch.mockRejectedValue(
+      new UnsafeMediaUrlError('over the cap', 'too_large'),
+    );
+    const err: unknown = await service
+      .ensureOggUrl(WAV_URL)
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(BadRequestException);
+    expect((err as Error).message).toBe(ATTACHMENT_TOO_LARGE);
   });
 });
 
@@ -104,11 +124,25 @@ describe('VoiceNoteService.toOggOpus', () => {
     expect(out.equals(OGG)).toBe(true);
   });
 
-  it('wraps a failure in a message the sender can read', async () => {
+  it('calls a recording ffmpeg cannot read the sender’s problem (400), without ffmpeg’s own output', async () => {
     const { service } = make();
-    mockedTranscode.mockRejectedValue(new Error('Invalid data'));
-    await expect(service.toOggOpus(WAV)).rejects.toThrow(
-      /voice note could not be converted: Invalid data/i,
+    mockedTranscode.mockRejectedValue(
+      new RecordingUnreadableError('Invalid data found in /tmp/voice-123'),
+    );
+    const err: unknown = await service.toOggOpus(WAV).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(BadRequestException);
+    expect((err as Error).message).toBe(
+      'This voice note could not be read. Record it again and send it.',
+    );
+  });
+
+  it('calls a missing ffmpeg or a timeout a server fault (500), not the sender’s', async () => {
+    const { service } = make();
+    mockedTranscode.mockRejectedValue(new Error('ffmpeg is not installed'));
+    const err: unknown = await service.toOggOpus(WAV).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(InternalServerErrorException);
+    expect((err as Error).message).toBe(
+      'This voice note could not be converted right now. Try again in a moment.',
     );
   });
 });

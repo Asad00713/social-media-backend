@@ -2,12 +2,14 @@ import { createHash } from 'crypto';
 import {
   BadRequestException,
   Injectable,
+  InternalServerErrorException,
   Logger,
   OnModuleInit,
 } from '@nestjs/common';
 import { spawn } from 'child_process';
+import { attachmentRefusal } from '../common/net/attachment-refusal';
 import { fetchPublicMedia } from '../common/net/public-fetch';
-import { transcodeToOggOpus } from './audio-tools';
+import { RecordingUnreadableError, transcodeToOggOpus } from './audio-tools';
 import { CloudflareR2Service } from './cloudflare-r2.service';
 import { WorkSlots } from './image-slots';
 
@@ -59,10 +61,17 @@ export class VoiceNoteService implements OnModuleInit {
           ffmpegPath: this.ffmpegPath,
         });
       } catch (error) {
-        throw new BadRequestException(
-          `This voice note could not be converted: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
+        // ffmpeg's own words (and the temp path in them) go to the log only.
+        const reason = error instanceof Error ? error.message : String(error);
+        this.logger.warn(`Voice note conversion failed: ${reason}`);
+        if (error instanceof RecordingUnreadableError) {
+          throw new BadRequestException(
+            'This voice note could not be read. Record it again and send it.',
+          );
+        }
+        // A missing ffmpeg or a timeout is the server's fault, and may pass.
+        throw new InternalServerErrorException(
+          'This voice note could not be converted right now. Try again in a moment.',
         );
       }
     });
@@ -84,7 +93,12 @@ export class VoiceNoteService implements OnModuleInit {
   }
 
   private async download(url: string): Promise<Buffer> {
-    const res = await fetchPublicMedia(url, { maxBytes: MAX_VOICE_BYTES });
+    let res: Response;
+    try {
+      res = await fetchPublicMedia(url, { maxBytes: MAX_VOICE_BYTES });
+    } catch (err) {
+      throw attachmentRefusal(err) ?? err;
+    }
     if (!res.ok) {
       throw new BadRequestException(
         `This voice note could not be downloaded to convert it (HTTP ${res.status})`,

@@ -12,8 +12,10 @@ import type {
 export const INSTAGRAM_PDF_ONLY =
   'Instagram only takes PDF documents. Send this file as a PDF, or share a link to it.';
 
-const isPdf = (contentType: string): boolean =>
-  /^application\/pdf(;.*)?$/i.test(contentType.trim());
+/** By its type, or by its `.pdf` name when the type is unknown (a scheduled send stores none). */
+const isPdf = (contentType: string, url: string): boolean =>
+  /^application\/pdf(;.*)?$/i.test(contentType.trim()) ||
+  /\.pdf$/i.test(new URL(url, 'https://x').pathname);
 
 /**
  * Instagram Direct DM adapter.
@@ -80,7 +82,9 @@ export class InstagramDmAdapter implements PlatformDmAdapter {
     }
     // Instagram takes a document only as a PDF ("file" attachment). Refuse
     // any other before the first message goes, so nothing half-sends.
-    if (attachments.some((a) => a.kind === 'file' && !isPdf(a.contentType))) {
+    if (
+      attachments.some((a) => a.kind === 'file' && !isPdf(a.contentType, a.url))
+    ) {
       throw new BadRequestException(INSTAGRAM_PDF_ONLY);
     }
     const mapKind = (

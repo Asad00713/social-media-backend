@@ -120,6 +120,24 @@ describe('MastodonService.sendDirectMessageWithAttachments — more than four fi
     expect(res.platformItemId).toBe('s1');
   });
 
+  it('says how many files went when a later status is refused', async () => {
+    const ok = global.fetch as jest.Mock;
+    const real = ok.getMockImplementation()!;
+    ok.mockImplementation((url: string, init?: RequestInit) =>
+      statuses.length === 1
+        ? Promise.resolve({
+            ok: false,
+            text: () => Promise.resolve('429 Too many requests'),
+          } as Response)
+        : (real(url, init) as Promise<Response>),
+    );
+    await expect(
+      service.sendDirectMessageWithAttachments(channel, 'c1', 'hi', files(6)),
+    ).rejects.toThrow(
+      'Mastodon sent the message with 4 of 6 files, then refused the rest: 429 Too many requests',
+    );
+  });
+
   it('uploads every file before posting any status, so a bad file sends nothing', async () => {
     (service.uploadMedia as jest.Mock).mockImplementation(
       (_i: string, _t: string, url: string) =>

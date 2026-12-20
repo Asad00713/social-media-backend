@@ -40,6 +40,14 @@ export const TRANSCODE_TIMEOUT_MS = 30_000;
 /** WhatsApp's audio cap. A voice note that converts larger than this is not one. */
 export const MAX_OGG_BYTES = 16 * 1024 * 1024;
 
+/** ffmpeg ran and could not read the input: the recording is at fault, not the server. */
+export class RecordingUnreadableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RecordingUnreadableError';
+  }
+}
+
 export interface TranscodeDeps {
   spawn?: typeof nodeSpawn;
   ffmpegPath?: string;
@@ -64,8 +72,8 @@ export async function transcodeToOggOpus(
     tmpdir(),
     `voice-${Date.now()}-${randomBytes(6).toString('hex')}`,
   );
-  await fs.writeFile(inputPath, input);
   try {
+    await fs.writeFile(inputPath, input);
     return await run(spawn, ffmpegPath, inputPath, timeoutMs);
   } finally {
     await fs.rm(inputPath, { force: true });
@@ -140,7 +148,7 @@ function run(
       if (failure) return finish(failure);
       if (code !== 0) {
         return finish(
-          new Error(
+          new RecordingUnreadableError(
             `ffmpeg could not read the recording: ${err.trim() || `exit code ${code}`}`,
           ),
         );

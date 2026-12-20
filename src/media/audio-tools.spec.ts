@@ -1,7 +1,11 @@
 import { EventEmitter } from 'events';
 import { existsSync, readFileSync } from 'fs';
 import { PassThrough } from 'stream';
-import { OGG_OPUS_OUTPUT_ARGS, transcodeToOggOpus } from './audio-tools';
+import {
+  OGG_OPUS_OUTPUT_ARGS,
+  RecordingUnreadableError,
+  transcodeToOggOpus,
+} from './audio-tools';
 
 /** A stand-in for the ffmpeg child: the test decides what it prints and how it ends. */
 function fakeFfmpeg() {
@@ -92,9 +96,11 @@ describe('transcodeToOggOpus', () => {
     ff.on((c) =>
       c.finish(1, Buffer.alloc(0), 'Invalid data found when processing input'),
     );
-    await expect(
-      transcodeToOggOpus(Buffer.from('junk'), { spawn: ff.spawn }),
-    ).rejects.toThrow(/Invalid data found/);
+    const err: unknown = await transcodeToOggOpus(Buffer.from('junk'), {
+      spawn: ff.spawn,
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(RecordingUnreadableError);
+    expect((err as Error).message).toMatch(/Invalid data found/);
   });
 
   it('fails when ffmpeg exits cleanly but writes nothing', async () => {
