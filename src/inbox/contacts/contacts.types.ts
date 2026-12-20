@@ -77,3 +77,13 @@ export interface ImportSummaryDto {
   unchanged: number;
   invalid: number;
 }
+
+/** The saved contacts holding any of the given phones or emails (the import preview). */
+export interface ContactMatchResponse {
+  matches: Array<{
+    contactId: string;
+    name: string | null;
+    phone: string | null;
+    email: string | null;
+  }>;
+}
