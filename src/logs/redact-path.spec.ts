@@ -118,4 +118,66 @@ describe('redactSensitivePath', () => {
       );
     });
   });
+
+  describe('Contacts search and export', () => {
+    const W = '0b6f7c1e-3a52-4f6e-9d1a-5c2e8f4a7b90';
+
+    it('redacts the search term of the contacts list', () => {
+      expect(
+        redactSensitivePath(`/inbox/workspaces/${W}/contacts?q=0300123`),
+      ).toBe(`/inbox/workspaces/${W}/contacts?q=[redacted]`);
+    });
+
+    it('redacts it wherever it sits among other params, and keeps them', () => {
+      expect(
+        redactSensitivePath(
+          `/inbox/workspaces/${W}/contacts?cursor=x&q=Ali&tag=VIP`,
+        ),
+      ).toBe(`/inbox/workspaces/${W}/contacts?cursor=x&q=[redacted]&tag=VIP`);
+      expect(
+        redactSensitivePath(`/inbox/workspaces/${W}/contacts?q=Ali&tag=VIP`),
+      ).toBe(`/inbox/workspaces/${W}/contacts?q=[redacted]&tag=VIP`);
+    });
+
+    it('redacts it on the export route too', () => {
+      expect(
+        redactSensitivePath(
+          `/inbox/workspaces/${W}/contacts/export?q=ali@x.co`,
+        ),
+      ).toBe(`/inbox/workspaces/${W}/contacts/export?q=[redacted]`);
+      expect(
+        redactSensitivePath(
+          `/inbox/workspaces/${W}/contacts/export?tag=VIP&q=0300123`,
+        ),
+      ).toBe(`/inbox/workspaces/${W}/contacts/export?tag=VIP&q=[redacted]`);
+    });
+
+    it('redacts it inside a message too (Nest spells the URL in a 404)', () => {
+      const msg = redactSensitivePath(
+        `Cannot GET /inbox/workspaces/${W}/contacts?q=+92300`,
+      );
+      expect(msg).toBe(
+        `Cannot GET /inbox/workspaces/${W}/contacts?q=[redacted]`,
+      );
+      expect(msg).not.toContain('92300');
+    });
+
+    it('leaves the tags route and a q-less list alone', () => {
+      expect(redactSensitivePath(`/inbox/workspaces/${W}/contacts/tags`)).toBe(
+        `/inbox/workspaces/${W}/contacts/tags`,
+      );
+      expect(
+        redactSensitivePath(`/inbox/workspaces/${W}/contacts?tag=VIP&limit=5`),
+      ).toBe(`/inbox/workspaces/${W}/contacts?tag=VIP&limit=5`);
+    });
+
+    it('does not touch a param that merely ends in q, or a q on other paths', () => {
+      expect(
+        redactSensitivePath(`/inbox/workspaces/${W}/contacts?faq=1&seq=2`),
+      ).toBe(`/inbox/workspaces/${W}/contacts?faq=1&seq=2`);
+      expect(redactSensitivePath(`/workspaces/${W}/posts?q=300`)).toBe(
+        `/workspaces/${W}/posts?q=300`,
+      );
+    });
+  });
 });

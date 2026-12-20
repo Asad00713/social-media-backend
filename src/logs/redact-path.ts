@@ -25,6 +25,8 @@ const TOKEN_IN_PATH: Array<[RegExp, string]> = [
     /(\/whatsapp\/channels\/\d+\/contacts\?(?:[^#\s]*&)?q=)[^&#\s]+/gi,
     '$1[redacted]',
   ],
+  // Contacts search and export: ?q= carries a name, email or number.
+  [/(\/contacts(?:\/export)?\?(?:[^#\s]*&)?q=)[^&#\s]+/gi, '$1[redacted]'],
 ];
 
 /** The request URL with every credential segment replaced by `[redacted]`. */
