@@ -107,6 +107,16 @@ describe('redactSensitivePath', () => {
       );
     });
 
+    it('redacts every search term, any key spelling, trailing slash too', () => {
+      expect(
+        redactSensitivePath(
+          '/inbox/workspaces/w1/whatsapp/channels/7/contacts/?q=300&limit=5&%51=0300',
+        ),
+      ).toBe(
+        '/inbox/workspaces/w1/whatsapp/channels/7/contacts/?q=[redacted]&limit=5&%51=[redacted]',
+      );
+    });
+
     it('leaves unrelated URLs alone', () => {
       expect(
         redactSensitivePath(
@@ -178,6 +188,138 @@ describe('redactSensitivePath', () => {
       expect(redactSensitivePath(`/workspaces/${W}/posts?q=300`)).toBe(
         `/workspaces/${W}/posts?q=300`,
       );
+    });
+
+    it('redacts every q when the query repeats it, and keeps the others', () => {
+      expect(
+        redactSensitivePath(`/inbox/workspaces/${W}/contacts?q=a&q=0300123`),
+      ).toBe(`/inbox/workspaces/${W}/contacts?q=[redacted]&q=[redacted]`);
+      expect(
+        redactSensitivePath(
+          `/inbox/workspaces/${W}/contacts?q=Ali&tag=VIP&q=0300123`,
+        ),
+      ).toBe(
+        `/inbox/workspaces/${W}/contacts?q=[redacted]&tag=VIP&q=[redacted]`,
+      );
+    });
+
+    it('redacts q first, in the middle and last', () => {
+      const base = `/inbox/workspaces/${W}/contacts`;
+      expect(redactSensitivePath(`${base}?q=Ali&a=1&b=2`)).toBe(
+        `${base}?q=[redacted]&a=1&b=2`,
+      );
+      expect(redactSensitivePath(`${base}?a=1&q=Ali&b=2`)).toBe(
+        `${base}?a=1&q=[redacted]&b=2`,
+      );
+      expect(redactSensitivePath(`${base}?a=1&b=2&q=Ali`)).toBe(
+        `${base}?a=1&b=2&q=[redacted]`,
+      );
+    });
+
+    it('redacts it behind a trailing slash, on the list and the export', () => {
+      expect(
+        redactSensitivePath(`/inbox/workspaces/${W}/contacts/?q=Ali`),
+      ).toBe(`/inbox/workspaces/${W}/contacts/?q=[redacted]`);
+      expect(
+        redactSensitivePath(`/inbox/workspaces/${W}/contacts/export/?q=Ali`),
+      ).toBe(`/inbox/workspaces/${W}/contacts/export/?q=[redacted]`);
+    });
+
+    it('redacts a percent-encoded or upper-case key, and an upper-case route', () => {
+      const base = `/inbox/workspaces/${W}/contacts`;
+      expect(redactSensitivePath(`${base}?%71=Ali`)).toBe(
+        `${base}?%71=[redacted]`,
+      );
+      expect(redactSensitivePath(`${base}?%51=Ali`)).toBe(
+        `${base}?%51=[redacted]`,
+      );
+      expect(redactSensitivePath(`${base}?Q=Ali`)).toBe(`${base}?Q=[redacted]`);
+      expect(redactSensitivePath(`${base}?q%5B%5D=Ali&q[0]=Bo`)).toBe(
+        `${base}?q%5B%5D=[redacted]&q[0]=[redacted]`,
+      );
+      expect(
+        redactSensitivePath(`/INBOX/WORKSPACES/${W}/CONTACTS/EXPORT?q=Ali`),
+      ).toBe(`/INBOX/WORKSPACES/${W}/CONTACTS/EXPORT?q=[redacted]`);
+    });
+
+    it('redacts the whole query when a key cannot be decoded, and never throws', () => {
+      const url = `/inbox/workspaces/${W}/contacts?%E0%A4%A=1&q=Ali`;
+      expect(() => redactSensitivePath(url)).not.toThrow();
+      expect(redactSensitivePath(url)).toBe(
+        `/inbox/workspaces/${W}/contacts?[redacted]`,
+      );
+    });
+
+    it('leaves an empty or valueless q as it is', () => {
+      const base = `/inbox/workspaces/${W}/contacts`;
+      expect(redactSensitivePath(`${base}?q=&tag=VIP`)).toBe(
+        `${base}?q=&tag=VIP`,
+      );
+      expect(redactSensitivePath(`${base}?q&tag=VIP`)).toBe(
+        `${base}?q&tag=VIP`,
+      );
+    });
+
+    it('keeps the exact bytes of the other params and the fragment', () => {
+      expect(
+        redactSensitivePath(
+          `/inbox/workspaces/${W}/contacts?cursor=a%2Bb&q=Ali+Khan&tag=V%20IP&x=1+2#top`,
+        ),
+      ).toBe(
+        `/inbox/workspaces/${W}/contacts?cursor=a%2Bb&q=[redacted]&tag=V%20IP&x=1+2#top`,
+      );
+    });
+
+    it('redacts every q inside a Cannot GET message', () => {
+      const msg = redactSensitivePath(
+        `Cannot GET /inbox/workspaces/${W}/contacts/?Q=Ali&q=%2B92300`,
+      );
+      expect(msg).toBe(
+        `Cannot GET /inbox/workspaces/${W}/contacts/?Q=[redacted]&q=[redacted]`,
+      );
+    });
+
+    it('redacts every URL inside a multi-line stack, and leaves the rest', () => {
+      const stack = [
+        `NotFoundException: Cannot GET /inbox/workspaces/${W}/contacts?q=Ali&q=0300123`,
+        '    at Router.handle (/app/node_modules/router/index.js:10:5)',
+        `    at fetch /inbox/workspaces/${W}/contacts/export/?%71=ali@x.co&tag=VIP`,
+        '    at Layer.handle (/app/dist/main.js:1:1)',
+      ].join('\n');
+      const out = redactSensitivePath(stack);
+      expect(out).toBe(
+        [
+          `NotFoundException: Cannot GET /inbox/workspaces/${W}/contacts?q=[redacted]&q=[redacted]`,
+          '    at Router.handle (/app/node_modules/router/index.js:10:5)',
+          `    at fetch /inbox/workspaces/${W}/contacts/export/?%71=[redacted]&tag=VIP`,
+          '    at Layer.handle (/app/dist/main.js:1:1)',
+        ].join('\n'),
+      );
+      expect(out).not.toContain('Ali');
+      expect(out).not.toContain('0300123');
+      expect(out).not.toContain('ali@x.co');
+    });
+
+    it('leaves a q on the tags route alone: it is not a search', () => {
+      expect(
+        redactSensitivePath(`/inbox/workspaces/${W}/contacts/tags?q=x`),
+      ).toBe(`/inbox/workspaces/${W}/contacts/tags?q=x`);
+    });
+
+    it('finishes quickly on a 30kB pathological input', () => {
+      const inputs = [
+        `/inbox/workspaces/${W}/contacts?` + '&'.repeat(30_000),
+        '/contacts'.repeat(3_400),
+        '/contacts/export/'.repeat(1_800) + 'x',
+        '/contacts' + '/'.repeat(30_000) + 'x',
+        `/inbox/workspaces/${W}/contacts?` + 'q=a&'.repeat(7_500),
+        '/contacts?q=a'.repeat(2_300),
+      ];
+      for (const input of inputs) {
+        const start = performance.now();
+        redactSensitivePath(input);
+        expect(performance.now() - start).toBeLessThan(50);
+      }
     });
   });
 });

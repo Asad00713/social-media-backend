@@ -20,19 +20,66 @@ const TOKEN_IN_PATH: Array<[RegExp, string]> = [
   // %3A-encoded form) carry the contact's number: /dms/<key>[/template], and the delete route
   // /dms/conversation/<key>
   [/(\/dms\/(?:conversation\/)?)[^/?#\s]+/gi, '$1[redacted]'],
-  // ...and so does the contact search: /whatsapp/channels/:id/contacts?q=<digits>
-  [
-    /(\/whatsapp\/channels\/\d+\/contacts\?(?:[^#\s]*&)?q=)[^&#\s]+/gi,
-    '$1[redacted]',
-  ],
-  // Contacts search and export: ?q= carries a name, email or number.
-  [/(\/contacts(?:\/export)?\?(?:[^#\s]*&)?q=)[^&#\s]+/gi, '$1[redacted]'],
 ];
+
+/**
+ * A contacts search URL, up to its query: the inbox contacts list and export
+ * (/inbox/workspaces/:id/contacts[/export]) and the WhatsApp New message
+ * search (/inbox/workspaces/:id/whatsapp/channels/:id/contacts). Their `q`
+ * carries a name, email or phone number.
+ *
+ * Any case (Express routes case-insensitively) and any trailing slashes
+ * (Express 5 routes non-strict). Not anchored to the inbox prefix: it runs
+ * over free text (messages, stacks, Sentry URLs), and an extra `/contacts`
+ * route getting its `q` redacted can only over-redact. `/contacts/tags` is not
+ * matched: the `?` must follow `contacts`, `export` or the slashes.
+ *
+ * Linear: one literal anchor, and the query `[^#\s]*` never has to give back.
+ */
+const CONTACTS_SEARCH_URL = /(\/contacts(?:\/export)?\/*\?)([^#\s]*)/gi;
+
+/** Replaces a whole query whose keys cannot be read. */
+const UNREADABLE_QUERY = '[redacted]';
+
+/**
+ * Whether a raw query key names the search term: it decodes (`+` as space,
+ * percent escapes) to `q`, in any case, or to a `q[...]` bracket form.
+ * Throws a URIError on a malformed escape.
+ */
+function isSearchKey(rawKey: string): boolean {
+  const key = decodeURIComponent(rawKey.replace(/\+/g, ' ')).toLowerCase();
+  return key === 'q' || key.startsWith('q[');
+}
+
+/**
+ * The query with the value of every search-term pair replaced by
+ * `[redacted]`. Every other byte (other pairs, their encoding and order) is
+ * kept as it was; a key that cannot be decoded redacts the whole query.
+ */
+function redactSearchQuery(query: string): string {
+  const pairs = query.split('&');
+  try {
+    return pairs
+      .map((pair) => {
+        const eq = pair.indexOf('=');
+        if (eq < 0 || eq === pair.length - 1) return pair;
+        return isSearchKey(pair.slice(0, eq))
+          ? `${pair.slice(0, eq + 1)}[redacted]`
+          : pair;
+      })
+      .join('&');
+  } catch {
+    return UNREADABLE_QUERY;
+  }
+}
 
 /** The request URL with every credential segment replaced by `[redacted]`. */
 export function redactSensitivePath(url: string): string {
   return TOKEN_IN_PATH.reduce(
     (out, [pattern, replacement]) => out.replace(pattern, replacement),
     url,
+  ).replace(
+    CONTACTS_SEARCH_URL,
+    (_match, route: string, query: string) => route + redactSearchQuery(query),
   );
 }
