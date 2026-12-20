@@ -21,8 +21,10 @@ import { sampleAssetsMiddleware } from './media-library/samples/sample-assets';
 import { APP_VERSION_HEADER, appVersionMiddleware } from './common/app-version';
 import { bodyShapeMiddleware } from './common/validation/body-shape.middleware';
 import {
+  CONTACT_IMPORT_ROWS_ROUTE,
   ROUTE_JSON_BOUNDS,
   WHATSAPP_WEBHOOK_ROUTE,
+  contactImportRowsBodyParser,
   whatsappWebhookBodyParser,
 } from './common/validation/route-body-limits';
 import { RedisIoAdapter, redisOptionsFromEnv } from './realtime/redis-io.adapter';
@@ -176,6 +178,11 @@ async function bootstrap() {
   // unsigned 20mb body is refused unparsed, and keeps the signed bytes on
   // `rawBody` for the controller's own check. See route-body-limits.ts.
   app.use(WHATSAPP_WEBHOOK_ROUTE, ...whatsappWebhookBodyParser());
+
+  // Contacts import batches (up to 500 rows, ~770kb worst case) outgrow the
+  // global 256kb: this one route reads its body with a 1mb limit. Registered
+  // before the global parser because the first parser to read a body wins.
+  app.use(CONTACT_IMPORT_ROWS_ROUTE, contactImportRowsBodyParser());
 
   app.useBodyParser('json', { limit: BODY_LIMIT });
   app.useBodyParser('urlencoded', { extended: true, limit: BODY_LIMIT });

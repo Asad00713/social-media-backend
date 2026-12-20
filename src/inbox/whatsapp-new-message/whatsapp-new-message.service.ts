@@ -36,6 +36,7 @@ import {
   lastSegmentOf,
   newestChatOf,
   savedContacts,
+  workspaceContacts,
 } from './new-message.queries';
 import type {
   MessagingHealthDto,
@@ -160,8 +161,9 @@ export class WhatsAppNewMessageService {
   }
 
   /**
-   * Up to 20 people to message: Inbox chats first (newest), then Business-app
-   * contacts with a number (by name), without the ones a chat already covers.
+   * Up to 20 people to message: Inbox chats first (newest), then the
+   * workspace's saved contacts, then Business-app contacts with a number (each
+   * by name), without the numbers an earlier group already shows.
    */
   async contacts(
     workspaceId: string,
@@ -190,11 +192,27 @@ export class WhatsAppNewMessageService {
         });
         if (items.length >= CONTACTS_LIMIT) return { items };
 
-        // At most `chats.length` of these are dropped as covered, so 20 still
-        // fills the list.
-        const saved = await savedContacts(this.db, channelId, match);
-
+        // Each source lists up to 20 distinct numbers and drops only the ones
+        // already shown above it, so 20 in all are still found when they exist.
         const covered = new Set(chats.map((c) => lastSegmentOf(c.threadKey)));
+
+        const book = await workspaceContacts(this.db, workspaceId, match);
+        for (const b of book) {
+          if (items.length >= CONTACTS_LIMIT) break;
+          const digits = (b.phoneE164 ?? '').slice(1);
+          if (covered.has(digits)) continue;
+          covered.add(digits);
+          items.push({
+            key: b.id,
+            name: b.name?.trim() || null,
+            phone: b.phoneE164,
+            source: 'contacts',
+            conversationId: null,
+          });
+        }
+        if (items.length >= CONTACTS_LIMIT) return { items };
+
+        const saved = await savedContacts(this.db, channelId, match);
         for (const s of saved) {
           if (items.length >= CONTACTS_LIMIT) break;
           if (

@@ -61,3 +61,4 @@ export * from './workspace-brand-voice.schema';
 export * from './marketing.schema';
 export * from './whatsapp-contacts.schema';
 export * from './whatsapp-contact-consents.schema';
+export * from './contacts.schema';

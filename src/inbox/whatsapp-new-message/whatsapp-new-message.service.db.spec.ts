@@ -18,6 +18,8 @@ const asType = <T>(impl: object): T => impl as unknown as T;
 const EXTRA = [
   '0113_whatsapp_contacts.sql',
   '0114_whatsapp_contact_consents.sql',
+  '0116_contacts.sql',
+  '0117_contact_suppressions.sql',
 ];
 const NUMBER = '923001234567';
 
@@ -125,6 +127,30 @@ async function seedContact(
       p.removed ? new Date() : null,
     ],
   );
+}
+
+/** A row of the workspace's own address book (`contacts`), by its id. */
+async function seedSaved(
+  client: PoolClient,
+  workspaceId: string,
+  p: {
+    name: string | null;
+    phone: string | null;
+    source: string;
+  },
+): Promise<string> {
+  const r = await client.query<{ id: string }>(
+    `INSERT INTO contacts (workspace_id, name, phone_e164, email, source)
+     VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+    [
+      workspaceId,
+      p.name,
+      p.phone,
+      p.phone === null ? 'someone@example.com' : null,
+      p.source,
+    ],
+  );
+  return r.rows[0].id;
 }
 
 async function counts(client: PoolClient) {
@@ -600,5 +626,236 @@ describeInboxDb('WhatsAppNewMessageService.contacts (real SQL)', () => {
       await expect(
         build(db, client).contacts(workspaceId, ch, undefined),
       ).rejects.toBeInstanceOf(NotFoundException);
+    }, EXTRA));
+
+  it('a saved contact appears after chats, before Business-app contacts, as source contacts', () =>
+    withInboxDb(async (db, client) => {
+      const { workspaceId } = await seedWorkspace(client);
+      const ch = await seedWa(client, workspaceId);
+      const chatId = await seedChat(client, {
+        workspaceId,
+        channelId: ch,
+        key: '441111111111',
+        name: 'Chat Person',
+      });
+      await seedContact(client, {
+        channelId: ch,
+        key: '15554444444',
+        name: 'Amy Business',
+      });
+      const zed = await seedSaved(client, workspaceId, {
+        name: 'Zed Saved',
+        phone: '+15556666666',
+        source: 'manual',
+      });
+      const bea = await seedSaved(client, workspaceId, {
+        name: 'bea Saved',
+        phone: '+15557777777',
+        source: 'csv',
+      });
+      await seedSaved(client, workspaceId, {
+        name: 'Email Only',
+        phone: null,
+        source: 'manual',
+      });
+
+      const { items } = await build(db, client).contacts(
+        workspaceId,
+        ch,
+        undefined,
+      );
+      expect(items).toEqual([
+        {
+          key: `${ch}:106:441111111111`,
+          name: 'Chat Person',
+          phone: '+441111111111',
+          source: 'inbox',
+          conversationId: chatId,
+        },
+        {
+          key: bea,
+          name: 'bea Saved',
+          phone: '+15557777777',
+          source: 'contacts',
+          conversationId: null,
+        },
+        {
+          key: zed,
+          name: 'Zed Saved',
+          phone: '+15556666666',
+          source: 'contacts',
+          conversationId: null,
+        },
+        {
+          key: '15554444444',
+          name: 'Amy Business',
+          phone: '+15554444444',
+          source: 'business_app',
+          conversationId: null,
+        },
+      ]);
+    }, EXTRA));
+
+  it('a saved contact whose number a chat already covers is left out', () =>
+    withInboxDb(async (db, client) => {
+      const { workspaceId } = await seedWorkspace(client);
+      const ch = await seedWa(client, workspaceId);
+      await seedChat(client, {
+        workspaceId,
+        channelId: ch,
+        key: NUMBER,
+        name: 'Pablo Chat',
+      });
+      await seedSaved(client, workspaceId, {
+        name: 'Pablo Saved',
+        phone: `+${NUMBER}`,
+        source: 'manual',
+      });
+
+      const { items } = await build(db, client).contacts(
+        workspaceId,
+        ch,
+        undefined,
+      );
+      expect(items.map((i) => [i.source, i.name])).toEqual([
+        ['inbox', 'Pablo Chat'],
+      ]);
+    }, EXTRA));
+
+  it('a Business-app contact on a saved contact’s number is left out too', () =>
+    withInboxDb(async (db, client) => {
+      const { workspaceId } = await seedWorkspace(client);
+      const ch = await seedWa(client, workspaceId);
+      await seedContact(client, { channelId: ch, key: NUMBER, name: 'Biz' });
+      const saved = await seedSaved(client, workspaceId, {
+        name: 'Saved',
+        phone: `+${NUMBER}`,
+        source: 'manual',
+      });
+
+      const { items } = await build(db, client).contacts(
+        workspaceId,
+        ch,
+        undefined,
+      );
+      expect(items.map((i) => [i.source, i.key])).toEqual([
+        ['contacts', saved],
+      ]);
+    }, EXTRA));
+
+  it('a mirrored inbox/business_app contact row is not listed twice', () =>
+    withInboxDb(async (db, client) => {
+      const { workspaceId } = await seedWorkspace(client);
+      const ch = await seedWa(client, workspaceId);
+      await seedContact(client, {
+        channelId: ch,
+        key: '15554444444',
+        name: 'Amy',
+      });
+      await seedSaved(client, workspaceId, {
+        name: 'Amy mirror',
+        phone: '+15554444444',
+        source: 'business_app',
+      });
+      await seedSaved(client, workspaceId, {
+        name: 'Chat mirror',
+        phone: '+15559999999',
+        source: 'inbox',
+      });
+
+      const { items } = await build(db, client).contacts(
+        workspaceId,
+        ch,
+        undefined,
+      );
+      expect(items.map((i) => [i.source, i.name])).toEqual([
+        ['business_app', 'Amy'],
+      ]);
+    }, EXTRA));
+
+  it('another workspace’s saved contact is never listed', () =>
+    withInboxDb(async (db, client) => {
+      const { workspaceId } = await seedWorkspace(client);
+      const theirs = await seedWorkspace(client);
+      const ch = await seedWa(client, workspaceId);
+      await seedSaved(client, theirs.workspaceId, {
+        name: 'Theirs',
+        phone: '+15558888888',
+        source: 'manual',
+      });
+
+      const { items } = await build(db, client).contacts(
+        workspaceId,
+        ch,
+        undefined,
+      );
+      expect(items).toEqual([]);
+    }, EXTRA));
+
+  it('q matches a saved contact by name and by number digits', () =>
+    withInboxDb(async (db, client) => {
+      const { workspaceId } = await seedWorkspace(client);
+      const ch = await seedWa(client, workspaceId);
+      const pablo = await seedSaved(client, workspaceId, {
+        name: 'Pablo Ruiz',
+        phone: '+15550000001',
+        source: 'manual',
+      });
+      const maria = await seedSaved(client, workspaceId, {
+        name: 'Maria',
+        phone: '+923001234567',
+        source: 'manual',
+      });
+      const svc = build(db, client);
+
+      const byName = await svc.contacts(workspaceId, ch, ' pab');
+      expect(byName.items.map((i) => i.key)).toEqual([pablo]);
+      const byDigits = await svc.contacts(workspaceId, ch, '+92 300');
+      expect(byDigits.items.map((i) => i.key)).toEqual([maria]);
+    }, EXTRA));
+
+  it('still 20 at most, chats then saved contacts then Business-app', () =>
+    withInboxDb(async (db, client) => {
+      const { workspaceId } = await seedWorkspace(client);
+      const ch = await seedWa(client, workspaceId);
+      for (let n = 0; n < 3; n++) {
+        await seedChat(client, {
+          workspaceId,
+          channelId: ch,
+          key: `1555100000${n}`,
+        });
+      }
+      // Two saved contacts sit on a chat's number: they are dropped as covered.
+      for (let n = 0; n < 2; n++) {
+        await seedSaved(client, workspaceId, {
+          name: `Covered ${n}`,
+          phone: `+1555100000${n}`,
+          source: 'manual',
+        });
+      }
+      for (let n = 10; n < 35; n++) {
+        await seedSaved(client, workspaceId, {
+          name: `Saved ${n}`,
+          phone: `+15553000${n}`,
+          source: 'manual',
+        });
+      }
+      for (let n = 10; n < 35; n++) {
+        await seedContact(client, {
+          channelId: ch,
+          key: `15552000${n}`,
+          name: `Contact ${n}`,
+        });
+      }
+
+      const { items } = await build(db, client).contacts(
+        workspaceId,
+        ch,
+        undefined,
+      );
+      expect(items).toHaveLength(20);
+      expect(items.filter((i) => i.source === 'inbox')).toHaveLength(3);
+      expect(items.filter((i) => i.source === 'contacts')).toHaveLength(17);
+      expect(items.filter((i) => i.source === 'business_app')).toHaveLength(0);
     }, EXTRA));
 });

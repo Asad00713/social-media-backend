@@ -17,6 +17,25 @@ import type { JsonBounds } from './body-shape.middleware';
 export const WHATSAPP_WEBHOOK_ROUTE = '/webhooks/whatsapp';
 export const WHATSAPP_WEBHOOK_BODY_LIMIT = '20mb';
 
+/**
+ * `POST /inbox/workspaces/:workspaceId/contacts/imports/:importId/rows` takes
+ * up to 500 rows a batch. At the DTO caps (name 255, phone 32, email 320,
+ * 20 tags of 40) a worst-case row is about 1.5kB, so a full batch is about
+ * 770kB: past the global 256kb, under 1mb. Shape bounds need no widening: only
+ * objects and arrays count as nodes, so 500 rows is about 1,002 nodes against
+ * the 5,000 limit, at depth 3.
+ *
+ * The parser is registered before the global JSON parser in main.ts (the
+ * first parser to read a body wins), and matches this one route only.
+ */
+export const CONTACT_IMPORT_ROWS_ROUTE =
+  /^\/inbox\/workspaces\/[^/]+\/contacts\/imports\/[^/]+\/rows\/?$/;
+export const CONTACT_IMPORT_BODY_LIMIT = '1mb';
+
+export function contactImportRowsBodyParser(): express.RequestHandler {
+  return express.json({ limit: CONTACT_IMPORT_BODY_LIMIT });
+}
+
 /** Still bounded: deep enough for any Meta message shape, not unbounded. */
 export const WHATSAPP_WEBHOOK_JSON_BOUNDS: JsonBounds = {
   maxDepth: 32,

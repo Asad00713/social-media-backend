@@ -11,11 +11,13 @@ import {
   inArray,
   isNotNull,
   isNull,
+  notInArray,
   or,
   sql,
 } from 'drizzle-orm';
 import type { SQL, SQLWrapper } from 'drizzle-orm';
 import type { DbType } from '../../drizzle/db';
+import { contacts } from '../../drizzle/schema/contacts.schema';
 import { inboxConversations } from '../../drizzle/schema/inbox-conversations.schema';
 import { whatsappContacts } from '../../drizzle/schema/whatsapp-contacts.schema';
 
@@ -133,6 +135,35 @@ export function inboxChats(
       desc(inboxConversations.lastMessageAt),
       desc(inboxConversations.id),
     )
+    .limit(CONTACTS_LIMIT);
+}
+
+/**
+ * The workspace's saved contacts with a number, by name (nulls last). The
+ * `inbox` and `business_app` rows are mirrors of people already searched as
+ * chats and Business-app contacts, so they are left out.
+ */
+export function workspaceContacts(
+  db: DbType,
+  workspaceId: string,
+  match: ContactMatch,
+) {
+  return db
+    .select({
+      id: contacts.id,
+      name: contacts.name,
+      phoneE164: contacts.phoneE164,
+    })
+    .from(contacts)
+    .where(
+      and(
+        eq(contacts.workspaceId, workspaceId),
+        isNotNull(contacts.phoneE164),
+        notInArray(contacts.source, ['inbox', 'business_app']),
+        match(contacts.name, contacts.phoneE164),
+      ),
+    )
+    .orderBy(sql`lower(${contacts.name}) ASC NULLS LAST`, asc(contacts.id))
     .limit(CONTACTS_LIMIT);
 }
 

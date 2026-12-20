@@ -38,7 +38,7 @@ describe('roleCan', () => {
   });
 
   /** Mirrored by the frontend's `capabilities.ts`; this list pins the shared keys. */
-  it('the map has exactly these 20 keys', () => {
+  it('the map has exactly these 21 keys', () => {
     expect(Object.keys(CAPABILITY_MIN_ROLE).sort()).toEqual(
       [
         'analytics:view',
@@ -47,6 +47,7 @@ describe('roleCan', () => {
         'brand:manage',
         'channels:connect',
         'channels:manage',
+        'contacts:manage',
         'inbox:reply',
         'inbox:view',
         'labels:manage',
@@ -63,6 +64,13 @@ describe('roleCan', () => {
         'workspace:manage',
       ].sort(),
     );
+  });
+
+  it('contacts:manage is ADMIN: a member cannot delete or export contacts', () => {
+    expect(CAPABILITY_MIN_ROLE['contacts:manage']).toBe('ADMIN');
+    expect(roleCan('MEMBER', 'contacts:manage')).toBe(false);
+    expect(roleCan('ADMIN', 'contacts:manage')).toBe(true);
+    expect(roleCan('OWNER', 'contacts:manage')).toBe(true);
   });
 
   /**

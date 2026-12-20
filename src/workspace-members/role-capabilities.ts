@@ -40,7 +40,9 @@ export type Capability =
   /** Change workspace General, publishing defaults and the invite link (Settings spec §4.2). */
   | 'workspace:manage'
   /** Create, rename, recolour, merge and delete workspace labels (Settings spec §4.2). */
-  | 'labels:manage';
+  | 'labels:manage'
+  /** Delete workspace contacts (one or many) and export them as CSV. Owner and Admin only. */
+  | 'contacts:manage';
 
 export const ROLE_RANK: Record<WorkspaceRole, number> = {
   OWNER: 4,
@@ -70,6 +72,7 @@ export const CAPABILITY_MIN_ROLE: Record<Capability, WorkspaceRole> = {
   'settings:view': 'MEMBER',
   'workspace:manage': 'ADMIN',
   'labels:manage': 'MEMBER',
+  'contacts:manage': 'ADMIN',
 };
 
 export function roleCan(role: WorkspaceRole, capability: Capability): boolean {

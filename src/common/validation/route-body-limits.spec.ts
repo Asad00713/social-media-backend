@@ -7,8 +7,11 @@ import { HttpException } from '@nestjs/common';
 import { verifyMetaSignature } from '../utils/webhook-signature.util';
 import { bodyShapeMiddleware } from './body-shape.middleware';
 import {
+  CONTACT_IMPORT_BODY_LIMIT,
+  CONTACT_IMPORT_ROWS_ROUTE,
   ROUTE_JSON_BOUNDS,
   WHATSAPP_WEBHOOK_ROUTE,
+  contactImportRowsBodyParser,
   whatsappWebhookBodyParser,
 } from './route-body-limits';
 
@@ -55,6 +58,7 @@ function buildApp() {
   seen = null;
   const app = express();
   app.use(WHATSAPP_WEBHOOK_ROUTE, ...whatsappWebhookBodyParser());
+  app.use(CONTACT_IMPORT_ROWS_ROUTE, contactImportRowsBodyParser());
   app.use(
     express.json({
       limit: '256kb',
@@ -84,6 +88,15 @@ function buildApp() {
   app.post('/posts', (_req, res) => {
     res.status(200).send('ok');
   });
+  app.post(`/inbox/workspaces/:workspaceId/contacts`, (_req, res) => {
+    res.status(200).send('ok');
+  });
+  app.post(
+    `/inbox/workspaces/:workspaceId/contacts/imports/:importId/rows`,
+    (_req, res) => {
+      res.status(200).send('ok');
+    },
+  );
   // The guard throws Nest's PayloadTooLargeException; Nest's filter answers
   // with its status, and so does this stand-in.
   app.use(
@@ -314,6 +327,84 @@ describe('POST /webhooks/whatsapp has its own body ceilings', () => {
   });
 
   it('never reaches the network', () => {
+    expect(global.fetch).not.toHaveBeenCalled();
+    expect(mockUndiciCalls.n).toBe(0);
+  });
+});
+
+describe('POST contacts/imports/:importId/rows takes 1mb batches', () => {
+  // Sizing: the worst-case row at the DTO caps is about 1.5kB (255 name + 32
+  // phone + 320 email + 20 tags x 43 + keys), so a 500-row batch is about
+  // 770kB, under 1mb. Shape bounds are not the issue: only objects and arrays
+  // count as nodes (bounded-json.ts), so 500 rows is about 1,002 nodes
+  // against 5,000, at depth 3.
+  const W = '0b6f7c1e-3a52-4f6e-9d1a-5c2e8f4a7b90';
+  const I = '7d2c9a44-18be-4c0d-a3f1-6e5b0c9d8a21';
+  const ROWS = `/inbox/workspaces/${W}/contacts/imports/${I}/rows`;
+  const LIST = `/inbox/workspaces/${W}/contacts`;
+  const body = (bytes: number) => JSON.stringify({ pad: 'x'.repeat(bytes) });
+
+  it('the limit is 1mb', () => {
+    expect(CONTACT_IMPORT_BODY_LIMIT).toBe('1mb');
+  });
+
+  it('matches only the rows route', () => {
+    expect(CONTACT_IMPORT_ROWS_ROUTE.test(ROWS)).toBe(true);
+    expect(CONTACT_IMPORT_ROWS_ROUTE.test(`${ROWS}/`)).toBe(true);
+    expect(CONTACT_IMPORT_ROWS_ROUTE.test(LIST)).toBe(false);
+    expect(CONTACT_IMPORT_ROWS_ROUTE.test(`${ROWS}/extra`)).toBe(false);
+    expect(
+      CONTACT_IMPORT_ROWS_ROUTE.test(`/inbox/workspaces/${W}/contacts/imports`),
+    ).toBe(false);
+    expect(
+      CONTACT_IMPORT_ROWS_ROUTE.test(
+        `/x/inbox/workspaces/${W}/contacts/imports/${I}/rows`,
+      ),
+    ).toBe(false);
+  });
+
+  it('a 600kb body gets past the parser on the rows route', async () => {
+    const res = await request(buildApp())
+      .post(ROWS)
+      .set('Content-Type', 'application/json')
+      .send(body(600 * 1024));
+    expect(res.status).toBe(200);
+  });
+
+  it('the same 600kb body to the contacts route is a 413', async () => {
+    const res = await request(buildApp())
+      .post(LIST)
+      .set('Content-Type', 'application/json')
+      .send(body(600 * 1024));
+    expect(res.status).toBe(413);
+  });
+
+  it('over 1mb on the rows route is still a 413', async () => {
+    const res = await request(buildApp())
+      .post(ROWS)
+      .set('Content-Type', 'application/json')
+      .send(body(1100 * 1024));
+    expect(res.status).toBe(413);
+  });
+});
+
+describe('main.ts parser order', () => {
+  it('registers the contact import parser after the webhook one and before the global parsers', () => {
+    const main = readFileSync(join(__dirname, '../../main.ts'), 'utf8');
+    const webhook = main.indexOf(
+      'app.use(WHATSAPP_WEBHOOK_ROUTE, ...whatsappWebhookBodyParser())',
+    );
+    const rows = main.indexOf(
+      'app.use(CONTACT_IMPORT_ROWS_ROUTE, contactImportRowsBodyParser())',
+    );
+    const globalParser = main.indexOf("useBodyParser('json'");
+    expect(rows).toBeGreaterThan(webhook);
+    expect(rows).toBeLessThan(globalParser);
+  });
+});
+
+describe('the contacts import specs stay local', () => {
+  it('never reaches the network (a local supertest app makes no outbound call)', () => {
     expect(global.fetch).not.toHaveBeenCalled();
     expect(mockUndiciCalls.n).toBe(0);
   });

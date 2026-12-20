@@ -2,11 +2,13 @@ import {
   integer,
   pgTable,
   primaryKey,
+  text,
   timestamp,
   uuid,
   varchar,
 } from 'drizzle-orm/pg-core';
 import { socialMediaChannels } from './channels.schema';
+import { contactImports } from './contacts.schema';
 import { users } from './users.schema';
 
 /**
@@ -29,6 +31,15 @@ export const whatsappContactConsents = pgTable(
     consentedAt: timestamp('consented_at', { withTimezone: true })
       .notNull()
       .defaultNow(),
+    // 0116: 'dialog' = confirmed in New message, 'import' = recorded by a
+    // contacts import (then `importId` names the file).
+    source: text('source')
+      .$type<'dialog' | 'import'>()
+      .notNull()
+      .default('dialog'),
+    importId: uuid('import_id').references(() => contactImports.id, {
+      onDelete: 'set null',
+    }),
   },
   (table) => ({
     pk: primaryKey({ columns: [table.channelId, table.contactKey] }),

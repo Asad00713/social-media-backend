@@ -16,6 +16,7 @@ import { MediaSourcesController } from '../media-sources/media-sources.controlle
 import { ChannelsController } from '../channels/channels.controller';
 import { ConnectLinksController } from '../channels/connect-links/connect-links.controller';
 import { WhatsAppTemplatesInboxController } from '../whatsapp-templates/whatsapp-templates-inbox.controller';
+import { InboxContactsController } from '../inbox/contacts/inbox-contacts.controller';
 
 type Cap =
   | 'posts:view'
@@ -27,7 +28,8 @@ type Cap =
   | 'inbox:view'
   | 'inbox:reply'
   | 'team:view'
-  | 'billing:manage';
+  | 'billing:manage'
+  | 'contacts:manage';
 
 // Every route of these controllers and the capability it must demand. null means
 // the route is deliberately not workspace-gated (public, OAuth callback, webhook,
@@ -481,6 +483,25 @@ const EXPECTED: Array<
     WhatsAppTemplatesInboxController,
     {
       pickerData: 'inbox:view',
+    },
+  ],
+  [
+    'InboxContactsController',
+    InboxContactsController,
+    {
+      list: 'inbox:view',
+      tags: 'inbox:view',
+      exportCsv: 'contacts:manage',
+      get: 'inbox:view',
+      create: 'inbox:reply',
+      update: 'inbox:reply',
+      remove: 'contacts:manage',
+      bulkDelete: 'contacts:manage',
+      bulkTags: 'inbox:reply',
+      createImport: 'inbox:reply',
+      importRows: 'inbox:reply',
+      finishImport: 'inbox:reply',
+      match: 'inbox:reply',
     },
   ],
 ];
