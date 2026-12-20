@@ -1,6 +1,6 @@
 // Opt-in storage against a real, LOCAL Postgres (PLANNER_DB_TESTS=1,
 // --runInBand). Every case runs in a transaction that is rolled back; the
-// harness refuses non-local databases and applies both migrations twice, which
+// harness refuses non-local databases and applies its migrations twice, which
 // proves 0114 is a no-op the second time.
 //
 // The invariant under test: the FIRST consent's who and when are what is
@@ -24,6 +24,8 @@ import {
 const MIGRATIONS = [
   '0113_whatsapp_contacts.sql',
   '0114_whatsapp_contact_consents.sql',
+  '0116_contacts.sql',
+  '0117_contact_suppressions.sql',
 ];
 const KEY = '923001234567';
 const T1 = new Date('2026-12-01T09:00:00.000Z');
