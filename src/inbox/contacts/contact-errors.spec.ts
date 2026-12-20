@@ -46,7 +46,7 @@ describe('contactError', () => {
 
 describe('guardedDb', () => {
   const logger = new Logger('spec');
-  let errorSpy: jest.SpyInstance<void, [unknown]>;
+  let errorSpy: jest.SpyInstance<void, [unknown, ...unknown[]]>;
   afterEach(() => errorSpy.mockRestore());
   beforeEach(() => {
     errorSpy = jest.spyOn(logger, 'error').mockImplementation(() => undefined);

@@ -39,13 +39,14 @@ export interface ContactInsert extends CleanContact {
   createdByUserId: string | null;
 }
 
-interface ContactRow {
+// A `type`, not an `interface`: execute<T> needs an index signature.
+type ContactRow = {
   id: string;
   name: string | null;
   phone_e164: string | null;
   email: string | null;
   tags: string[];
-}
+};
 
 const toExisting = (r: ContactRow): ExistingContact => ({
   id: r.id,
@@ -449,7 +450,7 @@ export async function insertKnownPeople(
            AND ic.platform = 'whatsapp' AND ic.kind = 'dm' AND ic.is_group = false
            AND regexp_replace(ic.thread_key, '^.*:', '') ~ '^[1-9][0-9]{6,14}$'
       ) s
-      ORDER BY phone, pri, at DESC NULLS LAST
+      ORDER BY phone, (name IS NULL), pri, at DESC NULLS LAST
     ) k
     WHERE NOT EXISTS (SELECT 1 FROM contacts x
                        WHERE x.workspace_id = ${workspaceId}::uuid

@@ -92,8 +92,8 @@ describe('KnownPeopleSyncService.syncIfDue', () => {
     expect(insert).not.toHaveBeenCalled();
   });
 
-  it('a thrown error is logged with the workspace id only and swallowed, and the next call retries', async () => {
-    const { svc } = build();
+  it('a thrown error is logged with the workspace id only and swallowed, and it backs off like a run', async () => {
+    const { svc, advance } = build();
     const secret = new Error('duplicate key (+923001234567) Ali Khan');
     insert.mockRejectedValueOnce(secret);
 
@@ -106,6 +106,10 @@ describe('KnownPeopleSyncService.syncIfDue', () => {
     expect(line).not.toContain('Ali Khan');
     expect(args).toHaveLength(1);
 
+    // Marked as run: a second call inside 10 minutes does not run, one after does.
+    await svc.syncIfDue('ws-1');
+    expect(insert).toHaveBeenCalledTimes(1);
+    advance(KNOWN_SYNC_EVERY_MS + 1);
     await svc.syncIfDue('ws-1');
     expect(insert).toHaveBeenCalledTimes(2);
   });

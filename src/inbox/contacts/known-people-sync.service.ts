@@ -35,6 +35,8 @@ export class KnownPeopleSyncService {
       const inserted = await this.syncNow(workspaceId);
       if (inserted !== null) this.remember(workspaceId);
     } catch (err) {
+      // A failure backs off like a success, so a persistent one cannot rerun on every list.
+      this.remember(workspaceId);
       this.logger.error(
         `Known-people sync failed for workspace ${workspaceId} (${errName(err)})`,
       );

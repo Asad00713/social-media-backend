@@ -139,6 +139,39 @@ describeInboxDb('KnownPeopleSyncService (real Postgres)', () => {
       expect(await svc.syncNow(workspaceId)).toBe(0);
     }, MIGRATIONS));
 
+  it('a blank business-app name does not beat a named chat; the winning row gives the source (inbox)', () =>
+    withInboxDb(async (db, client) => {
+      const { workspaceId } = await seedWorkspace(client);
+      const ch = await seedChannel(client, workspaceId, 'whatsapp');
+      await business(client, ch, '923001111111', '   ');
+      await chat(client, {
+        workspaceId,
+        channelId: ch,
+        key: '923001111111',
+        name: 'Ali',
+      });
+      // A named business-app row still beats a named chat row.
+      await business(client, ch, '923002222222', 'Biz');
+      await chat(client, {
+        workspaceId,
+        channelId: ch,
+        key: '923002222222',
+        name: 'Chat',
+      });
+
+      const svc = new KnownPeopleSyncService(db);
+      expect(await svc.syncNow(workspaceId)).toBe(2);
+      expect(await stored(client, workspaceId)).toEqual([
+        { name: 'Ali', phone_e164: '+923001111111', source: 'inbox', tags: [] },
+        {
+          name: 'Biz',
+          phone_e164: '+923002222222',
+          source: 'business_app',
+          tags: [],
+        },
+      ]);
+    }, MIGRATIONS));
+
   it('skips BSUID-only rows, groups, removed business contacts, other platforms, malformed numbers and other workspaces', () =>
     withInboxDb(async (db, client) => {
       const { workspaceId } = await seedWorkspace(client);
