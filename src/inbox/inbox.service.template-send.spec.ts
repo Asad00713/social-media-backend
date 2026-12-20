@@ -208,7 +208,7 @@ interface Internals {
   stampAuthor: jest.Mock;
 }
 
-function build() {
+function build(templateImages?: unknown) {
   const adapter = {
     sendTemplateDm: jest.fn(() => Promise.resolve(CREATED)),
     getReplyWindowState: jest.fn(() => Promise.resolve({ canReply: true })),
@@ -234,6 +234,7 @@ function build() {
     settings as never,
     { newInbound: jest.fn() } as never,
     new SendLockService(new FakeSendLockRedis()),
+    templateImages as never,
   );
   const i = service as unknown as Internals;
   i.assertWorkspaceAccess = () => Promise.resolve(undefined);
@@ -968,5 +969,42 @@ describe('sendDmTemplate: the conversation Meta delivered to', () => {
       TYPED,
       expect.anything(),
     );
+  });
+});
+
+describe('sendDmTemplate: header pictures WhatsApp would refuse', () => {
+  const WEBP_LINK = 'https://pub.r2.dev/whatsapp/template-media/ws/a/promo.jpg';
+  const JPEG_COPY = 'https://pub.r2.dev/derived/ig-jpeg/abc.jpg';
+  const PROMO = {
+    ...ORDER,
+    id: TPL,
+    name: 'promo',
+    components: [
+      { type: 'HEADER', format: 'IMAGE' },
+      { type: 'BODY', text: 'Flat 40% off.' },
+    ],
+  };
+
+  it('a header picture goes to Meta as the link TemplateImageService gives', async () => {
+    byId.mockResolvedValue(PROMO);
+    const images = {
+      sendableValues: jest.fn((v: { header?: unknown }) =>
+        Promise.resolve({ ...v, header: { media: { link: JPEG_COPY } } }),
+      ),
+    };
+    const c = build(images);
+    await c.service.sendDmTemplate(WS, USER, THREAD, {
+      templateId: TPL,
+      values: { header: { media: { link: WEBP_LINK } }, variables: [] },
+    });
+    expect(images.sendableValues).toHaveBeenCalledWith({
+      header: { media: { link: WEBP_LINK } },
+      variables: [],
+    });
+    const components = JSON.stringify(
+      (c.adapter.sendTemplateDm.mock.calls[0] as unknown[])[4],
+    );
+    expect(components).toContain(JPEG_COPY);
+    expect(components).not.toContain(WEBP_LINK);
   });
 });

@@ -6,6 +6,7 @@ import {
   Logger,
   NotFoundException,
   BadRequestException,
+  Optional,
 } from '@nestjs/common';
 import {
   and,
@@ -54,6 +55,7 @@ import { ConversationResyncService } from './conversations/services/conversation
 import { InboxSettingsService } from './conversations/services/inbox-settings.service';
 import { InboxNotifyService } from './conversations/services/inbox-notify.service';
 import { SendLockService } from './conversations/services/send-lock.service';
+import { TemplateImageService } from '../media/template-image.service';
 import {
   ChannelNotConnectedError,
   InboxSendError,
@@ -570,6 +572,8 @@ export class InboxService {
     private readonly inboxSettings: InboxSettingsService,
     private readonly notify: InboxNotifyService,
     private readonly sendLock: SendLockService,
+    // Optional so hand-built specs keep their 12 arguments; Nest injects it.
+    @Optional() private readonly templateImages?: TemplateImageService,
   ) {}
 
   /**
@@ -3683,7 +3687,12 @@ export class InboxService {
 
     // A legacy body carries no values: a template without variables compiles
     // to no components, one with variables is refused here, naming them.
-    const values: TemplateSendValues = input.values ?? { variables: [] };
+    const given: TemplateSendValues = input.values ?? { variables: [] };
+    // A picture WhatsApp would refuse (a WebP saved as .jpg: Meta 131053)
+    // goes as its JPEG copy. Read before the send lock: it may download.
+    const values = this.templateImages
+      ? await this.templateImages.sendableValues(given)
+      : given;
     const compiled = compileSendComponents(template, values);
     if (compiled.issues.length > 0) throw validationFailed(compiled.issues);
     const rendered = renderTemplateMessage(template, values);

@@ -75,8 +75,8 @@ export class InstagramJpegService {
     return stored.publicUrl;
   }
 
-  /** The first bytes, enough to tell a JPEG; a Range request when honoured. */
-  private async readHead(url: string): Promise<Buffer> {
+  /** The first bytes, enough to tell a JPEG; a Range request when honoured. Also read by TemplateImageService. */
+  async readHead(url: string): Promise<Buffer> {
     const res = await fetchPublicMedia(url, {
       headers: { Range: `bytes=0-${SNIFF_BYTES - 1}` },
       maxBytes: MAX_IMAGE_BYTES,
