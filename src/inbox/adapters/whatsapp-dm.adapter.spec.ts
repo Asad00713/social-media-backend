@@ -18,7 +18,7 @@ describe('WhatsAppDmAdapter', () => {
     const wa = {
       sendText: jest.fn().mockResolvedValue({ messageId: 'wamid.X' }),
     } as any;
-    const adapter = new WhatsAppDmAdapter(wa);
+    const adapter = new WhatsAppDmAdapter(wa, {} as any);
     const res = await adapter.sendDm(channel(), '1010:15551234567', 'hello');
     expect(wa.sendText).toHaveBeenCalledWith(
       'tok',
@@ -31,14 +31,14 @@ describe('WhatsAppDmAdapter', () => {
   });
 
   it('reports the 24h window closed when last inbound > 24h ago', async () => {
-    const adapter = new WhatsAppDmAdapter({} as any);
+    const adapter = new WhatsAppDmAdapter({} as any, {} as any);
     const old = new Date(Date.now() - 25 * 3600 * 1000);
     const state = await adapter.getReplyWindowState(channel(), '1010:999', old);
     expect(state.canReply).toBe(false);
   });
 
   it('reports the window open within 24h', async () => {
-    const adapter = new WhatsAppDmAdapter({} as any);
+    const adapter = new WhatsAppDmAdapter({} as any, {} as any);
     const recent = new Date(Date.now() - 1000);
     const state = await adapter.getReplyWindowState(
       channel(),
@@ -49,7 +49,7 @@ describe('WhatsAppDmAdapter', () => {
   });
 
   it('has no readable history (push-only)', async () => {
-    const adapter = new WhatsAppDmAdapter({} as any);
+    const adapter = new WhatsAppDmAdapter({} as any, {} as any);
     expect(await adapter.listConversations(channel())).toEqual([]);
     expect(
       await adapter.fetchConversationMessages(channel(), '1010:999'),
@@ -63,7 +63,7 @@ describe('WhatsAppDmAdapter.sendDmWithAttachments', () => {
       sendMedia: jest.fn().mockResolvedValue({ messageId: 'wamid.IMG' }),
       sendText: jest.fn(),
     } as any;
-    const adapter = new WhatsAppDmAdapter(wa);
+    const adapter = new WhatsAppDmAdapter(wa, {} as any);
     const res = await adapter.sendDmWithAttachments(
       channel(),
       '1010:15551234567',
@@ -85,18 +85,22 @@ describe('WhatsAppDmAdapter.sendDmWithAttachments', () => {
       sendMedia: jest.fn().mockResolvedValue({ messageId: 'wamid.AUD' }),
       sendText: jest.fn().mockResolvedValue({ messageId: 'wamid.TXT' }),
     } as any;
-    const adapter = new WhatsAppDmAdapter(wa);
+    const voiceNotes = {
+      ensureOggUrl: jest.fn().mockResolvedValue('https://r2/v.opus.ogg'),
+    };
+    const adapter = new WhatsAppDmAdapter(wa, voiceNotes as any);
     const res = await adapter.sendDmWithAttachments(
       channel(),
       '1010:15551234567',
       'hello',
-      [{ kind: 'voice', url: 'https://r2/v.ogg', contentType: 'audio/ogg' }],
+      [{ kind: 'voice', url: 'https://r2/v.wav', contentType: 'audio/wav' }],
     );
     expect(wa.sendMedia).toHaveBeenCalledWith('tok', '1010', '15551234567', {
       type: 'audio',
-      link: 'https://r2/v.ogg',
+      link: 'https://r2/v.opus.ogg',
       caption: undefined,
       filename: undefined,
+      voice: true,
     });
     expect(wa.sendText).toHaveBeenCalledWith(
       'tok',
@@ -112,7 +116,7 @@ describe('WhatsAppDmAdapter.sendDmWithAttachments', () => {
       sendText: jest.fn().mockResolvedValue({ messageId: 'wamid.X' }),
       sendMedia: jest.fn(),
     } as any;
-    const adapter = new WhatsAppDmAdapter(wa);
+    const adapter = new WhatsAppDmAdapter(wa, {} as any);
     await adapter.sendDmWithAttachments(channel(), '1010:999', 'hi', []);
     expect(wa.sendText).toHaveBeenCalled();
     expect(wa.sendMedia).not.toHaveBeenCalled();
@@ -124,7 +128,7 @@ describe('WhatsAppDmAdapter.sendTemplateDm', () => {
     const wa = {
       sendTemplate: jest.fn().mockResolvedValue({ messageId: 'wamid.T' }),
     } as any;
-    const adapter = new WhatsAppDmAdapter(wa);
+    const adapter = new WhatsAppDmAdapter(wa, {} as any);
     const components = [
       { type: 'body', parameters: [{ type: 'text', text: 'Amy' }] },
     ];
@@ -169,7 +173,7 @@ describe('WhatsAppDmAdapter.sendTemplateDm', () => {
           .fn()
           .mockResolvedValue({ messageId: 'wamid.T', waId }),
       } as unknown as ConstructorParameters<typeof WhatsAppDmAdapter>[0];
-      return new WhatsAppDmAdapter(wa).sendTemplateDm(
+      return new WhatsAppDmAdapter(wa, {} as any).sendTemplateDm(
         channel(),
         typed,
         'order_confirmation',

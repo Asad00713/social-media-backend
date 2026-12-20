@@ -106,7 +106,7 @@ export class ScheduledInboxProcessor
       }
 
       const attachments = (claimed.attachments ?? []).map((a) => ({
-        kind: a.kind === 'voice' ? ('audio' as const) : a.kind,
+        kind: a.kind,
         url: a.url,
         contentType: a.contentType ?? 'application/octet-stream',
       }));

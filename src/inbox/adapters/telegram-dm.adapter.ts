@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { fetchPublicMedia } from '../../common/net/public-fetch';
 import { partialSendRefusal } from '../../common/net/attachment-refusal';
 import { TelegramService } from '../../channels/services/telegram.service';
+import { VoiceNoteService } from '../../media/voice-note.service';
 import type {
   PlatformDmAdapter,
   ResolvedChannel,
@@ -20,7 +21,10 @@ export class TelegramDmAdapter implements PlatformDmAdapter {
   readonly platform = 'telegram' as const;
   private readonly logger = new Logger(TelegramDmAdapter.name);
 
-  constructor(private readonly telegram: TelegramService) {}
+  constructor(
+    private readonly telegram: TelegramService,
+    private readonly voiceNotes: VoiceNoteService,
+  ) {}
 
   async listConversations(): Promise<DmConversationSummary[]> {
     // Telegram conversations are surfaced from webhook ingest (inbox_items),
@@ -64,28 +68,24 @@ export class TelegramDmAdapter implements PlatformDmAdapter {
     let lastDate = Math.floor(Date.now() / 1000);
     let successCount = 0;
 
+    // Voice notes are converted to Ogg/Opus before anything is sent, so one
+    // that cannot be converted sends nothing at all. They are small; every
+    // other file is still fetched one at a time below.
+    const voiceNotes = new Map<number, Buffer>();
+    for (let i = 0; i < attachments.length; i++) {
+      if (attachments[i].kind !== 'voice') continue;
+      const recording = await this.download(attachments, i, 0);
+      voiceNotes.set(i, await this.voiceNotes.toOggOpus(recording));
+    }
+
     for (let i = 0; i < attachments.length; i++) {
       const att = attachments[i];
       const isLast = i === attachments.length - 1;
       const caption = isLast && text ? text : undefined;
 
-      // The URL comes from the request body (DmAttachmentDto): SSRF guard.
-      // A refused URL is a 400 with plain copy (and the count when some
-      // already went out); other errors pass through.
-      let buffer: Buffer;
-      try {
-        const res = await fetchPublicMedia(att.url);
-        if (!res.ok) {
-          throw new BadRequestException(
-            `Failed to fetch attachment ${i + 1}/${attachments.length} from R2 after ${successCount} uploaded: ${res.status} ${res.statusText}`,
-          );
-        }
-        buffer = Buffer.from(await res.arrayBuffer());
-      } catch (err) {
-        throw (
-          partialSendRefusal(err, i, attachments.length, successCount) ?? err
-        );
-      }
+      const buffer =
+        voiceNotes.get(i) ??
+        (await this.download(attachments, i, successCount));
 
       const tail = att.url.split('/').pop() ?? 'attachment';
       const filename = decodeURIComponent(tail);
@@ -102,11 +102,13 @@ export class TelegramDmAdapter implements PlatformDmAdapter {
           );
           break;
         case 'voice':
+          // Converted above: sendVoice shows the voice bubble only for
+          // Ogg/Opus, and the browser records WAV.
           sent = await client.sendVoice(
             conversationId,
             buffer,
-            filename,
-            att.contentType,
+            'voice.ogg',
+            'audio/ogg',
             caption,
           );
           break;
@@ -172,5 +174,28 @@ export class TelegramDmAdapter implements PlatformDmAdapter {
     const client = this.telegram.forToken(channel.accessToken);
     await client.deleteMessage(conversationId, Number(platformItemId));
     return true;
+  }
+
+  /**
+   * Attachment `i`'s bytes. The URL comes from the request body
+   * (DmAttachmentDto): SSRF guard. A refused URL is a 400 with plain copy
+   * (and the count when some already went out); other errors pass through.
+   */
+  private async download(
+    attachments: DmAttachmentInput[],
+    i: number,
+    uploaded: number,
+  ): Promise<Buffer> {
+    try {
+      const res = await fetchPublicMedia(attachments[i].url);
+      if (!res.ok) {
+        throw new BadRequestException(
+          `Failed to fetch attachment ${i + 1}/${attachments.length} from R2 after ${uploaded} uploaded: ${res.status} ${res.statusText}`,
+        );
+      }
+      return Buffer.from(await res.arrayBuffer());
+    } catch (err) {
+      throw partialSendRefusal(err, i, attachments.length, uploaded) ?? err;
+    }
   }
 }

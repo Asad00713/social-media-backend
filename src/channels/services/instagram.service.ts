@@ -2388,7 +2388,8 @@ export class InstagramService {
     accessToken: string,
     conversationId: string,
     attachment: {
-      kind: 'image' | 'video' | 'audio';
+      /** `file` is a PDF: the only document Instagram messaging takes. */
+      kind: 'image' | 'video' | 'audio' | 'file';
       url: string;
     },
     text?: string,

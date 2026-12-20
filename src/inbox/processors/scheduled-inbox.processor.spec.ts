@@ -90,7 +90,7 @@ describe('ScheduledInboxProcessor capability at fire', () => {
     expect(inbox.sendDm).not.toHaveBeenCalled();
   });
 
-  it('sends for a MEMBER, with voice mapped to audio', async () => {
+  it('sends for a MEMBER, a voice note staying a voice note', async () => {
     const claimed = row({
       attachments: [
         {
@@ -113,7 +113,7 @@ describe('ScheduledInboxProcessor capability at fire', () => {
 
     expect(inbox.sendDm).toHaveBeenCalledWith(WS, 'u1', '4:pg:9', 'hi', [
       {
-        kind: 'audio',
+        kind: 'voice',
         url: 'https://cdn.example.test/v.ogg',
         contentType: 'audio/ogg',
       },

@@ -65,7 +65,7 @@ export class MastodonDmAdapter implements PlatformDmAdapter {
   }
 
   /** Phase 2.3 — Mastodon supports image/video/audio attachments on statuses
-   *  (visibility=direct). Caps at 4 per status. */
+   *  (visibility=direct). Four per status; more go as replies in the thread. */
   async sendDmWithAttachments(
     channel: ResolvedChannel,
     conversationId: string,

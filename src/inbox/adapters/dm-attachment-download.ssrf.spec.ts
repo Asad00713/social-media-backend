@@ -93,9 +93,12 @@ describe('Slack DM attachments', () => {
 
 describe('Telegram DM attachments', () => {
   const sendPhoto = jest.fn();
-  const adapter = new TelegramDmAdapter({
-    forToken: () => ({ sendPhoto }),
-  } as unknown as TelegramService);
+  const adapter = new TelegramDmAdapter(
+    {
+      forToken: () => ({ sendPhoto }),
+    } as unknown as TelegramService,
+    {} as never,
+  );
 
   it.each(PRIVATE_URLS)(
     'refuses %s with a 400 and sends nothing',
