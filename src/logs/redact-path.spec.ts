@@ -141,9 +141,9 @@ describe('redactSensitivePath', () => {
     it('redacts it wherever it sits among other params, and keeps them', () => {
       expect(
         redactSensitivePath(
-          `/inbox/workspaces/${W}/contacts?cursor=x&q=Ali&tag=VIP`,
+          `/inbox/workspaces/${W}/contacts?limit=5&q=Ali&tag=VIP`,
         ),
-      ).toBe(`/inbox/workspaces/${W}/contacts?cursor=x&q=[redacted]&tag=VIP`);
+      ).toBe(`/inbox/workspaces/${W}/contacts?limit=5&q=[redacted]&tag=VIP`);
       expect(
         redactSensitivePath(`/inbox/workspaces/${W}/contacts?q=Ali&tag=VIP`),
       ).toBe(`/inbox/workspaces/${W}/contacts?q=[redacted]&tag=VIP`);
@@ -263,10 +263,10 @@ describe('redactSensitivePath', () => {
     it('keeps the exact bytes of the other params and the fragment', () => {
       expect(
         redactSensitivePath(
-          `/inbox/workspaces/${W}/contacts?cursor=a%2Bb&q=Ali+Khan&tag=V%20IP&x=1+2#top`,
+          `/inbox/workspaces/${W}/contacts?limit=a%2Bb&q=Ali+Khan&tag=V%20IP&x=1+2#top`,
         ),
       ).toBe(
-        `/inbox/workspaces/${W}/contacts?cursor=a%2Bb&q=[redacted]&tag=V%20IP&x=1+2#top`,
+        `/inbox/workspaces/${W}/contacts?limit=a%2Bb&q=[redacted]&tag=V%20IP&x=1+2#top`,
       );
     });
 
@@ -298,6 +298,66 @@ describe('redactSensitivePath', () => {
       expect(out).not.toContain('Ali');
       expect(out).not.toContain('0300123');
       expect(out).not.toContain('ali@x.co');
+    });
+
+    // The cursor is base64url JSON of the last contact's lower-cased name.
+    const CURSOR = Buffer.from(
+      JSON.stringify({ k: 'ali khan', i: W }),
+      'utf8',
+    ).toString('base64url');
+
+    it('redacts the list cursor: it carries a contact name', () => {
+      const out = redactSensitivePath(
+        `/inbox/workspaces/${W}/contacts?cursor=${CURSOR}&limit=50`,
+      );
+      expect(out).toBe(
+        `/inbox/workspaces/${W}/contacts?cursor=[redacted]&limit=50`,
+      );
+      expect(out).not.toContain(CURSOR);
+      expect(
+        redactSensitivePath(
+          `/inbox/workspaces/${W}/contacts/export/?cursor=${CURSOR}`,
+        ),
+      ).toBe(`/inbox/workspaces/${W}/contacts/export/?cursor=[redacted]`);
+    });
+
+    it('redacts both q and cursor in one query, and every repeated cursor', () => {
+      expect(
+        redactSensitivePath(`/inbox/workspaces/${W}/contacts?q=a&cursor=b`),
+      ).toBe(`/inbox/workspaces/${W}/contacts?q=[redacted]&cursor=[redacted]`);
+      expect(
+        redactSensitivePath(
+          `/inbox/workspaces/${W}/contacts?cursor=a&tag=VIP&cursor=b`,
+        ),
+      ).toBe(
+        `/inbox/workspaces/${W}/contacts?cursor=[redacted]&tag=VIP&cursor=[redacted]`,
+      );
+    });
+
+    it('redacts an encoded or upper-case cursor key, and its bracket form', () => {
+      const base = `/inbox/workspaces/${W}/contacts`;
+      expect(redactSensitivePath(`${base}?%63ursor=${CURSOR}`)).toBe(
+        `${base}?%63ursor=[redacted]`,
+      );
+      expect(redactSensitivePath(`${base}?CURSOR=x&Cursor=y`)).toBe(
+        `${base}?CURSOR=[redacted]&Cursor=[redacted]`,
+      );
+      expect(redactSensitivePath(`${base}?cursor%5B%5D=x`)).toBe(
+        `${base}?cursor%5B%5D=[redacted]`,
+      );
+    });
+
+    it('does not touch a key that merely contains cursor', () => {
+      const base = `/inbox/workspaces/${W}/contacts`;
+      expect(redactSensitivePath(`${base}?nextcursor=1&cursors=2`)).toBe(
+        `${base}?nextcursor=1&cursors=2`,
+      );
+    });
+
+    it('leaves a cursor on the tags route alone, as it does q', () => {
+      expect(
+        redactSensitivePath(`/inbox/workspaces/${W}/contacts/tags?cursor=x`),
+      ).toBe(`/inbox/workspaces/${W}/contacts/tags?cursor=x`);
     });
 
     it('leaves a q on the tags route alone: it is not a search', () => {

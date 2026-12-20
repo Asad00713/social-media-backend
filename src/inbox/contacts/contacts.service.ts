@@ -4,9 +4,14 @@
 // duplicate rules. Phone parsing is libphonenumber-js (via parseWhatsAppNumber).
 //
 // Every write runs in one transaction under the workspace's advisory lock, so
-// the duplicate check and the cap cannot be raced. A database error's text
-// carries its query parameters, so it is logged by name only and becomes a plain
-// 500 (guardedDb); no name, phone or email is ever put in an exception message.
+// the duplicate check and the cap cannot be raced. A delete, or an edit that
+// changes or clears the phone, records the old phone in contact_suppressions in
+// the same transaction, so the known-people mirror does not bring it back; a
+// manual add or an edit to a number lifts that number's suppression.
+//
+// A database error's text carries its query parameters, so it is logged by
+// name only and becomes a plain 500 (guardedDb); no name, phone or email is
+// ever put in an exception message.
 
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { and, eq, sql } from 'drizzle-orm';
@@ -19,7 +24,9 @@ import {
   findMatches,
   insertWithinCap,
   knownTags,
+  liftSuppressions,
   lockContacts,
+  suppressPhones,
   type Tx,
 } from './contacts.queries';
 import type { ContactDto } from './contacts.types';
@@ -113,6 +120,8 @@ export class ContactsService {
             createdByUserId: userId,
           },
         ]);
+        // Saved again on purpose: the mirror may treat the number as known again.
+        await liftSuppressions(tx, workspaceId, [contact.phoneE164]);
         return toContactDto(await this.load(tx, workspaceId, created.id));
       }),
     );
@@ -169,6 +178,12 @@ export class ContactsService {
             and(eq(contacts.id, id), eq(contacts.workspaceId, workspaceId)),
           )
           .returning();
+        // An old phone edited away stays away from the mirror; the new one is
+        // the user's own choice, so any suppression of it is lifted.
+        if (existing.phoneE164 !== contact.phoneE164) {
+          await suppressPhones(tx, workspaceId, [existing.phoneE164]);
+          await liftSuppressions(tx, workspaceId, [contact.phoneE164]);
+        }
         return toContactDto(row);
       }),
     );
@@ -183,8 +198,14 @@ export class ContactsService {
           .where(
             and(eq(contacts.id, id), eq(contacts.workspaceId, workspaceId)),
           )
-          .returning({ id: contacts.id });
+          .returning({ id: contacts.id, phoneE164: contacts.phoneE164 });
         if (gone.length === 0) throw contactError('CONTACT_NOT_FOUND');
+        // The chat stays (D15), so the mirror must be told not to re-add it.
+        await suppressPhones(
+          tx,
+          workspaceId,
+          gone.map((g) => g.phoneE164),
+        );
       }),
     );
   }
@@ -197,11 +218,18 @@ export class ContactsService {
     return this.guarded('bulkDelete', workspaceId, () =>
       this.db.transaction(async (tx) => {
         await lockContacts(tx, workspaceId);
-        const res = await tx.execute(sql`
+        const res = await tx.execute<{ phone_e164: string | null }>(sql`
           DELETE FROM contacts
            WHERE workspace_id = ${workspaceId}::uuid
              AND id IN (${idList(ids)})
+          RETURNING phone_e164
         `);
+        // The chats stay (D15), so the mirror must be told not to re-add them.
+        await suppressPhones(
+          tx,
+          workspaceId,
+          res.rows.map((r) => r.phone_e164),
+        );
         return { deleted: res.rowCount ?? 0 };
       }),
     );

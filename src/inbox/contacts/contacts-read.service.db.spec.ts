@@ -14,6 +14,7 @@ const MIGRATIONS = [
   '0113_whatsapp_contacts.sql',
   '0114_whatsapp_contact_consents.sql',
   '0116_contacts.sql',
+  '0117_contact_suppressions.sql',
 ];
 
 const asType = <T>(impl: object): T => impl as unknown as T;

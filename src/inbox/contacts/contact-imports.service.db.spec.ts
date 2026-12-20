@@ -16,6 +16,7 @@ const MIGRATIONS = [
   '0113_whatsapp_contacts.sql',
   '0114_whatsapp_contact_consents.sql',
   '0116_contacts.sql',
+  '0117_contact_suppressions.sql',
 ];
 
 const asType = <T>(impl: object): T => impl as unknown as T;
@@ -284,6 +285,70 @@ describeInboxDb('ContactImportsService (real Postgres)', () => {
         tags: ['VIP', 'lead'],
       });
     }, MIGRATIONS));
+
+  describe('suppressions (a number deleted on purpose)', () => {
+    const suppress = (client: PoolClient, workspaceId: string, phone: string) =>
+      client.query(
+        `INSERT INTO contact_suppressions (workspace_id, phone_e164)
+         VALUES ($1, $2)`,
+        [workspaceId, phone],
+      );
+    const suppressed = async (client: PoolClient, workspaceId: string) =>
+      (
+        await client.query<{ phone_e164: string }>(
+          `SELECT phone_e164 FROM contact_suppressions
+            WHERE workspace_id = $1 ORDER BY phone_e164`,
+          [workspaceId],
+        )
+      ).rows.map((r) => r.phone_e164);
+
+    it('an import row for a suppressed phone creates the contact and lifts the suppression', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId, ownerId } = await seedWorkspace(client);
+        await suppress(client, workspaceId, PHONE_A);
+        await suppress(client, workspaceId, PHONE_D);
+        const { svc } = build(db, client);
+        const imp = await svc.create(workspaceId, ownerId, plain);
+
+        const res = await svc.addRows(workspaceId, ownerId, imp.id, {
+          rows: [{ phone: PHONE_A, name: 'Back' }],
+        });
+        expect(res).toMatchObject({ created: 1 });
+        expect(await contactBy(client, workspaceId, PHONE_A)).toMatchObject({
+          name: 'Back',
+        });
+        // Only the imported number is lifted.
+        expect(await suppressed(client, workspaceId)).toEqual([PHONE_D]);
+      }, MIGRATIONS));
+
+    it('a row merging a suppressed phone into an existing contact lifts it; a phone not kept stays suppressed', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId, ownerId } = await seedWorkspace(client);
+        await seedContact(client, workspaceId, { email: 'a@x.co' });
+        await seedContact(client, workspaceId, {
+          email: 'b@x.co',
+          phone: PHONE_C,
+        });
+        await suppress(client, workspaceId, PHONE_A);
+        await suppress(client, workspaceId, PHONE_B);
+        const { svc } = build(db, client);
+        const imp = await svc.create(workspaceId, ownerId, plain);
+
+        await svc.addRows(workspaceId, ownerId, imp.id, {
+          rows: [
+            // Fills the empty phone of the a@x.co contact.
+            { email: 'a@x.co', phone: PHONE_A },
+            // That contact keeps PHONE_C: PHONE_B is not saved anywhere.
+            { email: 'b@x.co', phone: PHONE_B },
+          ],
+        });
+        expect(await contactBy(client, workspaceId, PHONE_A)).toMatchObject({
+          email: 'a@x.co',
+        });
+        expect(await contactBy(client, workspaceId, PHONE_B)).toBeUndefined();
+        expect(await suppressed(client, workspaceId)).toEqual([PHONE_B]);
+      }, MIGRATIONS));
+  });
 
   describe('opt-in', () => {
     const rows = [

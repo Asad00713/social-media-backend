@@ -12,12 +12,14 @@ import {
   withInboxDb,
 } from '../testing/inbox-db';
 import { ContactsService } from './contacts.service';
+import { KnownPeopleSyncService } from './known-people-sync.service';
 import { CONTACT_CAP } from './lib/contact-rules';
 
 const MIGRATIONS = [
   '0113_whatsapp_contacts.sql',
   '0114_whatsapp_contact_consents.sql',
   '0116_contacts.sql',
+  '0117_contact_suppressions.sql',
 ];
 
 const PHONE = '+923001234567';
@@ -74,6 +76,43 @@ async function seedChat(
         archived_at, last_message_at)
      VALUES ($1, $2, 'whatsapp', 'dm', $3, 'Pablo', NULL, now()) RETURNING id`,
     [p.workspaceId, p.channelId, `${p.channelId}:106:${p.key}`],
+  );
+  return r.rows[0].id;
+}
+
+async function phonesOf(
+  client: PoolClient,
+  workspaceId: string,
+): Promise<Array<string | null>> {
+  const r = await client.query<{ phone_e164: string | null }>(
+    `SELECT phone_e164 FROM contacts WHERE workspace_id = $1
+      ORDER BY phone_e164 NULLS LAST`,
+    [workspaceId],
+  );
+  return r.rows.map((x) => x.phone_e164);
+}
+
+async function suppressedOf(
+  client: PoolClient,
+  workspaceId: string,
+): Promise<string[]> {
+  const r = await client.query<{ phone_e164: string }>(
+    `SELECT phone_e164 FROM contact_suppressions WHERE workspace_id = $1
+      ORDER BY phone_e164`,
+    [workspaceId],
+  );
+  return r.rows.map((x) => x.phone_e164);
+}
+
+/** The contact the mirror made for this phone. */
+async function idOf(
+  client: PoolClient,
+  workspaceId: string,
+  phone: string,
+): Promise<string> {
+  const r = await client.query<{ id: string }>(
+    `SELECT id FROM contacts WHERE workspace_id = $1 AND phone_e164 = $2`,
+    [workspaceId, phone],
   );
   return r.rows[0].id;
 }
@@ -373,6 +412,157 @@ describeInboxDb('ContactsService writes (real Postgres)', () => {
         deleted: 0,
       });
     }, MIGRATIONS));
+
+  describe('a mirrored contact deleted or edited away stays away (FR-I1)', () => {
+    it('remove: the forced sync does not bring it back', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId } = await seedWorkspace(client);
+        const channelId = await seedChannel(client, workspaceId, 'whatsapp');
+        await seedChat(client, { workspaceId, channelId, key: PHONE.slice(1) });
+        const sync = new KnownPeopleSyncService(db);
+        const svc = new ContactsService(db);
+        expect(await sync.syncNow(workspaceId)).toBe(1);
+
+        await svc.remove(workspaceId, await idOf(client, workspaceId, PHONE));
+        expect(await suppressedOf(client, workspaceId)).toEqual([PHONE]);
+        expect(await sync.syncNow(workspaceId)).toBe(0);
+        expect(await phonesOf(client, workspaceId)).toEqual([]);
+        // The chat itself stays (D15).
+        const chats = await client.query(
+          `SELECT 1 FROM inbox_conversations WHERE workspace_id = $1`,
+          [workspaceId],
+        );
+        expect(chats.rowCount).toBe(1);
+      }, MIGRATIONS));
+
+    it('bulkDelete: the forced sync brings back none of them', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId, ownerId } = await seedWorkspace(client);
+        const channelId = await seedChannel(client, workspaceId, 'whatsapp');
+        await seedChat(client, { workspaceId, channelId, key: PHONE.slice(1) });
+        await seedChat(client, {
+          workspaceId,
+          channelId,
+          key: OTHER_PHONE.slice(1),
+        });
+        const sync = new KnownPeopleSyncService(db);
+        const svc = new ContactsService(db);
+        expect(await sync.syncNow(workspaceId)).toBe(2);
+        // A contact without a phone is deleted too and suppresses nothing.
+        const mailOnly = await svc.create(workspaceId, ownerId, {
+          email: 'm@example.test',
+        });
+
+        const res = await svc.bulkDelete(workspaceId, [
+          await idOf(client, workspaceId, PHONE),
+          await idOf(client, workspaceId, OTHER_PHONE),
+          mailOnly.id,
+        ]);
+        expect(res).toEqual({ deleted: 3 });
+        expect(await suppressedOf(client, workspaceId)).toEqual(
+          [PHONE, OTHER_PHONE].sort(),
+        );
+        expect(await sync.syncNow(workspaceId)).toBe(0);
+        expect(await phonesOf(client, workspaceId)).toEqual([]);
+      }, MIGRATIONS));
+
+    it('update: a changed or cleared phone does not come back as a new contact', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId } = await seedWorkspace(client);
+        const channelId = await seedChannel(client, workspaceId, 'whatsapp');
+        await seedChat(client, { workspaceId, channelId, key: PHONE.slice(1) });
+        await seedChat(client, {
+          workspaceId,
+          channelId,
+          key: OTHER_PHONE.slice(1),
+        });
+        const sync = new KnownPeopleSyncService(db);
+        const svc = new ContactsService(db);
+        expect(await sync.syncNow(workspaceId)).toBe(2);
+
+        await svc.update(workspaceId, await idOf(client, workspaceId, PHONE), {
+          phone: '+14155550123',
+        });
+        await svc.update(
+          workspaceId,
+          await idOf(client, workspaceId, OTHER_PHONE),
+          { phone: null, email: 'o@example.test' },
+        );
+        expect(await suppressedOf(client, workspaceId)).toEqual(
+          [PHONE, OTHER_PHONE].sort(),
+        );
+        expect(await sync.syncNow(workspaceId)).toBe(0);
+        expect(await phonesOf(client, workspaceId)).toEqual([
+          '+14155550123',
+          null,
+        ]);
+      }, MIGRATIONS));
+
+    it('an update that keeps the phone suppresses nothing', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId } = await seedWorkspace(client);
+        const id = await seedWith(client, workspaceId, 'A', PHONE, []);
+        const svc = new ContactsService(db);
+        await svc.update(workspaceId, id, { name: 'B' });
+        await svc.update(workspaceId, id, { phone: PHONE });
+        expect(await suppressedOf(client, workspaceId)).toEqual([]);
+      }, MIGRATIONS));
+
+    it('a manual create of a suppressed phone succeeds and lifts the suppression', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId, ownerId } = await seedWorkspace(client);
+        const channelId = await seedChannel(client, workspaceId, 'whatsapp');
+        await seedChat(client, { workspaceId, channelId, key: PHONE.slice(1) });
+        const sync = new KnownPeopleSyncService(db);
+        const svc = new ContactsService(db);
+        await sync.syncNow(workspaceId);
+        await svc.remove(workspaceId, await idOf(client, workspaceId, PHONE));
+        await client.query(
+          `INSERT INTO contact_suppressions (workspace_id, phone_e164)
+           VALUES ($1, $2)`,
+          [workspaceId, OTHER_PHONE],
+        );
+
+        const dto = await svc.create(workspaceId, ownerId, {
+          name: 'Again',
+          phone: PHONE,
+        });
+        expect(dto.phone).toBe(PHONE);
+        // Only the number added again is lifted.
+        expect(await suppressedOf(client, workspaceId)).toEqual([OTHER_PHONE]);
+
+        // Deleted once more, it is suppressed once more.
+        await svc.remove(workspaceId, dto.id);
+        expect(await suppressedOf(client, workspaceId)).toEqual(
+          [PHONE, OTHER_PHONE].sort(),
+        );
+      }, MIGRATIONS));
+
+    it('an update to a suppressed phone lifts its suppression', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId } = await seedWorkspace(client);
+        const id = await seedWith(client, workspaceId, 'A', PHONE, []);
+        await client.query(
+          `INSERT INTO contact_suppressions (workspace_id, phone_e164)
+           VALUES ($1, $2)`,
+          [workspaceId, OTHER_PHONE],
+        );
+        const svc = new ContactsService(db);
+        await svc.update(workspaceId, id, { phone: OTHER_PHONE });
+        expect(await suppressedOf(client, workspaceId)).toEqual([PHONE]);
+      }, MIGRATIONS));
+
+    it('a delete in one workspace does not suppress the number in another', () =>
+      withInboxDb(async (db, client) => {
+        const one = await seedWorkspace(client);
+        const two = await seedWorkspace(client);
+        const a = await seedWith(client, one.workspaceId, 'A', PHONE, []);
+        const svc = new ContactsService(db);
+        await svc.remove(one.workspaceId, a);
+        expect(await suppressedOf(client, one.workspaceId)).toEqual([PHONE]);
+        expect(await suppressedOf(client, two.workspaceId)).toEqual([]);
+      }, MIGRATIONS));
+  });
 
   it('bulkTags add uses the stored casing and skips contacts that already have it or have 20 tags', () =>
     withInboxDb(async (db, client) => {

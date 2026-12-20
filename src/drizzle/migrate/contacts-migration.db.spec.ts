@@ -3,7 +3,7 @@ import { describeDb, withRollbackDb } from '../../planner/testing/rollback-db';
 import { seedChannel } from '../../inbox/testing/inbox-db';
 
 /**
- * 0116 against a real (local) Postgres: applied twice by the harness, then
+ * 0116 (and 0117) against a real (local) Postgres: applied twice by the harness, then
  * the invariants the contacts API leans on are exercised with raw SQL. Runs
  * only with PLANNER_DB_TESTS=1 (see rollback-db.ts).
  */
@@ -11,6 +11,7 @@ const FILES = [
   '0113_whatsapp_contacts.sql',
   '0114_whatsapp_contact_consents.sql',
   '0116_contacts.sql',
+  '0117_contact_suppressions.sql',
 ];
 const rand = () => Math.random().toString(36).slice(2, 10);
 
@@ -214,6 +215,33 @@ describeDb('migration 0116 contacts', () => {
       return { contacts: c.rowCount, imports: i.rowCount };
     });
     expect(out).toEqual({ contacts: 0, imports: 0 });
+  });
+
+  it('0117: one suppression per workspace and phone, removed with the workspace', async () => {
+    const out = await withRollbackDb(FILES, async (_db, client) => {
+      const a = await seed(client);
+      const b = await seed(client);
+      const suppress = (workspaceId: string) =>
+        client.query(
+          `INSERT INTO contact_suppressions (workspace_id, phone_e164)
+           VALUES ($1, '+923001234567')`,
+          [workspaceId],
+        );
+      await suppress(a.workspaceId);
+      const twice = await expectSqlError(client, () => suppress(a.workspaceId));
+      await suppress(b.workspaceId);
+      await client.query(`DELETE FROM workspace WHERE id = $1`, [
+        a.workspaceId,
+      ]);
+      const r = await client.query<{ workspace_id: string }>(
+        `SELECT workspace_id FROM contact_suppressions
+          WHERE workspace_id IN ($1, $2)`,
+        [a.workspaceId, b.workspaceId],
+      );
+      return { twice, left: r.rows.map((x) => x.workspace_id) };
+    });
+    expect(out.twice).toBe('23505');
+    expect(out.left).toHaveLength(1);
   });
 
   it('a deleted opt-in channel clears opt_in_channel_id and keeps the import', async () => {

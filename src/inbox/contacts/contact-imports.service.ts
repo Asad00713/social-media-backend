@@ -31,6 +31,7 @@ import {
   findMatches,
   insertWithinCap,
   knownTags,
+  liftSuppressions,
   lockContacts,
   type Tx,
 } from './contacts.queries';
@@ -173,6 +174,13 @@ export class ContactImportsService {
           })),
         );
         await applyMerges(tx, workspaceId, plan.updates);
+        // Every phone the file carries was saved (inserted or merged) on
+        // purpose, so the mirror may treat it as known again.
+        await liftSuppressions(
+          tx,
+          workspaceId,
+          rows.map((r) => r.phoneE164),
+        );
 
         const optInRecorded = await this.recordConsents(
           tx,

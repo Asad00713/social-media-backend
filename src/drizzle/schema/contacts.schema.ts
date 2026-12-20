@@ -3,6 +3,7 @@ import {
   index,
   integer,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   uniqueIndex,
@@ -105,7 +106,30 @@ export const contacts = pgTable(
   }),
 );
 
+/**
+ * The E.164 numbers a workspace removed from its contacts on purpose
+ * (migration 0117): a delete, or an edit that changed or cleared the phone.
+ * The known-people mirror never inserts a suppressed number. A manual add, an
+ * edit to the number, or an import row with it lifts the suppression.
+ */
+export const contactSuppressions = pgTable(
+  'contact_suppressions',
+  {
+    workspaceId: uuid('workspace_id')
+      .notNull()
+      .references(() => workspace.id, { onDelete: 'cascade' }),
+    phoneE164: varchar('phone_e164', { length: 16 }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => ({
+    pk: primaryKey({ columns: [t.workspaceId, t.phoneE164] }),
+  }),
+);
+
 export type Contact = typeof contacts.$inferSelect;
 export type NewContact = typeof contacts.$inferInsert;
 export type ContactImport = typeof contactImports.$inferSelect;
 export type NewContactImport = typeof contactImports.$inferInsert;
+export type ContactSuppression = typeof contactSuppressions.$inferSelect;

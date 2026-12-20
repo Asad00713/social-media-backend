@@ -17,6 +17,7 @@ import { ContactImportsService } from './contact-imports.service';
 import { ContactsReadService } from './contacts-read.service';
 import { ContactsService } from './contacts.service';
 import { InboxContactsController } from './inbox-contacts.controller';
+import { encodeContactsCursor } from './lib/contacts-cursor';
 
 // Nothing here reaches the network (the services are mocks). Both fetches are
 // stubbed anyway so a stray import that tries fails loudly.
@@ -230,6 +231,17 @@ describe('InboxContactsController', () => {
           cursor: 'abc',
           limit: 20,
         }),
+      );
+    });
+
+    it('a page-2 cursor of a 300-character Urdu name gets past the DTO', async () => {
+      // The cursor the list itself hands out (base64url of lower(name) + id).
+      const cursor = encodeContactsCursor({ key: 'ع'.repeat(300), id: CID });
+      expect(cursor.length).toBeGreaterThan(512);
+      await http().get(`${BASE}?cursor=${cursor}`).expect(200);
+      expect(read.list).toHaveBeenCalledWith(
+        WS,
+        expect.objectContaining({ cursor }),
       );
     });
 
@@ -588,14 +600,14 @@ describe('InboxContactsController', () => {
         .expect(200);
     });
 
-    it('list: limit must be an integer 1-100, tags at most 10 of 40, q 64, cursor 512', async () => {
+    it('list: limit must be an integer 1-100, tags at most 10 of 40, q 64, cursor 6000', async () => {
       for (const qs of [
         'limit=abc',
         'limit=0',
         'limit=101',
         'limit=1.5',
         `q=${'a'.repeat(65)}`,
-        `cursor=${'a'.repeat(513)}`,
+        `cursor=${'a'.repeat(6001)}`,
         `tag=${'a'.repeat(41)}`,
         many(11, (i) => `tag=t${i}`).join('&'),
       ]) {

@@ -32,10 +32,17 @@ export class ExportContactsQuery {
   tag?: string[];
 }
 
+/**
+ * Room for any cursor the decoder accepts: its key may be 1,020 characters of
+ * up to 4 UTF-8 bytes each, and base64url adds a third. The decoder is what
+ * checks it; this cap only bounds the string.
+ */
+const CURSOR_MAX = 6000;
+
 export class ListContactsQuery extends ExportContactsQuery {
   @IsOptional()
   @IsString()
-  @MaxLength(512)
+  @MaxLength(CURSOR_MAX)
   cursor?: string;
 
   @IsOptional()

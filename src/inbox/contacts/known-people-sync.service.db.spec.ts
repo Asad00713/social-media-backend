@@ -12,6 +12,7 @@ const MIGRATIONS = [
   '0113_whatsapp_contacts.sql',
   '0114_whatsapp_contact_consents.sql',
   '0116_contacts.sql',
+  '0117_contact_suppressions.sql',
 ];
 
 let threadSeq = 100;
@@ -272,6 +273,92 @@ describeInboxDb('KnownPeopleSyncService (real Postgres)', () => {
           email: 'm@example.test',
           tags: ['VIP'],
           source: 'manual',
+        },
+      ]);
+    }, MIGRATIONS));
+
+  it('skips a suppressed phone; a suppression in another workspace has no effect', () =>
+    withInboxDb(async (db, client) => {
+      const { workspaceId } = await seedWorkspace(client);
+      const other = await seedWorkspace(client);
+      const ch = await seedChannel(client, workspaceId, 'whatsapp');
+      await chat(client, {
+        workspaceId,
+        channelId: ch,
+        key: '923001111111',
+        name: 'Deleted',
+      });
+      await business(client, ch, '923002222222', 'Deleted business');
+      await chat(client, {
+        workspaceId,
+        channelId: ch,
+        key: '923003333333',
+        name: 'Suppressed elsewhere',
+      });
+      await client.query(
+        `INSERT INTO contact_suppressions (workspace_id, phone_e164)
+         VALUES ($1, '+923001111111'), ($1, '+923002222222'),
+                ($2, '+923003333333')`,
+        [workspaceId, other.workspaceId],
+      );
+
+      const svc = new KnownPeopleSyncService(db);
+      expect(await svc.syncNow(workspaceId)).toBe(1);
+      expect(await stored(client, workspaceId)).toEqual([
+        {
+          name: 'Suppressed elsewhere',
+          phone_e164: '+923003333333',
+          source: 'inbox',
+          tags: [],
+        },
+      ]);
+    }, MIGRATIONS));
+
+  // inbox_conversations.participant_name is unbounded text; contacts.name is
+  // varchar(255). (whatsapp_contacts.full_name is itself varchar(255).)
+  it('a chat name over 255 characters is mirrored cut to 255, and the rest still sync', () =>
+    withInboxDb(async (db, client) => {
+      const { workspaceId } = await seedWorkspace(client);
+      const ch = await seedChannel(client, workspaceId, 'whatsapp');
+      await chat(client, {
+        workspaceId,
+        channelId: ch,
+        key: '923001111111',
+        name: `  ${'a'.repeat(300)}  `,
+      });
+      await chat(client, {
+        workspaceId,
+        channelId: ch,
+        key: '923002222222',
+        name: 'ب'.repeat(300),
+      });
+      await chat(client, {
+        workspaceId,
+        channelId: ch,
+        key: '923003333333',
+        name: 'Short',
+      });
+
+      const svc = new KnownPeopleSyncService(db);
+      expect(await svc.syncNow(workspaceId)).toBe(3);
+      expect(await stored(client, workspaceId)).toEqual([
+        {
+          name: 'a'.repeat(255),
+          phone_e164: '+923001111111',
+          source: 'inbox',
+          tags: [],
+        },
+        {
+          name: 'ب'.repeat(255),
+          phone_e164: '+923002222222',
+          source: 'inbox',
+          tags: [],
+        },
+        {
+          name: 'Short',
+          phone_e164: '+923003333333',
+          source: 'inbox',
+          tags: [],
         },
       ]);
     }, MIGRATIONS));

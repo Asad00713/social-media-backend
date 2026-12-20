@@ -65,6 +65,8 @@ import { readMigrations } from './runner';
  * 0116 takes SHARE ROW EXCLUSIVE on workspace, users and social_media_channels
  * (FKs of two new tables), plus ACCESS EXCLUSIVE on whatsapp_contact_consents
  * (catalog-only ADD COLUMNs and a CHECK).
+ * 0117 creates contact_suppressions; its FK takes SHARE ROW EXCLUSIVE on
+ * workspace.
  */
 const FILES = [
   '0046_inbox_items_thread_key.sql',
@@ -101,6 +103,7 @@ const FILES = [
   '0113_whatsapp_contacts.sql',
   '0115_inbox_conversations_is_group.sql',
   '0116_contacts.sql',
+  '0117_contact_suppressions.sql',
 ];
 
 const firstStatement = (sql: string): string =>

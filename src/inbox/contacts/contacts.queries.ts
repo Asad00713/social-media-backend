@@ -420,11 +420,74 @@ export async function latestChat(
   return row ?? null;
 }
 
+// ---------------------------------------------------------------------------
+// Suppressions: numbers removed on purpose, which the mirror must not re-add
+// ---------------------------------------------------------------------------
+
+/** The longest E.164 (`+` and 15 digits): the width of contact_suppressions. */
+const E164_MAX = 16;
+
+/**
+ * Records that the workspace removed these phones on purpose (a delete, or an
+ * edit that changed or cleared the phone), so insertKnownPeople never puts
+ * them back. Null and over-long values are skipped; a repeat is a no-op. Runs
+ * in the caller's transaction, under its workspace lock.
+ */
+export async function suppressPhones(
+  tx: Tx,
+  workspaceId: string,
+  phones: Array<string | null>,
+): Promise<void> {
+  const list = [
+    ...new Set(
+      phones.filter(
+        (p): p is string => p !== null && p !== '' && p.length <= E164_MAX,
+      ),
+    ),
+  ];
+  if (list.length === 0) return;
+  await tx.execute(sql`
+    INSERT INTO contact_suppressions (workspace_id, phone_e164)
+    SELECT ${workspaceId}::uuid, p
+      FROM jsonb_array_elements_text(${JSON.stringify(list)}::jsonb) AS t(p)
+    ON CONFLICT (workspace_id, phone_e164) DO NOTHING
+  `);
+}
+
+/**
+ * Lifts the suppression of these phones: the user saved the number again on
+ * purpose (a manual add, an edit to it, or an import row with it). Call it
+ * after the write: only a phone a contact of the workspace now holds is
+ * lifted, so an import row whose phone was not kept (its contact already had
+ * another) leaves the suppression in place.
+ */
+export async function liftSuppressions(
+  tx: Tx,
+  workspaceId: string,
+  phones: Array<string | null>,
+): Promise<void> {
+  const list = [
+    ...new Set(phones.filter((p): p is string => p !== null && p !== '')),
+  ];
+  if (list.length === 0) return;
+  await tx.execute(sql`
+    DELETE FROM contact_suppressions s
+     WHERE s.workspace_id = ${workspaceId}::uuid
+       AND s.phone_e164 IN (SELECT jsonb_array_elements_text(${JSON.stringify(list)}::jsonb))
+       AND EXISTS (SELECT 1 FROM contacts c
+                    WHERE c.workspace_id = ${workspaceId}::uuid
+                      AND c.phone_e164 = s.phone_e164)
+  `);
+}
+
 /**
  * Mirrors the numbers the workspace already talks to (Business-app contacts
  * and WhatsApp DM chats) into contacts. It only ever inserts: an existing
- * phone is left exactly as it is, and the cap is in the statement itself.
- * The caller holds the workspace lock. Returns the rows inserted.
+ * phone is left exactly as it is, a suppressed phone (deleted or edited away
+ * on purpose) is never re-added, and the cap is in the statement itself. A
+ * name is cut to the column's 255 characters, so one long chat name cannot
+ * fail the statement. The caller holds the workspace lock. Returns the rows
+ * inserted.
  */
 export async function insertKnownPeople(
   tx: Tx,
@@ -434,7 +497,8 @@ export async function insertKnownPeople(
     INSERT INTO contacts (workspace_id, name, phone_e164, source)
     SELECT ${workspaceId}::uuid, k.name, k.phone, k.source FROM (
       SELECT DISTINCT ON (phone) phone, name, source FROM (
-        SELECT '+' || wc.wa_id AS phone, NULLIF(btrim(wc.full_name), '') AS name,
+        SELECT '+' || wc.wa_id AS phone,
+               left(NULLIF(btrim(wc.full_name), ''), 255) AS name,
                'business_app' AS source, 0 AS pri, wc.updated_at AS at
           FROM whatsapp_contacts wc
           JOIN social_media_channels ch ON ch.id = wc.channel_id
@@ -443,7 +507,7 @@ export async function insertKnownPeople(
            AND wc.wa_id ~ '^[1-9][0-9]{6,14}$'
         UNION ALL
         SELECT '+' || regexp_replace(ic.thread_key, '^.*:', ''),
-               NULLIF(btrim(ic.participant_name), ''),
+               left(NULLIF(btrim(ic.participant_name), ''), 255),
                'inbox', 1, ic.last_message_at
           FROM inbox_conversations ic
          WHERE ic.workspace_id = ${workspaceId}::uuid
@@ -455,6 +519,9 @@ export async function insertKnownPeople(
     WHERE NOT EXISTS (SELECT 1 FROM contacts x
                        WHERE x.workspace_id = ${workspaceId}::uuid
                          AND x.phone_e164 = k.phone)
+      AND NOT EXISTS (SELECT 1 FROM contact_suppressions s
+                       WHERE s.workspace_id = ${workspaceId}::uuid
+                         AND s.phone_e164 = k.phone)
     ORDER BY k.phone
     LIMIT GREATEST(0, ${CONTACT_CAP}::int
                       - (SELECT count(*) FROM contacts
