@@ -336,8 +336,10 @@ export class InboxController {
       user.userId,
       threadKey,
       dto.text,
+      // A voice note stays a voice note: WhatsApp and Telegram send it as
+      // one (converted to Ogg/Opus), the rest treat it as audio.
       dto.attachments?.map((a) => ({
-        kind: a.kind === 'voice' ? 'audio' : a.kind,
+        kind: a.kind,
         url: a.url,
         contentType: a.contentType,
       })),

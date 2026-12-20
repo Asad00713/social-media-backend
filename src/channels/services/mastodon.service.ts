@@ -40,6 +40,9 @@ function truncateForLog(body: string): string {
  * guard: public hosts only, pinned at connect, redirects NOT followed (a 3xx
  * is a non-ok answer and fails the call like any other).
  */
+/** Mastodon's default cap on media per status. */
+const MASTODON_MEDIA_PER_STATUS = 4;
+
 async function mastodonFetch(
   url: string,
   init: PublicRequestInit = {},
@@ -1562,7 +1565,7 @@ export class MastodonService {
    * Send a Mastodon direct message with media attachments. Phase 2.3.
    * Flow: upload each attachment URL to Mastodon (downloads from R2 → re-uploads
    * to fediverse), gather media_ids, then post a status with visibility=direct
-   * and the media_ids array. Mastodon caps attachments to 4 per status.
+   * and the media_ids array. More than four go as replies in the same thread.
    */
   async sendDirectMessageWithAttachments(
     channel: ResolvedChannel,
@@ -1622,10 +1625,10 @@ export class MastodonService {
       .join(' ');
     const statusBody = `${mentions} ${text}`.trim();
 
-    // Upload attachments to Mastodon, gathering media_ids.
-    // Mastodon caps to 4 attachments per status; trim defensively.
+    // Upload every attachment first, so a file Mastodon refuses sends
+    // nothing at all.
     const mediaIds: string[] = [];
-    for (const att of attachments.slice(0, 4)) {
+    for (const att of attachments) {
       const uploaded = await this.uploadMedia(
         instanceUrl,
         channel.accessToken,
@@ -1636,17 +1639,53 @@ export class MastodonService {
       mediaIds.push(uploaded.id);
     }
 
+    // A status takes at most four media. More go out as replies in the same
+    // thread, to the same people, so none is dropped; the text rides on the
+    // first, which is the message the inbox keeps.
+    const groups: string[][] = [];
+    for (let i = 0; i < mediaIds.length; i += MASTODON_MEDIA_PER_STATUS) {
+      groups.push(mediaIds.slice(i, i + MASTODON_MEDIA_PER_STATUS));
+    }
+    if (groups.length === 0) groups.push([]);
+
+    let first: { id: string; content?: string; created_at: string } | null =
+      null;
+    let replyTo = conversation.last_status.id;
+    for (let g = 0; g < groups.length; g++) {
+      const body = g === 0 ? statusBody || mentions : mentions;
+      const posted = await this.postDirectStatus(
+        instanceUrl,
+        channel.accessToken,
+        { status: body, inReplyToId: replyTo, mediaIds: groups[g] },
+      );
+      first ??= posted;
+      replyTo = posted.id;
+    }
+
+    return {
+      conversationId,
+      platformItemId: first!.id,
+      text: this.toDisplayText(first!.content ?? statusBody),
+      platformCreatedAt: new Date(first!.created_at),
+    };
+  }
+
+  private async postDirectStatus(
+    instanceUrl: string,
+    accessToken: string,
+    input: { status: string; inReplyToId: string; mediaIds: string[] },
+  ): Promise<{ id: string; content?: string; created_at: string }> {
     const response = await mastodonFetch(`${instanceUrl}/api/v1/statuses`, {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${channel.accessToken}`,
+        Authorization: `Bearer ${accessToken}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        status: statusBody || mentions, // status field is required even if blank
+        status: input.status, // status field is required even if blank
         visibility: 'direct',
-        in_reply_to_id: conversation.last_status.id,
-        media_ids: mediaIds,
+        in_reply_to_id: input.inReplyToId,
+        media_ids: input.mediaIds,
       }),
     });
 
@@ -1659,14 +1698,7 @@ export class MastodonService {
         `Failed to send Mastodon DM with attachments: ${errorData}`,
       );
     }
-
-    const data = await response.json();
-    return {
-      conversationId,
-      platformItemId: data.id,
-      text: this.toDisplayText(data.content ?? statusBody),
-      platformCreatedAt: new Date(data.created_at),
-    };
+    return response.json();
   }
 }
 

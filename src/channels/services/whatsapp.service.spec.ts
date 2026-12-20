@@ -168,6 +168,26 @@ describe('WhatsAppService.sendMedia', () => {
       audio: { link: 'https://r2.example/v.ogg' },
     });
   });
+
+  it('flags a voice note so WhatsApp shows the voice bubble', async () => {
+    const fetchMock = jest.spyOn(global, 'fetch').mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({ messages: [{ id: 'wamid.VN' }] }),
+    } as unknown as Response);
+
+    await svc.sendMedia('tok', '1010', '15551234567', {
+      type: 'audio',
+      link: 'https://r2.example/v.ogg',
+      voice: true,
+    });
+
+    const init = fetchMock.mock.calls[0][1] as RequestInit;
+    const sent = JSON.parse(init.body as string) as { audio: unknown };
+    expect(sent.audio).toEqual({
+      link: 'https://r2.example/v.ogg',
+      voice: true,
+    });
+  });
 });
 
 describe('WhatsAppService.subscribeWaba', () => {

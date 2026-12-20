@@ -23,6 +23,11 @@ FROM node:22-alpine AS production
 
 WORKDIR /app
 
+# ffmpeg converts a recorded voice note to the mono Ogg/Opus that WhatsApp
+# and Telegram take (src/media/voice-note.service.ts). Web and worker both
+# send DMs, and both run this image.
+RUN apk add --no-cache ffmpeg
+
 # Copy package files
 COPY package*.json ./
 

@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { WhatsAppService } from '../../channels/services/whatsapp.service';
+import { VoiceNoteService } from '../../media/voice-note.service';
 import type {
   PlatformDmAdapter,
   ResolvedChannel,
@@ -15,7 +16,10 @@ const WINDOW_MS = 24 * 60 * 60 * 1000;
 export class WhatsAppDmAdapter implements PlatformDmAdapter {
   readonly platform = 'whatsapp' as const;
 
-  constructor(private readonly whatsapp: WhatsAppService) {}
+  constructor(
+    private readonly whatsapp: WhatsAppService,
+    private readonly voiceNotes: VoiceNoteService,
+  ) {}
 
   /** No read API — WhatsApp history is delivered by webhook only. */
   async listConversations(
@@ -91,6 +95,17 @@ export class WhatsAppDmAdapter implements PlatformDmAdapter {
       (a) => a.kind === 'image' || a.kind === 'video' || a.kind === 'file',
     );
 
+    // A voice note goes as WhatsApp's own voice note, which takes mono
+    // Ogg/Opus only. Every one is converted before anything is sent, so a
+    // recording that cannot be converted sends nothing at all.
+    const links = await Promise.all(
+      attachments.map((a) =>
+        a.kind === 'voice'
+          ? this.voiceNotes.ensureOggUrl(a.url)
+          : Promise.resolve(a.url),
+      ),
+    );
+
     let lastMessageId = '';
     for (let i = 0; i < attachments.length; i++) {
       const att = attachments[i];
@@ -103,9 +118,10 @@ export class WhatsAppDmAdapter implements PlatformDmAdapter {
         toWaId,
         {
           type: toWaType(att.kind),
-          link: att.url,
+          link: links[i],
           caption: i === captionIdx && text ? text : undefined,
           filename: att.kind === 'file' ? filename : undefined,
+          ...(att.kind === 'voice' ? { voice: true } : {}),
         },
       );
       lastMessageId = messageId;

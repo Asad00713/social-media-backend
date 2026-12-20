@@ -73,9 +73,12 @@ describe.each([
       const sendPhoto = jest.fn(() =>
         Promise.resolve({ message_id: 7, date: 1_700_000_000 }),
       );
-      const adapter = new TelegramDmAdapter({
-        forToken: () => ({ sendPhoto }),
-      } as unknown as TelegramService);
+      const adapter = new TelegramDmAdapter(
+        {
+          forToken: () => ({ sendPhoto }),
+        } as unknown as TelegramService,
+        {} as never,
+      );
       return { adapter, sent: sendPhoto, to: '42' };
     },
   ],

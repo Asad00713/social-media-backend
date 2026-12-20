@@ -283,6 +283,29 @@ describe('InboxController reply routes', () => {
     expect(arg(inbox.sendDm, 5)).not.toHaveProperty('markDone');
   });
 
+  it('passes a voice note on as a voice note, so WhatsApp and Telegram send it as one', async () => {
+    await http()
+      .post(`${base}/dms/7:conv/messages`)
+      .send({
+        text: '',
+        attachments: [
+          {
+            kind: 'voice',
+            url: 'https://pub.r2.dev/inbox/voice/a.wav',
+            contentType: 'audio/wav',
+          },
+        ],
+      })
+      .expect(201);
+    expect(arg(inbox.sendDm, 4)).toEqual([
+      {
+        kind: 'voice',
+        url: 'https://pub.r2.dev/inbox/voice/a.wav',
+        contentType: 'audio/wav',
+      },
+    ]);
+  });
+
   it('sends no opts keys the client did not send', async () => {
     await http()
       .post(`${base}/comments/${ITEM}/reply`)

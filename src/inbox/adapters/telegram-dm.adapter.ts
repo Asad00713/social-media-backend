@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { fetchPublicMedia } from '../../common/net/public-fetch';
 import { partialSendRefusal } from '../../common/net/attachment-refusal';
 import { TelegramService } from '../../channels/services/telegram.service';
+import { VoiceNoteService } from '../../media/voice-note.service';
 import type {
   PlatformDmAdapter,
   ResolvedChannel,
@@ -20,7 +21,10 @@ export class TelegramDmAdapter implements PlatformDmAdapter {
   readonly platform = 'telegram' as const;
   private readonly logger = new Logger(TelegramDmAdapter.name);
 
-  constructor(private readonly telegram: TelegramService) {}
+  constructor(
+    private readonly telegram: TelegramService,
+    private readonly voiceNotes: VoiceNoteService,
+  ) {}
 
   async listConversations(): Promise<DmConversationSummary[]> {
     // Telegram conversations are surfaced from webhook ingest (inbox_items),
@@ -102,11 +106,13 @@ export class TelegramDmAdapter implements PlatformDmAdapter {
           );
           break;
         case 'voice':
+          // sendVoice shows the voice bubble only for Ogg/Opus; the browser
+          // records WAV, which Telegram would refuse.
           sent = await client.sendVoice(
             conversationId,
-            buffer,
-            filename,
-            att.contentType,
+            await this.voiceNotes.toOggOpus(buffer),
+            'voice.ogg',
+            'audio/ogg',
             caption,
           );
           break;

@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { InstagramService } from '../../channels/services/instagram.service';
 import type {
   PlatformDmAdapter,
@@ -8,6 +8,12 @@ import type {
   DmConversationSummary,
   DmAttachmentInput,
 } from './inbox-adapter.interface';
+
+export const INSTAGRAM_PDF_ONLY =
+  'Instagram only takes PDF documents. Send this file as a PDF, or share a link to it.';
+
+const isPdf = (contentType: string): boolean =>
+  /^application\/pdf(;.*)?$/i.test(contentType.trim());
 
 /**
  * Instagram Direct DM adapter.
@@ -72,14 +78,21 @@ export class InstagramDmAdapter implements PlatformDmAdapter {
     if (attachments.length === 0) {
       return this.sendDm(channel, conversationId, text);
     }
+    // Instagram takes a document only as a PDF ("file" attachment). Refuse
+    // any other before the first message goes, so nothing half-sends.
+    if (attachments.some((a) => a.kind === 'file' && !isPdf(a.contentType))) {
+      throw new BadRequestException(INSTAGRAM_PDF_ONLY);
+    }
     const mapKind = (
       k: DmAttachmentInput['kind'],
-    ): 'image' | 'video' | 'audio' =>
+    ): 'image' | 'video' | 'audio' | 'file' =>
       k === 'voice' || k === 'audio'
         ? 'audio'
         : k === 'video'
           ? 'video'
-          : 'image';
+          : k === 'file'
+            ? 'file'
+            : 'image';
 
     const [first, ...rest] = attachments;
     const created = await this.instagramService.sendDirectAttachmentMessage(

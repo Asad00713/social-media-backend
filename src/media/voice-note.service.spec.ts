@@ -1,0 +1,114 @@
+import { createHash } from 'crypto';
+import { fetchPublicMedia } from '../common/net/public-fetch';
+import { transcodeToOggOpus } from './audio-tools';
+import type { CloudflareR2Service } from './cloudflare-r2.service';
+import { VOICE_OGG_PREFIX, VoiceNoteService } from './voice-note.service';
+
+jest.mock('../common/net/public-fetch', () => {
+  const actual = jest.requireActual<
+    typeof import('../common/net/public-fetch')
+  >('../common/net/public-fetch');
+  return { ...actual, fetchPublicMedia: jest.fn() };
+});
+jest.mock('./audio-tools', () => {
+  const actual =
+    jest.requireActual<typeof import('./audio-tools')>('./audio-tools');
+  return { ...actual, transcodeToOggOpus: jest.fn() };
+});
+const mockedFetch = fetchPublicMedia as unknown as jest.Mock;
+const mockedTranscode = transcodeToOggOpus as unknown as jest.Mock;
+
+const R2_BASE = 'https://pub.r2.dev';
+const WAV_URL = 'https://pub.r2.dev/inbox/voice/ws/u/1-a.wav';
+const WAV = Buffer.from('RIFF fake wav');
+const OGG = Buffer.from('OggS fake opus');
+
+function make() {
+  const stored = new Map<string, Buffer>();
+  const r2 = {
+    verifyObject: jest.fn((key: string) =>
+      Promise.resolve({ exists: stored.has(key) }),
+    ),
+    putObject: jest.fn((key: string, buffer: Buffer) => {
+      stored.set(key, buffer);
+      return Promise.resolve({ key, publicUrl: `${R2_BASE}/${key}` });
+    }),
+    publicUrlOf: jest.fn((key: string) => `${R2_BASE}/${key}`),
+  };
+  const service = new VoiceNoteService(r2 as unknown as CloudflareR2Service);
+  return { service, r2, stored };
+}
+
+beforeEach(() => {
+  mockedFetch.mockReset();
+  mockedTranscode.mockReset();
+});
+
+describe('VoiceNoteService.ensureOggUrl', () => {
+  it('converts the recording to Ogg/Opus and stores the copy', async () => {
+    const { service, r2, stored } = make();
+    mockedFetch.mockResolvedValue(new Response(new Uint8Array(WAV)));
+    mockedTranscode.mockResolvedValue(OGG);
+
+    const url = await service.ensureOggUrl(WAV_URL);
+
+    const key = `${VOICE_OGG_PREFIX}/${createHash('sha256').update(WAV_URL).digest('hex')}.ogg`;
+    expect(url).toBe(`${R2_BASE}/${key}`);
+    expect((mockedTranscode.mock.calls[0] as unknown[])[0]).toEqual(WAV);
+    expect(r2.putObject).toHaveBeenCalledWith(key, OGG, 'audio/ogg');
+    expect(stored.get(key)?.equals(OGG)).toBe(true);
+  });
+
+  it('reuses the copy on a retry instead of converting again', async () => {
+    const { service } = make();
+    mockedFetch.mockResolvedValue(new Response(new Uint8Array(WAV)));
+    mockedTranscode.mockResolvedValue(OGG);
+
+    const first = await service.ensureOggUrl(WAV_URL);
+    mockedFetch.mockClear();
+    mockedTranscode.mockClear();
+    const second = await service.ensureOggUrl(WAV_URL);
+
+    expect(second).toBe(first);
+    expect(mockedFetch).not.toHaveBeenCalled();
+    expect(mockedTranscode).not.toHaveBeenCalled();
+  });
+
+  it('says the voice note could not be downloaded when R2 answers an error', async () => {
+    const { service, r2 } = make();
+    mockedFetch.mockResolvedValue(new Response('nope', { status: 404 }));
+
+    await expect(service.ensureOggUrl(WAV_URL)).rejects.toThrow(
+      /voice note could not be downloaded/i,
+    );
+    expect(r2.putObject).not.toHaveBeenCalled();
+  });
+
+  it('says the voice note could not be converted when ffmpeg fails, and stores nothing', async () => {
+    const { service, r2 } = make();
+    mockedFetch.mockResolvedValue(new Response(new Uint8Array(WAV)));
+    mockedTranscode.mockRejectedValue(new Error('ffmpeg is not installed'));
+
+    await expect(service.ensureOggUrl(WAV_URL)).rejects.toThrow(
+      /voice note could not be converted: ffmpeg is not installed/i,
+    );
+    expect(r2.putObject).not.toHaveBeenCalled();
+  });
+});
+
+describe('VoiceNoteService.toOggOpus', () => {
+  it('converts a recording held in memory', async () => {
+    const { service } = make();
+    mockedTranscode.mockResolvedValue(OGG);
+    const out = await service.toOggOpus(WAV);
+    expect(out.equals(OGG)).toBe(true);
+  });
+
+  it('wraps a failure in a message the sender can read', async () => {
+    const { service } = make();
+    mockedTranscode.mockRejectedValue(new Error('Invalid data'));
+    await expect(service.toOggOpus(WAV)).rejects.toThrow(
+      /voice note could not be converted: Invalid data/i,
+    );
+  });
+});

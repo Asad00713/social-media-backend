@@ -465,9 +465,12 @@ export class WhatsAppService {
       link: string;
       caption?: string;
       filename?: string;
+      /** A voice note: shown with the play bubble. Must be mono Ogg/Opus. */
+      voice?: boolean;
     },
   ): Promise<{ messageId: string }> {
     const mediaObj: Record<string, unknown> = { link: media.link };
+    if (media.voice && media.type === 'audio') mediaObj.voice = true;
     if (media.caption && media.type !== 'audio')
       mediaObj.caption = media.caption;
     if (media.filename && media.type === 'document')
