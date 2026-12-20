@@ -23,6 +23,8 @@ import { TemplateLibraryService } from './services/template-library.service';
 import { SavedPlacesService } from './services/saved-places.service';
 import { TemplateWriteRepository } from './repositories/template-write.repository';
 import { CloudflareR2Service } from '../media/cloudflare-r2.service';
+import { InstagramJpegService } from '../media/instagram-jpeg.service';
+import { TemplateImageService } from '../media/template-image.service';
 import { TemplateEventsService } from './template-events.service';
 import { TemplateSyncService } from './template-sync.service';
 import { TemplateWebhooksService } from './template-webhooks.service';
@@ -75,6 +77,10 @@ import { TemplateTestSendService } from './services/template-test-send.service';
     // Its own instance, as maestro.module.ts does: MediaModule's controllers
     // are not needed here, only the R2 client (stateless, env-configured).
     CloudflareR2Service,
+    // The test send's picture check (WebP saved as .jpg → JPEG copy), on
+    // this module's own R2 instance, like CloudflareR2Service above.
+    InstagramJpegService,
+    TemplateImageService,
     TemplateMediaService,
     TemplateReadinessService,
     TemplateDraftsService,
