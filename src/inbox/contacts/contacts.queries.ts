@@ -1,13 +1,36 @@
-// Hand-rolled on purpose: this is our own locked, capped write SQL. The
-// advisory lock is what makes the capped INSERT atomic, and the COALESCE in
-// applyMerges repeats the no-overwrite rule so a TS bug still cannot replace data.
+// Hand-rolled on purpose: this is our own locked, capped write SQL and our own
+// keyset list. The advisory lock is what makes the capped INSERT atomic, and the
+// COALESCE in applyMerges repeats the no-overwrite rule so a TS bug still
+// cannot replace data.
 
-import { sql } from 'drizzle-orm';
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  getTableColumns,
+  isNull,
+  or,
+  sql,
+  type SQL,
+} from 'drizzle-orm';
 import type { DbType } from '../../drizzle/db';
-import type { ContactSource } from '../../drizzle/schema/contacts.schema';
+import { inboxConversations } from '../../drizzle/schema/inbox-conversations.schema';
+import {
+  contacts,
+  type Contact,
+  type ContactSource,
+} from '../../drizzle/schema/contacts.schema';
+import { whatsappContactConsents } from '../../drizzle/schema/whatsapp-contact-consents.schema';
+import { likeContains } from '../whatsapp-new-message/new-message.queries';
 import { contactError } from './contact-errors';
+import type { ContactsCursor } from './lib/contacts-cursor';
 import type { ExistingContact } from './lib/contact-merge';
-import { CONTACT_CAP, type CleanContact } from './lib/contact-rules';
+import {
+  CONTACT_CAP,
+  phoneSearchDigits,
+  type CleanContact,
+} from './lib/contact-rules';
 
 export type Tx = Parameters<Parameters<DbType['transaction']>[0]>[0];
 
@@ -194,4 +217,248 @@ export async function countContacts(
      WHERE workspace_id = ${workspaceId}::uuid
   `);
   return Number(res.rows[0]?.n ?? 0);
+}
+
+// ---------------------------------------------------------------------------
+// Reads
+// ---------------------------------------------------------------------------
+
+export interface ContactFilter {
+  /** A search box term: name or email contains it, or the phone's digits do. */
+  q?: string;
+  /** Every one of these tags (AND). */
+  tags?: string[];
+}
+
+export interface ListedContact {
+  contact: Contact;
+  /** `lower(name)` as SQL printed it: what the next page's cursor carries. */
+  sortKey: string | null;
+  /** WhatsApp channels of the workspace with a consent row for this contact. */
+  agreed: number;
+}
+
+/** The ints as one comma list for an `IN (...)`: each is its own parameter. */
+const intList = (ids: number[]) =>
+  sql.join(
+    ids.map((i) => sql`${i}`),
+    sql`, `,
+  );
+
+/** A Postgres array literal, so a tag list travels as ONE parameter (`::text[]`). */
+const textArray = (items: string[]): string =>
+  `{${items.map((t) => `"${t.replace(/[\\"]/g, '\\$&')}"`).join(',')}}`;
+
+function filterWhere(workspaceId: string, f: ContactFilter): SQL[] {
+  const where: SQL[] = [eq(contacts.workspaceId, workspaceId)];
+  const term = f.q?.trim() ?? '';
+  if (term !== '') {
+    const pattern = likeContains(term);
+    const digits = phoneSearchDigits(term);
+    const match = or(
+      sql`${contacts.name} ILIKE ${pattern} ESCAPE '\\'`,
+      sql`${contacts.email} ILIKE ${pattern} ESCAPE '\\'`,
+      digits === ''
+        ? undefined
+        : sql`${contacts.phoneE164} LIKE ${`%${digits}%`}`,
+    );
+    if (match) where.push(match);
+  }
+  if (f.tags && f.tags.length > 0) {
+    where.push(sql`${contacts.tags} @> ${textArray(f.tags)}::text[]`);
+  }
+  return where;
+}
+
+const orderByName = () =>
+  [sql`lower(${contacts.name}) ASC NULLS LAST`, asc(contacts.id)] as const;
+
+/**
+ * One page of the list, ordered by `lower(name) ASC NULLS LAST, id ASC`, with
+ * each contact's opt-in count read in the same statement. Fetches
+ * `limit + 1` rows so the caller can tell whether a next page exists.
+ */
+export async function listContacts(
+  db: DbType,
+  workspaceId: string,
+  f: ContactFilter & {
+    cursor?: ContactsCursor;
+    limit: number;
+    waChannelIds: number[];
+  },
+): Promise<ListedContact[]> {
+  const where = filterWhere(workspaceId, f);
+  if (f.cursor) {
+    const { key, id } = f.cursor;
+    where.push(
+      key === null
+        ? sql`(${contacts.name} IS NULL AND ${contacts.id} > ${id}::uuid)`
+        : sql`(lower(${contacts.name}) > ${key}::text
+              OR (lower(${contacts.name}) = ${key}::text AND ${contacts.id} > ${id}::uuid)
+              OR ${contacts.name} IS NULL)`,
+    );
+  }
+  const agreed =
+    f.waChannelIds.length === 0
+      ? sql<number>`0`
+      : sql<number>`(SELECT count(*)::int FROM whatsapp_contact_consents wcc
+                      WHERE wcc.contact_key = substr(${contacts.phoneE164}, 2)
+                        AND wcc.channel_id IN (${intList(f.waChannelIds)}))`;
+  const rows = await db
+    .select({
+      ...getTableColumns(contacts),
+      sortKey: sql<string | null>`lower(${contacts.name})`.as('sort_key'),
+      agreed: agreed.as('agreed'),
+    })
+    .from(contacts)
+    .where(and(...where))
+    .orderBy(...orderByName())
+    .limit(f.limit + 1);
+  return rows.map(({ sortKey, agreed: n, ...contact }) => ({
+    contact,
+    sortKey,
+    agreed: Number(n),
+  }));
+}
+
+/** Every matching contact in list order (at most the cap), for the export. */
+export async function exportContacts(
+  db: DbType,
+  workspaceId: string,
+  f: ContactFilter,
+): Promise<Contact[]> {
+  return db
+    .select()
+    .from(contacts)
+    .where(and(...filterWhere(workspaceId, f)))
+    .orderBy(...orderByName());
+}
+
+export async function countListed(
+  db: DbType,
+  workspaceId: string,
+  f: ContactFilter,
+): Promise<number> {
+  const [row] = await db
+    .select({ n: sql<number>`count(*)::int` })
+    .from(contacts)
+    .where(and(...filterWhere(workspaceId, f)));
+  return Number(row?.n ?? 0);
+}
+
+/** The workspace's most used tags: by count, then by tag. */
+export async function tagCounts(
+  db: DbType,
+  workspaceId: string,
+  limit = 30,
+): Promise<Array<{ tag: string; count: number }>> {
+  const res = await db.execute<{ tag: string; count: number }>(sql`
+    SELECT t AS tag, count(*)::int AS count
+      FROM contacts, unnest(tags) t
+     WHERE workspace_id = ${workspaceId}::uuid
+     GROUP BY t
+     ORDER BY count(*) DESC, t
+     LIMIT ${limit}::int
+  `);
+  return res.rows.map((r) => ({ tag: r.tag, count: Number(r.count) }));
+}
+
+/** The contact's consent on each of these WhatsApp channels (those without one are absent). */
+export async function consentsOf(
+  db: DbType,
+  channelIds: number[],
+  phoneDigits: string,
+) {
+  if (channelIds.length === 0) return [];
+  return db
+    .select({
+      channelId: whatsappContactConsents.channelId,
+      consentedAt: whatsappContactConsents.consentedAt,
+      source: whatsappContactConsents.source,
+    })
+    .from(whatsappContactConsents)
+    .where(
+      and(
+        eq(whatsappContactConsents.contactKey, phoneDigits),
+        sql`${whatsappContactConsents.channelId} IN (${intList(channelIds)})`,
+      ),
+    );
+}
+
+/**
+ * The latest live WhatsApp chat with this number. The conversation list scopes
+ * only by workspace and "not archived", so this does the same: no per-user rule.
+ */
+export async function latestChat(
+  db: DbType,
+  workspaceId: string,
+  phoneDigits: string,
+) {
+  const [row] = await db
+    .select({
+      conversationId: inboxConversations.id,
+      lastMessageText: inboxConversations.lastSnippet,
+      lastMessageAt: inboxConversations.lastMessageAt,
+    })
+    .from(inboxConversations)
+    .where(
+      and(
+        eq(inboxConversations.workspaceId, workspaceId),
+        eq(inboxConversations.platform, 'whatsapp'),
+        eq(inboxConversations.kind, 'dm'),
+        eq(inboxConversations.isGroup, false),
+        isNull(inboxConversations.archivedAt),
+        sql`regexp_replace(${inboxConversations.threadKey}, '^.*:', '') = ${phoneDigits}`,
+      ),
+    )
+    .orderBy(
+      desc(inboxConversations.lastMessageAt),
+      desc(inboxConversations.id),
+    )
+    .limit(1);
+  return row ?? null;
+}
+
+/**
+ * Mirrors the numbers the workspace already talks to (Business-app contacts
+ * and WhatsApp DM chats) into contacts. It only ever inserts: an existing
+ * phone is left exactly as it is, and the cap is in the statement itself.
+ * The caller holds the workspace lock. Returns the rows inserted.
+ */
+export async function insertKnownPeople(
+  tx: Tx,
+  workspaceId: string,
+): Promise<number> {
+  const res = await tx.execute(sql`
+    INSERT INTO contacts (workspace_id, name, phone_e164, source)
+    SELECT ${workspaceId}::uuid, k.name, k.phone, k.source FROM (
+      SELECT DISTINCT ON (phone) phone, name, source FROM (
+        SELECT '+' || wc.wa_id AS phone, NULLIF(btrim(wc.full_name), '') AS name,
+               'business_app' AS source, 0 AS pri, wc.updated_at AS at
+          FROM whatsapp_contacts wc
+          JOIN social_media_channels ch ON ch.id = wc.channel_id
+         WHERE ch.workspace_id = ${workspaceId}::uuid
+           AND wc.removed_at IS NULL
+           AND wc.wa_id ~ '^[1-9][0-9]{6,14}$'
+        UNION ALL
+        SELECT '+' || regexp_replace(ic.thread_key, '^.*:', ''),
+               NULLIF(btrim(ic.participant_name), ''),
+               'inbox', 1, ic.last_message_at
+          FROM inbox_conversations ic
+         WHERE ic.workspace_id = ${workspaceId}::uuid
+           AND ic.platform = 'whatsapp' AND ic.kind = 'dm' AND ic.is_group = false
+           AND regexp_replace(ic.thread_key, '^.*:', '') ~ '^[1-9][0-9]{6,14}$'
+      ) s
+      ORDER BY phone, pri, at DESC NULLS LAST
+    ) k
+    WHERE NOT EXISTS (SELECT 1 FROM contacts x
+                       WHERE x.workspace_id = ${workspaceId}::uuid
+                         AND x.phone_e164 = k.phone)
+    ORDER BY k.phone
+    LIMIT GREATEST(0, ${CONTACT_CAP}::int
+                      - (SELECT count(*) FROM contacts
+                          WHERE workspace_id = ${workspaceId}::uuid))
+    ON CONFLICT (workspace_id, phone_e164) WHERE phone_e164 IS NOT NULL DO NOTHING
+  `);
+  return res.rowCount ?? 0;
 }

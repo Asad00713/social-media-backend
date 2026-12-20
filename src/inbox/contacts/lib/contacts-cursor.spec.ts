@@ -23,6 +23,14 @@ describe('contacts cursor', () => {
     expect(decodeContactsCursor(encodeContactsCursor(c))).toEqual(c);
   });
 
+  it('round-trips a key that lower() lengthened past 255 characters', () => {
+    const c = { key: 'i\u0307'.repeat(300), id: ID };
+    expect(c.key.length).toBeGreaterThan(255);
+    expect(decodeContactsCursor(encodeContactsCursor(c))).toEqual(c);
+    const edge = { key: 'a'.repeat(1020), id: ID };
+    expect(decodeContactsCursor(encodeContactsCursor(edge))).toEqual(edge);
+  });
+
   it('is url-safe base64', () => {
     expect(encodeContactsCursor({ key: 'ünï ~?>', id: ID })).toMatch(
       /^[A-Za-z0-9_-]+$/,
@@ -41,7 +49,8 @@ describe('contacts cursor', () => {
     ['key is a number', mint({ k: 5, i: ID })],
     ['key is an object', mint({ k: {}, i: ID })],
     ['key missing', mint({ i: ID })],
-    ['key over 255 chars', mint({ k: 'a'.repeat(256), i: ID })],
+    ['key over 1020 chars', mint({ k: 'a'.repeat(1021), i: ID })],
+    ['key holding a NUL', mint({ k: 'an\u0000na', i: ID })],
   ])('rejects %s', (_label, raw) => {
     expect(() => decodeContactsCursor(raw)).toThrow(BadRequestException);
     expect(() => decodeContactsCursor(raw)).toThrow('Invalid cursor');

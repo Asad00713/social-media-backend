@@ -56,7 +56,7 @@ export function contactError(
 }
 
 /** An error's name and database code: never its text, which carries the query parameters. */
-const errName = (err: unknown): string => {
+export const errName = (err: unknown): string => {
   if (!(err instanceof Error)) return 'unknown error';
   const code = (err.cause as { code?: unknown } | undefined)?.code;
   return typeof code === 'string' ? `${err.name} ${code}` : err.name;
