@@ -1,4 +1,10 @@
-import { HttpException, Inject, Injectable, Logger } from '@nestjs/common';
+import {
+  HttpException,
+  Inject,
+  Injectable,
+  Logger,
+  Optional,
+} from '@nestjs/common';
 import { eq } from 'drizzle-orm';
 import { isPhoneNumber } from 'class-validator';
 import type Redis from 'ioredis';
@@ -11,6 +17,7 @@ import type { DbType } from '../../drizzle/db';
 import { DRIZZLE } from '../../drizzle/drizzle.module';
 import type { WhatsAppMessageTemplate } from '../../drizzle/schema/whatsapp-templates.schema';
 import { workspace } from '../../drizzle/schema/workspace.schema';
+import { TemplateImageService } from '../../media/template-image.service';
 import { usableZone } from '../../email/links/format-when';
 import type { TestSendDto } from '../dto/test-send.dto';
 import { sendErrorMetaOf, sendErrorOf } from '../lib/send-errors';
@@ -103,6 +110,8 @@ export class TemplateTestSendService {
     private readonly channels: ChannelService,
     private readonly whatsapp: WhatsAppService,
     private readonly events: TemplateEventsService,
+    // Optional so hand-built specs keep their arguments; Nest injects it.
+    @Optional() private readonly templateImages?: TemplateImageService,
   ) {}
 
   async send(
@@ -155,7 +164,12 @@ export class TemplateTestSendService {
       ]);
     }
 
-    const compiled = compileSendComponents(row, dto.values);
+    // A picture WhatsApp would refuse (a WebP saved as .jpg: Meta 131053)
+    // goes as its JPEG copy, as in the Inbox send.
+    const values = this.templateImages
+      ? await this.templateImages.sendableValues(dto.values)
+      : dto.values;
+    const compiled = compileSendComponents(row, values);
     if (compiled.issues.length > 0) throw validationFailed(compiled.issues);
 
     // The token first, so a failure here does not burn one of the user's
