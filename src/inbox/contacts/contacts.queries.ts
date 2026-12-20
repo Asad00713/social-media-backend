@@ -51,14 +51,21 @@ export async function tryLockContacts(
   return res.rows[0]?.locked === true;
 }
 
-/** Every tag in use in the workspace: lower-case key -> a stored casing. */
+/**
+ * Every tag in use in the workspace: lower-case key -> a stored casing. When a
+ * tag exists in two casings, the one on the earliest-created contact wins, so
+ * the answer does not depend on row order.
+ */
 export async function knownTags(
   tx: Tx,
   workspaceId: string,
 ): Promise<Map<string, string>> {
   const res = await tx.execute<{ tag: string }>(sql`
-    SELECT DISTINCT unnest(tags) AS tag FROM contacts
-     WHERE workspace_id = ${workspaceId}::uuid
+    SELECT u.tag
+      FROM contacts c
+     CROSS JOIN LATERAL unnest(c.tags) WITH ORDINALITY AS u(tag, n)
+     WHERE c.workspace_id = ${workspaceId}::uuid
+     ORDER BY c.created_at, c.id, u.n
   `);
   const out = new Map<string, string>();
   for (const { tag } of res.rows) {
@@ -91,9 +98,10 @@ export async function findMatches(
 
 /**
  * Inserts the rows only if the whole batch fits under the cap, in one
- * statement. Call it after lockContacts: the lock is what stops two writers
- * from each counting before the other commits. A batch that would cross the
- * cap inserts nothing and throws CONTACT_LIMIT with the room left.
+ * statement. It takes the workspace lock itself (re-entrant within one
+ * transaction, so a caller that already locked pays nothing): the lock is what
+ * stops two writers from each counting before the other commits. A batch that
+ * would cross the cap inserts nothing and throws CONTACT_LIMIT with the room left.
  */
 export async function insertWithinCap(
   tx: Tx,
@@ -103,6 +111,7 @@ export async function insertWithinCap(
   Array<{ id: string; phoneE164: string | null; email: string | null }>
 > {
   if (rows.length === 0) return [];
+  await lockContacts(tx, workspaceId);
   const payload = JSON.stringify(
     rows.map((r) => ({
       name: r.name,

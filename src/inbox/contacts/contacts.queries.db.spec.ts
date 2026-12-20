@@ -239,7 +239,7 @@ describeInboxDb('contacts.queries (real Postgres)', () => {
       await expect(findMatches(tx, workspaceId, [], [])).resolves.toEqual([]);
     }, MIGRATIONS));
 
-  it('knownTags maps lower-case to the stored casing', () =>
+  it('knownTags maps lower-case to the stored casing, earliest contact first', () =>
     withInboxDb(async (db, client) => {
       const tx = db as unknown as Tx;
       const { workspaceId } = await seedWorkspace(client);
@@ -247,11 +247,24 @@ describeInboxDb('contacts.queries (real Postgres)', () => {
         row(1, { tags: ['VIP', 'lead'] }),
         row(2, { tags: ['Lead', 'Spring Sale'] }),
       ]);
+      // now() is fixed inside the harness transaction, so date them apart:
+      // the contact holding 'Lead' is the older one.
+      await client.query(
+        `UPDATE contacts SET created_at = '2020-01-01' WHERE name = 'Person 2'`,
+      );
+      await client.query(
+        `UPDATE contacts SET created_at = '2021-01-01' WHERE name = 'Person 1'`,
+      );
       const map = await knownTags(tx, workspaceId);
       expect(map.get('vip')).toBe('VIP');
       expect(map.get('spring sale')).toBe('Spring Sale');
-      // 'lead' and 'Lead' collapse to one key; the stored casing is one of them.
-      expect(['lead', 'Lead']).toContain(map.get('lead'));
+      expect(map.get('lead')).toBe('Lead');
       expect(map.size).toBe(3);
+
+      // Reverse the ages: now 'lead' is the older casing.
+      await client.query(
+        `UPDATE contacts SET created_at = '2019-01-01' WHERE name = 'Person 1'`,
+      );
+      expect((await knownTags(tx, workspaceId)).get('lead')).toBe('lead');
     }, MIGRATIONS));
 });
