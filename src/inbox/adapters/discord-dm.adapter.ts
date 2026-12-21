@@ -7,6 +7,7 @@ import type {
   CreatedDm,
   DmConversationSummary,
   DmAttachmentInput,
+  DmSendOptions,
 } from './inbox-adapter.interface';
 
 /**
@@ -37,9 +38,13 @@ export class DiscordDmAdapter implements PlatformDmAdapter {
     _channel: ResolvedChannel,
     conversationId: string,
     text: string,
+    opts?: DmSendOptions,
   ): Promise<CreatedDm> {
     const res = await this.discord.createMessage(conversationId, {
       content: text,
+      ...(opts?.replyToPlatformId
+        ? { messageReferenceId: opts.replyToPlatformId }
+        : {}),
     });
     return {
       conversationId,
@@ -54,6 +59,7 @@ export class DiscordDmAdapter implements PlatformDmAdapter {
     conversationId: string,
     text: string,
     attachments: DmAttachmentInput[],
+    opts?: DmSendOptions,
   ): Promise<CreatedDm> {
     const files: { name: string; data: Buffer; contentType?: string }[] = [];
     for (let i = 0; i < attachments.length; i++) {
@@ -69,6 +75,11 @@ export class DiscordDmAdapter implements PlatformDmAdapter {
     const res = await this.discord.createMessage(conversationId, {
       content: text || undefined,
       files,
+      // Discord sends the text and every file as one message, so the reply
+      // covers all of it.
+      ...(opts?.replyToPlatformId
+        ? { messageReferenceId: opts.replyToPlatformId }
+        : {}),
     });
     return {
       conversationId,

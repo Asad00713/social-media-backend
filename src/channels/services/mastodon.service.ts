@@ -1457,7 +1457,8 @@ export class MastodonService {
 
   /**
    * Send a Mastodon direct message — posts a new status with visibility=direct
-   * as a reply to the conversation's last_status.
+   * as a reply to the conversation's last_status, or to `options.inReplyToId`
+   * when the teammate chose a message to answer.
    * Endpoint: POST /api/v1/statuses
    *   body: { status: "@user text", visibility: 'direct', in_reply_to_id }
    */
@@ -1465,6 +1466,7 @@ export class MastodonService {
     channel: ResolvedChannel,
     conversationId: string,
     text: string,
+    options: { inReplyToId?: string } = {},
   ): Promise<CreatedDm> {
     const instanceUrl = this.getInstanceFromChannel(channel);
 
@@ -1539,7 +1541,7 @@ export class MastodonService {
       body: JSON.stringify({
         status: statusBody,
         visibility: 'direct',
-        in_reply_to_id: lastStatus.id,
+        in_reply_to_id: options.inReplyToId || lastStatus.id,
       }),
     });
 
@@ -1566,12 +1568,15 @@ export class MastodonService {
    * Flow: upload each attachment URL to Mastodon (downloads from R2 → re-uploads
    * to fediverse), gather media_ids, then post a status with visibility=direct
    * and the media_ids array. More than four go as replies in the same thread.
+   * The first status answers `options.inReplyToId` when given, else the
+   * conversation's last status.
    */
   async sendDirectMessageWithAttachments(
     channel: ResolvedChannel,
     conversationId: string,
     text: string,
     attachments: Array<{ url: string; contentType: string }>,
+    options: { inReplyToId?: string } = {},
   ): Promise<CreatedDm> {
     const instanceUrl = this.getInstanceFromChannel(channel);
 
@@ -1650,7 +1655,7 @@ export class MastodonService {
 
     let first: { id: string; content?: string; created_at: string } | null =
       null;
-    let replyTo = conversation.last_status.id;
+    let replyTo = options.inReplyToId || conversation.last_status.id;
     let sentFiles = 0;
     for (let g = 0; g < groups.length; g++) {
       const body = g === 0 ? statusBody || mentions : mentions;

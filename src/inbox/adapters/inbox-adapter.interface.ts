@@ -224,6 +224,16 @@ export interface CreatedDm {
 }
 
 /**
+ * Per-send DM options. `replyToPlatformId` is the platform's own id of the
+ * message this send answers. An adapter that sends several platform messages
+ * (one per attachment, or a text after the media) puts the reply on the FIRST
+ * one only, so the quote shows once.
+ */
+export interface DmSendOptions {
+  replyToPlatformId?: string;
+}
+
+/**
  * Optional DM surface — platforms that support DMs implement this in addition
  * to PlatformInboxAdapter. Threads and YouTube do NOT implement this since
  * they expose no public DM API.
@@ -267,6 +277,7 @@ export interface PlatformDmAdapter {
     channel: ResolvedChannel,
     conversationId: string,
     text: string,
+    opts?: DmSendOptions,
   ): Promise<CreatedDm>;
 
   /**
@@ -314,6 +325,7 @@ export interface PlatformDmAdapter {
     conversationId: string,
     text: string,
     attachments: DmAttachmentInput[],
+    opts?: DmSendOptions,
   ): Promise<CreatedDm>;
 
   /**

@@ -5,6 +5,7 @@ import {
   IsISO8601,
   IsOptional,
   IsString,
+  IsUUID,
   MaxLength,
   MinLength,
   ValidateNested,
@@ -25,6 +26,11 @@ export class UpdateScheduledMessageDto {
   @ValidateNested({ each: true })
   @Type(() => DmAttachmentDto)
   attachments?: DmAttachmentDto[];
+
+  /** DMs only: the message this DM answers; `null` makes it a plain message. */
+  @IsOptional()
+  @IsUUID()
+  replyToItemId?: string | null;
 
   @IsOptional()
   @IsISO8601()

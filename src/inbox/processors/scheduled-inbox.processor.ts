@@ -114,12 +114,20 @@ export class ScheduledInboxProcessor
       }));
 
       if (claimed.type === 'dm') {
+        // A DM's parent_item_id is the message it replies to. A parent deleted
+        // since it was scheduled must not fail the send: a hard delete has
+        // already nulled the column (FK set null), and `replyIfPresent` makes
+        // the service send without the reply when the message was deleted.
+        const replyOpts = claimed.parentItemId
+          ? [{ replyToItemId: claimed.parentItemId, replyIfPresent: true }]
+          : [];
         const result = await this.inboxService.sendDm(
           claimed.workspaceId,
           userId,
           claimed.threadKey,
           claimed.text,
           attachments.length > 0 ? attachments : undefined,
+          ...replyOpts,
         );
         inboxItemId = result.id;
       } else {

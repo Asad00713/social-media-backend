@@ -6,6 +6,7 @@ import {
   IsOptional,
   IsString,
   IsUrl,
+  IsUUID,
   MaxLength,
   Min,
   ValidateNested,
@@ -68,4 +69,12 @@ export class SendDmDto extends SendOptionsDto {
   @ValidateNested({ each: true })
   @Type(() => DmAttachmentDto)
   attachments?: DmAttachmentDto[];
+
+  /**
+   * Our inbox_items id of the message this DM answers. A retry of a failed
+   * send sends the same body, so it carries the same target.
+   */
+  @IsOptional()
+  @IsUUID()
+  replyToItemId?: string | null;
 }

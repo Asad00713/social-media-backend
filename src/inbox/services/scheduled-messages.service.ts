@@ -42,6 +42,11 @@ import type { UpdateScheduledMessageDto } from '../dto/update-scheduled-message.
 import type { ListScheduledMessagesDto } from '../dto/list-scheduled-messages.dto';
 import type { ScheduledInboxEventBase } from '../../realtime/types/analytics-events.types';
 import { liveWorkspaces } from '../../posts/soft-delete/soft-delete';
+import {
+  CANNOT_REPLY_TO_MESSAGE,
+  assertDmRepliesSupported,
+  checkDmReplyTarget,
+} from '../lib/dm-reply-target';
 
 const MIN_LEAD_MS = 2 * 60 * 1000; // 2 minutes
 
@@ -469,6 +474,35 @@ export class ScheduledMessagesService {
   }
 
   /**
+   * A scheduled DM's reply target, checked when it is scheduled or edited:
+   * a message of this conversation the platform knows, on a platform that
+   * can reply to one message. Returns the id to store in parent_item_id.
+   */
+  private async assertDmReplyParent(
+    workspaceId: string,
+    target: {
+      channelId: number;
+      conversationId: string | null;
+      platform: SupportedPlatform;
+    },
+    replyToItemId: string,
+  ): Promise<string> {
+    assertDmRepliesSupported(target.platform);
+    const parent = await db.query.inboxItems.findFirst({
+      where: and(
+        eq(inboxItems.id, replyToItemId),
+        eq(inboxItems.workspaceId, workspaceId),
+      ),
+    });
+    const check = checkDmReplyTarget(parent, {
+      channelId: target.channelId,
+      conversationId: target.conversationId ?? '',
+    });
+    if (!check.ok) throw new BadRequestException(CANNOT_REPLY_TO_MESSAGE);
+    return replyToItemId;
+  }
+
+  /**
    * (Re)arms the delayed BullMQ job for a row. BullMQ ignores an add whose job
    * id already exists in ANY state, so a prior job is removed first. The id
    * must never contain ':' (BullMQ rejects it; that crashed prod once).
@@ -733,11 +767,25 @@ export class ScheduledMessagesService {
       );
     }
 
+    if (dto.replyToItemId && type !== 'dm') {
+      throw new BadRequestException(
+        'Only a message can reply to one message; a comment reply uses parentItemId',
+      );
+    }
+
     const target = await this.resolveTarget(workspaceId, {
       type,
       threadKey,
       parentItemId: dto.parentItemId,
     });
+    // A DM's reply target lives in parent_item_id, like a nested comment's parent.
+    if (dto.replyToItemId) {
+      target.parentItemId = await this.assertDmReplyParent(
+        workspaceId,
+        target,
+        dto.replyToItemId,
+      );
+    }
     // D20: a legacy nested reply's threadKey may be the parent item uuid, so
     // it links through the parent's thread (the same rule as 0052 step 4).
     if (!dto.inboxConversationId && target.parentThreadKey) {
@@ -856,6 +904,31 @@ export class ScheduledMessagesService {
         );
       }
       updates.attachments = this.toStoredAttachments(dto.attachments);
+    }
+
+    if (dto.replyToItemId !== undefined) {
+      if (existing.type !== 'dm') {
+        throw new BadRequestException(
+          'Only a message can reply to one message; a comment reply uses parentItemId',
+        );
+      }
+      if (dto.replyToItemId === null) {
+        updates.parentItemId = null;
+      } else {
+        const platform = (await this.platformsOf([existing.channelId])).get(
+          existing.channelId,
+        );
+        if (!platform) throw new NotFoundException('Channel not found');
+        updates.parentItemId = await this.assertDmReplyParent(
+          workspaceId,
+          {
+            channelId: existing.channelId,
+            conversationId: existing.conversationId,
+            platform,
+          },
+          dto.replyToItemId,
+        );
+      }
     }
 
     let newScheduledAt: Date | null = null;

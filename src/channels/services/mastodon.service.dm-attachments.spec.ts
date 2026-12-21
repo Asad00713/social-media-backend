@@ -150,4 +150,29 @@ describe('MastodonService.sendDirectMessageWithAttachments — more than four fi
     ).rejects.toThrow(/422/);
     expect(statuses).toHaveLength(0);
   });
+
+  it('a reply answers the chosen status on the first status, and chains the rest', async () => {
+    await service.sendDirectMessageWithAttachments(
+      channel,
+      'c1',
+      'hi',
+      files(6),
+      {
+        inReplyToId: 'chosen',
+      },
+    );
+    expect(statuses.map((b) => b.in_reply_to_id)).toEqual(['chosen', 's1']);
+  });
+
+  it('a text reply answers the chosen status, not the last one', async () => {
+    await service.sendDirectMessage(channel, 'c1', 'hi', {
+      inReplyToId: 'chosen',
+    });
+    expect(statuses[0].in_reply_to_id).toBe('chosen');
+  });
+
+  it('a text without a chosen status still answers the last one', async () => {
+    await service.sendDirectMessage(channel, 'c1', 'hi');
+    expect(statuses[0].in_reply_to_id).toBe('last-in');
+  });
 });

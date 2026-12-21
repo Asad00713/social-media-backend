@@ -104,6 +104,11 @@ export interface TgInlineKeyboardButton {
   url?: string;
 }
 
+/** Options of an upload send. `replyToMessageId` makes it a reply to that message. */
+export interface TgMediaSendOptions {
+  replyToMessageId?: number;
+}
+
 export class TelegramClient {
   private readonly baseUrl: string;
   private readonly fileBaseUrl: string;
@@ -292,10 +297,14 @@ export class TelegramClient {
     filename: string,
     contentType: string,
     caption?: string,
+    options: TgMediaSendOptions = {},
   ): FormData {
     const form = new FormData();
     form.append('chat_id', String(chatId));
     if (caption) form.append('caption', caption);
+    if (options.replyToMessageId) {
+      form.append('reply_to_message_id', String(options.replyToMessageId));
+    }
     const blob = new Blob([new Uint8Array(buffer)], { type: contentType });
     form.append(fieldName, blob, filename);
     return form;
@@ -307,6 +316,7 @@ export class TelegramClient {
     filename: string,
     contentType: string,
     caption?: string,
+    options: TgMediaSendOptions = {},
   ): Promise<TgMessage> {
     return this.callMultipart<TgMessage>(
       'sendPhoto',
@@ -317,6 +327,7 @@ export class TelegramClient {
         filename,
         contentType,
         caption,
+        options,
       ),
     );
   }
@@ -327,6 +338,7 @@ export class TelegramClient {
     filename: string,
     contentType: string,
     caption?: string,
+    options: TgMediaSendOptions = {},
   ): Promise<TgMessage> {
     return this.callMultipart<TgMessage>(
       'sendVoice',
@@ -337,6 +349,7 @@ export class TelegramClient {
         filename,
         contentType,
         caption,
+        options,
       ),
     );
   }
@@ -347,6 +360,7 @@ export class TelegramClient {
     filename: string,
     contentType: string,
     caption?: string,
+    options: TgMediaSendOptions = {},
   ): Promise<TgMessage> {
     return this.callMultipart<TgMessage>(
       'sendAudio',
@@ -357,6 +371,7 @@ export class TelegramClient {
         filename,
         contentType,
         caption,
+        options,
       ),
     );
   }
@@ -367,6 +382,7 @@ export class TelegramClient {
     filename: string,
     contentType: string,
     caption?: string,
+    options: TgMediaSendOptions = {},
   ): Promise<TgMessage> {
     return this.callMultipart<TgMessage>(
       'sendVideo',
@@ -377,6 +393,7 @@ export class TelegramClient {
         filename,
         contentType,
         caption,
+        options,
       ),
     );
   }
@@ -387,6 +404,7 @@ export class TelegramClient {
     filename: string,
     contentType: string,
     caption?: string,
+    options: TgMediaSendOptions = {},
   ): Promise<TgMessage> {
     return this.callMultipart<TgMessage>(
       'sendDocument',
@@ -397,6 +415,7 @@ export class TelegramClient {
         filename,
         contentType,
         caption,
+        options,
       ),
     );
   }

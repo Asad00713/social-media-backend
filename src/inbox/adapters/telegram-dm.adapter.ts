@@ -10,7 +10,19 @@ import type {
   CreatedDm,
   DmConversationSummary,
 } from './inbox-adapter.interface';
-import type { DmAttachmentInput } from './inbox-adapter.interface';
+import type {
+  DmAttachmentInput,
+  DmSendOptions,
+} from './inbox-adapter.interface';
+import type { TgMediaSendOptions } from '../../channels/services/telegram.service';
+
+/** Telegram message ids are numbers; anything else replies to nothing. */
+function replyOptions(opts?: DmSendOptions): TgMediaSendOptions | null {
+  const id = Number(opts?.replyToPlatformId);
+  return opts?.replyToPlatformId && Number.isInteger(id) && id > 0
+    ? { replyToMessageId: id }
+    : null;
+}
 
 /** Telegram DM adapter. Bot API limitations baked in:
  *   - No message-history read. fetchConversationMessages returns []. All
@@ -42,9 +54,13 @@ export class TelegramDmAdapter implements PlatformDmAdapter {
     channel: ResolvedChannel,
     conversationId: string,
     text: string,
+    opts?: DmSendOptions,
   ): Promise<CreatedDm> {
     const client = this.telegram.forToken(channel.accessToken);
-    const res = await client.sendMessage(conversationId, text);
+    const reply = replyOptions(opts);
+    const res = reply
+      ? await client.sendMessage(conversationId, text, reply)
+      : await client.sendMessage(conversationId, text);
     return {
       conversationId,
       platformItemId: String(res.message_id),
@@ -58,10 +74,13 @@ export class TelegramDmAdapter implements PlatformDmAdapter {
     conversationId: string,
     text: string,
     attachments: DmAttachmentInput[],
+    opts?: DmSendOptions,
   ): Promise<CreatedDm> {
     if (attachments.length === 0) {
-      return this.sendDm(channel, conversationId, text);
+      return this.sendDm(channel, conversationId, text, opts);
     }
+    // A reply quotes from the first upload only; the rest are not replies.
+    const reply = replyOptions(opts);
 
     const client = this.telegram.forToken(channel.accessToken);
     let lastMessageId = 0;
@@ -91,6 +110,8 @@ export class TelegramDmAdapter implements PlatformDmAdapter {
       // fallback for sends stored before the original name was kept.
       const tail = att.url.split('/').pop() ?? 'attachment';
       const filename = att.name || decodeURIComponent(tail);
+      const replyArg: [] | [TgMediaSendOptions] =
+        i === 0 && reply ? [reply] : [];
 
       let sent;
       switch (att.kind) {
@@ -101,6 +122,7 @@ export class TelegramDmAdapter implements PlatformDmAdapter {
             filename,
             att.contentType,
             caption,
+            ...replyArg,
           );
           break;
         case 'voice':
@@ -112,6 +134,7 @@ export class TelegramDmAdapter implements PlatformDmAdapter {
             'voice.ogg',
             'audio/ogg',
             caption,
+            ...replyArg,
           );
           break;
         case 'audio':
@@ -121,6 +144,7 @@ export class TelegramDmAdapter implements PlatformDmAdapter {
             filename,
             att.contentType,
             caption,
+            ...replyArg,
           );
           break;
         case 'video':
@@ -130,6 +154,7 @@ export class TelegramDmAdapter implements PlatformDmAdapter {
             filename,
             att.contentType,
             caption,
+            ...replyArg,
           );
           break;
         case 'file':
@@ -140,6 +165,7 @@ export class TelegramDmAdapter implements PlatformDmAdapter {
             filename,
             att.contentType,
             caption,
+            ...replyArg,
           );
           break;
       }

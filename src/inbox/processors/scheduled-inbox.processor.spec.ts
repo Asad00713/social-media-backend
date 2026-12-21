@@ -246,3 +246,34 @@ describe('ScheduledInboxProcessor: a channel disconnected inside its undo window
     expect(inbox.reply).not.toHaveBeenCalled();
   });
 });
+
+describe('ScheduledInboxProcessor: a scheduled DM that replies to one message', () => {
+  const PARENT = '22222222-2222-4222-8222-222222222222';
+
+  it('fires with the reply target, sending without it if the parent is gone by then', async () => {
+    const { processor, inbox, scheduled, job } = setup(
+      'MEMBER',
+      row({ parentItemId: PARENT }),
+    );
+    await processor.process(job);
+    expect(inbox.sendDm).toHaveBeenCalledWith(
+      WS,
+      'u1',
+      '4:pg:9',
+      'hi',
+      undefined,
+      { replyToItemId: PARENT, replyIfPresent: true },
+    );
+    expect(scheduled.markSent).toHaveBeenCalledWith('s1', 'item-1');
+  });
+
+  it('a parent hard-deleted before it fires (FK set null) sends as a plain message', async () => {
+    const { processor, inbox, scheduled, job } = setup(
+      'MEMBER',
+      row({ parentItemId: null }),
+    );
+    await processor.process(job);
+    expect(inbox.sendDm.mock.calls[0]).toHaveLength(5);
+    expect(scheduled.markFailed).not.toHaveBeenCalled();
+  });
+});

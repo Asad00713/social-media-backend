@@ -1,6 +1,8 @@
 import { ValidationPipe } from '@nestjs/common';
 import { SendDmDto } from './send-dm.dto';
 import { CreateScheduledMessageDto } from './create-scheduled-message.dto';
+import { UpdateScheduledMessageDto } from './update-scheduled-message.dto';
+import { toSendOptions } from './send-options.dto';
 
 /** The same pipe main.ts installs globally. */
 const pipe = new ValidationPipe({
@@ -123,5 +125,47 @@ describe('DmAttachmentDto: what the live Inbox sends', () => {
         timezone: 'Asia/Karachi',
       }),
     ).toBe(true);
+  });
+});
+
+describe('replyToItemId: the message a DM answers', () => {
+  const ID = '0b6f5c1e-8a0e-4d2b-9a77-1f1f3c0d9e21';
+
+  it('a send takes it as a uuid and toSendOptions copies it', async () => {
+    expect(await accepts(SendDmDto, { text: 'hi', replyToItemId: ID })).toBe(
+      true,
+    );
+    expect(toSendOptions({ replyToItemId: ID })).toEqual({ replyToItemId: ID });
+  });
+
+  it('a send refuses one that is not a uuid', async () => {
+    expect(
+      await accepts(SendDmDto, { text: 'hi', replyToItemId: 'wamid.X' }),
+    ).toBe(false);
+  });
+
+  it('an explicit null is "no reply"', () => {
+    expect(toSendOptions({ replyToItemId: null })).toEqual({});
+  });
+
+  it('a scheduled create and update take it', async () => {
+    expect(
+      await accepts(CreateScheduledMessageDto, {
+        type: 'dm',
+        threadKey: '7:conv',
+        text: 'hi',
+        sendAt: '2030-01-01T10:00:00.000Z',
+        replyToItemId: ID,
+      }),
+    ).toBe(true);
+    expect(
+      await accepts(UpdateScheduledMessageDto, { replyToItemId: ID }),
+    ).toBe(true);
+    expect(
+      await accepts(UpdateScheduledMessageDto, { replyToItemId: null }),
+    ).toBe(true);
+    expect(
+      await accepts(UpdateScheduledMessageDto, { replyToItemId: 'nope' }),
+    ).toBe(false);
   });
 });

@@ -1160,3 +1160,43 @@ describe('WhatsAppService — Graph version and typed errors', () => {
     expect(err).not.toBeInstanceOf(MetaGraphError);
   });
 });
+
+describe('WhatsAppService reply context', () => {
+  const svc = new WhatsAppService();
+  afterEach(() => jest.restoreAllMocks());
+
+  function stubFetch() {
+    return jest.spyOn(global, 'fetch').mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({ messages: [{ id: 'wamid.NEW' }] }),
+    } as unknown as Response);
+  }
+  const bodyOf = (m: jest.SpyInstance): Record<string, unknown> => {
+    const init = (m.mock.calls[0] as unknown[])[1] as RequestInit;
+    return JSON.parse(init.body as string) as Record<string, unknown>;
+  };
+
+  it('a text reply carries context.message_id', async () => {
+    const fetchMock = stubFetch();
+    await svc.sendText('tok', '1010', '155', 'hi', 'wamid.PARENT');
+    expect(bodyOf(fetchMock).context).toEqual({ message_id: 'wamid.PARENT' });
+  });
+
+  it('a media reply carries context.message_id', async () => {
+    const fetchMock = stubFetch();
+    await svc.sendMedia(
+      'tok',
+      '1010',
+      '155',
+      { type: 'image', link: 'https://r2/a.jpg' },
+      'wamid.PARENT',
+    );
+    expect(bodyOf(fetchMock).context).toEqual({ message_id: 'wamid.PARENT' });
+  });
+
+  it('without a parent there is no context key', async () => {
+    const fetchMock = stubFetch();
+    await svc.sendText('tok', '1010', '155', 'hi');
+    expect(bodyOf(fetchMock)).not.toHaveProperty('context');
+  });
+});

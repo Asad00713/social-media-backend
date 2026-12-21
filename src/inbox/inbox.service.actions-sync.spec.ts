@@ -1331,3 +1331,155 @@ describe('sendDm stores what was attached', () => {
     );
   });
 });
+
+describe('sendDm replying to one message', () => {
+  const PARENT = {
+    ...DM_ROW,
+    id: 'parent-1',
+    platform: 'whatsapp',
+    platformItemId: 'wamid.P',
+    fromMe: false,
+  };
+
+  async function refusal(p: Promise<unknown>): Promise<HttpException> {
+    try {
+      await p;
+    } catch (e) {
+      expect(e).toBeInstanceOf(HttpException);
+      return e as HttpException;
+    }
+    throw new Error('expected a refusal');
+  }
+
+  function withAttachments(c: Ctx) {
+    const a = c.adapter as typeof c.adapter & {
+      sendDmWithAttachments: jest.Mock;
+    };
+    a.sendDmWithAttachments = jest.fn(() => Promise.resolve(CREATED));
+    return a;
+  }
+
+  beforeEach(() => {
+    script.item = DM_ROW;
+    script.channel = { ...script.channel, platform: 'whatsapp' };
+  });
+
+  it('hands the parent platform id to the adapter and stores it on the sent row', async () => {
+    script.findQueue = [PARENT];
+    const c = build();
+    await c.service.sendDm(WS, USER, `${CH}:conv`, 'hi', undefined, {
+      replyToItemId: 'parent-1',
+    });
+    expect(c.adapter.sendDm).toHaveBeenCalledWith(
+      expect.anything(),
+      'conv',
+      'hi',
+      { replyToPlatformId: 'wamid.P' },
+    );
+    const i = c.service as unknown as Internals;
+    expect(i.upsertDm).toHaveBeenCalledWith(
+      expect.objectContaining({ platformParentId: 'wamid.P' }),
+    );
+  });
+
+  it('a send with files carries the reply too', async () => {
+    script.findQueue = [PARENT];
+    const c = build();
+    const a = withAttachments(c);
+    await c.service.sendDm(
+      WS,
+      USER,
+      `${CH}:conv`,
+      '',
+      [{ kind: 'image', url: 'https://r2/a.jpg', contentType: 'image/jpeg' }],
+      { replyToItemId: 'parent-1' },
+    );
+    expect((a.sendDmWithAttachments.mock.calls[0] as unknown[])[4]).toEqual({
+      replyToPlatformId: 'wamid.P',
+    });
+  });
+
+  it('without a reply target the adapter is called as before', async () => {
+    const c = build();
+    await c.service.sendDm(WS, USER, `${CH}:conv`, 'hi');
+    expect(c.adapter.sendDm.mock.calls[0]).toHaveLength(3);
+    const i = c.service as unknown as Internals;
+    expect(
+      (i.upsertDm.mock.calls[0] as [{ platformParentId?: unknown }])[0]
+        .platformParentId,
+    ).toBeUndefined();
+  });
+
+  it.each([
+    ['slack', 'Slack'],
+    ['bluesky', 'Bluesky'],
+  ])('%s refuses a reply target with its name, nothing sent', async (p, l) => {
+    script.channel = { ...script.channel, platform: p };
+    script.findQueue = [{ ...PARENT, platform: p }];
+    const c = build();
+    const err = await refusal(
+      c.service.sendDm(WS, USER, `${CH}:conv`, 'hi', undefined, {
+        replyToItemId: 'parent-1',
+      }),
+    );
+    expect(err.getStatus()).toBe(400);
+    expect(err.message).toBe(
+      `Replies to a single message aren't supported on ${l}.`,
+    );
+    expect(c.adapter.sendDm).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['in another conversation', { ...PARENT, conversationId: 'other' }],
+    ['on another channel', { ...PARENT, channelId: CH + 1 }],
+    ['with no platform id yet', { ...PARENT, platformItemId: '' }],
+    ['that is a comment', { ...PARENT, type: 'comment' }],
+    ['that was deleted', { ...PARENT, metadata: { deletedAt: AT } }],
+    ['that does not exist (a note id, a stale id)', undefined],
+  ])('a parent %s -> 400, nothing sent', async (_name, parent) => {
+    script.findQueue = [parent];
+    const c = build();
+    const err = await refusal(
+      c.service.sendDm(WS, USER, `${CH}:conv`, 'hi', undefined, {
+        replyToItemId: 'parent-1',
+      }),
+    );
+    expect(err.getStatus()).toBe(400);
+    expect(err.message).toBe("That message can't be replied to.");
+    expect(c.adapter.sendDm).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['deleted', { ...PARENT, metadata: { deletedAt: AT } }],
+    ['gone', undefined],
+  ])(
+    'replyIfPresent: a %s parent sends without the reply',
+    async (_name, parent) => {
+      script.findQueue = [parent];
+      const c = build();
+      await c.service.sendDm(WS, USER, `${CH}:conv`, 'hi', undefined, {
+        replyToItemId: 'parent-1',
+        replyIfPresent: true,
+      });
+      expect(c.adapter.sendDm.mock.calls[0]).toHaveLength(3);
+      const i = c.service as unknown as Internals;
+      expect(
+        (i.upsertDm.mock.calls[0] as [{ platformParentId?: unknown }])[0]
+          .platformParentId,
+      ).toBeUndefined();
+    },
+  );
+
+  it('replyIfPresent still refuses a parent of another conversation', async () => {
+    script.findQueue = [{ ...PARENT, conversationId: 'other' }];
+    const c = build();
+    const err = await refusal(
+      c.service.sendDm(WS, USER, `${CH}:conv`, 'hi', undefined, {
+        replyToItemId: 'parent-1',
+        replyIfPresent: true,
+      }),
+    );
+    expect(err.getStatus()).toBe(400);
+    expect(c.adapter.sendDm).not.toHaveBeenCalled();
+  });
+});
