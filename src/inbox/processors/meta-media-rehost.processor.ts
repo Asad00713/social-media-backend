@@ -1,6 +1,6 @@
-import { Processor, WorkerHost } from '@nestjs/bullmq';
+import { InjectQueue, Processor, WorkerHost } from '@nestjs/bullmq';
 import { BadRequestException, Logger } from '@nestjs/common';
-import { Job } from 'bullmq';
+import { Job, Queue } from 'bullmq';
 import { and, eq, sql } from 'drizzle-orm';
 import {
   fetchPublicMedia,
@@ -16,6 +16,9 @@ import {
 import { QUEUES } from '../../queue/queue.module';
 import {
   isOnOurR2,
+  META_MEDIA_MAX_REENQUEUES,
+  META_MEDIA_REHOST_JOB,
+  metaMediaRehostJobOptions,
   type MetaMediaRehostJob,
 } from '../services/meta-dm-media.service';
 
@@ -64,7 +67,10 @@ function fileNameOf(url: string): string {
 export class MetaMediaRehostProcessor extends WorkerHost {
   private readonly logger = new Logger(MetaMediaRehostProcessor.name);
 
-  constructor(private readonly r2: CloudflareR2Service) {
+  constructor(
+    private readonly r2: CloudflareR2Service,
+    @InjectQueue(QUEUES.META_DM_MEDIA) private readonly queue: Queue,
+  ) {
     super();
   }
 
@@ -105,10 +111,55 @@ export class MetaMediaRehostProcessor extends WorkerHost {
       }
     }
 
-    if (rehosted > 0) await this.patch(itemId, original, next);
+    if (rehosted > 0 && !(await this.patch(itemId, original, next))) {
+      // A fresh job now covers the files that failed here too.
+      if (await this.requeueIfStillOnMeta(job.data)) return { rehosted: 0 };
+    }
     // Thrown after the patch, so a retry only repeats the files that failed.
     if (retryable) throw retryable;
     return { rehosted };
+  }
+
+  /**
+   * The row changed while this job ran (a webhook and the Instagram poll
+   * both stored the message, the second with Meta's URLs again), so our
+   * copies were not kept. A second enqueue made then was deduped against this
+   * running job, so unless one is queued now the files stay on Meta's
+   * expiring URLs. At most META_MEDIA_MAX_REENQUEUES times per message.
+   * Returns whether a job was queued.
+   */
+  private async requeueIfStillOnMeta(
+    data: MetaMediaRehostJob,
+  ): Promise<boolean> {
+    const { itemId } = data;
+    const row = await db.query.inboxItems.findFirst({
+      where: eq(inboxItems.id, itemId),
+      columns: { id: true, workspaceId: true, metadata: true },
+    });
+    const now = (row?.metadata as { attachments?: unknown } | null)
+      ?.attachments;
+    if (!row || !Array.isArray(now)) return false;
+    const stillOnMeta = (now as StoredAttachment[]).some(
+      (a) =>
+        typeof a.url === 'string' &&
+        a.url !== '' &&
+        !isOnOurR2(this.r2, a.url, row.workspaceId),
+    );
+    if (!stillOnMeta) return false;
+
+    const reenqueue = (data.reenqueue ?? 0) + 1;
+    if (reenqueue > META_MEDIA_MAX_REENQUEUES) {
+      this.logger.warn(
+        `Meta DM item ${itemId} kept changing while rehosting; its files stay on Meta's URLs`,
+      );
+      return false;
+    }
+    await this.queue.add(
+      META_MEDIA_REHOST_JOB,
+      { itemId, reenqueue } satisfies MetaMediaRehostJob,
+      metaMediaRehostJobOptions(itemId, reenqueue),
+    );
+    return true;
   }
 
   private async copyToR2(
@@ -157,13 +208,13 @@ export class MetaMediaRehostProcessor extends WorkerHost {
   /**
    * Swap in the R2 copies only if the attachments are still the ones this
    * job read. A send or re-ingest that wrote them meanwhile wins: its copy
-   * is at least as current as ours.
+   * is at least as current as ours. Returns whether the row was patched.
    */
   private async patch(
     itemId: string,
     original: unknown[],
     next: StoredAttachment[],
-  ): Promise<void> {
+  ): Promise<boolean> {
     const updated = await db
       .update(inboxItems)
       .set({
@@ -181,6 +232,8 @@ export class MetaMediaRehostProcessor extends WorkerHost {
       this.logger.debug(
         `Meta DM item ${itemId} changed while rehosting; its newer attachments are kept`,
       );
+      return false;
     }
+    return true;
   }
 }

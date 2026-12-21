@@ -88,6 +88,19 @@ describe('checkDmReplyTarget', () => {
     });
   });
 
+  it('a Discord /ask question is invalid: its id is an interaction, not a message', () => {
+    expect(
+      checkDmReplyTarget(
+        {
+          ...PARENT,
+          platformItemId: '1452000000000000001',
+          metadata: { guildId: 'g1', source: 'slash:ask' },
+        },
+        WHERE,
+      ),
+    ).toEqual({ ok: false, reason: 'invalid' });
+  });
+
   it('keeps the plain copy the plan names', () => {
     expect(CANNOT_REPLY_TO_MESSAGE).toBe("That message can't be replied to.");
   });

@@ -19,6 +19,9 @@ export const DM_REPLY_PLATFORMS: ReadonlySet<SupportedPlatform> =
     'mastodon',
   ]);
 
+/** `metadata.source` of a DM row opened by Discord's `/ask` slash command. */
+const DISCORD_ASK_SOURCE = 'slash:ask';
+
 export const CANNOT_REPLY_TO_MESSAGE = "That message can't be replied to.";
 
 /** 400 with the platform's display name when it has no single-message reply. */
@@ -41,7 +44,8 @@ export type DmReplyTargetCheck =
 /**
  * Whether `parent` is a message the next send in this conversation may reply
  * to: a DM of the same channel and conversation, not deleted, that has the
- * platform's own id (a failed or pending send has none).
+ * platform's own message id (a failed or pending send has none; a Discord
+ * `/ask` question has an interaction id instead).
  */
 export function checkDmReplyTarget(
   parent:
@@ -54,10 +58,12 @@ export function checkDmReplyTarget(
   where: { channelId: number; conversationId: string },
 ): DmReplyTargetCheck {
   if (!parent) return { ok: false, reason: 'gone' };
-  const deletedAt = (parent.metadata as Record<string, unknown> | null)
-    ?.deletedAt;
-  if (deletedAt != null) return { ok: false, reason: 'gone' };
+  const metadata = parent.metadata as Record<string, unknown> | null;
+  if (metadata?.deletedAt != null) return { ok: false, reason: 'gone' };
   if (
+    // A Discord `/ask` question is stored under its interaction id, which no
+    // message reference can point at (discord-ingest.processor).
+    metadata?.source === DISCORD_ASK_SOURCE ||
     parent.type !== 'dm' ||
     parent.channelId !== where.channelId ||
     parent.conversationId !== where.conversationId ||

@@ -22,9 +22,37 @@ export interface MetaDmAttachment {
 
 export interface MetaMediaRehostJob {
   itemId: string;
+  /**
+   * How many times a job found the row rewritten under it and queued this
+   * one afresh (absent on the first). Capped by META_MEDIA_MAX_REENQUEUES.
+   */
+  reenqueue?: number;
 }
 
 export const META_MEDIA_REHOST_JOB = 'rehost';
+
+/** Fresh jobs one message may get after its row changed mid-rehost. */
+export const META_MEDIA_MAX_REENQUEUES = 2;
+
+/**
+ * BullMQ options of the rehost job for `itemId`. One pending job per message
+ * (a webhook and a poll landing together must not download the same files
+ * twice); a re-enqueue gets its own id, since the job that queues it still
+ * holds the plain one. BullMQ refuses ':' in a custom id.
+ */
+export function metaMediaRehostJobOptions(itemId: string, reenqueue = 0) {
+  return {
+    jobId: `meta-dm-media-${itemId}${reenqueue > 0 ? `-r${reenqueue}` : ''}`,
+    attempts: 3,
+    // 1 min, then 2: a short CDN outage must not leave a file on Meta's
+    // expiring URL for good.
+    backoff: { type: 'exponential' as const, delay: 60_000 },
+    // Removed once done, so a later enqueue for the same message is not
+    // swallowed by a finished job that still holds its id.
+    removeOnComplete: true,
+    removeOnFail: 1000,
+  };
+}
 
 /** Meta's webhook attachment types that carry a file we can keep. */
 const KEPT_TYPES: ReadonlySet<string> = new Set([
@@ -148,18 +176,7 @@ export class MetaDmMediaService {
       await this.queue.add(
         META_MEDIA_REHOST_JOB,
         { itemId } satisfies MetaMediaRehostJob,
-        {
-          // One pending job per message: a webhook and a poll landing
-          // together must not download the same files twice. BullMQ refuses
-          // ':' in a custom id.
-          jobId: `meta-dm-media-${itemId}`,
-          attempts: 3,
-          backoff: { type: 'exponential', delay: 5000 },
-          // Removed once done, so a later enqueue for the same message is not
-          // swallowed by a finished job that still holds its id.
-          removeOnComplete: true,
-          removeOnFail: 1000,
-        },
+        metaMediaRehostJobOptions(itemId),
       );
     } catch (err) {
       // The message is stored either way; it just keeps Meta's URL.

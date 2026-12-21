@@ -36,6 +36,7 @@ const gone = { ok: false, status: 404, headers: { get: () => null } };
 
 describe('MetaMediaRehostProcessor', () => {
   let r2: { isOwnPublicUrl: jest.Mock; uploadBuffer: jest.Mock };
+  let queue: { add: jest.Mock };
   let set: jest.Mock;
   let processor: MetaMediaRehostProcessor;
   let n: number;
@@ -71,7 +72,8 @@ describe('MetaMediaRehostProcessor', () => {
       where: () => ({ returning: async () => [{ id: 'item-1' }] }),
     }));
     update.mockReset().mockReturnValue({ set });
-    processor = new MetaMediaRehostProcessor(r2 as any);
+    queue = { add: jest.fn().mockResolvedValue(undefined) };
+    processor = new MetaMediaRehostProcessor(r2 as any, queue as any);
   });
 
   function row(attachments: unknown[]) {
@@ -189,6 +191,82 @@ describe('MetaMediaRehostProcessor', () => {
 
     expect(fetchMedia).not.toHaveBeenCalled();
     expect(update).not.toHaveBeenCalled();
+  });
+
+  describe('when the row changed while the job ran', () => {
+    /** The patch matches nothing; the re-read row has `after`. */
+    function rewrittenTo(after: unknown[]) {
+      set.mockReturnValue({ where: () => ({ returning: async () => [] }) });
+      findFirst
+        .mockResolvedValueOnce({
+          id: 'item-1',
+          workspaceId: 'ws-1',
+          metadata: { attachments: [{ kind: 'image', url: IMG }] },
+        })
+        .mockResolvedValueOnce({
+          id: 'item-1',
+          workspaceId: 'ws-1',
+          metadata: { attachments: after },
+        });
+      fetchMedia.mockResolvedValue(ok(9, 'image/jpeg'));
+    }
+
+    const jobWith = (data: Record<string, unknown>) =>
+      ({
+        data: { itemId: 'item-1', ...data },
+        attemptsMade: 0,
+        opts: { attempts: 3 },
+      }) as any;
+
+    it('queues a fresh rehost when its files are still on Meta', async () => {
+      rewrittenTo([{ kind: 'image', url: 'https://scontent.test/p.jpg?oh=2' }]);
+
+      await processor.process(job());
+
+      expect(queue.add).toHaveBeenCalledTimes(1);
+      expect(queue.add).toHaveBeenCalledWith(
+        'rehost',
+        { itemId: 'item-1', reenqueue: 1 },
+        expect.objectContaining({
+          // The running job still holds the plain id.
+          jobId: 'meta-dm-media-item-1-r1',
+          attempts: 3,
+          backoff: { type: 'exponential', delay: 60_000 },
+        }),
+      );
+    });
+
+    it('counts up from the job it runs in', async () => {
+      rewrittenTo([{ kind: 'image', url: 'https://scontent.test/p.jpg?oh=2' }]);
+
+      await processor.process(jobWith({ reenqueue: 1 }));
+
+      expect(queue.add).toHaveBeenCalledWith(
+        'rehost',
+        { itemId: 'item-1', reenqueue: 2 },
+        expect.objectContaining({ jobId: 'meta-dm-media-item-1-r2' }),
+      );
+    });
+
+    it('queues nothing when the newer files are already on R2', async () => {
+      rewrittenTo([{ kind: 'image', url: `${R2_BASE}inbox/image/9` }]);
+
+      await processor.process(job());
+
+      expect(queue.add).not.toHaveBeenCalled();
+    });
+
+    it('stops after two fresh jobs, with a warning', async () => {
+      rewrittenTo([{ kind: 'image', url: 'https://scontent.test/p.jpg?oh=2' }]);
+      const warn = jest
+        .spyOn((processor as any).logger, 'warn')
+        .mockImplementation(() => undefined);
+
+      await processor.process(jobWith({ reenqueue: 2 }));
+
+      expect(queue.add).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('item-1'));
+    });
   });
 
   it('is a no-op for a deleted row', async () => {

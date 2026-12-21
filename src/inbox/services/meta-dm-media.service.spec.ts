@@ -102,7 +102,9 @@ describe('MetaDmMediaService.upsertKeepingMedia', () => {
       expect.objectContaining({
         jobId: 'meta-dm-media-item-1',
         attempts: 3,
-        backoff: { type: 'exponential', delay: 5000 },
+        // A minute, then two: a short CDN outage must not end in Meta's
+        // expiring URL for good.
+        backoff: { type: 'exponential', delay: 60_000 },
       }),
     );
   });

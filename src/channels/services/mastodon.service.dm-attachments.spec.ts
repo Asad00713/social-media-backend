@@ -176,3 +176,131 @@ describe('MastodonService.sendDirectMessageWithAttachments — more than four fi
     expect(statuses[0].in_reply_to_id).toBe('last-in');
   });
 });
+
+/**
+ * A chosen parent can be deleted on the server without us knowing. Mastodon
+ * then refuses the reply (404, or 422 when it is no longer visible), so the
+ * message answers the conversation's last status instead — once, and only
+ * when the first post did not go out.
+ */
+describe('MastodonService DM reply to a status the server no longer has', () => {
+  const channel = {
+    platformAccountId: 'me',
+    accessToken: 'tok',
+    metadata: { instanceUrl: 'https://m.test' },
+  } as unknown as ResolvedChannel;
+
+  let service: MastodonService;
+  let posts: Array<Record<string, unknown>>;
+  /** HTTP status the server answers for a reply to each parent id. */
+  let refuse: Record<string, number>;
+
+  beforeEach(() => {
+    service = new MastodonService({
+      get: () => undefined,
+    } as unknown as ConfigService);
+    jest.spyOn(service['logger'], 'error').mockImplementation(() => undefined);
+    jest.spyOn(service['logger'], 'warn').mockImplementation(() => undefined);
+    jest
+      .spyOn(
+        service as unknown as {
+          findConversationById: () => Promise<unknown>;
+        },
+        'findConversationById',
+      )
+      .mockResolvedValue({
+        id: 'c1',
+        unread: false,
+        accounts: [{ id: 'friend', acct: 'friend@m.test', username: 'friend' }],
+        last_status: { id: 'last-in', created_at: '2026-12-20T10:00:00Z' },
+      });
+    jest
+      .spyOn(service, 'uploadMedia')
+      .mockImplementation((_i, _t, url) =>
+        Promise.resolve({ id: `media:${url}` } as never),
+      );
+    posts = [];
+    refuse = {};
+    global.fetch = jest.fn((_url: string, init?: RequestInit) => {
+      const body = JSON.parse(init?.body as string) as Record<string, unknown>;
+      posts.push(body);
+      const status = refuse[String(body.in_reply_to_id)];
+      if (status) {
+        return Promise.resolve({
+          ok: false,
+          status,
+          text: () => Promise.resolve(`{"error":"HTTP ${status}"}`),
+        } as Response);
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve({
+            id: `s${posts.length}`,
+            content: `<p>${String(body.status)}</p>`,
+            created_at: '2026-12-20T10:01:00Z',
+          }),
+        text: () => Promise.resolve(''),
+      } as Response);
+    }) as unknown as typeof fetch;
+  });
+
+  const oneFile = [{ url: 'https://r2/1.jpg', contentType: 'image/jpeg' }];
+
+  describe.each([
+    [
+      'a text',
+      (opts?: { inReplyToId?: string }) =>
+        service.sendDirectMessage(channel, 'c1', 'hi', opts),
+    ],
+    [
+      'a file',
+      (opts?: { inReplyToId?: string }) =>
+        service.sendDirectMessageWithAttachments(
+          channel,
+          'c1',
+          'hi',
+          oneFile,
+          opts,
+        ),
+    ],
+  ])('%s', (_name, send) => {
+    it.each([404, 422])(
+      'answers the last status when the chosen one is refused with %i',
+      async (status) => {
+        refuse.chosen = status;
+        const res = await send({ inReplyToId: 'chosen' });
+        expect(posts.map((b) => b.in_reply_to_id)).toEqual([
+          'chosen',
+          'last-in',
+        ]);
+        expect(posts[1]).toEqual(
+          expect.objectContaining({
+            status: '@friend@m.test hi',
+            visibility: 'direct',
+          }),
+        );
+        expect(res.platformItemId).toBe('s2');
+      },
+    );
+
+    it('does not retry any other refusal', async () => {
+      refuse.chosen = 500;
+      await expect(send({ inReplyToId: 'chosen' })).rejects.toThrow(/500/);
+      expect(posts).toHaveLength(1);
+    });
+
+    it('posts once when the reply goes out', async () => {
+      const res = await send({ inReplyToId: 'chosen' });
+      expect(posts.map((b) => b.in_reply_to_id)).toEqual(['chosen']);
+      expect(res.platformItemId).toBe('s1');
+    });
+
+    it('does not retry when no status was chosen', async () => {
+      refuse['last-in'] = 404;
+      await expect(send()).rejects.toThrow(/404/);
+      expect(posts).toHaveLength(1);
+    });
+  });
+});
