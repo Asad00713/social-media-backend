@@ -76,6 +76,43 @@ describe('DmAttachmentDto: what the live Inbox sends', () => {
     ).toBe(false);
   });
 
+  it('a file with its original name and byte size is accepted, now or scheduled', async () => {
+    const named = { ...file, name: 'Q3 report.pdf', size: 48213 };
+    expect(await accepts(SendDmDto, { text: '', attachments: [named] })).toBe(
+      true,
+    );
+    expect(
+      await accepts(CreateScheduledMessageDto, {
+        inboxConversationId: '6f1c2d3e-4b5a-4c6d-8e7f-9a0b1c2d3e4f',
+        text: 'The report',
+        attachments: [named],
+        sendAt: '2030-01-01T10:00:00.000Z',
+        timezone: 'Asia/Karachi',
+      }),
+    ).toBe(true);
+  });
+
+  it('a null name and size mean "not known" and are accepted', async () => {
+    expect(
+      await accepts(SendDmDto, {
+        text: '',
+        attachments: [{ ...file, name: null, size: null }],
+      }),
+    ).toBe(true);
+  });
+
+  it.each([[{ size: -1 }], [{ size: 1.5 }], [{ name: 'a'.repeat(256) }]])(
+    'an attachment with %j is refused',
+    async (bad) => {
+      expect(
+        await accepts(SendDmDto, {
+          text: '',
+          attachments: [{ ...file, ...bad }],
+        }),
+      ).toBe(false);
+    },
+  );
+
   it('a scheduled message with an image and its thumbnailUrl is accepted', async () => {
     expect(
       await accepts(CreateScheduledMessageDto, {

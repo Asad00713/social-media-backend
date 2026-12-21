@@ -127,6 +127,34 @@ describe('ScheduledInboxProcessor capability at fire', () => {
     expect(scheduled.markFailed).not.toHaveBeenCalled();
   });
 
+  it('sends a scheduled file with the name and size it was stored with', async () => {
+    const claimed = row({
+      attachments: [
+        {
+          kind: 'file',
+          url: 'https://cdn.example.test/3f9a.pdf',
+          contentType: 'application/pdf',
+          thumbnailUrl: null,
+          name: 'Q3 report.pdf',
+          size: 48213,
+        },
+      ],
+    });
+    const { processor, inbox, job } = setup('MEMBER', claimed);
+
+    await processor.process(job);
+
+    expect(inbox.sendDm).toHaveBeenCalledWith(WS, 'u1', '4:pg:9', 'hi', [
+      {
+        kind: 'file',
+        url: 'https://cdn.example.test/3f9a.pdf',
+        contentType: 'application/pdf',
+        name: 'Q3 report.pdf',
+        size: 48213,
+      },
+    ]);
+  });
+
   it('still retries an ordinary send error', async () => {
     const { processor, scheduled, inbox, job } = setup('ADMIN');
     inbox.sendDm.mockRejectedValue(new Error('network'));

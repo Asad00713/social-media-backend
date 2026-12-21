@@ -171,6 +171,10 @@ export interface Attachment {
   url: string;
   contentType: string | null;
   thumbnailUrl: string | null;
+  /** The file's original name. Absent on rows stored before it was kept. */
+  name?: string | null;
+  /** Bytes. Absent on rows stored before it was kept. */
+  size?: number | null;
 }
 
 export type TimelineEntry =

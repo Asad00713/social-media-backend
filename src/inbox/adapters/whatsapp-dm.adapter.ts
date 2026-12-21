@@ -109,9 +109,11 @@ export class WhatsAppDmAdapter implements PlatformDmAdapter {
     let lastMessageId = '';
     for (let i = 0; i < attachments.length; i++) {
       const att = attachments[i];
-      const filename = decodeURIComponent(
-        att.url.split('/').pop() ?? 'attachment',
-      );
+      // The customer sees this name on the document; the R2 key is only a
+      // fallback for sends stored before the original name was kept.
+      const filename =
+        att.name ||
+        decodeURIComponent(att.url.split('/').pop() ?? 'attachment');
       const { messageId } = await this.whatsapp.sendMedia(
         channel.accessToken,
         phoneNumberId,

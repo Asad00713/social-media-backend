@@ -191,6 +191,30 @@ describeInboxDb('ScheduledMessagesService with conversations', () => {
       expect(realtime.countsChanged).toHaveBeenCalledWith(workspaceId);
     }));
 
+  it('stores a file with its name and size, and returns them', () =>
+    withInboxDb(async (db, client) => {
+      const { workspaceId, ownerId, conv } = await dmWorld(client);
+      const { service } = build(db);
+      const PDF = {
+        kind: 'file',
+        url: 'https://pub.r2.dev/inbox/files/1-3f9a.pdf',
+        contentType: 'application/pdf',
+        name: 'Q3 report.pdf',
+        size: 48213,
+      };
+
+      const dto = await service.create(workspaceId, ownerId, {
+        inboxConversationId: conv,
+        text: '',
+        sendAt: inHours(3),
+        attachments: [PDF],
+      } as CreateScheduledMessageDto);
+
+      const row = await rowOf(client, dto.id);
+      expect(row.attachments).toEqual([{ ...PDF, thumbnailUrl: null }]);
+      expect(dto.attachments).toEqual([{ ...PDF, thumbnailUrl: null }]);
+    }));
+
   it('a legacy create by type + threadKey also links the conversation', () =>
     withInboxDb(async (db, client) => {
       const { workspaceId, ownerId, ch, conv } = await dmWorld(client);

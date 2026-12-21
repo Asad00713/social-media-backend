@@ -536,6 +536,8 @@ export interface ImportedAttachment {
   kind: 'image' | 'voice' | 'video' | 'file' | 'audio';
   url: string;
   contentType?: string;
+  name?: string | null;
+  size?: number | null;
 }
 
 /** One message of imported history (WhatsApp Business app coexistence). */
@@ -3445,6 +3447,8 @@ export class InboxService {
                   kind: a.kind,
                   url: a.url,
                   contentType: a.contentType,
+                  name: a.name ?? null,
+                  size: a.size ?? null,
                 }))
               : undefined,
           }),
@@ -4020,6 +4024,8 @@ export class InboxService {
       url: string;
       contentType?: string;
       thumbnailUrl?: string;
+      name?: string | null;
+      size?: number | null;
     }>;
   }): Promise<InboxItem | null> {
     const mergedMetadata: Record<string, any> = { ...(input.metadata ?? {}) };

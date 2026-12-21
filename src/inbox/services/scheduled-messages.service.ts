@@ -462,6 +462,9 @@ export class ScheduledMessagesService {
       url: a.url,
       contentType: a.contentType,
       thumbnailUrl: null,
+      // Kept only when sent, so a row stored without them looks as before.
+      ...(a.name != null ? { name: a.name } : {}),
+      ...(a.size != null ? { size: a.size } : {}),
     }));
   }
 

@@ -28,7 +28,7 @@ function attachmentsOf(metadata: InboxItem['metadata']): Attachment[] {
   const out: Attachment[] = [];
   for (const a of raw) {
     if (!a || typeof a !== 'object') continue;
-    const { kind, url, contentType, thumbnailUrl } = a as Record<
+    const { kind, url, contentType, thumbnailUrl, name, size } = a as Record<
       string,
       unknown
     >;
@@ -39,6 +39,12 @@ function attachmentsOf(metadata: InboxItem['metadata']): Attachment[] {
       url,
       contentType: typeof contentType === 'string' ? contentType : null,
       thumbnailUrl: typeof thumbnailUrl === 'string' ? thumbnailUrl : null,
+      // Rows from before name and size were kept read as null, never absent.
+      name: typeof name === 'string' ? name : null,
+      size:
+        typeof size === 'number' && Number.isInteger(size) && size >= 0
+          ? size
+          : null,
     });
   }
   return out;

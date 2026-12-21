@@ -87,8 +87,10 @@ export class TelegramDmAdapter implements PlatformDmAdapter {
         voiceNotes.get(i) ??
         (await this.download(attachments, i, successCount));
 
+      // Telegram shows the upload's name on a document. The R2 key is only a
+      // fallback for sends stored before the original name was kept.
       const tail = att.url.split('/').pop() ?? 'attachment';
-      const filename = decodeURIComponent(tail);
+      const filename = att.name || decodeURIComponent(tail);
 
       let sent;
       switch (att.kind) {

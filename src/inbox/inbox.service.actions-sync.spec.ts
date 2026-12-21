@@ -1287,3 +1287,47 @@ describe('a delivered send never fails (I1)', () => {
     );
   });
 });
+
+describe('sendDm stores what was attached', () => {
+  it('the sent row keeps each attachment name and size, null when not given', async () => {
+    script.item = DM_ROW;
+    const c = build();
+    const withFiles = c.adapter as typeof c.adapter & {
+      sendDmWithAttachments: jest.Mock;
+    };
+    withFiles.sendDmWithAttachments = jest.fn(() => Promise.resolve(CREATED));
+
+    await c.service.sendDm(WS, USER, `${CH}:conv`, '', [
+      {
+        kind: 'file',
+        url: 'https://r2/3f9a.pdf',
+        contentType: 'application/pdf',
+        name: 'Q3 report.pdf',
+        size: 48213,
+      },
+      { kind: 'image', url: 'https://r2/a.jpg', contentType: 'image/jpeg' },
+    ]);
+
+    const i = c.service as unknown as Internals;
+    expect(i.upsertDm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        attachments: [
+          {
+            kind: 'file',
+            url: 'https://r2/3f9a.pdf',
+            contentType: 'application/pdf',
+            name: 'Q3 report.pdf',
+            size: 48213,
+          },
+          {
+            kind: 'image',
+            url: 'https://r2/a.jpg',
+            contentType: 'image/jpeg',
+            name: null,
+            size: null,
+          },
+        ],
+      }),
+    );
+  });
+});

@@ -109,6 +109,8 @@ export class ScheduledInboxProcessor
         kind: a.kind,
         url: a.url,
         contentType: a.contentType ?? 'application/octet-stream',
+        name: a.name,
+        size: a.size,
       }));
 
       if (claimed.type === 'dm') {

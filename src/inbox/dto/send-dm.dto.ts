@@ -2,10 +2,12 @@ import { Type } from 'class-transformer';
 import {
   IsArray,
   IsEnum,
+  IsInt,
   IsOptional,
   IsString,
   IsUrl,
   MaxLength,
+  Min,
   ValidateNested,
 } from 'class-validator';
 import { SendOptionsDto } from './send-options.dto';
@@ -42,6 +44,18 @@ export class DmAttachmentDto {
   @IsUrl({ protocols: ['http', 'https'], require_protocol: true })
   @MaxLength(2000)
   thumbnailUrl?: string | null;
+
+  /** The file's original name. The R2 key is not something to show anyone. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(255)
+  name?: string | null;
+
+  /** Bytes, as uploaded. */
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  size?: number | null;
 }
 
 export class SendDmDto extends SendOptionsDto {

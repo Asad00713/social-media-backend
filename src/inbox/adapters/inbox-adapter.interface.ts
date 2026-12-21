@@ -346,8 +346,10 @@ export interface DmAttachmentInput {
   url: string;
   /** MIME type — required for IG / Mastodon's classifier. */
   contentType: string;
+  /** The file's original name; documents go out under it when given. */
+  name?: string | null;
   /** Bytes — informational, some platforms enforce limits server-side. */
-  sizeBytes?: number;
+  size?: number | null;
 }
 
 export interface FetchedDmAttachment {
@@ -355,4 +357,6 @@ export interface FetchedDmAttachment {
   url: string;
   contentType?: string;
   thumbnailUrl?: string;
+  name?: string | null;
+  size?: number | null;
 }

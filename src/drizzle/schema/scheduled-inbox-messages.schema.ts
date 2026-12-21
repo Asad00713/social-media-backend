@@ -32,6 +32,10 @@ export interface ScheduledAttachment {
   url: string;
   contentType: string | null;
   thumbnailUrl: string | null;
+  /** The file's original name. Absent on rows from before it was kept. */
+  name?: string | null;
+  /** Bytes. Absent on rows from before it was kept. */
+  size?: number | null;
 }
 
 /**

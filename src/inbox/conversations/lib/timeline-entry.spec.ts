@@ -91,6 +91,55 @@ describe('messageEntryOf', () => {
       ],
     });
   });
+
+  it('keeps the file name and byte size, and an old row without them reads null', () => {
+    const e = messageEntryOf(
+      row({
+        metadata: {
+          attachments: [
+            {
+              kind: 'file',
+              url: 'https://a/3f9a.pdf',
+              contentType: 'application/pdf',
+              name: 'Q3 report.pdf',
+              size: 48213,
+            },
+            { kind: 'image', url: 'https://a/1.png' },
+            // A malformed name or size is dropped, not shown.
+            { kind: 'file', url: 'https://a/x.bin', name: 7, size: '12' },
+          ],
+        },
+      }),
+      null,
+      false,
+    );
+    expect(e.attachments).toEqual([
+      {
+        kind: 'file',
+        url: 'https://a/3f9a.pdf',
+        contentType: 'application/pdf',
+        thumbnailUrl: null,
+        name: 'Q3 report.pdf',
+        size: 48213,
+      },
+      {
+        kind: 'image',
+        url: 'https://a/1.png',
+        contentType: null,
+        thumbnailUrl: null,
+        name: null,
+        size: null,
+      },
+      {
+        kind: 'file',
+        url: 'https://a/x.bin',
+        contentType: null,
+        thumbnailUrl: null,
+        name: null,
+        size: null,
+      },
+    ]);
+  });
 });
 
 const sam = { id: 'u1', name: 'Sam', avatarUrl: null };
