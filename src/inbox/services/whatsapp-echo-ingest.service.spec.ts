@@ -77,6 +77,8 @@ function make(found: unknown = channel) {
       kind: 'image',
       url: 'https://r2/echo.jpg',
       contentType: 'image/jpeg',
+      name: null,
+      size: 10,
     }),
   };
   const edits = { apply: jest.fn().mockResolvedValue(undefined) };
@@ -152,6 +154,39 @@ describe('WhatsAppEchoIngestService.ingest', () => {
     const arg = d.inbox.upsertDm.mock.calls[0][0];
     expect(arg.text).toBe('look');
     expect(arg.attachments[0].url).toBe('https://r2/echo.jpg');
+    const [stored] = (arg as { attachments: object[] }).attachments;
+    expect(stored).toMatchObject({ name: null, size: 10 });
+    expectAllOutbound(d.inbox);
+  });
+
+  it('a document echo keeps its file name and the size we stored', async () => {
+    const d = make();
+    d.rehost.rehost.mockResolvedValue({
+      kind: 'file',
+      url: 'https://r2/menu.pdf',
+      contentType: 'application/pdf',
+      name: 'menu.pdf',
+      size: 2048,
+    });
+    await d.svc.ingest(
+      delivery([
+        textEcho({
+          type: 'document',
+          text: undefined,
+          document: { id: 'd1', filename: 'menu.pdf' },
+        }),
+      ]),
+    );
+    const [[stored]] = d.inbox.upsertDm.mock.calls as [[object]];
+    expect(stored).toHaveProperty('attachments', [
+      {
+        kind: 'file',
+        url: 'https://r2/menu.pdf',
+        contentType: 'application/pdf',
+        name: 'menu.pdf',
+        size: 2048,
+      },
+    ]);
     expectAllOutbound(d.inbox);
   });
 

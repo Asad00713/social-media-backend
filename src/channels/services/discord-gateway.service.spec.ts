@@ -103,6 +103,35 @@ describe('DiscordGatewayService.toRaw', () => {
     });
   });
 
+  it('forwards each attachment with its name and size', () => {
+    const raw = svc.toRaw(
+      fakeMessage({
+        attachments: new Map([
+          [
+            'a1',
+            {
+              id: 'a1',
+              url: 'https://cdn.discordapp.com/a1.pdf',
+              name: 'menu.pdf',
+              contentType: 'application/pdf',
+              size: 2048,
+            },
+          ],
+        ]),
+      }),
+      BOT,
+    );
+    expect(raw.attachments).toEqual([
+      {
+        id: 'a1',
+        url: 'https://cdn.discordapp.com/a1.pdf',
+        filename: 'menu.pdf',
+        content_type: 'application/pdf',
+        size: 2048,
+      },
+    ]);
+  });
+
   it("gives a thread message its parent channel's id", () => {
     const raw = svc.toRaw(
       fakeMessage({

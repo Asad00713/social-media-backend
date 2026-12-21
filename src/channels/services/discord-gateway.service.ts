@@ -51,6 +51,9 @@ interface RawDiscordMessage {
     url: string;
     filename: string;
     content_type?: string;
+    /** Bytes as Discord reports them. Carried for context only: the inbox
+     *  stores the size of what it rehosted. Absent on jobs queued before. */
+    size?: number;
   }[];
   referenced_message_id?: string | null;
   timestamp: string;
@@ -346,6 +349,7 @@ export class DiscordGatewayService implements OnModuleInit, OnModuleDestroy {
         url: a.url,
         filename: a.name,
         content_type: a.contentType ?? undefined,
+        size: numberOrUndefined((a as { size?: unknown }).size),
       })),
       referenced_message_id: m.reference?.messageId ?? null,
       timestamp: (m.createdAt ?? new Date()).toISOString(),
@@ -371,6 +375,10 @@ function cleanContentOf(m: any, content: string): string {
 
 function stringOrNull(v: unknown): string | null {
   return typeof v === 'string' && v !== '' ? v : null;
+}
+
+function numberOrUndefined(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 }
 
 function errText(err: unknown): string {

@@ -180,6 +180,8 @@ export class WhatsAppHistoryIngestService {
                 kind: attachment.kind,
                 url: attachment.url,
                 contentType: attachment.contentType,
+                name: attachment.name,
+                size: attachment.size,
               },
             ],
           }
@@ -232,6 +234,8 @@ export class WhatsAppHistoryIngestService {
       kind: file.kind,
       url: file.url,
       contentType: file.contentType,
+      name: file.name,
+      size: file.size,
     };
     const attached = await this.inbox.attachImportedMedia({
       ...target,

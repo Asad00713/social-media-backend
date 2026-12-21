@@ -108,7 +108,13 @@ export class WhatsAppIngestService {
           ...base,
           text: m.media.caption ?? '',
           attachments: [
-            { kind: file.kind, url: file.url, contentType: file.contentType },
+            {
+              kind: file.kind,
+              url: file.url,
+              contentType: file.contentType,
+              name: file.name,
+              size: file.size,
+            },
           ],
         });
       } else if (m.note) {

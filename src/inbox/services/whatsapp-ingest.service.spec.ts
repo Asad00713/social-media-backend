@@ -31,12 +31,10 @@ function makeDeps(over: Partial<Record<string, any>> = {}) {
   };
   const channelService = { getAccessToken: jest.fn().mockResolvedValue('tok') };
   const whatsapp = {
-    downloadMedia: jest
-      .fn()
-      .mockResolvedValue({
-        buffer: Buffer.from([1]),
-        contentType: 'image/jpeg',
-      }),
+    downloadMedia: jest.fn().mockResolvedValue({
+      buffer: Buffer.from([1]),
+      contentType: 'image/jpeg',
+    }),
   };
   const r2 = {
     uploadBuffer: jest
@@ -150,7 +148,42 @@ describe('WhatsAppIngestService.ingest', () => {
       expect.objectContaining({
         text: 'look',
         attachments: [
-          { kind: 'image', url: 'https://r2/k.jpg', contentType: 'image/jpeg' },
+          {
+            kind: 'image',
+            url: 'https://r2/k.jpg',
+            contentType: 'image/jpeg',
+            name: null,
+            size: 1,
+          },
+        ],
+      }),
+    );
+  });
+
+  it('a document arrives with its file name and the size we stored', async () => {
+    const d = makeDeps();
+    d.whatsapp.downloadMedia.mockResolvedValue({
+      buffer: Buffer.alloc(4096),
+      contentType: 'application/pdf',
+    });
+    await build(d).ingest(
+      wrap({
+        type: 'document',
+        document: {
+          id: 'doc1',
+          mime_type: 'application/pdf',
+          filename: 'invoice.pdf',
+        },
+      }),
+    );
+    expect(d.inbox.upsertDm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        attachments: [
+          expect.objectContaining({
+            kind: 'file',
+            name: 'invoice.pdf',
+            size: 4096,
+          }),
         ],
       }),
     );
