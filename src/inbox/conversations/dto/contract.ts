@@ -202,18 +202,22 @@ export type TimelineEntry =
       editedAt?: string;
       /**
        * The message this one answers, when it is in the thread (Discord,
-       * Telegram, Messenger, Instagram reply); null when the answered message
-       * is not there. Absent when the message answers nothing, and always on
-       * Mastodon and Slack (their parent is the previous status / the thread
-       * root, not a chosen reply). `authorName` is never blank ('You' for
-       * ours, else 'Someone' when nameless); `attachment` is the kind of the
-       * answered message's first attachment (null when none or deleted), so
-       * an image-only message can read "Photo".
+       * Telegram, Messenger, Instagram, WhatsApp reply); null when the
+       * answered message is not there. Absent when the message answers
+       * nothing, and on Slack and inbound Mastodon (their parent is the thread
+       * root / the previous status, not a chosen reply); a Mastodon reply we
+       * sent to a message we picked is quoted. `authorName` is never blank
+       * ('You' for ours, else 'Someone' when nameless); `attachment` is the
+       * kind of the answered message's first attachment (null when none or
+       * deleted), so an image-only message can read "Photo". `thumbnailUrl`
+       * is that attachment's picture: an image's url, a video's thumbnail
+       * (null when it has none), null for anything else or a deleted message.
        */
       replyTo?: {
         authorName: string;
         text: string;
         attachment: 'image' | 'video' | 'audio' | 'voice' | 'file' | null;
+        thumbnailUrl: string | null;
       } | null;
     }
   | {

@@ -445,6 +445,7 @@ describe('replyToOf', () => {
         authorName: 'Ana',
         text: 'the question',
         attachment: null,
+        thumbnailUrl: null,
       },
     );
   });
@@ -493,13 +494,19 @@ describe('replyToOf', () => {
     ).toBeUndefined();
   });
 
-  it('quotes on Discord, Telegram, Facebook and Instagram only', () => {
+  it('quotes on Discord, Telegram, Facebook, Instagram and WhatsApp only', () => {
     const reply = row({ platformParentId: 'm-1' });
-    for (const p of ['discord', 'telegram', 'facebook', 'instagram'])
+    for (const p of [
+      'discord',
+      'telegram',
+      'facebook',
+      'instagram',
+      'whatsapp',
+    ])
       expect(replyToOf(reply, map, p)).toMatchObject({ text: 'the question' });
     // Mastodon chains every status to the previous one; a Slack parent is
     // the thread root. Neither is a message the user chose to answer.
-    for (const p of ['mastodon', 'slack', 'whatsapp'])
+    for (const p of ['mastodon', 'slack', 'bluesky'])
       expect(replyToOf(reply, map, p)).toBeUndefined();
     expect(replyToOf(row({ platformParentId: 'gone' }), map, 'slack')).toBe(
       undefined,
@@ -525,7 +532,12 @@ describe('replyToOf', () => {
       ],
     ]);
     expect(replyToOf(row({ platformParentId: 'm-1' }), img, 'discord')).toEqual(
-      { authorName: 'Ana', text: '', attachment: 'image' },
+      {
+        authorName: 'Ana',
+        text: '',
+        attachment: 'image',
+        thumbnailUrl: 'https://x/a.jpg',
+      },
     );
   });
 
@@ -583,5 +595,115 @@ describe('replyToOf', () => {
     expect(
       replyToOf(row({ platformParentId: 'm-1' }), empty, 'discord')?.authorName,
     ).toBe('Someone');
+  });
+});
+
+describe('replyToOf — thumbnail of the answered message', () => {
+  const quoteOf = (metadata: Record<string, unknown>) =>
+    replyToOf(
+      row({ platformParentId: 'm-1' }),
+      new Map([['m-1', row({ platformItemId: 'm-1', metadata })]]),
+      'whatsapp',
+    );
+
+  it('an image parent: its url', () => {
+    expect(
+      quoteOf({
+        attachments: [{ kind: 'image', url: 'https://r2/p.jpg' }],
+      }),
+    ).toMatchObject({ attachment: 'image', thumbnailUrl: 'https://r2/p.jpg' });
+  });
+
+  it('a video parent: its thumbnail when it has one, else null', () => {
+    expect(
+      quoteOf({
+        attachments: [
+          {
+            kind: 'video',
+            url: 'https://r2/v.mp4',
+            thumbnailUrl: 'https://r2/v.jpg',
+          },
+        ],
+      }),
+    ).toMatchObject({ attachment: 'video', thumbnailUrl: 'https://r2/v.jpg' });
+    expect(
+      quoteOf({ attachments: [{ kind: 'video', url: 'https://r2/v.mp4' }] }),
+    ).toMatchObject({ attachment: 'video', thumbnailUrl: null });
+  });
+
+  it('a file, audio or voice parent has none', () => {
+    for (const kind of ['file', 'audio', 'voice'])
+      expect(
+        quoteOf({ attachments: [{ kind, url: 'https://r2/f.pdf' }] }),
+      ).toMatchObject({ attachment: kind, thumbnailUrl: null });
+  });
+
+  it('uses the FIRST valid attachment only', () => {
+    expect(
+      quoteOf({
+        attachments: [
+          { kind: 'image' },
+          { kind: 'file', url: 'https://r2/f.pdf' },
+          { kind: 'image', url: 'https://r2/p.jpg' },
+        ],
+      }),
+    ).toMatchObject({ attachment: 'file', thumbnailUrl: null });
+  });
+
+  it('a deleted parent, a placeholder or a text parent has none', () => {
+    expect(
+      quoteOf({
+        deletedAt: '2026-12-19T10:00:00.000Z',
+        attachments: [{ kind: 'image', url: 'https://r2/p.jpg' }],
+      }),
+    ).toMatchObject({ attachment: null, thumbnailUrl: null });
+    expect(quoteOf({ mediaPlaceholder: { kind: 'image' } })).toMatchObject({
+      attachment: 'image',
+      thumbnailUrl: null,
+    });
+    expect(quoteOf({})).toMatchObject({ attachment: null, thumbnailUrl: null });
+  });
+});
+
+describe('replyToOf — a reply we chose on a chain platform (Mastodon)', () => {
+  const parent = row({ platformItemId: 's-1', text: 'which size?' });
+  const map = new Map([['s-1', parent]]);
+
+  it('an inbound chain reply is not quoted', () => {
+    expect(
+      replyToOf(row({ platformParentId: 's-1' }), map, 'mastodon'),
+    ).toBeUndefined();
+  });
+
+  it('our sent reply marked replyChosen is quoted', () => {
+    const ours = row({
+      fromMe: true,
+      platformParentId: 's-1',
+      metadata: { replyChosen: true },
+    });
+    expect(replyToOf(ours, map, 'mastodon')).toEqual({
+      authorName: 'Ana',
+      text: 'which size?',
+      attachment: null,
+      thumbnailUrl: null,
+    });
+    // The chosen message is not loaded: same meaning as on every platform.
+    expect(
+      replyToOf(
+        row({ platformParentId: 'gone', metadata: { replyChosen: true } }),
+        map,
+        'mastodon',
+      ),
+    ).toBeNull();
+  });
+
+  it('only a literal true counts', () => {
+    expect(
+      replyToOf(
+        row({ platformParentId: 's-1', metadata: { replyChosen: 'true' } }),
+        map,
+        'mastodon',
+      ),
+    ).toBeUndefined();
   });
 });

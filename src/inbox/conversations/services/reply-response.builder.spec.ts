@@ -1,3 +1,5 @@
+import type { SQL } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import type { InboxItem } from '../../../drizzle/schema/inbox.schema';
 import { ReplyResponseBuilder } from './reply-response.builder';
 
@@ -137,5 +139,117 @@ describe('ReplyResponseBuilder', () => {
     );
     const out = await c.builder.forDm(WS, USER, { id: 'item-1' });
     expect(out.entry.canDelete).toBe(false);
+  });
+
+  describe('forDm quotes the message the send answered', () => {
+    const SENT = {
+      type: 'dm',
+      platform: 'whatsapp',
+      platformPostId: null,
+      platformItemId: 'wamid.MINE',
+      platformParentId: 'wamid.Q',
+      conversationId: 'conv',
+      threadKey: '7:conv',
+    } as const;
+    const PARENT = item({
+      id: 'parent-1',
+      type: 'dm',
+      fromMe: false,
+      platform: 'whatsapp',
+      platformItemId: 'wamid.Q',
+      platformParentId: null,
+      conversationId: 'conv',
+      authorDisplayName: 'Maya',
+      text: 'Is it open Sunday?',
+      metadata: { attachments: [{ kind: 'image', url: 'https://r2/q.jpg' }] },
+    });
+
+    it('carries the quote of the loaded parent', async () => {
+      const c = build();
+      c.inbox.loadItemForResponse.mockResolvedValue(item(SENT));
+      c.db.query.inboxItems.findFirst.mockResolvedValue(PARENT as never);
+      const out = await c.builder.forDm(WS, USER, { id: 'item-1' });
+      expect(out.entry.replyTo).toEqual({
+        authorName: 'Maya',
+        text: 'Is it open Sunday?',
+        attachment: 'image',
+        thumbnailUrl: 'https://r2/q.jpg',
+      });
+    });
+
+    it('looks the parent up only in the same workspace, channel and conversation, as a dm', async () => {
+      const c = build();
+      c.inbox.loadItemForResponse.mockResolvedValue(item(SENT));
+      c.db.query.inboxItems.findFirst.mockResolvedValue(PARENT as never);
+      await c.builder.forDm(WS, USER, { id: 'item-1' });
+      const [arg] = c.db.query.inboxItems.findFirst.mock
+        .calls[0] as unknown as [{ where: SQL }];
+      const q = new PgDialect().sqlToQuery(arg.where);
+      expect(q.sql).toContain('"inbox_items"."workspace_id" = $');
+      expect(q.sql).toContain('"inbox_items"."channel_id" = $');
+      expect(q.sql).toContain('"inbox_items"."conversation_id" = $');
+      expect(q.sql).toContain('"inbox_items"."type" = $');
+      expect(q.sql).toContain('"inbox_items"."platform_item_id" = $');
+      expect(q.params).toEqual(
+        expect.arrayContaining([WS, 7, 'conv', 'dm', 'wamid.Q']),
+      );
+    });
+
+    it('a parent of another conversation is not used: the quote is null', async () => {
+      const c = build();
+      c.inbox.loadItemForResponse.mockResolvedValue(item(SENT));
+      // Even if a lookup handed one back, a row of another thread never quotes.
+      c.db.query.inboxItems.findFirst.mockResolvedValue(
+        item({ ...PARENT, conversationId: 'other' }) as never,
+      );
+      const out = await c.builder.forDm(WS, USER, { id: 'item-1' });
+      expect(out.entry.replyTo).toBeNull();
+    });
+
+    it('a parent that is not stored gives null', async () => {
+      const c = build();
+      c.inbox.loadItemForResponse.mockResolvedValue(item(SENT));
+      c.db.query.inboxItems.findFirst.mockResolvedValue(undefined as never);
+      const out = await c.builder.forDm(WS, USER, { id: 'item-1' });
+      expect(out.entry.replyTo).toBeNull();
+    });
+
+    it('a send that answers nothing has no replyTo key and no lookup', async () => {
+      const c = build();
+      c.inbox.loadItemForResponse.mockResolvedValue(
+        item({ ...SENT, platformParentId: null }),
+      );
+      const out = await c.builder.forDm(WS, USER, { id: 'item-1' });
+      expect(out.entry).not.toHaveProperty('replyTo');
+      expect(c.db.query.inboxItems.findFirst).not.toHaveBeenCalled();
+    });
+
+    it('Mastodon: our chosen reply is quoted, a chain parent is not', async () => {
+      const masto = {
+        ...SENT,
+        platform: 'mastodon' as const,
+        platformItemId: 's-MINE',
+        platformParentId: 's-Q',
+      };
+      const parent = item({
+        ...PARENT,
+        platform: 'mastodon',
+        platformItemId: 's-Q',
+        metadata: {},
+      });
+      const chosen = build();
+      chosen.inbox.loadItemForResponse.mockResolvedValue(
+        item({ ...masto, metadata: { replyChosen: true } }),
+      );
+      chosen.db.query.inboxItems.findFirst.mockResolvedValue(parent as never);
+      const a = await chosen.builder.forDm(WS, USER, { id: 'item-1' });
+      expect(a.entry.replyTo).toMatchObject({ text: 'Is it open Sunday?' });
+
+      const chain = build();
+      chain.inbox.loadItemForResponse.mockResolvedValue(item(masto));
+      chain.db.query.inboxItems.findFirst.mockResolvedValue(parent as never);
+      const b = await chain.builder.forDm(WS, USER, { id: 'item-1' });
+      expect(b.entry).not.toHaveProperty('replyTo');
+    });
   });
 });

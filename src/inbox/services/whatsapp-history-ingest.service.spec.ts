@@ -610,3 +610,30 @@ describe('WhatsAppHistoryIngestService', () => {
     });
   });
 });
+
+describe('WhatsAppHistoryIngestService — reply context', () => {
+  it('a chunk message that answers another keeps the parent wamid; the rest carry no key', async () => {
+    const d = make();
+    const payload = chunkDelivery();
+    const msgs = (payload.entry[0].changes[0].value as any).history[0]
+      .threads[0].messages;
+    msgs[2].context = { from: BIZ, id: 'wamid.A' };
+    msgs[1].context = { forwarded: true };
+    await d.svc.ingest(payload);
+    const [a, b, c] = d.inbox.importDms.mock.calls[0][2];
+    expect(c.platformParentId).toBe('wamid.A');
+    expect(a).not.toHaveProperty('platformParentId');
+    expect(b).not.toHaveProperty('platformParentId');
+  });
+
+  it('a media follow-up imported with its file keeps the parent', async () => {
+    const d = make();
+    d.inbox.attachImportedMedia.mockResolvedValue(false);
+    await d.svc.ingest(mediaFollowUp({ context: { id: 'wamid.C' } }));
+    const rows = d.inbox.importDms.mock.calls[0][2];
+    expect(rows[0]).toMatchObject({
+      platformItemId: 'wamid.B',
+      platformParentId: 'wamid.C',
+    });
+  });
+});

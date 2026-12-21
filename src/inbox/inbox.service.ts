@@ -560,6 +560,8 @@ export interface ImportedAttachment {
 export interface ImportedDmRow {
   conversationId: string;
   platformItemId: string;
+  /** The message this one answers (WhatsApp `context.id`). */
+  platformParentId?: string | null;
   fromMe: boolean;
   authorPlatformId: string | null;
   authorHandle: string | null;
@@ -3499,8 +3501,15 @@ export class InboxService {
             platform,
             conversationId: created.conversationId,
             platformItemId: created.platformItemId,
+            // `replyChosen` tells a chain platform (Mastodon, where every
+            // status answers the last) that this parent was picked, so the
+            // timeline quotes it. upsertDm merges metadata, so a later echo
+            // of the same row keeps the mark.
             ...(replyToPlatformId
-              ? { platformParentId: replyToPlatformId }
+              ? {
+                  platformParentId: replyToPlatformId,
+                  metadata: { replyChosen: true },
+                }
               : {}),
             authorPlatformId: myIdentity.platformId,
             authorHandle: myIdentity.handle,
@@ -4352,7 +4361,7 @@ export class InboxService {
           platform: 'whatsapp',
           type: 'dm',
           platformItemId: r.platformItemId,
-          platformParentId: null,
+          platformParentId: r.platformParentId ?? null,
           platformPostId: null,
           conversationId: r.conversationId,
           ourPostId: null,

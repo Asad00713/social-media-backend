@@ -17,7 +17,7 @@ import type {
 } from '../dto/contract';
 import { commentActions } from '../lib/comment-actions';
 import { commentNodeOf } from '../lib/comment-tree';
-import { messageEntryOf } from '../lib/timeline-entry';
+import { messageEntryOf, replyToOf } from '../lib/timeline-entry';
 import { kindOfItem } from '../lib/thread-key';
 import { ConversationPresenter } from './conversation-presenter.service';
 
@@ -84,11 +84,50 @@ export class ReplyResponseBuilder {
     sent: { id: string },
   ): Promise<{ entry: MessageEntry; row: ConversationRow | null }> {
     const item = await this.inbox.loadItemForResponse(workspaceId, sent.id);
-    const sentBy = await this.inbox.userRefOf(userId);
-    return {
-      entry: messageEntryOf(item, sentBy, this.canDeleteDm(item)),
-      row: await this.rowOf(workspaceId, item),
-    };
+    const [sentBy, replyTo] = await Promise.all([
+      this.inbox.userRefOf(userId),
+      this.dmReplyToOf(workspaceId, item),
+    ]);
+    const entry = messageEntryOf(item, sentBy, this.canDeleteDm(item));
+    // The quote the timeline would show, so the client needs no refetch.
+    if (replyTo !== undefined) entry.replyTo = replyTo;
+    return { entry, row: await this.rowOf(workspaceId, item) };
+  }
+
+  /**
+   * The quote of the message a sent DM answers, built exactly as the
+   * timeline builds it. The parent is looked up in the same workspace,
+   * channel and conversation only; one that is not there is `null`, as in
+   * the timeline. No lookup when the entry would carry no quote anyway.
+   */
+  private async dmReplyToOf(
+    workspaceId: string,
+    item: InboxItem,
+  ): Promise<MessageEntry['replyTo']> {
+    const none = new Map<string, InboxItem>();
+    const bare = replyToOf(item, none, item.platform);
+    if (bare === undefined || !item.platformParentId || !item.conversationId)
+      return bare;
+    const parent = await this.db.query.inboxItems.findFirst({
+      where: and(
+        eq(inboxItems.workspaceId, workspaceId),
+        eq(inboxItems.channelId, item.channelId),
+        eq(inboxItems.conversationId, item.conversationId),
+        eq(inboxItems.type, 'dm'),
+        eq(inboxItems.platformItemId, item.platformParentId),
+      ),
+    });
+    // Belt and braces: a row of another thread never quotes.
+    const sameThread =
+      parent &&
+      parent.workspaceId === workspaceId &&
+      parent.channelId === item.channelId &&
+      parent.conversationId === item.conversationId;
+    return replyToOf(
+      item,
+      sameThread ? new Map([[parent.platformItemId, parent]]) : none,
+      item.platform,
+    );
   }
 
   /** Our own message can be deleted where the platform has a DM delete call. */

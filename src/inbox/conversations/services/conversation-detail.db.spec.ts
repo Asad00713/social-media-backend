@@ -1175,14 +1175,20 @@ describeInboxDb('ConversationDetailService — replyTo', () => {
       'dm',
       parent.threadKey!,
     );
-    return { conv, reply };
+    return { conv, reply, ch };
   }
 
-  it('quotes only where a reply is a chosen answer: Discord and Telegram yes, Mastodon and Slack never', () =>
+  it('quotes only where a reply is a chosen answer: Discord, Telegram and WhatsApp yes, Mastodon and Slack never', () =>
     withInboxDb(async (db, client) => {
       const { workspaceId, ownerId } = await seedWorkspace(client);
       const seen: Record<string, boolean> = {};
-      for (const platform of ['discord', 'telegram', 'mastodon', 'slack']) {
+      for (const platform of [
+        'discord',
+        'telegram',
+        'whatsapp',
+        'mastodon',
+        'slack',
+      ]) {
         const { conv, reply } = await parentAndReply(
           client,
           workspaceId,
@@ -1195,8 +1201,58 @@ describeInboxDb('ConversationDetailService — replyTo', () => {
       expect(seen).toEqual({
         discord: true,
         telegram: true,
+        whatsapp: true,
         mastodon: false,
         slack: false,
+      });
+    }));
+
+  it('a Mastodon reply we chose is quoted; the chain reply next to it is not', () =>
+    withInboxDb(async (db, client) => {
+      const { workspaceId, ownerId } = await seedWorkspace(client);
+      const { conv, reply, ch } = await parentAndReply(
+        client,
+        workspaceId,
+        'mastodon',
+      );
+      const ours = await seedItem(client, {
+        workspaceId,
+        channelId: ch,
+        platform: 'mastodon',
+        type: 'dm' as const,
+        conversationId: 'c-mastodon',
+        platformItemId: 'mastodon-3',
+        fromMe: true,
+        text: 'answering the first',
+        platformParentId: 'mastodon-1',
+        platformCreatedAt: at(3),
+        metadata: { replyChosen: true },
+      });
+      const d = await service(db).getDetail(workspaceId, conv, ownerId, NOW);
+      expect(d.timeline.find((e) => e.id === reply.id)).not.toHaveProperty(
+        'replyTo',
+      );
+      expect(d.timeline.find((e) => e.id === ours.id)).toMatchObject({
+        replyTo: { authorName: 'ana', text: 'first', thumbnailUrl: null },
+      });
+    }));
+
+  it('a WhatsApp reply to an image quotes it with its thumbnail', () =>
+    withInboxDb(async (db, client) => {
+      const { workspaceId, ownerId } = await seedWorkspace(client);
+      const { conv, reply } = await parentAndReply(
+        client,
+        workspaceId,
+        'whatsapp',
+        { attachments: [{ kind: 'image', url: 'https://r2/p.jpg' }] },
+      );
+      const d = await service(db).getDetail(workspaceId, conv, ownerId, NOW);
+      expect(d.timeline.find((e) => e.id === reply.id)).toMatchObject({
+        replyTo: {
+          text: 'first',
+          attachment: 'image',
+          thumbnailUrl: 'https://r2/p.jpg',
+        },
       });
     }));
 

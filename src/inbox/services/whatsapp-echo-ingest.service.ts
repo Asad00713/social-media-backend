@@ -46,6 +46,10 @@ export class WhatsAppEchoIngestService {
           platform: 'whatsapp' as const,
           conversationId: `${pnid}:${echo.contactKey}`,
           platformItemId: echo.messageId,
+          // A reply sent from the phone names the message it answers.
+          ...(echo.parentMessageId
+            ? { platformParentId: echo.parentMessageId }
+            : {}),
           // The channel is the author, as for a message sent from Schedura.
           authorPlatformId: channel.platformAccountId,
           authorHandle: channel.accountName,

@@ -168,6 +168,7 @@ export class WhatsAppHistoryIngestService {
     return {
       conversationId: `${pnid}:${m.contactKey}`,
       platformItemId: m.messageId,
+      ...(m.parentMessageId ? { platformParentId: m.parentMessageId } : {}),
       fromMe: m.fromMe,
       ...author,
       text: m.kind === 'placeholder' ? '' : m.text,

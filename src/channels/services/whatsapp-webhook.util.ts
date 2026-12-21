@@ -19,6 +19,8 @@ export interface ParsedWhatsAppMessage {
   /** Placeholder text for non-media, non-text messages (location/contacts). */
   note?: string;
   referral?: Record<string, any>;
+  /** The wamid this message answers (`context.id`); absent when it answers nothing. */
+  parentMessageId?: string;
 }
 
 /** Placeholder text for a non-media, non-text message we cannot render. */
@@ -26,6 +28,19 @@ export function noteOf(type: string): string | undefined {
   if (type === 'location') return '📍 Location';
   if (type === 'contacts') return '👤 Contact';
   return undefined;
+}
+
+/**
+ * The wamid a message answers: `context.id` of a reply. Only the id counts: a
+ * forwarded message carries `context.forwarded` / `frequently_forwarded` and
+ * no id, and is not a reply. Shared by inbound messages, echoes and history.
+ */
+export function contextIdOf(msg: unknown): string | undefined {
+  if (typeof msg !== 'object' || msg === null) return undefined;
+  const context = (msg as { context?: unknown }).context;
+  if (typeof context !== 'object' || context === null) return undefined;
+  const id = (context as { id?: unknown }).id;
+  return typeof id === 'string' && id.trim() !== '' ? id : undefined;
 }
 
 /**
@@ -82,6 +97,7 @@ export function parseWhatsAppMessages(payload: any): ParsedWhatsAppMessage[] {
           nameByWaId.set(c.wa_id, c.profile.name);
       }
       for (const msg of messages) {
+        const parentMessageId = contextIdOf(msg);
         const base = {
           phoneNumberId: String(phoneNumberId),
           fromWaId: String(msg?.from || msg?.from_user_id || ''),
@@ -91,6 +107,7 @@ export function parseWhatsAppMessages(payload: any): ParsedWhatsAppMessage[] {
             : new Date(),
           authorName: nameByWaId.get(String(msg?.from ?? '')),
           referral: msg?.referral,
+          ...(parentMessageId ? { parentMessageId } : {}),
         };
         const type = msg?.type as string | undefined;
         const mediaNode = type ? mediaOf(type, msg?.[type]) : null;

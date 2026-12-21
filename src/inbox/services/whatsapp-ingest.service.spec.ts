@@ -267,3 +267,63 @@ describe('WhatsAppIngestService.ingest', () => {
     expect(d.edits.apply).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('WhatsAppIngestService.ingest — reply context', () => {
+  it('a text reply stores the wamid it answers as its parent', async () => {
+    const d = makeDeps();
+    await build(d).ingest(
+      wrap({
+        type: 'text',
+        text: { body: 'that one' },
+        context: { from: '15550000000', id: 'wamid.PARENT' },
+      }),
+    );
+    expect(d.inbox.upsertDm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        platformItemId: 'wamid.M',
+        platformParentId: 'wamid.PARENT',
+      }),
+    );
+  });
+
+  it('a media reply keeps its parent, also when the rehost fails', async () => {
+    const ok = makeDeps();
+    await build(ok).ingest(
+      wrap({
+        type: 'image',
+        image: { id: 'mid', mime_type: 'image/jpeg' },
+        context: { id: 'wamid.PARENT' },
+      }),
+    );
+    expect(ok.inbox.upsertDm).toHaveBeenCalledWith(
+      expect.objectContaining({ platformParentId: 'wamid.PARENT' }),
+    );
+    const failed = makeDeps();
+    failed.whatsapp.downloadMedia.mockRejectedValue(new Error('boom'));
+    await build(failed).ingest(
+      wrap({
+        type: 'image',
+        image: { id: 'mid', mime_type: 'image/jpeg' },
+        context: { id: 'wamid.PARENT' },
+      }),
+    );
+    expect(failed.inbox.upsertDm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: '[media unavailable]',
+        platformParentId: 'wamid.PARENT',
+      }),
+    );
+  });
+
+  it('a message that answers nothing (or is only forwarded) has no parent key', async () => {
+    for (const extra of [{}, { context: { forwarded: true } }]) {
+      const d = makeDeps();
+      await build(d).ingest(
+        wrap({ type: 'text', text: { body: 'hi' }, ...extra }),
+      );
+      expect(
+        (d.inbox.upsertDm.mock.calls[0] as unknown[])[0],
+      ).not.toHaveProperty('platformParentId');
+    }
+  });
+});

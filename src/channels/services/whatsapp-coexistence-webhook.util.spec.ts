@@ -1001,3 +1001,43 @@ describe('dedupKeysOf', () => {
     ).toEqual([`ACCOUNT_OFFBOARDED:${WABA}:`, WABA]);
   });
 });
+
+describe('reply context on echoes and history', () => {
+  /** The first echo of a one-change delivery, to add fields to. */
+  const firstEcho = (body: ReturnType<typeof delivery>) =>
+    (
+      body.entry[0].changes[0].value as {
+        message_echoes: Record<string, unknown>[];
+      }
+    ).message_echoes[0];
+
+  it('an echo reply carries context.id; a plain echo has no key', () => {
+    const body = echoBody();
+    firstEcho(body).context = { id: 'wamid.CUSTOMER' };
+    const [change] = splitWhatsAppChanges(body);
+    expect(parseEchoes(change)[0].parentMessageId).toBe('wamid.CUSTOMER');
+    const [plain] = splitWhatsAppChanges(echoBody());
+    expect(parseEchoes(plain)[0]).not.toHaveProperty('parentMessageId');
+  });
+
+  it('a history message that answers another carries its wamid; a forwarded one does not', () => {
+    const c = structuredClone(chunk1);
+    Object.assign(c.threads[0].messages[2], { context: { id: 'wamid.A' } });
+    Object.assign(c.threads[0].messages[0], { context: { forwarded: true } });
+    const [item] = parseHistory(changeOf('history', historyValue(c)));
+    if (item.kind !== 'chunk') throw new Error('expected a chunk');
+    const [a, b, m] = item.messages;
+    expect(m.parentMessageId).toBe('wamid.A');
+    expect(a).not.toHaveProperty('parentMessageId');
+    expect(b).not.toHaveProperty('parentMessageId');
+  });
+
+  it('a media follow-up keeps it too', () => {
+    const body = mediaFollowUpBody();
+    firstEcho(body).context = { id: 'wamid.Q' };
+    const items = parseHistory(splitWhatsAppChanges(body)[0]);
+    const media = items.find((i) => i.kind === 'media');
+    if (media?.kind !== 'media') throw new Error('expected media');
+    expect(media.messages[0].parentMessageId).toBe('wamid.Q');
+  });
+});

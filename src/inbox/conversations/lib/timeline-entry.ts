@@ -244,15 +244,17 @@ const REPLY_QUOTE_MAX = 140;
 /**
  * Platforms where a dm's platform_parent_id is a message the user chose to
  * answer (Discord reply, Telegram reply_to_message, Messenger / Instagram
- * reply_to). Mastodon chains every status to the previous one and a Slack
- * parent is the thread root, so a quote there would only repeat the line
- * above (or the root on every reply).
+ * reply_to, WhatsApp context.id). Mastodon chains every status to the
+ * previous one and a Slack parent is the thread root, so a quote there would
+ * only repeat the line above (or the root on every reply). A Mastodon reply
+ * we sent to a message we picked is marked `metadata.replyChosen` instead.
  */
 export const REPLY_QUOTE_PLATFORMS: ReadonlySet<string> = new Set([
   'discord',
   'telegram',
   'facebook',
   'instagram',
+  'whatsapp',
 ]);
 
 type ReplyAttachment = NonNullable<MessageEntry['replyTo']>['attachment'];
@@ -271,18 +273,36 @@ function replyAttachmentOf(item: InboxItem): ReplyAttachment {
 }
 
 /**
+ * The picture the quote shows for a parent with media: its first valid
+ * attachment's, when that is an image (its url) or a video with a thumbnail.
+ * A deleted message shows none, as it names no attachment.
+ */
+function replyThumbnailOf(item: InboxItem): string | null {
+  if (isStr(metadataKey(item.metadata, 'deletedAt'))) return null;
+  const first = attachmentsOf(item.metadata)[0];
+  if (!first) return null;
+  if (first.kind === 'image') return first.url;
+  if (first.kind === 'video') return first.thumbnailUrl;
+  return null;
+}
+
+/**
  * The quote strip of a message that answers another one (Discord
  * `referenced_message_id`, stored as platform_parent_id). `undefined` when
- * the platform has no chosen replies (REPLY_QUOTE_PLATFORMS), or the item
- * answers nothing or names itself; `null` when the answered message is not
- * in `byPlatformId`.
+ * the platform has no chosen replies (REPLY_QUOTE_PLATFORMS) and the item is
+ * not a reply we chose (`metadata.replyChosen`), or the item answers nothing
+ * or names itself; `null` when the answered message is not in `byPlatformId`.
  */
 export function replyToOf(
   item: InboxItem,
   byPlatformId: ReadonlyMap<string, InboxItem>,
   platform: string,
 ): MessageEntry['replyTo'] {
-  if (!REPLY_QUOTE_PLATFORMS.has(platform)) return undefined;
+  if (
+    !REPLY_QUOTE_PLATFORMS.has(platform) &&
+    metadataKey(item.metadata, 'replyChosen') !== true
+  )
+    return undefined;
   const parentId = item.platformParentId;
   if (!parentId || parentId === item.platformItemId) return undefined;
   const parent = byPlatformId.get(parentId);
@@ -304,6 +324,7 @@ export function replyToOf(
             .trimEnd()}…`
         : text,
     attachment: replyAttachmentOf(parent),
+    thumbnailUrl: replyThumbnailOf(parent),
   };
 }
 

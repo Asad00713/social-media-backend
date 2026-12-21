@@ -1382,6 +1382,42 @@ describe('sendDm replying to one message', () => {
     );
   });
 
+  it('marks the sent row as a reply we chose, so a chain platform still quotes it', async () => {
+    script.channel = { ...script.channel, platform: 'mastodon' };
+    script.findQueue = [{ ...PARENT, platform: 'mastodon' }];
+    const c = build();
+    await c.service.sendDm(WS, USER, `${CH}:conv`, 'hi', undefined, {
+      replyToItemId: 'parent-1',
+    });
+    const i = c.service as unknown as Internals;
+    expect(i.upsertDm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        platformParentId: 'wamid.P',
+        metadata: { replyChosen: true },
+      }),
+    );
+  });
+
+  it('a send with no reply, or whose parent is gone, is not marked', async () => {
+    const plain = build();
+    await plain.service.sendDm(WS, USER, `${CH}:conv`, 'hi');
+    const p = plain.service as unknown as Internals;
+    expect(
+      (p.upsertDm.mock.calls[0] as [{ metadata?: unknown }])[0].metadata,
+    ).toBeUndefined();
+
+    script.findQueue = [undefined];
+    const gone = build();
+    await gone.service.sendDm(WS, USER, `${CH}:conv`, 'hi', undefined, {
+      replyToItemId: 'parent-1',
+      replyIfPresent: true,
+    });
+    const g = gone.service as unknown as Internals;
+    expect(
+      (g.upsertDm.mock.calls[0] as [{ metadata?: unknown }])[0].metadata,
+    ).toBeUndefined();
+  });
+
   it('a send with files carries the reply too', async () => {
     script.findQueue = [PARENT];
     const c = build();

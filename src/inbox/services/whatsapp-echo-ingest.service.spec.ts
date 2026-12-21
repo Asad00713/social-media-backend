@@ -318,3 +318,44 @@ describe('WhatsAppEchoIngestService.ingest', () => {
     expect(d.inbox.upsertDm).not.toHaveBeenCalled();
   });
 });
+
+describe('WhatsAppEchoIngestService.ingest — reply context', () => {
+  it('a phone-app reply stores the wamid it answers as its parent', async () => {
+    const d = make();
+    await d.svc.ingest(
+      delivery([textEcho({ context: { id: 'wamid.CUSTOMER' } })]),
+    );
+    expect(d.inbox.upsertDm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        platformItemId: WAMID,
+        platformParentId: 'wamid.CUSTOMER',
+        fromMe: true,
+      }),
+    );
+  });
+
+  it('a media echo reply keeps its parent', async () => {
+    const d = make();
+    await d.svc.ingest(
+      delivery([
+        textEcho({
+          type: 'image',
+          text: undefined,
+          image: { id: 'mid1', mime_type: 'image/jpeg' },
+          context: { id: 'wamid.CUSTOMER' },
+        }),
+      ]),
+    );
+    expect(d.inbox.upsertDm).toHaveBeenCalledWith(
+      expect.objectContaining({ platformParentId: 'wamid.CUSTOMER' }),
+    );
+  });
+
+  it('an echo that answers nothing has no parent key', async () => {
+    const d = make();
+    await d.svc.ingest(delivery([textEcho()]));
+    expect((d.inbox.upsertDm.mock.calls[0] as unknown[])[0]).not.toHaveProperty(
+      'platformParentId',
+    );
+  });
+});
