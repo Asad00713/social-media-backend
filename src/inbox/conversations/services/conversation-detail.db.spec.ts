@@ -1237,6 +1237,45 @@ describeInboxDb('ConversationDetailService — replyTo', () => {
       });
     }));
 
+  it('a reply to an earlier message of a multi-message send quotes that send', () =>
+    withInboxDb(async (db, client) => {
+      const { workspaceId, ownerId } = await seedWorkspace(client);
+      const { conv, ch } = await parentAndReply(
+        client,
+        workspaceId,
+        'whatsapp',
+      );
+      // Three photos went out; the row is keyed by the last wamid.
+      await seedItem(client, {
+        workspaceId,
+        channelId: ch,
+        platform: 'whatsapp',
+        type: 'dm' as const,
+        conversationId: 'c-whatsapp',
+        platformItemId: 'wamid.P3',
+        fromMe: true,
+        text: 'the photos',
+        platformCreatedAt: at(3),
+        metadata: { platformAliases: ['wamid.P1', 'wamid.P2'] },
+      });
+      const answer = await seedItem(client, {
+        workspaceId,
+        channelId: ch,
+        platform: 'whatsapp',
+        type: 'dm' as const,
+        conversationId: 'c-whatsapp',
+        platformItemId: 'wamid.A',
+        text: 'love the first one',
+        authorHandle: 'ana',
+        platformParentId: 'wamid.P1',
+        platformCreatedAt: at(4),
+      });
+      const d = await service(db).getDetail(workspaceId, conv, ownerId, NOW);
+      expect(d.timeline.find((e) => e.id === answer.id)).toMatchObject({
+        replyTo: { authorName: 'You', text: 'the photos' },
+      });
+    }));
+
   it('a WhatsApp reply to an image quotes it with its thumbnail', () =>
     withInboxDb(async (db, client) => {
       const { workspaceId, ownerId } = await seedWorkspace(client);

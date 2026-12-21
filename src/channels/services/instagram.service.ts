@@ -2436,13 +2436,17 @@ export class InstagramService {
       throw new Error('IG Direct attachment send: no message_id returned');
     }
 
+    // The text's id is an alias of the attachment's, which the row is
+    // stored under.
+    let textMid: string | null = null;
     if (text && text.trim()) {
-      await this.sendDirectMessage(
+      const sent = await this.sendDirectMessage(
         igUserId,
         accessToken,
         conversationId,
         text.trim(),
       );
+      textMid = sent.platformItemId;
     }
 
     return {
@@ -2450,6 +2454,7 @@ export class InstagramService {
       platformItemId: data.message_id,
       text: text ?? '',
       platformCreatedAt: new Date(),
+      ...(textMid ? { platformAliasIds: [textMid] } : {}),
     };
   }
 }

@@ -180,6 +180,8 @@ export function parseEchoes(change: WhatsAppChange): ParsedEcho[] {
     const contactKey = contactKeyOf(echo.to, echo.to_user_id ?? fallbackUserId);
     if (!messageId || !contactKey) continue;
     const type = typeof echo.type === 'string' ? echo.type : '';
+    // Meta's smb_message_echoes reference lists no per-message `context`: read
+    // defensively in case Meta sends it, not because it is documented.
     const parentMessageId = contextIdOf(echo);
     const base = {
       phoneNumberId: change.phoneNumberId,
@@ -320,6 +322,8 @@ function historyMessageOf(
     businessDigits !== ''
       ? fromDigits === businessDigits
       : !msg.from_user_id && fromDigits !== (waId ?? '');
+  // Meta's history reference lists no per-message `context`: read defensively
+  // in case Meta sends it, not because it is documented.
   const parentMessageId = contextIdOf(msg);
   const base = {
     messageId,

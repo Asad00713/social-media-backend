@@ -1309,6 +1309,10 @@ describe('sendDm stores what was attached', () => {
     ]);
 
     const i = c.service as unknown as Internals;
+    // One platform message: nothing else to remember.
+    expect(
+      (i.upsertDm.mock.calls[0] as [{ metadata?: unknown }])[0].metadata,
+    ).toBeUndefined();
     expect(i.upsertDm).toHaveBeenCalledWith(
       expect.objectContaining({
         attachments: [
@@ -1327,6 +1331,71 @@ describe('sendDm stores what was attached', () => {
             size: null,
           },
         ],
+      }),
+    );
+  });
+
+  it('a send that went out as several messages keeps their other ids on the row', async () => {
+    script.item = DM_ROW;
+    script.channel = { ...script.channel, platform: 'whatsapp' };
+    const c = build();
+    const withFiles = c.adapter as typeof c.adapter & {
+      sendDmWithAttachments: jest.Mock;
+    };
+    withFiles.sendDmWithAttachments = jest.fn(() =>
+      Promise.resolve({
+        ...CREATED,
+        platformItemId: 'wamid.3',
+        platformAliasIds: ['wamid.1', 'wamid.2'],
+      }),
+    );
+    const photo = (n: number) => ({
+      kind: 'image' as const,
+      url: `https://r2/${n}.jpg`,
+      contentType: 'image/jpeg',
+    });
+
+    await c.service.sendDm(WS, USER, `${CH}:conv`, '', [
+      photo(1),
+      photo(2),
+      photo(3),
+    ]);
+
+    const i = c.service as unknown as Internals;
+    expect(i.upsertDm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        platformItemId: 'wamid.3',
+        metadata: { platformAliases: ['wamid.1', 'wamid.2'] },
+      }),
+    );
+  });
+
+  it('a reply that went out as several messages keeps both marks', async () => {
+    script.item = DM_ROW;
+    script.channel = { ...script.channel, platform: 'whatsapp' };
+    script.findQueue = [
+      { ...DM_ROW, id: 'parent-1', platformItemId: 'wamid.P', fromMe: false },
+    ];
+    const c = build();
+    const withFiles = c.adapter as typeof c.adapter & {
+      sendDmWithAttachments: jest.Mock;
+    };
+    withFiles.sendDmWithAttachments = jest.fn(() =>
+      Promise.resolve({ ...CREATED, platformAliasIds: ['wamid.1'] }),
+    );
+    await c.service.sendDm(
+      WS,
+      USER,
+      `${CH}:conv`,
+      'see',
+      [{ kind: 'image', url: 'https://r2/1.jpg', contentType: 'image/jpeg' }],
+      { replyToItemId: 'parent-1' },
+    );
+    const i = c.service as unknown as Internals;
+    expect(i.upsertDm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        platformParentId: 'wamid.P',
+        metadata: { replyChosen: true, platformAliases: ['wamid.1'] },
       }),
     );
   });

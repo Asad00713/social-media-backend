@@ -221,6 +221,13 @@ export interface CreatedDm {
   platformItemId: string;
   text: string;
   platformCreatedAt: Date;
+  /**
+   * The other platform ids of this send, when it went out as several
+   * platform messages (one per attachment, or a text after the media). The
+   * row is stored under `platformItemId` (receipts and dedupe key on it); a
+   * reply to any of these still finds it. Absent for a one-message send.
+   */
+  platformAliasIds?: string[];
 }
 
 /**

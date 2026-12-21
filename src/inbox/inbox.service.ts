@@ -68,6 +68,7 @@ import {
   withSendError,
 } from './conversations/lib/send-error';
 import type { UserRef } from './conversations/dto/contract';
+import { loadDmReplyTo } from './conversations/lib/dm-reply-quote';
 import { messageEntryOf } from './conversations/lib/timeline-entry';
 import { isContentRedacted } from './conversations/lib/content-redaction';
 import type { SyncIntent } from './conversations/lib/lifecycle';
@@ -2361,18 +2362,36 @@ export class InboxService {
     }
     let sentBy: { id: string; name: string; avatarUrl: string | null } | null =
       null;
-    if (row.authoredByUserId) {
-      const u = await db.query.users.findFirst({
-        where: eq(users.id, row.authoredByUserId),
-        columns: { id: true, name: true, avatarUrl: true },
-      });
-      if (u) sentBy = { id: u.id, name: u.name ?? '', avatarUrl: u.avatarUrl };
-    }
+    const [author, replyTo] = await Promise.all([
+      row.authoredByUserId
+        ? db.query.users.findFirst({
+            where: eq(users.id, row.authoredByUserId),
+            columns: { id: true, name: true, avatarUrl: true },
+          })
+        : undefined,
+      // The quote the timeline shows, so the open chat needs no refetch. A
+      // failed lookup sends the entry without one (a refetch fills it in)
+      // rather than no entry at all.
+      loadDmReplyTo(db, row.workspaceId, row).catch((err) => {
+        this.logger.warn(
+          `reply quote lookup failed for item ${row.id}: ${errMsg(err)}`,
+        );
+        return undefined;
+      }),
+    ]);
+    if (author)
+      sentBy = {
+        id: author.id,
+        name: author.name ?? '',
+        avatarUrl: author.avatarUrl,
+      };
     // Per-viewer flags come from the detail call, so the broadcast is neutral.
+    const entry = messageEntryOf(row, sentBy, false);
+    if (replyTo !== undefined) entry.replyTo = replyTo;
     this.realtime.timelineAppended(
       row.workspaceId,
       conversationId,
-      messageEntryOf(row, sentBy, false),
+      entry,
       null,
     );
   }
@@ -3494,6 +3513,16 @@ export class InboxService {
             this.loadMyDmIdentity(channelId),
           )) ?? dmIdentityOfChannel(channel);
 
+        // `replyChosen` tells a chain platform (Mastodon, where every status
+        // answers the last) that this parent was picked, so the timeline
+        // quotes it. `platformAliases` are the other platform ids of a send
+        // that went out as several messages, so a reply to any finds this
+        // row. upsertDm merges metadata, so a later echo keeps both.
+        const aliases = created.platformAliasIds ?? [];
+        const sentMeta: Record<string, unknown> = {
+          ...(replyToPlatformId ? { replyChosen: true } : {}),
+          ...(aliases.length > 0 ? { platformAliases: aliases } : {}),
+        };
         const newRow = await this.afterDelivery('DM row write', () =>
           this.upsertDm({
             workspaceId,
@@ -3501,16 +3530,10 @@ export class InboxService {
             platform,
             conversationId: created.conversationId,
             platformItemId: created.platformItemId,
-            // `replyChosen` tells a chain platform (Mastodon, where every
-            // status answers the last) that this parent was picked, so the
-            // timeline quotes it. upsertDm merges metadata, so a later echo
-            // of the same row keeps the mark.
             ...(replyToPlatformId
-              ? {
-                  platformParentId: replyToPlatformId,
-                  metadata: { replyChosen: true },
-                }
+              ? { platformParentId: replyToPlatformId }
               : {}),
+            ...(Object.keys(sentMeta).length > 0 ? { metadata: sentMeta } : {}),
             authorPlatformId: myIdentity.platformId,
             authorHandle: myIdentity.handle,
             authorDisplayName: myIdentity.displayName,

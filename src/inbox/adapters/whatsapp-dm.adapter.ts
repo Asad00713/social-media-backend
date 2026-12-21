@@ -115,7 +115,7 @@ export class WhatsAppDmAdapter implements PlatformDmAdapter {
       ),
     );
 
-    let lastMessageId = '';
+    const sentIds: string[] = [];
     for (let i = 0; i < attachments.length; i++) {
       const att = attachments[i];
       // The customer sees this name on the document; the R2 key is only a
@@ -136,7 +136,7 @@ export class WhatsAppDmAdapter implements PlatformDmAdapter {
         },
         ...contextArg(i === 0 ? opts?.replyToPlatformId : undefined),
       );
-      lastMessageId = messageId;
+      sentIds.push(messageId);
     }
 
     if (text && captionIdx === -1) {
@@ -146,14 +146,17 @@ export class WhatsAppDmAdapter implements PlatformDmAdapter {
         toWaId,
         text,
       );
-      lastMessageId = messageId;
+      sentIds.push(messageId);
     }
 
+    // Stored under the last wamid, as before; the earlier ones are aliases.
+    const aliases = sentIds.slice(0, -1);
     return {
       conversationId,
-      platformItemId: lastMessageId,
+      platformItemId: sentIds[sentIds.length - 1] ?? '',
       text,
       platformCreatedAt: new Date(),
+      ...(aliases.length > 0 ? { platformAliasIds: aliases } : {}),
     };
   }
 

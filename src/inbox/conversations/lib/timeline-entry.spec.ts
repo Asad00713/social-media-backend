@@ -3,6 +3,7 @@ import type { InboxNote } from '../../../drizzle/schema/inbox-notes.schema';
 import type { ScheduledInboxMessage } from '../../../drizzle/schema/scheduled-inbox-messages.schema';
 import {
   deliveryOf,
+  dmByPlatformIdOf,
   editedAtOf,
   mediaPlaceholderOf,
   messageEntryOf,
@@ -627,6 +628,23 @@ describe('replyToOf — thumbnail of the answered message', () => {
     ).toMatchObject({ attachment: 'image', thumbnailUrl: 'https://r2/p.jpg' });
   });
 
+  it('an image parent with a thumbnail: the thumbnail, not the full image', () => {
+    expect(
+      quoteOf({
+        attachments: [
+          {
+            kind: 'image',
+            url: 'https://r2/p.webp',
+            thumbnailUrl: 'https://r2/p-thumb.jpg',
+          },
+        ],
+      }),
+    ).toMatchObject({
+      attachment: 'image',
+      thumbnailUrl: 'https://r2/p-thumb.jpg',
+    });
+  });
+
   it('a video parent: its thumbnail when it has one, else null', () => {
     expect(
       quoteOf({
@@ -718,5 +736,52 @@ describe('replyToOf — a reply we chose on a chain platform (Mastodon)', () => 
         'mastodon',
       ),
     ).toBeUndefined();
+  });
+});
+
+describe('dmByPlatformIdOf — every platform id of one send finds its row', () => {
+  const multi = row({
+    id: 'sent-3-photos',
+    fromMe: true,
+    platformItemId: 'wamid.3',
+    text: 'our photos',
+    metadata: {
+      platformAliases: ['wamid.1', 'wamid.2'],
+      attachments: [{ kind: 'image', url: 'https://r2/1.jpg' }],
+    },
+  });
+
+  it('a reply to an earlier message of the send is quoted from that row', () => {
+    const map = dmByPlatformIdOf([multi]);
+    expect(map.get('wamid.3')).toBe(multi);
+    expect(map.get('wamid.1')).toBe(multi);
+    expect(map.get('wamid.2')).toBe(multi);
+    expect(
+      replyToOf(row({ platformParentId: 'wamid.1' }), map, 'whatsapp'),
+    ).toEqual({
+      authorName: 'You',
+      text: 'our photos',
+      attachment: 'image',
+      thumbnailUrl: 'https://r2/1.jpg',
+    });
+  });
+
+  it('a row stored under the id itself wins over an alias of another row', () => {
+    const own = row({ id: 'echo-row', platformItemId: 'wamid.2' });
+    expect(dmByPlatformIdOf([multi, own]).get('wamid.2')).toBe(own);
+    expect(dmByPlatformIdOf([own, multi]).get('wamid.2')).toBe(own);
+  });
+
+  it('ignores aliases that are not a list of strings', () => {
+    const bad = row({
+      platformItemId: 'm-9',
+      metadata: { platformAliases: 'm-8' },
+    });
+    const mixed = row({
+      platformItemId: 'm-7',
+      metadata: { platformAliases: [6, null, 'm-5'] },
+    });
+    const map = dmByPlatformIdOf([bad, mixed]);
+    expect([...map.keys()].sort()).toEqual(['m-5', 'm-7', 'm-9']);
   });
 });

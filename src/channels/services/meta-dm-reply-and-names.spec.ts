@@ -64,6 +64,25 @@ describe('Meta DM sends — reply_to', () => {
       expect(second).not.toHaveProperty('reply_to');
     });
 
+    it('sendMessengerAttachmentMessage keeps the attachment id and names the text message as an alias', async () => {
+      const out = await fb().sendMessengerAttachmentMessage(
+        'page',
+        'tok',
+        'psid',
+        { kind: 'image', url: 'https://r2.test/a.png' },
+        'caption',
+      );
+      expect(out.platformItemId).toBe('m_1');
+      expect(out.platformAliasIds).toEqual(['m_2']);
+      const bare = await fb().sendMessengerAttachmentMessage(
+        'page',
+        'tok',
+        'psid',
+        { kind: 'image', url: 'https://r2.test/a.png' },
+      );
+      expect(bare).not.toHaveProperty('platformAliasIds');
+    });
+
     it('sendMessengerAttachmentMessage leaves reply_to out without a target', async () => {
       await fb().sendMessengerAttachmentMessage('page', 'tok', 'psid', {
         kind: 'file',
@@ -103,6 +122,25 @@ describe('Meta DM sends — reply_to', () => {
       expect(first.reply_to).toEqual({ mid: 'm_parent' });
       expect(first.message.attachment.type).toBe('video');
       expect(second).not.toHaveProperty('reply_to');
+    });
+
+    it('sendDirectAttachmentMessage keeps the attachment id and names the text message as an alias', async () => {
+      const out = await ig().sendDirectAttachmentMessage(
+        'ig',
+        'tok',
+        'ig:igsid',
+        { kind: 'image', url: 'https://r2.test/a.png' },
+        'caption',
+      );
+      expect(out.platformItemId).toBe('m_1');
+      expect(out.platformAliasIds).toEqual(['m_2']);
+      const bare = await ig().sendDirectAttachmentMessage(
+        'ig',
+        'tok',
+        'ig:igsid',
+        { kind: 'image', url: 'https://r2.test/a.png' },
+      );
+      expect(bare).not.toHaveProperty('platformAliasIds');
     });
 
     it('sendDirectAttachmentMessage leaves reply_to out without a target', async () => {

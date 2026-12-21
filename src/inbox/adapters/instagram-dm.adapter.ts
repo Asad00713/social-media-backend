@@ -116,16 +116,22 @@ export class InstagramDmAdapter implements PlatformDmAdapter {
       ...replyToMidArg(opts?.replyToPlatformId),
     );
 
+    // The row is stored under the first message; the text and these are
+    // aliases.
+    const aliases = [...(created.platformAliasIds ?? [])];
     for (const att of rest) {
-      await this.instagramService.sendDirectAttachmentMessage(
+      const more = await this.instagramService.sendDirectAttachmentMessage(
         channel.platformAccountId,
         channel.accessToken,
         conversationId,
         { kind: mapKind(att.kind), url: att.url },
       );
+      if (more?.platformItemId) aliases.push(more.platformItemId);
     }
 
-    return created;
+    return aliases.length > 0
+      ? { ...created, platformAliasIds: aliases }
+      : created;
   }
 
   /**

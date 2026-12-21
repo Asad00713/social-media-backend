@@ -83,6 +83,7 @@ export class TelegramDmAdapter implements PlatformDmAdapter {
     const reply = replyOptions(opts);
 
     const client = this.telegram.forToken(channel.accessToken);
+    const sentIds: string[] = [];
     let lastMessageId = 0;
     let lastDate = Math.floor(Date.now() / 1000);
     let successCount = 0;
@@ -170,15 +171,19 @@ export class TelegramDmAdapter implements PlatformDmAdapter {
           break;
       }
       lastMessageId = sent.message_id;
+      sentIds.push(String(lastMessageId));
       lastDate = sent.date;
       successCount++;
     }
 
+    // Stored under the last message, as before; the earlier ones are aliases.
+    const aliases = sentIds.slice(0, -1);
     return {
       conversationId,
       platformItemId: String(lastMessageId),
       text,
       platformCreatedAt: new Date(lastDate * 1000),
+      ...(aliases.length > 0 ? { platformAliasIds: aliases } : {}),
     };
   }
 

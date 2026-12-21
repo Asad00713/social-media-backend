@@ -2526,14 +2526,17 @@ export class FacebookService {
       throw new Error('Messenger attachment send: no message_id returned');
     }
 
-    // Optional accompanying text — send as a second message right away.
+    // Optional accompanying text — send as a second message right away. Its
+    // id is an alias of the attachment's, which the row is stored under.
+    let textMid: string | null = null;
     if (text && text.trim()) {
-      await this.sendMessengerMessage(
+      const sent = await this.sendMessengerMessage(
         pageId,
         pageAccessToken,
         recipientPsid,
         text.trim(),
       );
+      textMid = sent.platformItemId;
     }
 
     return {
@@ -2541,6 +2544,7 @@ export class FacebookService {
       platformItemId: data.message_id,
       text: text ?? '',
       platformCreatedAt: new Date(),
+      ...(textMid ? { platformAliasIds: [textMid] } : {}),
     };
   }
 }

@@ -114,6 +114,8 @@ export class FacebookDmAdapter implements PlatformDmAdapter {
     );
 
     // Additional attachments as separate messages (FB limit: 1 per message).
+    // The row is stored under the first; the text and these are aliases.
+    const aliases = [...(created.platformAliasIds ?? [])];
     for (const att of rest) {
       const kind: 'image' | 'video' | 'audio' | 'file' =
         att.kind === 'voice' || att.kind === 'audio'
@@ -123,15 +125,18 @@ export class FacebookDmAdapter implements PlatformDmAdapter {
             : att.kind === 'video'
               ? 'video'
               : 'file';
-      await this.facebookService.sendMessengerAttachmentMessage(
+      const more = await this.facebookService.sendMessengerAttachmentMessage(
         channel.platformAccountId,
         channel.accessToken,
         recipientPsid,
         { kind, url: att.url },
       );
+      if (more?.platformItemId) aliases.push(more.platformItemId);
     }
 
-    return created;
+    return aliases.length > 0
+      ? { ...created, platformAliasIds: aliases }
+      : created;
   }
 
   /**

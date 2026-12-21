@@ -274,16 +274,47 @@ function replyAttachmentOf(item: InboxItem): ReplyAttachment {
 
 /**
  * The picture the quote shows for a parent with media: its first valid
- * attachment's, when that is an image (its url) or a video with a thumbnail.
- * A deleted message shows none, as it names no attachment.
+ * attachment's, when that is an image (its thumbnail, else its url: the chip
+ * is small and the full image can be several MB) or a video with a
+ * thumbnail. A deleted message shows none, as it names no attachment.
  */
 function replyThumbnailOf(item: InboxItem): string | null {
   if (isStr(metadataKey(item.metadata, 'deletedAt'))) return null;
   const first = attachmentsOf(item.metadata)[0];
   if (!first) return null;
-  if (first.kind === 'image') return first.url;
+  if (first.kind === 'image') return first.thumbnailUrl ?? first.url;
   if (first.kind === 'video') return first.thumbnailUrl;
   return null;
+}
+
+/**
+ * The other platform ids of one logical send (`metadata.platformAliases`):
+ * a send that went out as several platform messages (one per photo, or a
+ * voice note and then its text) is stored as one row under ONE of them; a
+ * reply to any of the others still answers that row. Strings only.
+ */
+export function platformAliasesOf(metadata: InboxItem['metadata']): string[] {
+  const raw = metadataKey(metadata, 'platformAliases');
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((a): a is string => isStr(a) && a !== '');
+}
+
+/**
+ * The dm rows by every platform id a reply can name: each row's own
+ * platform_item_id, then its aliases. A row stored under the id itself wins
+ * over another row's alias, whatever the order.
+ */
+export function dmByPlatformIdOf(
+  items: readonly InboxItem[],
+): Map<string, InboxItem> {
+  const map = new Map<string, InboxItem>();
+  for (const it of items) map.set(it.platformItemId, it);
+  for (const it of items) {
+    for (const alias of platformAliasesOf(it.metadata)) {
+      if (!map.has(alias)) map.set(alias, it);
+    }
+  }
+  return map;
 }
 
 /**
