@@ -347,6 +347,19 @@ export function noteEntryOf(
 }
 
 /**
+ * parent_item_id means two things on a scheduled row: for a comment, the
+ * comment it sits under; for a DM, the message it replies to. The wire keeps
+ * them apart, so a DM never looks like a comment reply.
+ */
+export function scheduledTargetsOf(
+  s: Pick<ScheduledInboxMessage, 'type' | 'parentItemId'>,
+): { parentItemId: string | null; replyToItemId: string | null } {
+  return s.type === 'dm'
+    ? { parentItemId: null, replyToItemId: s.parentItemId ?? null }
+    : { parentItemId: s.parentItemId ?? null, replyToItemId: null };
+}
+
+/**
  * A queued reply as a timeline entry. The contract exposes only `pending` and
  * `failed`; the in-flight `sending` state reads as pending.
  */
@@ -363,6 +376,6 @@ export function scheduledEntryOf(
     by,
     status: s.status === 'failed' ? 'failed' : 'pending',
     error: s.errorMessage,
-    parentItemId: s.parentItemId,
+    ...scheduledTargetsOf(s),
   };
 }

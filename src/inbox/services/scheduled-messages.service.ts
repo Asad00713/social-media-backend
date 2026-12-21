@@ -34,7 +34,10 @@ import { QUEUES } from '../../queue/queue.module';
 import { AnalyticsEventEmitter } from '../../realtime/analytics-event-emitter.service';
 import { CalendarPushSyncService } from '../../calendar-sync/services/calendar-push-sync.service';
 import { InboxRealtimeService } from '../conversations/services/inbox-realtime.service';
-import { scheduledEntryOf } from '../conversations/lib/timeline-entry';
+import {
+  scheduledEntryOf,
+  scheduledTargetsOf,
+} from '../conversations/lib/timeline-entry';
 import type { Attachment, UserRef } from '../conversations/dto/contract';
 import type { DmAttachmentDto } from '../dto/send-dm.dto';
 import type { CreateScheduledMessageDto } from '../dto/create-scheduled-message.dto';
@@ -56,7 +59,10 @@ export interface ScheduledMessageDto {
   channelId: number;
   type: ScheduledInboxType;
   threadKey: string;
+  /** The comment this reply sits under; always null for a DM. */
   parentItemId: string | null;
+  /** The message a scheduled DM replies to; always null for a comment. */
+  replyToItemId: string | null;
   platformPostId: string | null;
   conversationId: string | null;
   targetLabel: string | null;
@@ -201,7 +207,7 @@ export class ScheduledMessagesService {
       channelId: row.channelId,
       type: row.type,
       threadKey: row.threadKey,
-      parentItemId: row.parentItemId,
+      ...scheduledTargetsOf(row),
       platformPostId: row.platformPostId,
       conversationId: row.conversationId,
       targetLabel: row.targetLabel,
@@ -349,7 +355,7 @@ export class ScheduledMessagesService {
           row.workspaceId,
           convId,
           waiting ? scheduledEntryOf(row, dto.by) : null,
-          row.parentItemId,
+          scheduledTargetsOf(row).parentItemId,
         );
         this.realtime.conversationChanged(row.workspaceId, convId);
       }

@@ -208,7 +208,20 @@ describe('scheduledEntryOf', () => {
       status: 'pending',
       error: null,
       parentItemId: 'i1',
+      replyToItemId: null,
     });
+  });
+
+  it('a scheduled DM reply names its target as replyToItemId, not parentItemId', () => {
+    expect(
+      scheduledEntryOf(sched({ type: 'dm', parentItemId: 'dm-parent' }), sam),
+    ).toMatchObject({ parentItemId: null, replyToItemId: 'dm-parent' });
+  });
+
+  it('a scheduled comment reply keeps parentItemId and no reply target', () => {
+    expect(
+      scheduledEntryOf(sched({ type: 'comment', parentItemId: 'c1' }), sam),
+    ).toMatchObject({ parentItemId: 'c1', replyToItemId: null });
   });
 
   it('maps a failed one with its error and no author', () => {

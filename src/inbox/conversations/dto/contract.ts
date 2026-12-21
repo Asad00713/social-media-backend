@@ -238,7 +238,10 @@ export type TimelineEntry =
       by: UserRef | null;
       status: 'pending' | 'failed';
       error: string | null;
+      /** The comment this reply sits under; always null for a DM. */
       parentItemId: string | null;
+      /** The message a scheduled DM replies to; always null for a comment. */
+      replyToItemId: string | null;
     };
 
 export interface ConversationDetail {
@@ -317,7 +320,10 @@ export interface ScheduledDto {
   channelId: number;
   type: 'comment' | 'dm';
   threadKey: string;
+  /** The comment this reply sits under; always null for a DM. */
   parentItemId: string | null;
+  /** The message a scheduled DM replies to; always null for a comment. */
+  replyToItemId: string | null;
   platformPostId: string | null;
   conversationId: string | null; // the platform conversation id, as today
   targetLabel: string | null;
