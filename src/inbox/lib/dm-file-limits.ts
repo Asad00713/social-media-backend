@@ -5,7 +5,10 @@ import {
   PLATFORM_CONFIG,
   type SupportedPlatform,
 } from '../../drizzle/schema/channels.schema';
-import { r2MaxBytes } from '../../media/cloudflare-r2.service';
+import {
+  r2MaxBytes,
+  type R2MediaKind,
+} from '../../media/cloudflare-r2.service';
 import type { DmAttachmentKind } from '../adapters/inbox-adapter.interface';
 
 /**
@@ -20,7 +23,8 @@ import type { DmAttachmentKind } from '../adapters/inbox-adapter.interface';
  * - Messenger: https://developers.facebook.com/docs/messenger-platform/send-messages/saving-assets
  *   "up to 25 MB in size"; "image — 8 MB max for URL uploads" (our adapter sends by URL).
  * - Instagram: https://developers.facebook.com/docs/instagram-platform/instagram-api-with-instagram-login/messaging-api
- *   image png/jpeg 8 MB; video mp4/ogg/avi/mov/webm 25 MB; audio aac/m4a/wav/mp4 25 MB; file PDF 25 MB.
+ *   image png/jpeg 8 MB, and "the URL for the image or GIF" (so gif too); video mp4/ogg/avi/mov/webm 25 MB;
+ *   audio aac/m4a/wav/mp4 25 MB; file PDF 25 MB.
  * - Discord: https://docs.discord.com/developers/reference#uploading-files
  *   "The default limit is 20 MiB for all users".
  * - Mastodon: https://docs.joinmastodon.org/user/posting/#attachments
@@ -28,9 +32,14 @@ import type { DmAttachmentKind } from '../adapters/inbox-adapter.interface';
  * - Bluesky: chat has no attachment API.
  * - Slack: no limit below our own upload caps.
  *
- * Meta gives its sizes in SI megabytes (the template limits use 5_000_000 the
- * same way); Discord and Mastodon in MiB. Telegram's are taken as SI: the
- * lower reading, so a file Telegram might refuse is never let through.
+ * Neither Meta nor Telegram says whether its "MB" is SI or MiB; Discord and
+ * Mastodon say MiB. Every limit is read as MiB, the more permissive reading:
+ * refusing a file the platform takes is worse than letting through one it
+ * refuses (the platform's own error still reaches the person).
+ *
+ * Our own upload cap (`r2MaxBytes`) applies only to a file that went through
+ * our inbox presign; a Library / Drive / Canva file never did, so only the
+ * platform's limit holds it.
  */
 
 type LimitKind = 'image' | 'video' | 'audio' | 'file';
@@ -59,14 +68,8 @@ interface PlatformRules {
   convertsVoice?: boolean;
 }
 
-const SI_MB = 1_000_000;
 const MIB = 1024 * 1024;
 
-const si = (mb: number, types?: RegExp): KindRule => ({
-  maxBytes: mb * SI_MB,
-  mb,
-  ...(types ? { types } : {}),
-});
 const mib = (mb: number, types?: RegExp): KindRule => ({
   maxBytes: mb * MIB,
   mb,
@@ -76,30 +79,30 @@ const OUR_CAP: KindRule = { maxBytes: null, mb: null };
 
 const RULES: Partial<Record<SupportedPlatform, PlatformRules>> = {
   whatsapp: {
-    image: si(5, /^image\/(jpeg|png|webp)$/),
-    video: si(16, /^video\/(mp4|3gpp)$/),
-    audio: si(16, /^audio\/(aac|amr|mpeg|mp4|x-m4a|ogg)$/),
-    file: si(100),
+    image: mib(5, /^image\/(jpeg|png|webp)$/),
+    video: mib(16, /^video\/(mp4|3gpp)$/),
+    audio: mib(16, /^audio\/(aac|amr|mpeg|mp4|x-m4a|ogg)$/),
+    file: mib(100),
     convertsVoice: true,
   },
   telegram: {
-    image: si(10),
-    video: si(50),
-    audio: si(50),
-    file: si(50),
+    image: mib(10),
+    video: mib(50),
+    audio: mib(50),
+    file: mib(50),
     convertsVoice: true,
   },
   facebook: {
-    image: si(8),
-    video: si(25),
-    audio: si(25),
-    file: si(25),
+    image: mib(8),
+    video: mib(25),
+    audio: mib(25),
+    file: mib(25),
   },
   instagram: {
-    image: si(8, /^image\/(jpeg|png)$/),
-    video: si(25, /^video\/(mp4|ogg|x-msvideo|avi|quicktime|webm)$/),
-    audio: si(25, /^audio\/(aac|mp4|x-m4a|m4a|wav|x-wav|wave|vnd\.wave)$/),
-    file: si(25, /^application\/pdf$/),
+    image: mib(8, /^image\/(jpeg|png|gif)$/),
+    video: mib(25, /^video\/(mp4|ogg|x-msvideo|avi|quicktime|webm)$/),
+    audio: mib(25, /^audio\/(aac|mp4|x-m4a|m4a|wav|x-wav|wave|vnd\.wave)$/),
+    file: mib(25, /^application\/pdf$/),
   },
   discord: {
     image: mib(20),
@@ -152,10 +155,56 @@ export interface DmFileCheck {
   contentType: string;
   size?: number | null;
   name?: string | null;
+  url?: string | null;
 }
 
+export interface DmFileCheckOptions {
+  /**
+   * The inbox R2 kind whose folder the file was uploaded into through our
+   * presign, so our cap for that kind held it. Null / absent for a file that
+   * came from anywhere else (Media Library, Drive, Canva).
+   */
+  uploadedAs?: R2MediaKind | null;
+}
+
+/** Types that say nothing about the file: the type rule is skipped for them. */
+const UNKNOWN_TYPES: ReadonlySet<string> = new Set([
+  '',
+  'application/octet-stream',
+]);
+
+/** The bare, lower-case MIME type; `image/jpg` (not registered, but common) as `image/jpeg`. */
 function bareType(contentType: string): string {
-  return contentType.split(';')[0].trim().toLowerCase();
+  const t = contentType.split(';')[0].trim().toLowerCase();
+  return t === 'image/jpg' ? 'image/jpeg' : t;
+}
+
+/** A `.pdf` name or URL path, as the Instagram adapter's `isPdf` reads it. */
+function hasPdfName(file: DmFileCheck): boolean {
+  if (/\.pdf$/i.test(file.name?.trim() ?? '')) return true;
+  if (!file.url) return false;
+  try {
+    return /\.pdf$/i.test(new URL(file.url, 'https://x').pathname);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether the file passes the kind's type rule (none = any type). */
+function typeAllowed(
+  platform: string,
+  kind: LimitKind,
+  rule: KindRule,
+  file: DmFileCheck,
+  type: string,
+): boolean {
+  // A voice note's type was taken before this table existed; the adapters
+  // send it as the platform's audio (or convert it). Only its size counts.
+  if (!rule.types || file.kind === 'voice') return true;
+  if (UNKNOWN_TYPES.has(type)) return true;
+  if (rule.types.test(type)) return true;
+  // The Instagram adapter sends a file whose name or URL ends in .pdf.
+  return platform === 'instagram' && kind === 'file' && hasPdfName(file);
 }
 
 /** The file's type as the copy names it: its extension, else from the MIME. */
@@ -170,12 +219,14 @@ function extOf(file: DmFileCheck, type: string): string {
 
 /**
  * Why `file` cannot be sent on `platform`, in the words the person reads, or
- * null when it can. The size limit is the lower of the platform's and our own
- * upload cap; an unknown size checks the type only.
+ * null when it can. The size limit is the platform's, or our own upload cap
+ * when the file came through our upload and that cap is lower; an unknown
+ * size checks the type only.
  */
 export function dmFileRefusal(
   platform: string,
   file: DmFileCheck,
+  opts: DmFileCheckOptions = {},
 ): string | null {
   const rules = RULES[platform as SupportedPlatform];
   if (!rules) return null;
@@ -187,21 +238,20 @@ export function dmFileRefusal(
 
   if (rule === NONE) return `${label} doesn't take ${extOf(file, type)} files.`;
 
-  const converted = file.kind === 'voice' && rules.convertsVoice === true;
-  // A voice note's type was taken before this table existed; the adapters
-  // send it as the platform's audio (or convert it). Only its size counts.
-  if (rule.types && file.kind !== 'voice' && !rule.types.test(type)) {
+  if (!typeAllowed(platform, kind, rule, file, type)) {
     return `${label} doesn't take ${extOf(file, type)} files.`;
   }
 
   const size = file.size;
   if (typeof size !== 'number' || !Number.isFinite(size)) return null;
 
-  const ourCap = r2MaxBytes(file.kind);
+  const converted = file.kind === 'voice' && rules.convertsVoice === true;
   const platformCap = converted ? null : rule.maxBytes;
-  const useOurs = platformCap === null || ourCap < platformCap;
+  const ourCap = opts.uploadedAs ? r2MaxBytes(opts.uploadedAs) : null;
+  const useOurs =
+    ourCap !== null && (platformCap === null || ourCap < platformCap);
   const max = useOurs ? ourCap : platformCap;
-  if (size <= max) return null;
-  const mb = useOurs ? Math.floor(ourCap / MIB) : rule.mb;
+  if (max === null || size <= max) return null;
+  const mb = useOurs ? Math.floor(max / MIB) : rule.mb;
   return `${label} takes ${KIND_WORD[kind]} up to ${mb} MB.`;
 }

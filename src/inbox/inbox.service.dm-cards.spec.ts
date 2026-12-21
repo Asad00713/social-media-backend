@@ -78,6 +78,23 @@ interface Internals {
   upsertDm: jest.Mock;
 }
 
+/** Our R2: a URL under `https://pub.r2.dev/<prefix>/` is one of our uploads. */
+const R2_PREFIX: Record<string, string> = {
+  image: 'inbox/images',
+  voice: 'inbox/voice',
+  audio: 'inbox/audio',
+  video: 'inbox/videos',
+  file: 'inbox/files',
+};
+const fakeR2 = {
+  isOwnPublicUrl: jest.fn(
+    (url: string, kind: string, workspaceId?: string) =>
+      workspaceId === WS &&
+      R2_PREFIX[kind] !== undefined &&
+      url.startsWith(`https://pub.r2.dev/${R2_PREFIX[kind]}/`),
+  ),
+};
+
 function build(withCard = true) {
   const created = (text: string) => ({
     conversationId: 'conv',
@@ -120,6 +137,8 @@ function build(withCard = true) {
     { get: jest.fn() } as never,
     { newInbound: jest.fn() } as never,
     new SendLockService(new FakeSendLockRedis()),
+    undefined,
+    fakeR2 as never,
   );
   const i = service as unknown as Internals;
   i.assertWorkspaceAccess = () => Promise.resolve(undefined);
@@ -173,6 +192,29 @@ describe('sendDm file limits', () => {
     const ok = { ...PHOTO_6MB, size: 1000 };
     await refusal(service.sendDm(WS, USER, `${CH}:conv`, '', [ok, PHOTO_6MB]));
     expect(adapter.sendDmWithAttachments).not.toHaveBeenCalled();
+  });
+
+  it('our upload cap holds only our own uploads: a 30 MiB PDF from the Library goes to WhatsApp', async () => {
+    const pdf = (url: string) => ({
+      kind: 'file' as const,
+      url,
+      contentType: 'application/pdf',
+      name: 'a.pdf',
+      size: 30 * 1024 * 1024,
+    });
+    const { service, adapter } = build();
+    const err = await refusal(
+      service.sendDm(WS, USER, `${CH}:conv`, '', [
+        pdf('https://pub.r2.dev/inbox/files/u1/1-abc.pdf'),
+      ]),
+    );
+    expect(err.message).toBe('WhatsApp takes files up to 25 MB.');
+    expect(adapter.sendDmWithAttachments).not.toHaveBeenCalled();
+
+    await service.sendDm(WS, USER, `${CH}:conv`, '', [
+      pdf('https://res.cloudinary.com/demo/raw/upload/a.pdf'),
+    ]);
+    expect(adapter.sendDmWithAttachments).toHaveBeenCalledTimes(1);
   });
 
   it('the same photo goes through on Telegram', async () => {

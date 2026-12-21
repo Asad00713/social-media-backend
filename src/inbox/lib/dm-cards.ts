@@ -17,8 +17,15 @@ import type {
 const TEXT_MAX = 500;
 /** The most phones / emails we keep from one card. */
 const LIST_MAX = 10;
-const PHONE_DIGITS_MIN = 3;
-const PHONE_DIGITS_MAX = 20;
+/** The digits a phone may have; the send DTO allows the same. */
+export const PHONE_DIGITS_MIN = 3;
+export const PHONE_DIGITS_MAX = 20;
+/**
+ * An extension at the end of a phone ("ext 123", "ext. 4", "x12", "#9",
+ * ";ext=77", "extension 5"): cut before the digits are read, or they would
+ * be read as part of the number.
+ */
+const PHONE_EXTENSION = /(?:;\s*ext\s*=|ext(?:ension)?\.?:?|x|#|;)\s*\d*$/i;
 const EMAIL_MAX = 254;
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
@@ -59,10 +66,15 @@ export function sharedLocationOf(raw: unknown): SharedLocation | null {
   };
 }
 
-/** Digits with an optional leading '+'; null when too short or too long. */
+/**
+ * Digits with an optional leading '+', any extension cut off; null when too
+ * short or too long.
+ */
 function phoneOf(v: unknown): string | null {
   if (typeof v !== 'string') return null;
-  const t = v.trim();
+  // Trimmed first, so the pattern needs no leading or trailing \s* (which
+  // would make it quadratic on a long run of spaces).
+  const t = v.trim().replace(PHONE_EXTENSION, '').trim();
   const digits = t.replace(/\D/g, '');
   if (digits.length < PHONE_DIGITS_MIN || digits.length > PHONE_DIGITS_MAX) {
     return null;

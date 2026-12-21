@@ -63,6 +63,10 @@ describe('SendDmDto contact card', () => {
     ['a phone with letters', { ...CONTACT, phones: ['+12abc'] }],
     ['a phone under 3', { ...CONTACT, phones: ['12'] }],
     ['a phone over 32', { ...CONTACT, phones: ['1'.repeat(33)] }],
+    // The stored card's reader keeps 3 to 20 digits: a phone outside that
+    // would be sent and then shown without its number.
+    ['a phone of 21 digits', { ...CONTACT, phones: ['+' + '1'.repeat(21)] }],
+    ['a phone of 2 digits padded to 3+', { ...CONTACT, phones: ['1 - 2'] }],
     ['a bad email', { ...CONTACT, emails: ['not-an-email'] }],
     ['six emails', { ...CONTACT, emails: Array(6).fill('a@b.co') }],
     ['an unknown field', { ...CONTACT, org: 'x' }],
@@ -70,8 +74,13 @@ describe('SendDmDto contact card', () => {
     expect(await accepts(SendDmDto, { text: '', contact })).toBe(false);
   });
 
-  it('takes a phone of exactly 3 and of exactly 32 characters', async () => {
-    for (const p of ['123', '+' + '1'.repeat(31)]) {
+  it('takes a phone of exactly 3 and of exactly 20 digits, up to 32 characters', async () => {
+    for (const p of [
+      '123',
+      '+' + '1'.repeat(20),
+      '+1 (650) 555-1234',
+      '+12 (345) 678-901 234 567 890',
+    ]) {
       expect(
         await accepts(SendDmDto, {
           text: '',

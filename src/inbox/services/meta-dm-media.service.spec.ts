@@ -2,6 +2,8 @@
 
 import {
   MetaDmMediaService,
+  inboxR2KindOf,
+  isOnOurR2,
   metaWebhookAttachments,
 } from './meta-dm-media.service';
 import { db } from '../../drizzle/db';
@@ -161,5 +163,37 @@ describe('MetaDmMediaService.upsertKeepingMedia', () => {
     await expect(
       service.upsertKeepingMedia(ref, foreign, upsert),
     ).resolves.toEqual({ id: 'item-1' });
+  });
+});
+
+describe('inboxR2KindOf', () => {
+  const r2 = {
+    isOwnPublicUrl: jest.fn(
+      (url: string, kind: string, workspaceId?: string) =>
+        workspaceId === 'w1' && url.startsWith(`${R2_BASE}${kind}/`),
+    ),
+  };
+
+  it('names the inbox kind whose folder holds the URL, scoped to the workspace', () => {
+    expect(inboxR2KindOf(r2 as never, `${R2_BASE}file/a.pdf`, 'w1')).toBe(
+      'file',
+    );
+    expect(inboxR2KindOf(r2 as never, `${R2_BASE}voice/a.ogg`, 'w1')).toBe(
+      'voice',
+    );
+    expect(isOnOurR2(r2 as never, `${R2_BASE}video/a.mp4`, 'w1')).toBe(true);
+  });
+
+  it('is null for another workspace, a non-inbox kind, or a URL elsewhere', () => {
+    expect(inboxR2KindOf(r2 as never, `${R2_BASE}file/a.pdf`, 'w2')).toBeNull();
+    expect(
+      inboxR2KindOf(r2 as never, `${R2_BASE}avatar/a.png`, 'w1'),
+    ).toBeNull();
+    expect(
+      inboxR2KindOf(r2 as never, 'https://res.cloudinary.com/a.pdf', 'w1'),
+    ).toBeNull();
+    expect(
+      isOnOurR2(r2 as never, 'https://res.cloudinary.com/a.pdf', 'w1'),
+    ).toBe(false);
   });
 });

@@ -74,6 +74,29 @@ describe('contactCardOf', () => {
     });
   });
 
+  it('reads a phone up to its extension, not the extension as more digits', () => {
+    expect(
+      contactCardOf({
+        name: 'A',
+        phones: [
+          '+44 20 7946 0958 ext 123',
+          '+44 20 7946 0959 ext. 4',
+          '+1 650 555 1234 x12',
+          '+1 650 555 1235 #9',
+          '+1-650-555-1236;ext=77',
+          '+1 650 555 1237 extension 5',
+        ],
+      })?.phones,
+    ).toEqual([
+      '+442079460958',
+      '+442079460959',
+      '+16505551234',
+      '+16505551235',
+      '+16505551236',
+      '+16505551237',
+    ]);
+  });
+
   it('drops non-text items, too-short phones and duplicates', () => {
     expect(
       contactCardOf({

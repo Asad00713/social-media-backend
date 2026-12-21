@@ -8,7 +8,7 @@ import {
 } from '../../channels/services/telegram.service';
 import type { VoiceNoteService } from '../../media/voice-note.service';
 import { WhatsAppDmAdapter } from './whatsapp-dm.adapter';
-import { TelegramDmAdapter } from './telegram-dm.adapter';
+import { TelegramDmAdapter, telegramContactVcard } from './telegram-dm.adapter';
 import type { ResolvedChannel } from './inbox-adapter.interface';
 import type { ContactCard, SharedLocation } from '../lib/dm-card';
 
@@ -219,6 +219,20 @@ describe('TelegramClient contact + location bodies', () => {
     });
   });
 
+  it('sendContact passes the vCard when given', async () => {
+    await client.sendContact('42', {
+      phoneNumber: '123',
+      firstName: 'Sara',
+      vcard: 'BEGIN:VCARD\r\nEND:VCARD',
+    });
+    expect(bodyOf()).toEqual({
+      chat_id: '42',
+      phone_number: '123',
+      first_name: 'Sara',
+      vcard: 'BEGIN:VCARD\r\nEND:VCARD',
+    });
+  });
+
   it('sendLocation and sendVenue', async () => {
     await client.sendLocation('42', 1.5, -2.5);
     expect(urlOf(0)).toMatch(/\/sendLocation$/);
@@ -258,7 +272,7 @@ describe('TelegramDmAdapter.sendDmCard', () => {
     return { client, adapter };
   }
 
-  it('a contact sends the first phone, the name split on the first space, and the reply', async () => {
+  it('a contact sends the first phone, the name split on the first space, every phone and email in a vCard, and the reply', async () => {
     const { client, adapter } = build();
     const out = await adapter.sendDmCard(
       channel('telegram'),
@@ -272,6 +286,16 @@ describe('TelegramDmAdapter.sendDmCard', () => {
         phoneNumber: '+92 300 1234567',
         firstName: 'Sara',
         lastName: 'Khan Ali',
+        vcard: [
+          'BEGIN:VCARD',
+          'VERSION:3.0',
+          'N:Khan Ali;Sara;;;',
+          'FN:Sara Khan Ali',
+          'TEL;TYPE=CELL:+92 300 1234567',
+          'TEL;TYPE=CELL:+92 21 111',
+          'EMAIL;TYPE=INTERNET:sara@example.com',
+          'END:VCARD',
+        ].join('\r\n'),
       },
       { replyToMessageId: 55 },
     );
@@ -290,7 +314,11 @@ describe('TelegramDmAdapter.sendDmCard', () => {
     });
     expect(client.sendContact.mock.calls[0]).toEqual([
       '42',
-      { phoneNumber: '+92 300 1234567', firstName: 'Sara' },
+      {
+        phoneNumber: '+92 300 1234567',
+        firstName: 'Sara',
+        vcard: expect.stringContaining('\r\nN:;Sara;;;\r\n') as unknown,
+      },
     ]);
   });
 
@@ -314,19 +342,71 @@ describe('TelegramDmAdapter.sendDmCard', () => {
     expect(out.text).toBe('Office');
   });
 
-  it('a pin, or a place missing its address, goes as a plain location', async () => {
+  it('a pin with neither a name nor an address goes as a plain location', async () => {
     const { client, adapter } = build();
-    await adapter.sendDmCard(channel('telegram'), '42', { location: PIN });
+    await adapter.sendDmCard(
+      channel('telegram'),
+      '42',
+      { location: PIN },
+      { replyToPlatformId: '55' },
+    );
+    expect(client.sendVenue).not.toHaveBeenCalled();
+    expect(client.sendLocation.mock.calls).toEqual([
+      ['42', -33.8688, 151.2093, { replyToMessageId: 55 }],
+    ]);
+  });
+
+  it('a place with only a name, or only an address, still goes as a venue: the coordinates fill the address line', async () => {
+    const { client, adapter } = build();
     await adapter.sendDmCard(
       channel('telegram'),
       '42',
       { location: { ...PLACE, address: null } },
       { replyToPlatformId: '55' },
     );
-    expect(client.sendVenue).not.toHaveBeenCalled();
-    expect(client.sendLocation.mock.calls).toEqual([
-      ['42', -33.8688, 151.2093],
-      ['42', 24.8607, 67.0011, { replyToMessageId: 55 }],
+    await adapter.sendDmCard(channel('telegram'), '42', {
+      location: { ...PLACE, name: null },
+    });
+    expect(client.sendLocation).not.toHaveBeenCalled();
+    expect(client.sendVenue.mock.calls).toEqual([
+      [
+        '42',
+        24.8607,
+        67.0011,
+        'Office',
+        '24.8607, 67.0011',
+        { replyToMessageId: 55 },
+      ],
+      ['42', 24.8607, 67.0011, 'Shahrah-e-Faisal, Karachi', '24.8607, 67.0011'],
     ]);
+  });
+});
+
+describe('telegramContactVcard', () => {
+  it('escapes commas, semicolons, backslashes and newlines', () => {
+    const v = telegramContactVcard({
+      name: 'Khan, Sara; \\Ops\nTeam',
+      phones: ['+1 555 0100'],
+      emails: [],
+    });
+    expect(v).toContain('\r\nFN:Khan\\, Sara\\; \\\\Ops\\nTeam\r\n');
+  });
+
+  it("stays within Telegram's 2048 bytes by dropping entries from the end", () => {
+    const emails = Array.from(
+      { length: 10 },
+      (_, i) => `${'x'.repeat(200)}${i}@example.com`,
+    );
+    const v = telegramContactVcard({
+      name: 'Sara',
+      phones: ['+1 555 0100', '+1 555 0101'],
+      emails,
+    })!;
+    expect(Buffer.byteLength(v, 'utf8')).toBeLessThanOrEqual(2048);
+    expect(v).toContain('TEL;TYPE=CELL:+1 555 0100');
+    expect(v).toContain('TEL;TYPE=CELL:+1 555 0101');
+    expect(v).toContain(`EMAIL;TYPE=INTERNET:${emails[0]}`);
+    expect(v).not.toContain(emails[9]);
+    expect(v.endsWith('\r\nEND:VCARD')).toBe(true);
   });
 });

@@ -24,6 +24,16 @@ import {
 } from 'class-validator';
 import { SendOptionsDto } from './send-options.dto';
 import type { ContactCard, SharedLocation } from '../lib/dm-card';
+import { PHONE_DIGITS_MAX, PHONE_DIGITS_MIN } from '../lib/dm-cards';
+
+/**
+ * A phone: an optional '+', then digits with spaces, brackets and dashes
+ * between them, and as many digits as the stored card's reader keeps, so a
+ * sent card is never shown without its number.
+ */
+const PHONE_PATTERN = new RegExp(
+  `^\\+?(?:[ ()-]*\\d){${PHONE_DIGITS_MIN},${PHONE_DIGITS_MAX}}[ ()-]*$`,
+);
 
 export const DM_ATTACHMENT_KINDS = [
   'image',
@@ -83,7 +93,10 @@ export class ContactCardDto {
   @ArrayMaxSize(5)
   @IsString({ each: true })
   @Length(3, 32, { each: true })
-  @Matches(/^\+?[0-9 ()-]+$/, { each: true })
+  @Matches(PHONE_PATTERN, {
+    each: true,
+    message: `each phone must have ${PHONE_DIGITS_MIN} to ${PHONE_DIGITS_MAX} digits`,
+  })
   phones: string[];
 
   @IsOptional()

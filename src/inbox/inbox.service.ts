@@ -65,6 +65,8 @@ import {
   type SharedLocation,
 } from './lib/dm-card';
 import { dmFileRefusal } from './lib/dm-file-limits';
+import { inboxR2KindOf } from './services/meta-dm-media.service';
+import { CloudflareR2Service } from '../media/cloudflare-r2.service';
 import { InboxRealtimeService } from './conversations/services/inbox-realtime.service';
 import { ConversationSyncService } from './conversations/services/conversation-sync.service';
 import { ConversationResyncService } from './conversations/services/conversation-resync.service';
@@ -612,6 +614,10 @@ export class InboxService {
     private readonly sendLock: SendLockService,
     // Optional so hand-built specs keep their 12 arguments; Nest injects it.
     @Optional() private readonly templateImages?: TemplateImageService,
+    // Tells our own inbox uploads (held to our upload cap) from Library /
+    // Drive / Canva files (held to the platform's limit only). Optional for
+    // the same reason; without it no file is held to our cap.
+    @Optional() private readonly r2?: CloudflareR2Service,
   ) {}
 
   /**
@@ -3471,7 +3477,9 @@ export class InboxService {
     const card = this.dmCardOfSend(text, attachments, opts);
     if (card && !adapter.sendDmCard) throw cardNotSupported(platform, card);
     for (const a of attachments ?? []) {
-      const refusal = dmFileRefusal(platform, a);
+      const refusal = dmFileRefusal(platform, a, {
+        uploadedAs: this.r2 ? inboxR2KindOf(this.r2, a.url, workspaceId) : null,
+      });
       if (refusal) throw new BadRequestException(refusal);
     }
 
