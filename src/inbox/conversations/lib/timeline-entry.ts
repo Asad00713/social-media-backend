@@ -28,7 +28,7 @@ function attachmentsOf(metadata: InboxItem['metadata']): Attachment[] {
   const out: Attachment[] = [];
   for (const a of raw) {
     if (!a || typeof a !== 'object') continue;
-    const { kind, url, contentType, thumbnailUrl } = a as Record<
+    const { kind, url, contentType, thumbnailUrl, name, size } = a as Record<
       string,
       unknown
     >;
@@ -39,6 +39,12 @@ function attachmentsOf(metadata: InboxItem['metadata']): Attachment[] {
       url,
       contentType: typeof contentType === 'string' ? contentType : null,
       thumbnailUrl: typeof thumbnailUrl === 'string' ? thumbnailUrl : null,
+      // Rows from before name and size were kept read as null, never absent.
+      name: typeof name === 'string' ? name : null,
+      size:
+        typeof size === 'number' && Number.isInteger(size) && size >= 0
+          ? size
+          : null,
     });
   }
   return out;
@@ -238,15 +244,17 @@ const REPLY_QUOTE_MAX = 140;
 /**
  * Platforms where a dm's platform_parent_id is a message the user chose to
  * answer (Discord reply, Telegram reply_to_message, Messenger / Instagram
- * reply_to). Mastodon chains every status to the previous one and a Slack
- * parent is the thread root, so a quote there would only repeat the line
- * above (or the root on every reply).
+ * reply_to, WhatsApp context.id). Mastodon chains every status to the
+ * previous one and a Slack parent is the thread root, so a quote there would
+ * only repeat the line above (or the root on every reply). A Mastodon reply
+ * we sent to a message we picked is marked `metadata.replyChosen` instead.
  */
 export const REPLY_QUOTE_PLATFORMS: ReadonlySet<string> = new Set([
   'discord',
   'telegram',
   'facebook',
   'instagram',
+  'whatsapp',
 ]);
 
 type ReplyAttachment = NonNullable<MessageEntry['replyTo']>['attachment'];
@@ -265,18 +273,67 @@ function replyAttachmentOf(item: InboxItem): ReplyAttachment {
 }
 
 /**
+ * The picture the quote shows for a parent with media: its first valid
+ * attachment's, when that is an image (its thumbnail, else its url: the chip
+ * is small and the full image can be several MB) or a video with a
+ * thumbnail. A deleted message shows none, as it names no attachment.
+ */
+function replyThumbnailOf(item: InboxItem): string | null {
+  if (isStr(metadataKey(item.metadata, 'deletedAt'))) return null;
+  const first = attachmentsOf(item.metadata)[0];
+  if (!first) return null;
+  if (first.kind === 'image') return first.thumbnailUrl ?? first.url;
+  if (first.kind === 'video') return first.thumbnailUrl;
+  return null;
+}
+
+/**
+ * The other platform ids of one logical send (`metadata.platformAliases`):
+ * a send that went out as several platform messages (one per photo, or a
+ * voice note and then its text) is stored as one row under ONE of them; a
+ * reply to any of the others still answers that row. Strings only.
+ */
+export function platformAliasesOf(metadata: InboxItem['metadata']): string[] {
+  const raw = metadataKey(metadata, 'platformAliases');
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((a): a is string => isStr(a) && a !== '');
+}
+
+/**
+ * The dm rows by every platform id a reply can name: each row's own
+ * platform_item_id, then its aliases. A row stored under the id itself wins
+ * over another row's alias, whatever the order.
+ */
+export function dmByPlatformIdOf(
+  items: readonly InboxItem[],
+): Map<string, InboxItem> {
+  const map = new Map<string, InboxItem>();
+  for (const it of items) map.set(it.platformItemId, it);
+  for (const it of items) {
+    for (const alias of platformAliasesOf(it.metadata)) {
+      if (!map.has(alias)) map.set(alias, it);
+    }
+  }
+  return map;
+}
+
+/**
  * The quote strip of a message that answers another one (Discord
  * `referenced_message_id`, stored as platform_parent_id). `undefined` when
- * the platform has no chosen replies (REPLY_QUOTE_PLATFORMS), or the item
- * answers nothing or names itself; `null` when the answered message is not
- * in `byPlatformId`.
+ * the platform has no chosen replies (REPLY_QUOTE_PLATFORMS) and the item is
+ * not a reply we chose (`metadata.replyChosen`), or the item answers nothing
+ * or names itself; `null` when the answered message is not in `byPlatformId`.
  */
 export function replyToOf(
   item: InboxItem,
   byPlatformId: ReadonlyMap<string, InboxItem>,
   platform: string,
 ): MessageEntry['replyTo'] {
-  if (!REPLY_QUOTE_PLATFORMS.has(platform)) return undefined;
+  if (
+    !REPLY_QUOTE_PLATFORMS.has(platform) &&
+    metadataKey(item.metadata, 'replyChosen') !== true
+  )
+    return undefined;
   const parentId = item.platformParentId;
   if (!parentId || parentId === item.platformItemId) return undefined;
   const parent = byPlatformId.get(parentId);
@@ -298,6 +355,7 @@ export function replyToOf(
             .trimEnd()}…`
         : text,
     attachment: replyAttachmentOf(parent),
+    thumbnailUrl: replyThumbnailOf(parent),
   };
 }
 
@@ -320,6 +378,19 @@ export function noteEntryOf(
 }
 
 /**
+ * parent_item_id means two things on a scheduled row: for a comment, the
+ * comment it sits under; for a DM, the message it replies to. The wire keeps
+ * them apart, so a DM never looks like a comment reply.
+ */
+export function scheduledTargetsOf(
+  s: Pick<ScheduledInboxMessage, 'type' | 'parentItemId'>,
+): { parentItemId: string | null; replyToItemId: string | null } {
+  return s.type === 'dm'
+    ? { parentItemId: null, replyToItemId: s.parentItemId ?? null }
+    : { parentItemId: s.parentItemId ?? null, replyToItemId: null };
+}
+
+/**
  * A queued reply as a timeline entry. The contract exposes only `pending` and
  * `failed`; the in-flight `sending` state reads as pending.
  */
@@ -336,6 +407,6 @@ export function scheduledEntryOf(
     by,
     status: s.status === 'failed' ? 'failed' : 'pending',
     error: s.errorMessage,
-    parentItemId: s.parentItemId,
+    ...scheduledTargetsOf(s),
   };
 }

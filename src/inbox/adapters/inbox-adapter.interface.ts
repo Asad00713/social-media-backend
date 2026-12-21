@@ -221,6 +221,23 @@ export interface CreatedDm {
   platformItemId: string;
   text: string;
   platformCreatedAt: Date;
+  /**
+   * The other platform ids of this send, when it went out as several
+   * platform messages (one per attachment, or a text after the media). The
+   * row is stored under `platformItemId` (receipts and dedupe key on it); a
+   * reply to any of these still finds it. Absent for a one-message send.
+   */
+  platformAliasIds?: string[];
+}
+
+/**
+ * Per-send DM options. `replyToPlatformId` is the platform's own id of the
+ * message this send answers. An adapter that sends several platform messages
+ * (one per attachment, or a text after the media) puts the reply on the FIRST
+ * one only, so the quote shows once.
+ */
+export interface DmSendOptions {
+  replyToPlatformId?: string;
 }
 
 /**
@@ -267,6 +284,7 @@ export interface PlatformDmAdapter {
     channel: ResolvedChannel,
     conversationId: string,
     text: string,
+    opts?: DmSendOptions,
   ): Promise<CreatedDm>;
 
   /**
@@ -314,6 +332,7 @@ export interface PlatformDmAdapter {
     conversationId: string,
     text: string,
     attachments: DmAttachmentInput[],
+    opts?: DmSendOptions,
   ): Promise<CreatedDm>;
 
   /**
@@ -346,8 +365,10 @@ export interface DmAttachmentInput {
   url: string;
   /** MIME type — required for IG / Mastodon's classifier. */
   contentType: string;
+  /** The file's original name; documents go out under it when given. */
+  name?: string | null;
   /** Bytes — informational, some platforms enforce limits server-side. */
-  sizeBytes?: number;
+  size?: number | null;
 }
 
 export interface FetchedDmAttachment {
@@ -355,4 +376,6 @@ export interface FetchedDmAttachment {
   url: string;
   contentType?: string;
   thumbnailUrl?: string;
+  name?: string | null;
+  size?: number | null;
 }

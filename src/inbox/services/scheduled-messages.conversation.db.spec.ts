@@ -191,6 +191,30 @@ describeInboxDb('ScheduledMessagesService with conversations', () => {
       expect(realtime.countsChanged).toHaveBeenCalledWith(workspaceId);
     }));
 
+  it('stores a file with its name and size, and returns them', () =>
+    withInboxDb(async (db, client) => {
+      const { workspaceId, ownerId, conv } = await dmWorld(client);
+      const { service } = build(db);
+      const PDF = {
+        kind: 'file',
+        url: 'https://pub.r2.dev/inbox/files/1-3f9a.pdf',
+        contentType: 'application/pdf',
+        name: 'Q3 report.pdf',
+        size: 48213,
+      };
+
+      const dto = await service.create(workspaceId, ownerId, {
+        inboxConversationId: conv,
+        text: '',
+        sendAt: inHours(3),
+        attachments: [PDF],
+      } as CreateScheduledMessageDto);
+
+      const row = await rowOf(client, dto.id);
+      expect(row.attachments).toEqual([{ ...PDF, thumbnailUrl: null }]);
+      expect(dto.attachments).toEqual([{ ...PDF, thumbnailUrl: null }]);
+    }));
+
   it('a legacy create by type + threadKey also links the conversation', () =>
     withInboxDb(async (db, client) => {
       const { workspaceId, ownerId, ch, conv } = await dmWorld(client);
@@ -848,3 +872,112 @@ describeInboxDb('ScheduledMessagesService D20 linking (I2)', () => {
       expect((await rowOf(client, id)).inbox_conversation_id).toBe(conv);
     }));
 });
+
+describeInboxDb(
+  'ScheduledMessagesService: a DM that replies to one message',
+  () => {
+    async function parentOf(
+      client: PoolClient,
+      workspaceId: string,
+      channelId: number,
+      over: Record<string, unknown> = {},
+    ) {
+      const { id } = await seedItem(client, {
+        workspaceId,
+        channelId,
+        platform: 'facebook',
+        type: 'dm',
+        conversationId: 'pg:9',
+        platformItemId: 'm_PARENT',
+        platformCreatedAt: new Date(),
+        ...over,
+      } as Parameters<typeof seedItem>[1]);
+      return id;
+    }
+
+    async function parentIdOf(client: PoolClient, id: string) {
+      const r = await client.query<{ parent_item_id: string | null }>(
+        `SELECT parent_item_id FROM scheduled_inbox_messages WHERE id = $1`,
+        [id],
+      );
+      return r.rows[0].parent_item_id;
+    }
+
+    it('stores the target in parent_item_id; an update can change or clear it', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId, ownerId, ch, conv } = await dmWorld(client);
+        const parent = await parentOf(client, workspaceId, ch);
+        const other = await parentOf(client, workspaceId, ch, {
+          platformItemId: 'm_OTHER',
+        });
+        const { service } = build(db);
+
+        const dto = await service.create(workspaceId, ownerId, {
+          inboxConversationId: conv,
+          text: 'hello',
+          sendAt: inHours(3),
+          replyToItemId: parent,
+        } as CreateScheduledMessageDto);
+        expect(await parentIdOf(client, dto.id)).toBe(parent);
+
+        await service.update(workspaceId, ownerId, dto.id, {
+          replyToItemId: other,
+        });
+        expect(await parentIdOf(client, dto.id)).toBe(other);
+
+        await service.update(workspaceId, ownerId, dto.id, {
+          replyToItemId: null,
+        });
+        expect(await parentIdOf(client, dto.id)).toBeNull();
+      }));
+
+    it('refuses a target of another conversation, and one with no platform id (400)', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId, ownerId, ch, conv } = await dmWorld(client);
+        const elsewhere = await parentOf(client, workspaceId, ch, {
+          conversationId: 'pg:10',
+        });
+        const blank = await parentOf(client, workspaceId, ch, {
+          platformItemId: '',
+        });
+        const { service } = build(db);
+
+        for (const replyToItemId of [elsewhere, blank]) {
+          await expect(
+            service.create(workspaceId, ownerId, {
+              inboxConversationId: conv,
+              text: 'hello',
+              sendAt: inHours(3),
+              replyToItemId,
+            } as CreateScheduledMessageDto),
+          ).rejects.toMatchObject({
+            status: 400,
+            message: "That message can't be replied to.",
+          });
+        }
+      }));
+
+    it('refuses a reply target on Slack, naming it (400)', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId, ownerId } = await seedWorkspace(client);
+        const ch = await seedChannel(client, workspaceId, 'slack');
+        const parent = await parentOf(client, workspaceId, ch, {
+          platform: 'slack',
+        });
+        const { service } = build(db);
+
+        await expect(
+          service.create(workspaceId, ownerId, {
+            type: 'dm',
+            threadKey: `${ch}:pg:9`,
+            text: 'hello',
+            sendAt: inHours(3),
+            replyToItemId: parent,
+          } as CreateScheduledMessageDto),
+        ).rejects.toMatchObject({
+          status: 400,
+          message: "Replies to a single message aren't supported on Slack.",
+        });
+      }));
+  },
+);

@@ -64,12 +64,16 @@ export class WhatsAppService {
     return res.json().catch(() => ({}));
   }
 
-  /** Send a plain text message. Only valid inside the 24h customer window. */
+  /**
+   * Send a plain text message. Only valid inside the 24h customer window.
+   * `contextMessageId` makes it a reply that quotes that message.
+   */
   async sendText(
     accessToken: string,
     phoneNumberId: string,
     toWaId: string,
     text: string,
+    contextMessageId?: string,
   ): Promise<{ messageId: string }> {
     const res = await this.graphFetch(
       `${whatsappGraphBase()}/${phoneNumberId}/messages`,
@@ -85,6 +89,9 @@ export class WhatsAppService {
           to: toWaId,
           type: 'text',
           text: { body: text, preview_url: false },
+          ...(contextMessageId
+            ? { context: { message_id: contextMessageId } }
+            : {}),
         }),
       },
     );
@@ -455,6 +462,7 @@ export class WhatsAppService {
   /**
    * Send a media message by public link (R2 URL). Captions are valid only on
    * image/video/document; `filename` only on document. 24h window applies.
+   * `contextMessageId` makes it a reply that quotes that message.
    */
   async sendMedia(
     accessToken: string,
@@ -468,6 +476,7 @@ export class WhatsAppService {
       /** A voice note: shown with the play bubble. Must be mono Ogg/Opus. */
       voice?: boolean;
     },
+    contextMessageId?: string,
   ): Promise<{ messageId: string }> {
     const mediaObj: Record<string, unknown> = { link: media.link };
     if (media.voice && media.type === 'audio') mediaObj.voice = true;
@@ -490,6 +499,9 @@ export class WhatsAppService {
           to: toWaId,
           type: media.type,
           [media.type]: mediaObj,
+          ...(contextMessageId
+            ? { context: { message_id: contextMessageId } }
+            : {}),
         }),
       },
     );

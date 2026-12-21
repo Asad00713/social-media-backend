@@ -70,6 +70,8 @@ describe('WhatsAppMediaRehostService.rehost', () => {
       kind: 'image',
       url: 'https://r2/k',
       contentType: 'image/png',
+      name: null,
+      size: 1,
     });
   });
 
@@ -98,6 +100,28 @@ describe('WhatsAppMediaRehostService.rehost', () => {
     expect(d.r2.uploadBuffer).toHaveBeenCalledWith(
       expect.objectContaining({ kind: 'file', filename: 'menu.pdf' }),
     );
+  });
+
+  it('returns the document name and the byte count it stored', async () => {
+    const d = make();
+    d.whatsapp.downloadMedia.mockResolvedValue({
+      buffer: Buffer.alloc(2048),
+      contentType: 'application/pdf',
+    });
+    const out = await d.svc.rehost(channel, {
+      mediaId: 'f1',
+      kind: 'file',
+      filename: 'menu.pdf',
+    });
+    expect(out.name).toBe('menu.pdf');
+    expect(out.size).toBe(2048);
+  });
+
+  it('a photo has no name, never the storage fallback name', async () => {
+    const d = make();
+    const out = await d.svc.rehost(channel, { mediaId: 'mid', kind: 'image' });
+    expect(out.name).toBeNull();
+    expect(out.size).toBe(1);
   });
 
   it('throws when the download fails, and uploads nothing', async () => {

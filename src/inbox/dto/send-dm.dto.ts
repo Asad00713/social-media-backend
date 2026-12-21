@@ -2,10 +2,13 @@ import { Type } from 'class-transformer';
 import {
   IsArray,
   IsEnum,
+  IsInt,
   IsOptional,
   IsString,
   IsUrl,
+  IsUUID,
   MaxLength,
+  Min,
   ValidateNested,
 } from 'class-validator';
 import { SendOptionsDto } from './send-options.dto';
@@ -42,6 +45,18 @@ export class DmAttachmentDto {
   @IsUrl({ protocols: ['http', 'https'], require_protocol: true })
   @MaxLength(2000)
   thumbnailUrl?: string | null;
+
+  /** The file's original name. The R2 key is not something to show anyone. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(255)
+  name?: string | null;
+
+  /** Bytes, as uploaded. */
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  size?: number | null;
 }
 
 export class SendDmDto extends SendOptionsDto {
@@ -54,4 +69,12 @@ export class SendDmDto extends SendOptionsDto {
   @ValidateNested({ each: true })
   @Type(() => DmAttachmentDto)
   attachments?: DmAttachmentDto[];
+
+  /**
+   * Our inbox_items id of the message this DM answers. A retry of a failed
+   * send sends the same body, so it carries the same target.
+   */
+  @IsOptional()
+  @IsUUID()
+  replyToItemId?: string | null;
 }

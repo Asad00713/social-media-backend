@@ -23,6 +23,8 @@ describe('InboxPollProcessor.selectYoutubeTargets', () => {
       // Added last by the non-commentable-media fix (#257); this suite only
       // exercises the YouTube branch, which never reaches it.
       {} as any,
+      // The Meta DM media service: DM-only, never reached here either.
+      {} as any,
     );
   }
 

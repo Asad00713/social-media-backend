@@ -1,4 +1,5 @@
 import {
+  contextIdOf,
   mediaOf,
   parseWhatsAppMessages,
   parseWhatsAppStatuses,
@@ -256,6 +257,76 @@ describe('parseWhatsAppMessages — BSUID and edits', () => {
     });
     expect(parseWhatsAppMessages(edit)).toEqual([]);
     expect(parseWhatsAppMessages(revoke)).toEqual([]);
+  });
+});
+
+describe('parseWhatsAppMessages — reply context', () => {
+  type Message =
+    (typeof payload)['entry'][0]['changes'][0]['value']['messages'][0];
+  const withMessage = (msg: Record<string, unknown>) => {
+    const p = structuredClone(payload);
+    p.entry[0].changes[0].value.messages = [msg as unknown as Message];
+    return p;
+  };
+  const text = {
+    from: '15551234567',
+    id: 'wamid.R',
+    timestamp: '1719400000',
+    type: 'text',
+    text: { body: 'yes that one' },
+  };
+
+  it('a reply carries the wamid it answers (context.id)', () => {
+    const [m] = parseWhatsAppMessages(
+      withMessage({
+        ...text,
+        context: { from: '15550000000', id: 'wamid.PARENT' },
+      }),
+    );
+    expect(m.parentMessageId).toBe('wamid.PARENT');
+  });
+
+  it('a media reply carries it too', () => {
+    const [m] = parseWhatsAppMessages(
+      withMessage({
+        ...text,
+        type: 'image',
+        image: { id: 'media1' },
+        context: { id: 'wamid.PARENT' },
+      }),
+    );
+    expect(m.media?.kind).toBe('image');
+    expect(m.parentMessageId).toBe('wamid.PARENT');
+  });
+
+  it('no context, or a context without an id (forwarded), answers nothing', () => {
+    const [plain] = parseWhatsAppMessages(withMessage(text));
+    expect(plain).not.toHaveProperty('parentMessageId');
+    const [fwd] = parseWhatsAppMessages(
+      withMessage({ ...text, context: { forwarded: true } }),
+    );
+    expect(fwd).not.toHaveProperty('parentMessageId');
+  });
+});
+
+describe('contextIdOf', () => {
+  it('reads only a non-blank string context.id', () => {
+    expect(contextIdOf({ context: { id: 'wamid.P' } })).toBe('wamid.P');
+    expect(contextIdOf({ context: { id: '  ' } })).toBeUndefined();
+    expect(contextIdOf({ context: { id: 42 } })).toBeUndefined();
+    expect(
+      contextIdOf({ context: { frequently_forwarded: true } }),
+    ).toBeUndefined();
+    expect(
+      contextIdOf({
+        context: {
+          referred_product: { catalog_id: 'c', product_retailer_id: 'p' },
+        },
+      }),
+    ).toBeUndefined();
+    expect(contextIdOf({ context: null })).toBeUndefined();
+    expect(contextIdOf(null)).toBeUndefined();
+    expect(contextIdOf('junk')).toBeUndefined();
   });
 });
 

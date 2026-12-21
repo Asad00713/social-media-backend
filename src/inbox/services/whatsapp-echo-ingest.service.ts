@@ -46,6 +46,10 @@ export class WhatsAppEchoIngestService {
           platform: 'whatsapp' as const,
           conversationId: `${pnid}:${echo.contactKey}`,
           platformItemId: echo.messageId,
+          // A reply sent from the phone names the message it answers.
+          ...(echo.parentMessageId
+            ? { platformParentId: echo.parentMessageId }
+            : {}),
           // The channel is the author, as for a message sent from Schedura.
           authorPlatformId: channel.platformAccountId,
           authorHandle: channel.accountName,
@@ -74,7 +78,13 @@ export class WhatsAppEchoIngestService {
             ...base,
             text: echo.media.caption ?? '',
             attachments: [
-              { kind: file.kind, url: file.url, contentType: file.contentType },
+              {
+                kind: file.kind,
+                url: file.url,
+                contentType: file.contentType,
+                name: file.name,
+                size: file.size,
+              },
             ],
           });
         } else if (echo.note) {

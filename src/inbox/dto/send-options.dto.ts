@@ -21,7 +21,10 @@ export class SendOptionsDto {
 
 /** Only the keys the client sent. `markDone` is never copied: a send changes no status. */
 export function toSendOptions(
-  dto: Pick<SendOptionsDto, 'markDone' | 'typingStartedAt' | 'force'>,
+  dto: Pick<SendOptionsDto, 'markDone' | 'typingStartedAt' | 'force'> & {
+    /** Only the DM send body has it (SendDmDto). */
+    replyToItemId?: string | null;
+  },
 ): SendOptions {
   const opts: SendOptions = {};
   // `!= null`: an explicit JSON null passes @IsOptional and must mean "not
@@ -30,5 +33,6 @@ export function toSendOptions(
     opts.typingStartedAt = new Date(dto.typingStartedAt);
   }
   if (dto.force != null) opts.force = dto.force;
+  if (dto.replyToItemId != null) opts.replyToItemId = dto.replyToItemId;
   return opts;
 }

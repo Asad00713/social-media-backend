@@ -77,6 +77,8 @@ function make(found: unknown = channel) {
       kind: 'image',
       url: 'https://r2/echo.jpg',
       contentType: 'image/jpeg',
+      name: null,
+      size: 10,
     }),
   };
   const edits = { apply: jest.fn().mockResolvedValue(undefined) };
@@ -152,6 +154,39 @@ describe('WhatsAppEchoIngestService.ingest', () => {
     const arg = d.inbox.upsertDm.mock.calls[0][0];
     expect(arg.text).toBe('look');
     expect(arg.attachments[0].url).toBe('https://r2/echo.jpg');
+    const [stored] = (arg as { attachments: object[] }).attachments;
+    expect(stored).toMatchObject({ name: null, size: 10 });
+    expectAllOutbound(d.inbox);
+  });
+
+  it('a document echo keeps its file name and the size we stored', async () => {
+    const d = make();
+    d.rehost.rehost.mockResolvedValue({
+      kind: 'file',
+      url: 'https://r2/menu.pdf',
+      contentType: 'application/pdf',
+      name: 'menu.pdf',
+      size: 2048,
+    });
+    await d.svc.ingest(
+      delivery([
+        textEcho({
+          type: 'document',
+          text: undefined,
+          document: { id: 'd1', filename: 'menu.pdf' },
+        }),
+      ]),
+    );
+    const [[stored]] = d.inbox.upsertDm.mock.calls as [[object]];
+    expect(stored).toHaveProperty('attachments', [
+      {
+        kind: 'file',
+        url: 'https://r2/menu.pdf',
+        contentType: 'application/pdf',
+        name: 'menu.pdf',
+        size: 2048,
+      },
+    ]);
     expectAllOutbound(d.inbox);
   });
 
@@ -281,5 +316,46 @@ describe('WhatsAppEchoIngestService.ingest', () => {
     await expect(d.svc.ingest(null)).resolves.toBeUndefined();
     await expect(d.svc.ingest({ object: 'page' })).resolves.toBeUndefined();
     expect(d.inbox.upsertDm).not.toHaveBeenCalled();
+  });
+});
+
+describe('WhatsAppEchoIngestService.ingest — reply context', () => {
+  it('a phone-app reply stores the wamid it answers as its parent', async () => {
+    const d = make();
+    await d.svc.ingest(
+      delivery([textEcho({ context: { id: 'wamid.CUSTOMER' } })]),
+    );
+    expect(d.inbox.upsertDm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        platformItemId: WAMID,
+        platformParentId: 'wamid.CUSTOMER',
+        fromMe: true,
+      }),
+    );
+  });
+
+  it('a media echo reply keeps its parent', async () => {
+    const d = make();
+    await d.svc.ingest(
+      delivery([
+        textEcho({
+          type: 'image',
+          text: undefined,
+          image: { id: 'mid1', mime_type: 'image/jpeg' },
+          context: { id: 'wamid.CUSTOMER' },
+        }),
+      ]),
+    );
+    expect(d.inbox.upsertDm).toHaveBeenCalledWith(
+      expect.objectContaining({ platformParentId: 'wamid.CUSTOMER' }),
+    );
+  });
+
+  it('an echo that answers nothing has no parent key', async () => {
+    const d = make();
+    await d.svc.ingest(delivery([textEcho()]));
+    expect((d.inbox.upsertDm.mock.calls[0] as unknown[])[0]).not.toHaveProperty(
+      'platformParentId',
+    );
   });
 });

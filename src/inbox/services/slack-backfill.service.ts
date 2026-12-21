@@ -80,6 +80,8 @@ export class SlackBackfillService {
         kind: 'image' | 'video' | 'audio' | 'voice' | 'file';
         url: string;
         contentType?: string;
+        name: string | null;
+        size: number;
       };
       const rehostedAttachments: RehostedAttachment[] = [];
       const rawFiles: any[] = Array.isArray(m.files) ? m.files : [];
@@ -109,6 +111,10 @@ export class SlackBackfillService {
             kind: dmKind,
             url: publicUrl,
             contentType: finalContentType,
+            // The `slack-<id>` fallback above is only an R2 key, never a name.
+            name: nameOf(f as { name?: unknown }),
+            // The bytes we stored, not the size Slack reported.
+            size: buffer.length,
           });
         } catch (err) {
           this.logger.error(
@@ -164,4 +170,9 @@ export class SlackBackfillService {
     }
     return { r2Kind: 'file', dmKind: 'file' };
   }
+}
+
+/** The file name Slack gave, or null when it sent none. */
+function nameOf(file: { name?: unknown }): string | null {
+  return typeof file.name === 'string' && file.name !== '' ? file.name : null;
 }

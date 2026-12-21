@@ -7,7 +7,11 @@ import type {
   CreatedDm,
   DmConversationSummary,
   DmAttachmentInput,
+  DmSendOptions,
 } from './inbox-adapter.interface';
+
+/** The reply argument, present only when there is one: calls without a reply stay as before. */
+const replyToMidArg = (mid?: string): [] | [string] => (mid ? [mid] : []);
 
 /**
  * Facebook Messenger DM adapter.
@@ -54,6 +58,7 @@ export class FacebookDmAdapter implements PlatformDmAdapter {
     channel: ResolvedChannel,
     conversationId: string,
     text: string,
+    opts?: DmSendOptions,
   ): Promise<CreatedDm> {
     // conversationId format: `<pageId>:<recipientPsid>`
     const [, recipientPsid] = conversationId.split(':');
@@ -65,6 +70,7 @@ export class FacebookDmAdapter implements PlatformDmAdapter {
       channel.accessToken,
       recipientPsid,
       text,
+      ...replyToMidArg(opts?.replyToPlatformId),
     );
   }
 
@@ -76,13 +82,14 @@ export class FacebookDmAdapter implements PlatformDmAdapter {
     conversationId: string,
     text: string,
     attachments: DmAttachmentInput[],
+    opts?: DmSendOptions,
   ): Promise<CreatedDm> {
     const [, recipientPsid] = conversationId.split(':');
     if (!recipientPsid) {
       throw new Error(`Invalid FB conversation id: ${conversationId}`);
     }
     if (attachments.length === 0) {
-      return this.sendDm(channel, conversationId, text);
+      return this.sendDm(channel, conversationId, text, opts);
     }
 
     // Send the first attachment with the optional text caption.
@@ -102,9 +109,13 @@ export class FacebookDmAdapter implements PlatformDmAdapter {
       recipientPsid,
       { kind: fbKind, url: first.url },
       text,
+      // The reply rides on the first message only; the rest are not replies.
+      ...replyToMidArg(opts?.replyToPlatformId),
     );
 
     // Additional attachments as separate messages (FB limit: 1 per message).
+    // The row is stored under the first; the text and these are aliases.
+    const aliases = [...(created.platformAliasIds ?? [])];
     for (const att of rest) {
       const kind: 'image' | 'video' | 'audio' | 'file' =
         att.kind === 'voice' || att.kind === 'audio'
@@ -114,15 +125,18 @@ export class FacebookDmAdapter implements PlatformDmAdapter {
             : att.kind === 'video'
               ? 'video'
               : 'file';
-      await this.facebookService.sendMessengerAttachmentMessage(
+      const more = await this.facebookService.sendMessengerAttachmentMessage(
         channel.platformAccountId,
         channel.accessToken,
         recipientPsid,
         { kind, url: att.url },
       );
+      if (more?.platformItemId) aliases.push(more.platformItemId);
     }
 
-    return created;
+    return aliases.length > 0
+      ? { ...created, platformAliasIds: aliases }
+      : created;
   }
 
   /**

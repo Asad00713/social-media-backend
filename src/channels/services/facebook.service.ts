@@ -2174,6 +2174,8 @@ export class FacebookService {
             contentType: mime || undefined,
             thumbnailUrl:
               a.image_data?.preview_url ?? a.video_data?.preview_url,
+            // Graph's own file name (documents carry one, photos do not).
+            name: a.name ?? null,
           };
         })
         .filter((x): x is NonNullable<typeof x> => x !== null);
@@ -2354,6 +2356,8 @@ export class FacebookService {
     pageAccessToken: string,
     recipientPsid: string,
     text: string,
+    /** Meta's id of the message this one quotes; omitted = no quote. */
+    replyToMid?: string,
   ): Promise<CreatedDm> {
     const url = new URL(`${this.graphApiUrl}/me/messages`);
     url.searchParams.set('access_token', pageAccessToken);
@@ -2365,6 +2369,9 @@ export class FacebookService {
         recipient: { id: recipientPsid },
         message: { text },
         messaging_type: 'RESPONSE',
+        // Top-level, beside `message`, per the Send API's "Send a reply to a
+        // message" sample; nested inside `message` it is not read.
+        ...(replyToMid ? { reply_to: { mid: replyToMid } } : {}),
       }),
     });
 
@@ -2481,6 +2488,8 @@ export class FacebookService {
       url: string;
     },
     text?: string,
+    /** Quoted by the attachment only: the follow-up text is not a reply. */
+    replyToMid?: string,
   ): Promise<CreatedDm> {
     const url = new URL(`${this.graphApiUrl}/me/messages`);
     url.searchParams.set('access_token', pageAccessToken);
@@ -2502,6 +2511,7 @@ export class FacebookService {
           },
         },
         messaging_type: 'RESPONSE',
+        ...(replyToMid ? { reply_to: { mid: replyToMid } } : {}),
       }),
     });
 
@@ -2516,14 +2526,17 @@ export class FacebookService {
       throw new Error('Messenger attachment send: no message_id returned');
     }
 
-    // Optional accompanying text — send as a second message right away.
+    // Optional accompanying text — send as a second message right away. Its
+    // id is an alias of the attachment's, which the row is stored under.
+    let textMid: string | null = null;
     if (text && text.trim()) {
-      await this.sendMessengerMessage(
+      const sent = await this.sendMessengerMessage(
         pageId,
         pageAccessToken,
         recipientPsid,
         text.trim(),
       );
+      textMid = sent.platformItemId;
     }
 
     return {
@@ -2531,6 +2544,7 @@ export class FacebookService {
       platformItemId: data.message_id,
       text: text ?? '',
       platformCreatedAt: new Date(),
+      ...(textMid ? { platformAliasIds: [textMid] } : {}),
     };
   }
 }

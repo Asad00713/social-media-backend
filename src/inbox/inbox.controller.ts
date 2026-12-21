@@ -342,6 +342,8 @@ export class InboxController {
         kind: a.kind,
         url: a.url,
         contentType: a.contentType,
+        name: a.name,
+        size: a.size,
       })),
       toSendOptions(dto),
     );

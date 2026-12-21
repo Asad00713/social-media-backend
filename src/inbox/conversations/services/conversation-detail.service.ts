@@ -39,6 +39,7 @@ import {
 import { buildCommentTree } from '../lib/comment-tree';
 import { sendLaterCap } from '../lib/reply-window';
 import {
+  dmByPlatformIdOf,
   messageEntryOf,
   noteEntryOf,
   replyToOf,
@@ -236,10 +237,10 @@ export class ConversationDetailService {
     if (isDm) {
       // A reply quotes the message it answers when that one is loaded here,
       // on platforms where a parent is a chosen reply (REPLY_QUOTE_PLATFORMS).
-      const dmByPlatformId = new Map<string, InboxItem>();
-      for (const it of items) {
-        if (it.type === 'dm') dmByPlatformId.set(it.platformItemId, it);
-      }
+      // Found by any platform id of its send (metadata.platformAliases).
+      const dmByPlatformId = dmByPlatformIdOf(
+        items.filter((it) => it.type === 'dm'),
+      );
       for (const it of items) {
         if (it.type !== 'dm') continue;
         const entry = messageEntryOf(

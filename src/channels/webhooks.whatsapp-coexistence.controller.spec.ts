@@ -9,6 +9,7 @@ import { ChannelService } from './services/channel.service';
 import { TemplateWebhooksService } from '../whatsapp-templates/template-webhooks.service';
 import { WhatsAppDeliveryStatusService } from '../inbox/services/whatsapp-delivery-status.service';
 import { QUEUES } from '../queue/queue.module';
+import { MetaDmMediaService } from '../inbox/services/meta-dm-media.service';
 
 // Every collaborator is a mock; both fetches are stubbed so a stray call fails
 // loudly, and the last case proves neither was called.
@@ -205,6 +206,8 @@ describe('WebhooksController — WhatsApp coexistence routing', () => {
         { provide: InstagramService, useValue: {} },
         { provide: ChannelService, useValue: {} },
         { provide: TemplateWebhooksService, useValue: templates },
+        // The Meta DM path is not under test here.
+        { provide: MetaDmMediaService, useValue: {} },
         {
           provide: WhatsAppDeliveryStatusService,
           useValue: { apply: jest.fn().mockResolvedValue(undefined) },

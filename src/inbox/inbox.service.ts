@@ -49,6 +49,11 @@ import {
   isImportedMetadata,
   notImported,
 } from './lib/imported';
+import {
+  CANNOT_REPLY_TO_MESSAGE,
+  assertDmRepliesSupported,
+  checkDmReplyTarget,
+} from './lib/dm-reply-target';
 import { InboxRealtimeService } from './conversations/services/inbox-realtime.service';
 import { ConversationSyncService } from './conversations/services/conversation-sync.service';
 import { ConversationResyncService } from './conversations/services/conversation-resync.service';
@@ -63,6 +68,7 @@ import {
   withSendError,
 } from './conversations/lib/send-error';
 import type { UserRef } from './conversations/dto/contract';
+import { loadDmReplyTo } from './conversations/lib/dm-reply-quote';
 import { messageEntryOf } from './conversations/lib/timeline-entry';
 import { isContentRedacted } from './conversations/lib/content-redaction';
 import type { SyncIntent } from './conversations/lib/lifecycle';
@@ -108,6 +114,17 @@ import { liveWorkspaces } from '../posts/soft-delete/soft-delete';
 export interface SendOptions {
   typingStartedAt?: Date;
   force?: boolean;
+  /**
+   * DMs only: our inbox_items id of the message this send answers. Resolved
+   * inside the send lock to the platform's own id.
+   */
+  replyToItemId?: string;
+  /**
+   * When the reply target was deleted (or its row is gone), send without the
+   * reply instead of refusing. A scheduled send uses it: the teammate chose
+   * the parent long before it fires, and the message should still go out.
+   */
+  replyIfPresent?: boolean;
 }
 
 export interface CommentThreadSummary {
@@ -536,12 +553,16 @@ export interface ImportedAttachment {
   kind: 'image' | 'voice' | 'video' | 'file' | 'audio';
   url: string;
   contentType?: string;
+  name?: string | null;
+  size?: number | null;
 }
 
 /** One message of imported history (WhatsApp Business app coexistence). */
 export interface ImportedDmRow {
   conversationId: string;
   platformItemId: string;
+  /** The message this one answers (WhatsApp `context.id`). */
+  platformParentId?: string | null;
   fromMe: boolean;
   authorPlatformId: string | null;
   authorHandle: string | null;
@@ -2341,18 +2362,36 @@ export class InboxService {
     }
     let sentBy: { id: string; name: string; avatarUrl: string | null } | null =
       null;
-    if (row.authoredByUserId) {
-      const u = await db.query.users.findFirst({
-        where: eq(users.id, row.authoredByUserId),
-        columns: { id: true, name: true, avatarUrl: true },
-      });
-      if (u) sentBy = { id: u.id, name: u.name ?? '', avatarUrl: u.avatarUrl };
-    }
+    const [author, replyTo] = await Promise.all([
+      row.authoredByUserId
+        ? db.query.users.findFirst({
+            where: eq(users.id, row.authoredByUserId),
+            columns: { id: true, name: true, avatarUrl: true },
+          })
+        : undefined,
+      // The quote the timeline shows, so the open chat needs no refetch. A
+      // failed lookup sends the entry without one (a refetch fills it in)
+      // rather than no entry at all.
+      loadDmReplyTo(db, row.workspaceId, row).catch((err) => {
+        this.logger.warn(
+          `reply quote lookup failed for item ${row.id}: ${errMsg(err)}`,
+        );
+        return undefined;
+      }),
+    ]);
+    if (author)
+      sentBy = {
+        id: author.id,
+        name: author.name ?? '',
+        avatarUrl: author.avatarUrl,
+      };
     // Per-viewer flags come from the detail call, so the broadcast is neutral.
+    const entry = messageEntryOf(row, sentBy, false);
+    if (replyTo !== undefined) entry.replyTo = replyTo;
     this.realtime.timelineAppended(
       row.workspaceId,
       conversationId,
-      messageEntryOf(row, sentBy, false),
+      entry,
       null,
     );
   }
@@ -3323,6 +3362,37 @@ export class InboxService {
   }
 
   /**
+   * The platform id of the message a DM send answers. 400 when it is not a
+   * message of this conversation the platform knows (another conversation, a
+   * comment, a send with no platform id yet, a deleted one). With
+   * `ifPresent`, a deleted or vanished parent gives null instead: the send goes
+   * out without the reply, and that is logged.
+   */
+  private async resolveDmReplyTarget(
+    workspaceId: string,
+    channelId: number,
+    conversationId: string,
+    replyToItemId: string,
+    ifPresent: boolean,
+  ): Promise<string | null> {
+    const parent = await db.query.inboxItems.findFirst({
+      where: and(
+        eq(inboxItems.id, replyToItemId),
+        eq(inboxItems.workspaceId, workspaceId),
+      ),
+    });
+    const check = checkDmReplyTarget(parent, { channelId, conversationId });
+    if (check.ok) return check.platformItemId;
+    if (check.reason === 'gone' && ifPresent) {
+      this.logger.warn(
+        `DM reply target ${replyToItemId} in ${channelId}:${conversationId} is gone; sending without the reply`,
+      );
+      return null;
+    }
+    throw new BadRequestException(CANNOT_REPLY_TO_MESSAGE);
+  }
+
+  /**
    * Send a DM in an existing conversation. Looks up the channel + platform,
    * checks the reply window (FB/IG), dispatches to the platform adapter, and
    * persists our outbound row.
@@ -3351,6 +3421,8 @@ export class InboxService {
         `Platform '${platform}' doesn't support DMs`,
       );
     }
+    // Refused before anything else: Slack and Bluesky have no reply to one message.
+    if (opts.replyToItemId) assertDmRepliesSupported(platform);
 
     const adapter = this.dispatcher.getDm(platform);
     const channel = await this.sendStep(() =>
@@ -3408,6 +3480,21 @@ export class InboxService {
           );
         }
 
+        // Read inside the lock, right before the send, so the parent is
+        // checked as it stands when the message goes out.
+        const replyToPlatformId = opts.replyToItemId
+          ? await this.resolveDmReplyTarget(
+              workspaceId,
+              channelId,
+              conversationId,
+              opts.replyToItemId,
+              opts.replyIfPresent === true,
+            )
+          : null;
+        // Passed only when there is a reply, so every other send calls the
+        // adapter exactly as before.
+        const sendOpts = replyToPlatformId ? [{ replyToPlatformId }] : [];
+
         const created = await this.sendStep(() =>
           hasAttachments
             ? adapter.sendDmWithAttachments!(
@@ -3415,8 +3502,9 @@ export class InboxService {
                 conversationId,
                 text,
                 attachments,
+                ...sendOpts,
               )
-            : adapter.sendDm(channel, conversationId, text),
+            : adapter.sendDm(channel, conversationId, text, ...sendOpts),
         );
         // From here on the DM is delivered (I1): no step below may fail the
         // call.
@@ -3425,6 +3513,16 @@ export class InboxService {
             this.loadMyDmIdentity(channelId),
           )) ?? dmIdentityOfChannel(channel);
 
+        // `replyChosen` tells a chain platform (Mastodon, where every status
+        // answers the last) that this parent was picked, so the timeline
+        // quotes it. `platformAliases` are the other platform ids of a send
+        // that went out as several messages, so a reply to any finds this
+        // row. upsertDm merges metadata, so a later echo keeps both.
+        const aliases = created.platformAliasIds ?? [];
+        const sentMeta: Record<string, unknown> = {
+          ...(replyToPlatformId ? { replyChosen: true } : {}),
+          ...(aliases.length > 0 ? { platformAliases: aliases } : {}),
+        };
         const newRow = await this.afterDelivery('DM row write', () =>
           this.upsertDm({
             workspaceId,
@@ -3432,6 +3530,10 @@ export class InboxService {
             platform,
             conversationId: created.conversationId,
             platformItemId: created.platformItemId,
+            ...(replyToPlatformId
+              ? { platformParentId: replyToPlatformId }
+              : {}),
+            ...(Object.keys(sentMeta).length > 0 ? { metadata: sentMeta } : {}),
             authorPlatformId: myIdentity.platformId,
             authorHandle: myIdentity.handle,
             authorDisplayName: myIdentity.displayName,
@@ -3445,6 +3547,8 @@ export class InboxService {
                   kind: a.kind,
                   url: a.url,
                   contentType: a.contentType,
+                  name: a.name ?? null,
+                  size: a.size ?? null,
                 }))
               : undefined,
           }),
@@ -4020,6 +4124,8 @@ export class InboxService {
       url: string;
       contentType?: string;
       thumbnailUrl?: string;
+      name?: string | null;
+      size?: number | null;
     }>;
   }): Promise<InboxItem | null> {
     const mergedMetadata: Record<string, any> = { ...(input.metadata ?? {}) };
@@ -4067,6 +4173,10 @@ export class InboxService {
           authorAvatarUrl: sql`COALESCE(${inboxItems.authorAvatarUrl}, EXCLUDED.author_avatar_url)`,
           fromMe: sql`${inboxItems.fromMe} OR EXCLUDED.from_me`,
           authoredByUserId: sql`COALESCE(${inboxItems.authoredByUserId}, EXCLUDED.authored_by_user_id)`,
+          // A webhook echo of our own reply may land first, without the
+          // parent; the send's upsert then fills it in. An upsert without a
+          // parent never clears one.
+          platformParentId: sql`COALESCE(EXCLUDED.platform_parent_id, ${inboxItems.platformParentId})`,
           // The stored `delivery` (a WhatsApp receipt) wins over the incoming
           // one: re-upserting a sent message must not reset `read` to `sent`.
           // Only the conditional UPDATE in delivery-status.repository may
@@ -4274,7 +4384,7 @@ export class InboxService {
           platform: 'whatsapp',
           type: 'dm',
           platformItemId: r.platformItemId,
-          platformParentId: null,
+          platformParentId: r.platformParentId ?? null,
           platformPostId: null,
           conversationId: r.conversationId,
           ourPostId: null,

@@ -104,6 +104,26 @@ export interface TgInlineKeyboardButton {
   url?: string;
 }
 
+/** Options of an upload send. `replyToMessageId` makes it a reply to that message. */
+export interface TgMediaSendOptions {
+  replyToMessageId?: number;
+}
+
+/**
+ * The Bot API's `reply_parameters` for answering `messageId`. A message
+ * deleted on Telegram is one we may never have heard about, and the reply
+ * would be refused (and every retry with it): `allow_sending_without_reply`
+ * sends it as a plain message instead. Bot API 7.0 replaced the top-level
+ * `reply_to_message_id` / `allow_sending_without_reply` with this object
+ * (https://core.telegram.org/bots/api#replyparameters).
+ */
+function replyParameters(messageId: number): {
+  message_id: number;
+  allow_sending_without_reply: true;
+} {
+  return { message_id: messageId, allow_sending_without_reply: true };
+}
+
 export class TelegramClient {
   private readonly baseUrl: string;
   private readonly fileBaseUrl: string;
@@ -178,7 +198,7 @@ export class TelegramClient {
       chat_id: chatId,
       text,
       ...(options.replyToMessageId && {
-        reply_to_message_id: options.replyToMessageId,
+        reply_parameters: replyParameters(options.replyToMessageId),
       }),
       ...(options.replyMarkup && { reply_markup: options.replyMarkup }),
       ...(options.parseMode && { parse_mode: options.parseMode }),
@@ -292,10 +312,18 @@ export class TelegramClient {
     filename: string,
     contentType: string,
     caption?: string,
+    options: TgMediaSendOptions = {},
   ): FormData {
     const form = new FormData();
     form.append('chat_id', String(chatId));
     if (caption) form.append('caption', caption);
+    if (options.replyToMessageId) {
+      // An object field of a multipart body goes as its JSON.
+      form.append(
+        'reply_parameters',
+        JSON.stringify(replyParameters(options.replyToMessageId)),
+      );
+    }
     const blob = new Blob([new Uint8Array(buffer)], { type: contentType });
     form.append(fieldName, blob, filename);
     return form;
@@ -307,6 +335,7 @@ export class TelegramClient {
     filename: string,
     contentType: string,
     caption?: string,
+    options: TgMediaSendOptions = {},
   ): Promise<TgMessage> {
     return this.callMultipart<TgMessage>(
       'sendPhoto',
@@ -317,6 +346,7 @@ export class TelegramClient {
         filename,
         contentType,
         caption,
+        options,
       ),
     );
   }
@@ -327,6 +357,7 @@ export class TelegramClient {
     filename: string,
     contentType: string,
     caption?: string,
+    options: TgMediaSendOptions = {},
   ): Promise<TgMessage> {
     return this.callMultipart<TgMessage>(
       'sendVoice',
@@ -337,6 +368,7 @@ export class TelegramClient {
         filename,
         contentType,
         caption,
+        options,
       ),
     );
   }
@@ -347,6 +379,7 @@ export class TelegramClient {
     filename: string,
     contentType: string,
     caption?: string,
+    options: TgMediaSendOptions = {},
   ): Promise<TgMessage> {
     return this.callMultipart<TgMessage>(
       'sendAudio',
@@ -357,6 +390,7 @@ export class TelegramClient {
         filename,
         contentType,
         caption,
+        options,
       ),
     );
   }
@@ -367,6 +401,7 @@ export class TelegramClient {
     filename: string,
     contentType: string,
     caption?: string,
+    options: TgMediaSendOptions = {},
   ): Promise<TgMessage> {
     return this.callMultipart<TgMessage>(
       'sendVideo',
@@ -377,6 +412,7 @@ export class TelegramClient {
         filename,
         contentType,
         caption,
+        options,
       ),
     );
   }
@@ -387,6 +423,7 @@ export class TelegramClient {
     filename: string,
     contentType: string,
     caption?: string,
+    options: TgMediaSendOptions = {},
   ): Promise<TgMessage> {
     return this.callMultipart<TgMessage>(
       'sendDocument',
@@ -397,6 +434,7 @@ export class TelegramClient {
         filename,
         contentType,
         caption,
+        options,
       ),
     );
   }

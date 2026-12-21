@@ -173,6 +173,8 @@ function make(found: unknown = channel) {
       kind: 'image',
       url: 'https://r2/hist.jpg',
       contentType: 'image/jpeg',
+      name: null,
+      size: 10,
     }),
   };
   const contacts = {
@@ -403,6 +405,8 @@ describe('WhatsAppHistoryIngestService', () => {
           kind: 'image',
           url: 'https://r2/hist.jpg',
           contentType: 'image/jpeg',
+          name: null,
+          size: 10,
         },
         caption: 'Black Prince echeveria',
       });
@@ -432,11 +436,46 @@ describe('WhatsAppHistoryIngestService', () => {
             kind: 'image',
             url: 'https://r2/hist.jpg',
             contentType: 'image/jpeg',
+            name: null,
+            size: 10,
           },
         ],
       });
       expect(rows[0].metadata.mediaPlaceholder).toBeUndefined();
       expect(d.inbox.upsertDm).not.toHaveBeenCalled();
+    });
+
+    it('a document keeps its file name and the size we stored, on both paths', async () => {
+      const d = make();
+      d.rehost.rehost.mockResolvedValue({
+        kind: 'file',
+        url: 'https://r2/menu.pdf',
+        contentType: 'application/pdf',
+        name: 'menu.pdf',
+        size: 2048,
+      });
+      const doc = {
+        type: 'document',
+        image: undefined,
+        document: { id: 'doc-1', filename: 'menu.pdf' },
+      };
+      const expected = {
+        kind: 'file',
+        url: 'https://r2/menu.pdf',
+        contentType: 'application/pdf',
+        name: 'menu.pdf',
+        size: 2048,
+      };
+
+      await d.svc.ingest(mediaFollowUp(doc));
+      expect(d.inbox.attachImportedMedia).toHaveBeenCalledWith(
+        expect.objectContaining({ attachment: expected }),
+      );
+
+      d.inbox.attachImportedMedia.mockResolvedValue(false);
+      await d.svc.ingest(mediaFollowUp(doc));
+      const rows = d.inbox.importDms.mock.calls[0][2];
+      expect(rows[0].attachments).toEqual([expected]);
     });
 
     it('a rehost failure marks the placeholder with the kind', async () => {
@@ -568,6 +607,33 @@ describe('WhatsAppHistoryIngestService', () => {
       );
       expect(d.inbox.importDms).toHaveBeenCalledTimes(1);
       expect(d.state.recordHistoryProgress).toHaveBeenCalledTimes(1);
+    });
+  });
+});
+
+describe('WhatsAppHistoryIngestService — reply context', () => {
+  it('a chunk message that answers another keeps the parent wamid; the rest carry no key', async () => {
+    const d = make();
+    const payload = chunkDelivery();
+    const msgs = (payload.entry[0].changes[0].value as any).history[0]
+      .threads[0].messages;
+    msgs[2].context = { from: BIZ, id: 'wamid.A' };
+    msgs[1].context = { forwarded: true };
+    await d.svc.ingest(payload);
+    const [a, b, c] = d.inbox.importDms.mock.calls[0][2];
+    expect(c.platformParentId).toBe('wamid.A');
+    expect(a).not.toHaveProperty('platformParentId');
+    expect(b).not.toHaveProperty('platformParentId');
+  });
+
+  it('a media follow-up imported with its file keeps the parent', async () => {
+    const d = make();
+    d.inbox.attachImportedMedia.mockResolvedValue(false);
+    await d.svc.ingest(mediaFollowUp({ context: { id: 'wamid.C' } }));
+    const rows = d.inbox.importDms.mock.calls[0][2];
+    expect(rows[0]).toMatchObject({
+      platformItemId: 'wamid.B',
+      platformParentId: 'wamid.C',
     });
   });
 });

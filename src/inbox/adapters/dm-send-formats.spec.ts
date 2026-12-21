@@ -260,3 +260,90 @@ describe('Instagram documents', () => {
     ]);
   });
 });
+
+describe('documents keep the name they were picked with', () => {
+  const R2_PDF = 'https://pub.r2.dev/inbox/files/ws/u/1-3f9a.pdf';
+
+  it('WhatsApp sends a document under its original name, not the R2 key', async () => {
+    const wa = {
+      sendMedia: jest.fn().mockResolvedValue({ messageId: 'wamid.D' }),
+      sendText: jest.fn(),
+    };
+    const adapter = new WhatsAppDmAdapter(
+      wa as never,
+      voiceNotes() as unknown as VoiceNoteService,
+    );
+
+    await adapter.sendDmWithAttachments(channel('whatsapp'), '1010:1555', '', [
+      {
+        kind: 'file',
+        url: R2_PDF,
+        contentType: 'application/pdf',
+        name: 'Q3 report.pdf',
+        size: 48213,
+      },
+    ]);
+
+    expect(argOf(wa.sendMedia, 0, 3)).toEqual(
+      expect.objectContaining({ type: 'document', filename: 'Q3 report.pdf' }),
+    );
+  });
+
+  it('WhatsApp falls back to the URL tail when there is no name (an old scheduled send)', async () => {
+    const wa = {
+      sendMedia: jest.fn().mockResolvedValue({ messageId: 'wamid.D' }),
+      sendText: jest.fn(),
+    };
+    const adapter = new WhatsAppDmAdapter(
+      wa as never,
+      voiceNotes() as unknown as VoiceNoteService,
+    );
+
+    await adapter.sendDmWithAttachments(channel('whatsapp'), '1010:1555', '', [
+      { kind: 'file', url: R2_PDF, contentType: 'application/pdf', name: null },
+    ]);
+
+    expect(argOf(wa.sendMedia, 0, 3)).toEqual(
+      expect.objectContaining({ filename: '1-3f9a.pdf' }),
+    );
+  });
+
+  it('Telegram uploads a document under its original name', async () => {
+    mockedFetch.mockResolvedValue(new Response('%PDF bytes'));
+    const sendDocument = jest
+      .fn()
+      .mockResolvedValue({ message_id: 8, date: 1_700_000_000 });
+    const adapter = new TelegramDmAdapter(
+      { forToken: () => ({ sendDocument }) } as unknown as TelegramService,
+      voiceNotes() as unknown as VoiceNoteService,
+    );
+
+    await adapter.sendDmWithAttachments(channel('telegram'), '42', 'here', [
+      {
+        kind: 'file',
+        url: R2_PDF,
+        contentType: 'application/pdf',
+        name: 'Q3 report.pdf',
+      },
+    ]);
+
+    expect(argOf(sendDocument, 0, 2)).toBe('Q3 report.pdf');
+  });
+
+  it('Telegram still names a voice note voice.ogg, whatever it was called', async () => {
+    mockedFetch.mockResolvedValue(new Response('RIFF wav bytes'));
+    const sendVoice = jest
+      .fn()
+      .mockResolvedValue({ message_id: 9, date: 1_700_000_000 });
+    const adapter = new TelegramDmAdapter(
+      { forToken: () => ({ sendVoice }) } as unknown as TelegramService,
+      voiceNotes() as unknown as VoiceNoteService,
+    );
+
+    await adapter.sendDmWithAttachments(channel('telegram'), '42', '', [
+      { ...voiceNote, name: 'recording.wav' },
+    ]);
+
+    expect(argOf(sendVoice, 0, 2)).toBe('voice.ogg');
+  });
+});

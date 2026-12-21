@@ -107,6 +107,8 @@ export class TelegramIngestProcessor extends WorkerHost {
       kind: 'image' | 'video' | 'audio' | 'voice' | 'file';
       url: string;
       contentType?: string;
+      name: string | null;
+      size: number;
     };
     const MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024;
     const rehosted: RehostedAttachment[] = [];
@@ -210,6 +212,11 @@ export class TelegramIngestProcessor extends WorkerHost {
           kind: dmKind,
           url: publicUrl,
           contentType: finalContentType,
+          // Only the sender's own file name is shown; the file-path tail
+          // used for the R2 key above is Telegram's, so a photo has none.
+          name: ref.filename ?? null,
+          // The bytes we stored, not Telegram's file_size claim.
+          size: downloaded.buffer.length,
         });
       } catch (err) {
         this.logger.error(

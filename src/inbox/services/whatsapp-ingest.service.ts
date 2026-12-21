@@ -78,6 +78,8 @@ export class WhatsAppIngestService {
         platform: 'whatsapp' as const,
         conversationId: `${m.phoneNumberId}:${m.fromWaId}`,
         platformItemId: m.messageId,
+        // A reply names the message it answers; the timeline quotes it.
+        ...(m.parentMessageId ? { platformParentId: m.parentMessageId } : {}),
         authorPlatformId: m.fromWaId,
         authorHandle: m.fromWaId ? `+${m.fromWaId}` : undefined,
         // The name saved in the Business app wins over the profile name.
@@ -108,7 +110,13 @@ export class WhatsAppIngestService {
           ...base,
           text: m.media.caption ?? '',
           attachments: [
-            { kind: file.kind, url: file.url, contentType: file.contentType },
+            {
+              kind: file.kind,
+              url: file.url,
+              contentType: file.contentType,
+              name: file.name,
+              size: file.size,
+            },
           ],
         });
       } else if (m.note) {

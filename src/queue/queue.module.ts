@@ -38,6 +38,8 @@ export const QUEUES = {
   MARKETING_SYNC: 'marketing-sync',
   // The one-time WhatsApp Business app contacts + history sync, started at connect.
   WHATSAPP_COEXISTENCE: 'whatsapp-coexistence',
+  // Messenger / Instagram DM files copied off Meta's expiring CDN to R2.
+  META_DM_MEDIA: 'meta-dm-media',
 } as const;
 
 @Module({
@@ -105,6 +107,7 @@ export const QUEUES = {
       { name: QUEUES.WORKSPACE_TZ_MOVE },
       { name: QUEUES.MARKETING_SYNC },
       { name: QUEUES.WHATSAPP_COEXISTENCE },
+      { name: QUEUES.META_DM_MEDIA },
     ),
   ],
   providers: [RateLimiterService, WorkerDrainService],

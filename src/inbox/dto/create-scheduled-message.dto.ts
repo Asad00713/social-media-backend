@@ -79,6 +79,15 @@ export class CreateScheduledMessageDto {
   @IsUUID()
   parentItemId?: string;
 
+  /**
+   * DMs only: our inbox_items id of the message this scheduled DM answers.
+   * Stored in parent_item_id; a parent deleted before it fires sends without
+   * the reply.
+   */
+  @IsOptional()
+  @IsUUID()
+  replyToItemId?: string;
+
   @IsString()
   @MinLength(1)
   @MaxLength(10000)

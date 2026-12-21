@@ -8,9 +8,13 @@ import type {
   FetchedDm,
   CreatedDm,
   DmAttachmentInput,
+  DmSendOptions,
 } from './inbox-adapter.interface';
 
 const WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/** The reply argument, present only when there is one: calls without a reply stay as before. */
+const contextArg = (id?: string): [] | [string] => (id ? [id] : []);
 
 @Injectable()
 export class WhatsAppDmAdapter implements PlatformDmAdapter {
@@ -42,6 +46,7 @@ export class WhatsAppDmAdapter implements PlatformDmAdapter {
     channel: ResolvedChannel,
     conversationId: string,
     text: string,
+    opts?: DmSendOptions,
   ): Promise<CreatedDm> {
     const phoneNumberId = String(
       channel.metadata?.phoneNumberId ?? channel.platformAccountId,
@@ -52,6 +57,7 @@ export class WhatsAppDmAdapter implements PlatformDmAdapter {
       phoneNumberId,
       toWaId,
       text,
+      ...contextArg(opts?.replyToPlatformId),
     );
     return {
       conversationId,
@@ -65,15 +71,18 @@ export class WhatsAppDmAdapter implements PlatformDmAdapter {
    * Send media replies by public R2 link. Captions are valid only on
    * image/video/document — the reply text rides on the first such attachment;
    * if none qualifies (e.g. a lone voice note) the text is sent separately.
+   * A reply quotes from the first media message only; the later media and a
+   * separate text are not replies.
    */
   async sendDmWithAttachments(
     channel: ResolvedChannel,
     conversationId: string,
     text: string,
     attachments: DmAttachmentInput[],
+    opts?: DmSendOptions,
   ): Promise<CreatedDm> {
     if (attachments.length === 0) {
-      return this.sendDm(channel, conversationId, text);
+      return this.sendDm(channel, conversationId, text, opts);
     }
     const phoneNumberId = String(
       channel.metadata?.phoneNumberId ?? channel.platformAccountId,
@@ -106,12 +115,14 @@ export class WhatsAppDmAdapter implements PlatformDmAdapter {
       ),
     );
 
-    let lastMessageId = '';
+    const sentIds: string[] = [];
     for (let i = 0; i < attachments.length; i++) {
       const att = attachments[i];
-      const filename = decodeURIComponent(
-        att.url.split('/').pop() ?? 'attachment',
-      );
+      // The customer sees this name on the document; the R2 key is only a
+      // fallback for sends stored before the original name was kept.
+      const filename =
+        att.name ||
+        decodeURIComponent(att.url.split('/').pop() ?? 'attachment');
       const { messageId } = await this.whatsapp.sendMedia(
         channel.accessToken,
         phoneNumberId,
@@ -123,8 +134,9 @@ export class WhatsAppDmAdapter implements PlatformDmAdapter {
           filename: att.kind === 'file' ? filename : undefined,
           ...(att.kind === 'voice' ? { voice: true } : {}),
         },
+        ...contextArg(i === 0 ? opts?.replyToPlatformId : undefined),
       );
-      lastMessageId = messageId;
+      sentIds.push(messageId);
     }
 
     if (text && captionIdx === -1) {
@@ -134,14 +146,17 @@ export class WhatsAppDmAdapter implements PlatformDmAdapter {
         toWaId,
         text,
       );
-      lastMessageId = messageId;
+      sentIds.push(messageId);
     }
 
+    // Stored under the last wamid, as before; the earlier ones are aliases.
+    const aliases = sentIds.slice(0, -1);
     return {
       conversationId,
-      platformItemId: lastMessageId,
+      platformItemId: sentIds[sentIds.length - 1] ?? '',
       text,
       platformCreatedAt: new Date(),
+      ...(aliases.length > 0 ? { platformAliasIds: aliases } : {}),
     };
   }
 

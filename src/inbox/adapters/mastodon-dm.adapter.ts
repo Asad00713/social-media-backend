@@ -7,6 +7,7 @@ import type {
   CreatedDm,
   DmConversationSummary,
   DmAttachmentInput,
+  DmSendOptions,
 } from './inbox-adapter.interface';
 
 /**
@@ -48,7 +49,17 @@ export class MastodonDmAdapter implements PlatformDmAdapter {
     channel: ResolvedChannel,
     conversationId: string,
     text: string,
+    opts?: DmSendOptions,
   ): Promise<CreatedDm> {
+    // Without a chosen status the service answers the conversation's last one.
+    if (opts?.replyToPlatformId) {
+      return this.mastodonService.sendDirectMessage(
+        channel,
+        conversationId,
+        text,
+        { inReplyToId: opts.replyToPlatformId },
+      );
+    }
     return this.mastodonService.sendDirectMessage(
       channel,
       conversationId,
@@ -71,12 +82,28 @@ export class MastodonDmAdapter implements PlatformDmAdapter {
     conversationId: string,
     text: string,
     attachments: DmAttachmentInput[],
+    opts?: DmSendOptions,
   ): Promise<CreatedDm> {
+    const files = attachments.map((a) => ({
+      url: a.url,
+      contentType: a.contentType,
+    }));
+    // The chosen status is answered by the first status only; any further
+    // ones chain to the one before, as today.
+    if (opts?.replyToPlatformId) {
+      return this.mastodonService.sendDirectMessageWithAttachments(
+        channel,
+        conversationId,
+        text,
+        files,
+        { inReplyToId: opts.replyToPlatformId },
+      );
+    }
     return this.mastodonService.sendDirectMessageWithAttachments(
       channel,
       conversationId,
       text,
-      attachments.map((a) => ({ url: a.url, contentType: a.contentType })),
+      files,
     );
   }
 

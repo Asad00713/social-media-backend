@@ -1,0 +1,122 @@
+import { TelegramIngestProcessor } from './telegram-ingest.processor';
+
+// Telegram and R2 are mocks and the db hands out canned rows, so nothing here
+// reaches the network or a database.
+
+/** Results the mocked db hands out, one array per awaited query, in order. */
+const dbResults: unknown[][] = [];
+
+jest.mock('../../drizzle/db', () => {
+  const chain = (): unknown =>
+    new Proxy(
+      {},
+      {
+        get(_t, prop: string) {
+          if (prop === 'then') {
+            return (res: (v: unknown) => unknown) =>
+              res(dbResults.shift() ?? []);
+          }
+          return () => chain();
+        },
+      },
+    );
+  return { db: { select: jest.fn(() => chain()) } };
+});
+
+const CHANNEL = {
+  id: 7,
+  workspaceId: 'ws',
+  platformAccountId: '999',
+  connectionStatus: 'connected',
+};
+
+function setup(buffer: Buffer = Buffer.alloc(3)) {
+  dbResults.length = 0;
+  dbResults.push([CHANNEL]);
+  const inbox = { upsertDm: jest.fn(() => Promise.resolve(null)) };
+  const tg = {
+    resolveEntities: (text: string) => text,
+    getFile: jest.fn((fileId: string) =>
+      Promise.resolve({ file_path: `documents/${fileId}.bin` }),
+    ),
+    downloadFile: jest.fn(() =>
+      Promise.resolve({ buffer, contentType: 'application/octet-stream' }),
+    ),
+  };
+  const telegram = { forToken: () => tg };
+  const r2 = {
+    uploadBuffer: jest.fn(() =>
+      Promise.resolve({ publicUrl: 'https://r2.example/f' }),
+    ),
+  };
+  const channelService = { getAccessToken: () => Promise.resolve('tok') };
+  const proc = new TelegramIngestProcessor(
+    inbox as never,
+    telegram as never,
+    r2 as never,
+    channelService as never,
+  );
+  return { proc, inbox, r2 };
+}
+
+const run = (proc: TelegramIngestProcessor, message: object) =>
+  proc.process({
+    id: 'j1',
+    data: {
+      channelId: 7,
+      workspaceId: 'ws',
+      update: {
+        message: {
+          message_id: 42,
+          date: 1766300000,
+          chat: { id: 5, type: 'private' },
+          ...message,
+        },
+      },
+    },
+  } as never);
+
+const attachmentsOf = (inbox: { upsertDm: jest.Mock }) =>
+  (inbox.upsertDm.mock.calls[0] as [{ attachments?: unknown[] }])[0]
+    .attachments;
+
+describe('TelegramIngestProcessor attachments', () => {
+  it('a document arrives with its file name and the size we stored', async () => {
+    const { proc, inbox } = setup(Buffer.alloc(2048));
+    await run(proc, {
+      document: {
+        file_id: 'doc1',
+        file_name: 'invoice.pdf',
+        mime_type: 'application/pdf',
+        // What Telegram claims; the stored size must come from the bytes.
+        file_size: 999_999,
+      },
+    });
+    expect(attachmentsOf(inbox)).toEqual([
+      {
+        kind: 'file',
+        url: 'https://r2.example/f',
+        contentType: 'application/pdf',
+        name: 'invoice.pdf',
+        size: 2048,
+      },
+    ]);
+  });
+
+  it('a photo has no name, not the file path tail, and keeps its stored size', async () => {
+    const { proc, inbox, r2 } = setup(Buffer.alloc(512));
+    await run(proc, {
+      photo: [
+        { file_id: 'small', file_size: 10 },
+        { file_id: 'large', file_size: 100 },
+      ],
+    });
+    // The upload still gets a key name; only the shown name stays empty.
+    expect(r2.uploadBuffer).toHaveBeenCalledWith(
+      expect.objectContaining({ filename: 'large.bin' }),
+    );
+    expect(attachmentsOf(inbox)).toEqual([
+      expect.objectContaining({ kind: 'image', name: null, size: 512 }),
+    ]);
+  });
+});

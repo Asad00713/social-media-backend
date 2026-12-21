@@ -211,6 +211,8 @@ export class DiscordIngestProcessor extends WorkerHost {
       kind: 'image' | 'video' | 'audio' | 'voice' | 'file';
       url: string;
       contentType?: string;
+      name: string | null;
+      size: number;
     }[] = [];
     const rawAttachments: any[] = Array.isArray(msg.attachments)
       ? msg.attachments
@@ -229,7 +231,15 @@ export class DiscordIngestProcessor extends WorkerHost {
           contentType: finalType,
           filename: a.filename ?? `discord-${a.id}`,
         });
-        rehosted.push({ kind: dmKind, url: publicUrl, contentType: finalType });
+        rehosted.push({
+          kind: dmKind,
+          url: publicUrl,
+          contentType: finalType as string | undefined,
+          // The `discord-<id>` fallback above is only an R2 key, never a name.
+          name: fileNameOf(a as { filename?: unknown }),
+          // The bytes we stored, not the size Discord reported.
+          size: buffer.length,
+        });
       } catch (err) {
         this.logger.error(
           `Failed to rehost Discord attachment ${a.id ?? '?'}: ${String(err)}`,
@@ -359,4 +369,11 @@ export class DiscordIngestProcessor extends WorkerHost {
     }
     return picked;
   }
+}
+
+/** The file name Discord gave, or null when the attachment has none. */
+function fileNameOf(a: { filename?: unknown }): string | null {
+  return typeof a.filename === 'string' && a.filename !== ''
+    ? a.filename
+    : null;
 }

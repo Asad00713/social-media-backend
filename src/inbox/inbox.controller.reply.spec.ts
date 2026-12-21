@@ -306,6 +306,58 @@ describe('InboxController reply routes', () => {
     ]);
   });
 
+  it('passes a file on with its original name and byte size', async () => {
+    await http()
+      .post(`${base}/dms/7:conv/messages`)
+      .send({
+        text: '',
+        attachments: [
+          {
+            kind: 'file',
+            url: 'https://pub.r2.dev/inbox/file/3f9a.pdf',
+            contentType: 'application/pdf',
+            thumbnailUrl: null,
+            name: 'Q3 report.pdf',
+            size: 48213,
+          },
+        ],
+      })
+      .expect(201);
+    expect(arg(inbox.sendDm, 4)).toEqual([
+      {
+        kind: 'file',
+        url: 'https://pub.r2.dev/inbox/file/3f9a.pdf',
+        contentType: 'application/pdf',
+        name: 'Q3 report.pdf',
+        size: 48213,
+      },
+    ]);
+  });
+
+  it.each([
+    [{ size: -1 }],
+    [{ size: 1.5 }],
+    [{ size: '12' }],
+    [{ name: 'a'.repeat(256) }],
+    [{ name: 7 }],
+  ])('an attachment with %j is a 400, nothing sent', async (bad) => {
+    await http()
+      .post(`${base}/dms/7:conv/messages`)
+      .send({
+        text: '',
+        attachments: [
+          {
+            kind: 'file',
+            url: 'https://pub.r2.dev/inbox/file/3f9a.pdf',
+            contentType: 'application/pdf',
+            ...bad,
+          },
+        ],
+      })
+      .expect(400);
+    expect(inbox.sendDm).not.toHaveBeenCalled();
+  });
+
   it('sends no opts keys the client did not send', async () => {
     await http()
       .post(`${base}/comments/${ITEM}/reply`)

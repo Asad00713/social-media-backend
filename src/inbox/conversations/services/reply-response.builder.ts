@@ -17,6 +17,7 @@ import type {
 } from '../dto/contract';
 import { commentActions } from '../lib/comment-actions';
 import { commentNodeOf } from '../lib/comment-tree';
+import { loadDmReplyTo } from '../lib/dm-reply-quote';
 import { messageEntryOf } from '../lib/timeline-entry';
 import { kindOfItem } from '../lib/thread-key';
 import { ConversationPresenter } from './conversation-presenter.service';
@@ -84,11 +85,14 @@ export class ReplyResponseBuilder {
     sent: { id: string },
   ): Promise<{ entry: MessageEntry; row: ConversationRow | null }> {
     const item = await this.inbox.loadItemForResponse(workspaceId, sent.id);
-    const sentBy = await this.inbox.userRefOf(userId);
-    return {
-      entry: messageEntryOf(item, sentBy, this.canDeleteDm(item)),
-      row: await this.rowOf(workspaceId, item),
-    };
+    const [sentBy, replyTo] = await Promise.all([
+      this.inbox.userRefOf(userId),
+      loadDmReplyTo(this.db, workspaceId, item),
+    ]);
+    const entry = messageEntryOf(item, sentBy, this.canDeleteDm(item));
+    // The quote the timeline would show, so the client needs no refetch.
+    if (replyTo !== undefined) entry.replyTo = replyTo;
+    return { entry, row: await this.rowOf(workspaceId, item) };
   }
 
   /** Our own message can be deleted where the platform has a DM delete call. */

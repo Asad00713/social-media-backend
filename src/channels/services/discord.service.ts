@@ -105,7 +105,8 @@ export class DiscordService {
   }
 
   /** Create a message in a channel (DM or guild). `messageReferenceId` makes it
-   *  a reply. `files` are uploaded as attachments. */
+   *  a reply, or a plain message when that one no longer exists. `files` are
+   *  uploaded as attachments. */
   async createMessage(
     channelId: string,
     body: {
@@ -117,7 +118,13 @@ export class DiscordService {
     const payload: Record<string, any> = {};
     if (body.content) payload.content = body.content;
     if (body.messageReferenceId) {
-      payload.message_reference = { message_id: body.messageReferenceId };
+      // A parent deleted on Discord would fail the send (and every retry):
+      // `fail_if_not_exists: false` sends it as a plain message instead.
+      // https://discord.com/developers/docs/resources/message#message-reference-structure
+      payload.message_reference = {
+        message_id: body.messageReferenceId,
+        fail_if_not_exists: false,
+      };
     }
     const res = (await this.rest.post(Routes.channelMessages(channelId), {
       body: payload,

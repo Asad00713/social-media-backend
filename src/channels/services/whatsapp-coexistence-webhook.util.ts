@@ -1,4 +1,5 @@
 import {
+  contextIdOf,
   mediaOf,
   noteOf,
   type ParsedWhatsAppMedia,
@@ -157,6 +158,8 @@ export interface ParsedEcho {
   isText: boolean;
   media?: ParsedWhatsAppMedia;
   note?: string;
+  /** The wamid this echo answers (`context.id`); absent when it answers nothing. */
+  parentMessageId?: string;
 }
 
 /**
@@ -177,11 +180,15 @@ export function parseEchoes(change: WhatsAppChange): ParsedEcho[] {
     const contactKey = contactKeyOf(echo.to, echo.to_user_id ?? fallbackUserId);
     if (!messageId || !contactKey) continue;
     const type = typeof echo.type === 'string' ? echo.type : '';
+    // Meta's smb_message_echoes reference lists no per-message `context`: read
+    // defensively in case Meta sends it, not because it is documented.
+    const parentMessageId = contextIdOf(echo);
     const base = {
       phoneNumberId: change.phoneNumberId,
       messageId,
       contactKey,
       timestamp: dateOf(echo.timestamp),
+      ...(parentMessageId ? { parentMessageId } : {}),
     };
     const media = mediaOf(type, echo[type]);
     const note = noteOf(type);
@@ -278,6 +285,8 @@ export interface ParsedHistoryMessage {
   kind: 'text' | 'placeholder' | 'media' | 'note';
   media?: ParsedWhatsAppMedia;
   status: string | null;
+  /** The wamid this message answers (`context.id`); absent when it answers nothing. */
+  parentMessageId?: string;
 }
 
 export type ParsedHistoryItem =
@@ -313,6 +322,9 @@ function historyMessageOf(
     businessDigits !== ''
       ? fromDigits === businessDigits
       : !msg.from_user_id && fromDigits !== (waId ?? '');
+  // Meta's history reference lists no per-message `context`: read defensively
+  // in case Meta sends it, not because it is documented.
+  const parentMessageId = contextIdOf(msg);
   const base = {
     messageId,
     contactKey,
@@ -320,6 +332,7 @@ function historyMessageOf(
     fromMe,
     timestamp: dateOf(msg.timestamp),
     status: textOrNull(msg.history_context?.status),
+    ...(parentMessageId ? { parentMessageId } : {}),
   };
   const media = mediaOf(type, msg[type]);
   const note = noteOf(type);

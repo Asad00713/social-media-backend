@@ -473,6 +473,58 @@ describe('DiscordIngestProcessor guild channels chosen for the inbox', () => {
     expect(inbox.upsertDm).not.toHaveBeenCalled();
   });
 
+  it('a file arrives with its name and the size we stored, not the size Discord claimed', async () => {
+    const { proc, inbox, discord } = setup();
+    discord.downloadAttachment.mockResolvedValue({
+      buffer: Buffer.alloc(2048),
+      contentType: 'application/pdf',
+    });
+    dbResults.push([ROWS[0]]);
+    await run(proc, 'create', {
+      ...MSG,
+      mentions_bot: true,
+      attachments: [
+        {
+          id: 'a1',
+          url: 'https://cdn.discordapp.com/a1.pdf',
+          filename: 'menu.pdf',
+          content_type: 'application/pdf',
+          size: 999_999,
+        },
+      ],
+    });
+    expect(inbox.upsertDm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        attachments: [
+          {
+            kind: 'file',
+            url: 'https://r2.example/x.png',
+            contentType: 'application/pdf',
+            name: 'menu.pdf',
+            size: 2048,
+          },
+        ],
+      }),
+    );
+  });
+
+  it('an attachment with no file name keeps name null', async () => {
+    const { proc, inbox } = setup();
+    dbResults.push([ROWS[0]]);
+    await run(proc, 'create', {
+      ...MSG,
+      mentions_bot: true,
+      attachments: [{ id: 'a2', url: 'https://cdn.discordapp.com/a2' }],
+    });
+    expect(inbox.upsertDm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        attachments: [
+          expect.objectContaining({ kind: 'image', name: null, size: 1 }),
+        ],
+      }),
+    );
+  });
+
   it('an old-shape update (no edited_timestamp) still rewrites the text', async () => {
     const { proc, inbox } = setup(true);
     dbResults.push(ROWS);

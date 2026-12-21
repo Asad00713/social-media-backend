@@ -3,6 +3,7 @@ import type { InboxNote } from '../../../drizzle/schema/inbox-notes.schema';
 import type { ScheduledInboxMessage } from '../../../drizzle/schema/scheduled-inbox-messages.schema';
 import {
   deliveryOf,
+  dmByPlatformIdOf,
   editedAtOf,
   mediaPlaceholderOf,
   messageEntryOf,
@@ -91,6 +92,55 @@ describe('messageEntryOf', () => {
       ],
     });
   });
+
+  it('keeps the file name and byte size, and an old row without them reads null', () => {
+    const e = messageEntryOf(
+      row({
+        metadata: {
+          attachments: [
+            {
+              kind: 'file',
+              url: 'https://a/3f9a.pdf',
+              contentType: 'application/pdf',
+              name: 'Q3 report.pdf',
+              size: 48213,
+            },
+            { kind: 'image', url: 'https://a/1.png' },
+            // A malformed name or size is dropped, not shown.
+            { kind: 'file', url: 'https://a/x.bin', name: 7, size: '12' },
+          ],
+        },
+      }),
+      null,
+      false,
+    );
+    expect(e.attachments).toEqual([
+      {
+        kind: 'file',
+        url: 'https://a/3f9a.pdf',
+        contentType: 'application/pdf',
+        thumbnailUrl: null,
+        name: 'Q3 report.pdf',
+        size: 48213,
+      },
+      {
+        kind: 'image',
+        url: 'https://a/1.png',
+        contentType: null,
+        thumbnailUrl: null,
+        name: null,
+        size: null,
+      },
+      {
+        kind: 'file',
+        url: 'https://a/x.bin',
+        contentType: null,
+        thumbnailUrl: null,
+        name: null,
+        size: null,
+      },
+    ]);
+  });
 });
 
 const sam = { id: 'u1', name: 'Sam', avatarUrl: null };
@@ -159,7 +209,20 @@ describe('scheduledEntryOf', () => {
       status: 'pending',
       error: null,
       parentItemId: 'i1',
+      replyToItemId: null,
     });
+  });
+
+  it('a scheduled DM reply names its target as replyToItemId, not parentItemId', () => {
+    expect(
+      scheduledEntryOf(sched({ type: 'dm', parentItemId: 'dm-parent' }), sam),
+    ).toMatchObject({ parentItemId: null, replyToItemId: 'dm-parent' });
+  });
+
+  it('a scheduled comment reply keeps parentItemId and no reply target', () => {
+    expect(
+      scheduledEntryOf(sched({ type: 'comment', parentItemId: 'c1' }), sam),
+    ).toMatchObject({ parentItemId: 'c1', replyToItemId: null });
   });
 
   it('maps a failed one with its error and no author', () => {
@@ -396,6 +459,7 @@ describe('replyToOf', () => {
         authorName: 'Ana',
         text: 'the question',
         attachment: null,
+        thumbnailUrl: null,
       },
     );
   });
@@ -444,13 +508,19 @@ describe('replyToOf', () => {
     ).toBeUndefined();
   });
 
-  it('quotes on Discord, Telegram, Facebook and Instagram only', () => {
+  it('quotes on Discord, Telegram, Facebook, Instagram and WhatsApp only', () => {
     const reply = row({ platformParentId: 'm-1' });
-    for (const p of ['discord', 'telegram', 'facebook', 'instagram'])
+    for (const p of [
+      'discord',
+      'telegram',
+      'facebook',
+      'instagram',
+      'whatsapp',
+    ])
       expect(replyToOf(reply, map, p)).toMatchObject({ text: 'the question' });
     // Mastodon chains every status to the previous one; a Slack parent is
     // the thread root. Neither is a message the user chose to answer.
-    for (const p of ['mastodon', 'slack', 'whatsapp'])
+    for (const p of ['mastodon', 'slack', 'bluesky'])
       expect(replyToOf(reply, map, p)).toBeUndefined();
     expect(replyToOf(row({ platformParentId: 'gone' }), map, 'slack')).toBe(
       undefined,
@@ -476,7 +546,12 @@ describe('replyToOf', () => {
       ],
     ]);
     expect(replyToOf(row({ platformParentId: 'm-1' }), img, 'discord')).toEqual(
-      { authorName: 'Ana', text: '', attachment: 'image' },
+      {
+        authorName: 'Ana',
+        text: '',
+        attachment: 'image',
+        thumbnailUrl: 'https://x/a.jpg',
+      },
     );
   });
 
@@ -534,5 +609,179 @@ describe('replyToOf', () => {
     expect(
       replyToOf(row({ platformParentId: 'm-1' }), empty, 'discord')?.authorName,
     ).toBe('Someone');
+  });
+});
+
+describe('replyToOf — thumbnail of the answered message', () => {
+  const quoteOf = (metadata: Record<string, unknown>) =>
+    replyToOf(
+      row({ platformParentId: 'm-1' }),
+      new Map([['m-1', row({ platformItemId: 'm-1', metadata })]]),
+      'whatsapp',
+    );
+
+  it('an image parent: its url', () => {
+    expect(
+      quoteOf({
+        attachments: [{ kind: 'image', url: 'https://r2/p.jpg' }],
+      }),
+    ).toMatchObject({ attachment: 'image', thumbnailUrl: 'https://r2/p.jpg' });
+  });
+
+  it('an image parent with a thumbnail: the thumbnail, not the full image', () => {
+    expect(
+      quoteOf({
+        attachments: [
+          {
+            kind: 'image',
+            url: 'https://r2/p.webp',
+            thumbnailUrl: 'https://r2/p-thumb.jpg',
+          },
+        ],
+      }),
+    ).toMatchObject({
+      attachment: 'image',
+      thumbnailUrl: 'https://r2/p-thumb.jpg',
+    });
+  });
+
+  it('a video parent: its thumbnail when it has one, else null', () => {
+    expect(
+      quoteOf({
+        attachments: [
+          {
+            kind: 'video',
+            url: 'https://r2/v.mp4',
+            thumbnailUrl: 'https://r2/v.jpg',
+          },
+        ],
+      }),
+    ).toMatchObject({ attachment: 'video', thumbnailUrl: 'https://r2/v.jpg' });
+    expect(
+      quoteOf({ attachments: [{ kind: 'video', url: 'https://r2/v.mp4' }] }),
+    ).toMatchObject({ attachment: 'video', thumbnailUrl: null });
+  });
+
+  it('a file, audio or voice parent has none', () => {
+    for (const kind of ['file', 'audio', 'voice'])
+      expect(
+        quoteOf({ attachments: [{ kind, url: 'https://r2/f.pdf' }] }),
+      ).toMatchObject({ attachment: kind, thumbnailUrl: null });
+  });
+
+  it('uses the FIRST valid attachment only', () => {
+    expect(
+      quoteOf({
+        attachments: [
+          { kind: 'image' },
+          { kind: 'file', url: 'https://r2/f.pdf' },
+          { kind: 'image', url: 'https://r2/p.jpg' },
+        ],
+      }),
+    ).toMatchObject({ attachment: 'file', thumbnailUrl: null });
+  });
+
+  it('a deleted parent, a placeholder or a text parent has none', () => {
+    expect(
+      quoteOf({
+        deletedAt: '2026-12-19T10:00:00.000Z',
+        attachments: [{ kind: 'image', url: 'https://r2/p.jpg' }],
+      }),
+    ).toMatchObject({ attachment: null, thumbnailUrl: null });
+    expect(quoteOf({ mediaPlaceholder: { kind: 'image' } })).toMatchObject({
+      attachment: 'image',
+      thumbnailUrl: null,
+    });
+    expect(quoteOf({})).toMatchObject({ attachment: null, thumbnailUrl: null });
+  });
+});
+
+describe('replyToOf — a reply we chose on a chain platform (Mastodon)', () => {
+  const parent = row({ platformItemId: 's-1', text: 'which size?' });
+  const map = new Map([['s-1', parent]]);
+
+  it('an inbound chain reply is not quoted', () => {
+    expect(
+      replyToOf(row({ platformParentId: 's-1' }), map, 'mastodon'),
+    ).toBeUndefined();
+  });
+
+  it('our sent reply marked replyChosen is quoted', () => {
+    const ours = row({
+      fromMe: true,
+      platformParentId: 's-1',
+      metadata: { replyChosen: true },
+    });
+    expect(replyToOf(ours, map, 'mastodon')).toEqual({
+      authorName: 'Ana',
+      text: 'which size?',
+      attachment: null,
+      thumbnailUrl: null,
+    });
+    // The chosen message is not loaded: same meaning as on every platform.
+    expect(
+      replyToOf(
+        row({ platformParentId: 'gone', metadata: { replyChosen: true } }),
+        map,
+        'mastodon',
+      ),
+    ).toBeNull();
+  });
+
+  it('only a literal true counts', () => {
+    expect(
+      replyToOf(
+        row({ platformParentId: 's-1', metadata: { replyChosen: 'true' } }),
+        map,
+        'mastodon',
+      ),
+    ).toBeUndefined();
+  });
+});
+
+describe('dmByPlatformIdOf — every platform id of one send finds its row', () => {
+  const multi = row({
+    id: 'sent-3-photos',
+    fromMe: true,
+    platformItemId: 'wamid.3',
+    text: 'our photos',
+    metadata: {
+      platformAliases: ['wamid.1', 'wamid.2'],
+      attachments: [{ kind: 'image', url: 'https://r2/1.jpg' }],
+    },
+  });
+
+  it('a reply to an earlier message of the send is quoted from that row', () => {
+    const map = dmByPlatformIdOf([multi]);
+    expect(map.get('wamid.3')).toBe(multi);
+    expect(map.get('wamid.1')).toBe(multi);
+    expect(map.get('wamid.2')).toBe(multi);
+    expect(
+      replyToOf(row({ platformParentId: 'wamid.1' }), map, 'whatsapp'),
+    ).toEqual({
+      authorName: 'You',
+      text: 'our photos',
+      attachment: 'image',
+      thumbnailUrl: 'https://r2/1.jpg',
+    });
+  });
+
+  it('a row stored under the id itself wins over an alias of another row', () => {
+    const own = row({ id: 'echo-row', platformItemId: 'wamid.2' });
+    expect(dmByPlatformIdOf([multi, own]).get('wamid.2')).toBe(own);
+    expect(dmByPlatformIdOf([own, multi]).get('wamid.2')).toBe(own);
+  });
+
+  it('ignores aliases that are not a list of strings', () => {
+    const bad = row({
+      platformItemId: 'm-9',
+      metadata: { platformAliases: 'm-8' },
+    });
+    const mixed = row({
+      platformItemId: 'm-7',
+      metadata: { platformAliases: [6, null, 'm-5'] },
+    });
+    const map = dmByPlatformIdOf([bad, mixed]);
+    expect([...map.keys()].sort()).toEqual(['m-5', 'm-7', 'm-9']);
   });
 });

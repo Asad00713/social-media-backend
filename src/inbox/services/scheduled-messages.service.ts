@@ -34,7 +34,10 @@ import { QUEUES } from '../../queue/queue.module';
 import { AnalyticsEventEmitter } from '../../realtime/analytics-event-emitter.service';
 import { CalendarPushSyncService } from '../../calendar-sync/services/calendar-push-sync.service';
 import { InboxRealtimeService } from '../conversations/services/inbox-realtime.service';
-import { scheduledEntryOf } from '../conversations/lib/timeline-entry';
+import {
+  scheduledEntryOf,
+  scheduledTargetsOf,
+} from '../conversations/lib/timeline-entry';
 import type { Attachment, UserRef } from '../conversations/dto/contract';
 import type { DmAttachmentDto } from '../dto/send-dm.dto';
 import type { CreateScheduledMessageDto } from '../dto/create-scheduled-message.dto';
@@ -42,6 +45,11 @@ import type { UpdateScheduledMessageDto } from '../dto/update-scheduled-message.
 import type { ListScheduledMessagesDto } from '../dto/list-scheduled-messages.dto';
 import type { ScheduledInboxEventBase } from '../../realtime/types/analytics-events.types';
 import { liveWorkspaces } from '../../posts/soft-delete/soft-delete';
+import {
+  CANNOT_REPLY_TO_MESSAGE,
+  assertDmRepliesSupported,
+  checkDmReplyTarget,
+} from '../lib/dm-reply-target';
 
 const MIN_LEAD_MS = 2 * 60 * 1000; // 2 minutes
 
@@ -51,7 +59,10 @@ export interface ScheduledMessageDto {
   channelId: number;
   type: ScheduledInboxType;
   threadKey: string;
+  /** The comment this reply sits under; always null for a DM. */
   parentItemId: string | null;
+  /** The message a scheduled DM replies to; always null for a comment. */
+  replyToItemId: string | null;
   platformPostId: string | null;
   conversationId: string | null;
   targetLabel: string | null;
@@ -196,7 +207,7 @@ export class ScheduledMessagesService {
       channelId: row.channelId,
       type: row.type,
       threadKey: row.threadKey,
-      parentItemId: row.parentItemId,
+      ...scheduledTargetsOf(row),
       platformPostId: row.platformPostId,
       conversationId: row.conversationId,
       targetLabel: row.targetLabel,
@@ -344,7 +355,7 @@ export class ScheduledMessagesService {
           row.workspaceId,
           convId,
           waiting ? scheduledEntryOf(row, dto.by) : null,
-          row.parentItemId,
+          scheduledTargetsOf(row).parentItemId,
         );
         this.realtime.conversationChanged(row.workspaceId, convId);
       }
@@ -462,7 +473,39 @@ export class ScheduledMessagesService {
       url: a.url,
       contentType: a.contentType,
       thumbnailUrl: null,
+      // Kept only when sent, so a row stored without them looks as before.
+      ...(a.name != null ? { name: a.name } : {}),
+      ...(a.size != null ? { size: a.size } : {}),
     }));
+  }
+
+  /**
+   * A scheduled DM's reply target, checked when it is scheduled or edited:
+   * a message of this conversation the platform knows, on a platform that
+   * can reply to one message. Returns the id to store in parent_item_id.
+   */
+  private async assertDmReplyParent(
+    workspaceId: string,
+    target: {
+      channelId: number;
+      conversationId: string | null;
+      platform: SupportedPlatform;
+    },
+    replyToItemId: string,
+  ): Promise<string> {
+    assertDmRepliesSupported(target.platform);
+    const parent = await db.query.inboxItems.findFirst({
+      where: and(
+        eq(inboxItems.id, replyToItemId),
+        eq(inboxItems.workspaceId, workspaceId),
+      ),
+    });
+    const check = checkDmReplyTarget(parent, {
+      channelId: target.channelId,
+      conversationId: target.conversationId ?? '',
+    });
+    if (!check.ok) throw new BadRequestException(CANNOT_REPLY_TO_MESSAGE);
+    return replyToItemId;
   }
 
   /**
@@ -730,11 +773,25 @@ export class ScheduledMessagesService {
       );
     }
 
+    if (dto.replyToItemId && type !== 'dm') {
+      throw new BadRequestException(
+        'Only a message can reply to one message; a comment reply uses parentItemId',
+      );
+    }
+
     const target = await this.resolveTarget(workspaceId, {
       type,
       threadKey,
       parentItemId: dto.parentItemId,
     });
+    // A DM's reply target lives in parent_item_id, like a nested comment's parent.
+    if (dto.replyToItemId) {
+      target.parentItemId = await this.assertDmReplyParent(
+        workspaceId,
+        target,
+        dto.replyToItemId,
+      );
+    }
     // D20: a legacy nested reply's threadKey may be the parent item uuid, so
     // it links through the parent's thread (the same rule as 0052 step 4).
     if (!dto.inboxConversationId && target.parentThreadKey) {
@@ -853,6 +910,31 @@ export class ScheduledMessagesService {
         );
       }
       updates.attachments = this.toStoredAttachments(dto.attachments);
+    }
+
+    if (dto.replyToItemId !== undefined) {
+      if (existing.type !== 'dm') {
+        throw new BadRequestException(
+          'Only a message can reply to one message; a comment reply uses parentItemId',
+        );
+      }
+      if (dto.replyToItemId === null) {
+        updates.parentItemId = null;
+      } else {
+        const platform = (await this.platformsOf([existing.channelId])).get(
+          existing.channelId,
+        );
+        if (!platform) throw new NotFoundException('Channel not found');
+        updates.parentItemId = await this.assertDmReplyParent(
+          workspaceId,
+          {
+            channelId: existing.channelId,
+            conversationId: existing.conversationId,
+            platform,
+          },
+          dto.replyToItemId,
+        );
+      }
     }
 
     let newScheduledAt: Date | null = null;

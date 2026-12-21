@@ -43,6 +43,22 @@ function truncateForLog(body: string): string {
 /** Mastodon's default cap on media per status. */
 const MASTODON_MEDIA_PER_STATUS = 4;
 
+/**
+ * What Mastodon answers a status replying to one it no longer has (404), or
+ * to one this account may no longer see or answer (422).
+ */
+const STALE_PARENT_STATUSES: ReadonlySet<number> = new Set([404, 422]);
+
+/** A status POST the server refused, with the HTTP status it answered. */
+class MastodonStatusRefusedError extends BadRequestException {
+  constructor(
+    message: string,
+    readonly httpStatus: number,
+  ) {
+    super(message);
+  }
+}
+
 async function mastodonFetch(
   url: string,
   init: PublicRequestInit = {},
@@ -1457,7 +1473,8 @@ export class MastodonService {
 
   /**
    * Send a Mastodon direct message — posts a new status with visibility=direct
-   * as a reply to the conversation's last_status.
+   * as a reply to the conversation's last_status, or to `options.inReplyToId`
+   * when the teammate chose a message to answer.
    * Endpoint: POST /api/v1/statuses
    *   body: { status: "@user text", visibility: 'direct', in_reply_to_id }
    */
@@ -1465,6 +1482,7 @@ export class MastodonService {
     channel: ResolvedChannel,
     conversationId: string,
     text: string,
+    options: { inReplyToId?: string } = {},
   ): Promise<CreatedDm> {
     const instanceUrl = this.getInstanceFromChannel(channel);
 
@@ -1530,28 +1548,36 @@ export class MastodonService {
 
     const statusBody = `${mentions} ${text}`.trim();
 
-    const response = await mastodonFetch(`${instanceUrl}/api/v1/statuses`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${channel.accessToken}`,
-        'Content-Type': 'application/json',
+    const data = await this.answeringChosenOrLast(
+      { chosen: options.inReplyToId, last: lastStatus.id },
+      async (inReplyToId) => {
+        const response = await mastodonFetch(`${instanceUrl}/api/v1/statuses`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${channel.accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            status: statusBody,
+            visibility: 'direct',
+            in_reply_to_id: inReplyToId,
+          }),
+        });
+        if (!response.ok) {
+          const errorData = await response.text();
+          this.logger.error(`Failed to send Mastodon DM: ${errorData}`);
+          throw new MastodonStatusRefusedError(
+            `Failed to send Mastodon direct message: ${errorData}`,
+            response.status,
+          );
+        }
+        return (await response.json()) as {
+          id: string;
+          content?: string;
+          created_at: string;
+        };
       },
-      body: JSON.stringify({
-        status: statusBody,
-        visibility: 'direct',
-        in_reply_to_id: lastStatus.id,
-      }),
-    });
-
-    if (!response.ok) {
-      const errorData = await response.text();
-      this.logger.error(`Failed to send Mastodon DM: ${errorData}`);
-      throw new BadRequestException(
-        `Failed to send Mastodon direct message: ${errorData}`,
-      );
-    }
-
-    const data = await response.json();
+    );
 
     return {
       conversationId,
@@ -1566,12 +1592,15 @@ export class MastodonService {
    * Flow: upload each attachment URL to Mastodon (downloads from R2 → re-uploads
    * to fediverse), gather media_ids, then post a status with visibility=direct
    * and the media_ids array. More than four go as replies in the same thread.
+   * The first status answers `options.inReplyToId` when given, else the
+   * conversation's last status.
    */
   async sendDirectMessageWithAttachments(
     channel: ResolvedChannel,
     conversationId: string,
     text: string,
     attachments: Array<{ url: string; contentType: string }>,
+    options: { inReplyToId?: string } = {},
   ): Promise<CreatedDm> {
     const instanceUrl = this.getInstanceFromChannel(channel);
 
@@ -1650,17 +1679,27 @@ export class MastodonService {
 
     let first: { id: string; content?: string; created_at: string } | null =
       null;
-    let replyTo = conversation.last_status.id;
+    const lastStatusId = conversation.last_status.id;
+    let replyTo = lastStatusId;
     let sentFiles = 0;
     for (let g = 0; g < groups.length; g++) {
       const body = g === 0 ? statusBody || mentions : mentions;
-      let posted: { id: string; content?: string; created_at: string };
-      try {
-        posted = await this.postDirectStatus(instanceUrl, channel.accessToken, {
+      const post = (inReplyToId: string) =>
+        this.postDirectStatus(instanceUrl, channel.accessToken, {
           status: body,
-          inReplyToId: replyTo,
+          inReplyToId,
           mediaIds: groups[g],
         });
+      let posted: { id: string; content?: string; created_at: string };
+      try {
+        // The first status answers the chosen one; the rest chain onto it.
+        posted =
+          g === 0
+            ? await this.answeringChosenOrLast(
+                { chosen: options.inReplyToId, last: lastStatusId },
+                post,
+              )
+            : await post(replyTo);
       } catch (err) {
         if (!first) throw err;
         // Part of it is out: say exactly how much, not a bare failure.
@@ -1706,11 +1745,43 @@ export class MastodonService {
       this.logger.error(
         `Failed to send Mastodon DM with attachments: ${errorData}`,
       );
-      throw new BadRequestException(
+      throw new MastodonStatusRefusedError(
         `Failed to send Mastodon DM with attachments: ${errorData}`,
+        response.status,
       );
     }
     return response.json();
+  }
+
+  /**
+   * Post a DM status answering `parent.chosen`, or the conversation's last
+   * status when none was chosen. We only know about the deletes we saw: a
+   * chosen status the server no longer has refuses the reply, and so would
+   * every retry and scheduled fire, so the status goes once more answering
+   * the last one (as it did before a message could be chosen). Any other
+   * refusal is thrown as it is, and a post that went out is never repeated.
+   */
+  private async answeringChosenOrLast<T>(
+    parent: { chosen?: string; last: string },
+    post: (inReplyToId: string) => Promise<T>,
+  ): Promise<T> {
+    const { chosen, last } = parent;
+    try {
+      return await post(chosen || last);
+    } catch (err) {
+      if (
+        !chosen ||
+        chosen === last ||
+        !(err instanceof MastodonStatusRefusedError) ||
+        !STALE_PARENT_STATUSES.has(err.httpStatus)
+      ) {
+        throw err;
+      }
+      this.logger.warn(
+        `Mastodon refused a reply to status ${chosen} (${err.httpStatus}); answering the conversation's last status ${last} instead`,
+      );
+      return post(last);
+    }
   }
 }
 

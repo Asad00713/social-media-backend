@@ -8,6 +8,11 @@ export interface RehostedWhatsAppMedia {
   kind: ParsedWhatsAppMedia['kind'];
   url: string;
   contentType: string;
+  /** The file name the sender gave (documents only); null for photos and
+   *  voice notes, which have none. */
+  name: string | null;
+  /** The bytes we stored on R2, not a size Meta reported. */
+  size: number;
 }
 
 /**
@@ -46,6 +51,14 @@ export class WhatsAppMediaRehostService {
       contentType: finalType,
       filename: media.filename ?? `whatsapp-${media.mediaId}`,
     });
-    return { kind: media.kind, url: publicUrl, contentType: finalType };
+    return {
+      kind: media.kind,
+      url: publicUrl,
+      contentType: finalType,
+      // The R2 key fallback above is ours, not the sender's, so it never
+      // becomes the name shown in the inbox.
+      name: media.filename ?? null,
+      size: buffer.length,
+    };
   }
 }

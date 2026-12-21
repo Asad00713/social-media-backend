@@ -7,7 +7,11 @@ import type {
   CreatedDm,
   DmConversationSummary,
   DmAttachmentInput,
+  DmSendOptions,
 } from './inbox-adapter.interface';
+
+/** The reply argument, present only when there is one: calls without a reply stay as before. */
+const replyToMidArg = (mid?: string): [] | [string] => (mid ? [mid] : []);
 
 export const INSTAGRAM_PDF_ONLY =
   'Instagram only takes PDF documents. Send this file as a PDF, or share a link to it.';
@@ -60,12 +64,14 @@ export class InstagramDmAdapter implements PlatformDmAdapter {
     channel: ResolvedChannel,
     conversationId: string,
     text: string,
+    opts?: DmSendOptions,
   ): Promise<CreatedDm> {
     return this.instagramService.sendDirectMessage(
       channel.platformAccountId,
       channel.accessToken,
       conversationId,
       text,
+      ...replyToMidArg(opts?.replyToPlatformId),
     );
   }
 
@@ -76,9 +82,10 @@ export class InstagramDmAdapter implements PlatformDmAdapter {
     conversationId: string,
     text: string,
     attachments: DmAttachmentInput[],
+    opts?: DmSendOptions,
   ): Promise<CreatedDm> {
     if (attachments.length === 0) {
-      return this.sendDm(channel, conversationId, text);
+      return this.sendDm(channel, conversationId, text, opts);
     }
     // Instagram takes a document only as a PDF ("file" attachment). Refuse
     // any other before the first message goes, so nothing half-sends.
@@ -105,18 +112,26 @@ export class InstagramDmAdapter implements PlatformDmAdapter {
       conversationId,
       { kind: mapKind(first.kind), url: first.url },
       text,
+      // The reply rides on the first message only; the rest are not replies.
+      ...replyToMidArg(opts?.replyToPlatformId),
     );
 
+    // The row is stored under the first message; the text and these are
+    // aliases.
+    const aliases = [...(created.platformAliasIds ?? [])];
     for (const att of rest) {
-      await this.instagramService.sendDirectAttachmentMessage(
+      const more = await this.instagramService.sendDirectAttachmentMessage(
         channel.platformAccountId,
         channel.accessToken,
         conversationId,
         { kind: mapKind(att.kind), url: att.url },
       );
+      if (more?.platformItemId) aliases.push(more.platformItemId);
     }
 
-    return created;
+    return aliases.length > 0
+      ? { ...created, platformAliasIds: aliases }
+      : created;
   }
 
   /**
