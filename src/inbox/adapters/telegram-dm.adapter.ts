@@ -14,7 +14,11 @@ import type {
   DmAttachmentInput,
   DmSendOptions,
 } from './inbox-adapter.interface';
-import type { TgMediaSendOptions } from '../../channels/services/telegram.service';
+import type {
+  TgMediaSendOptions,
+  TgMessage,
+} from '../../channels/services/telegram.service';
+import { dmCardText, splitContactName, type DmCard } from '../lib/dm-card';
 
 /** Telegram message ids are numbers; anything else replies to nothing. */
 function replyOptions(opts?: DmSendOptions): TgMediaSendOptions | null {
@@ -184,6 +188,59 @@ export class TelegramDmAdapter implements PlatformDmAdapter {
       text,
       platformCreatedAt: new Date(lastDate * 1000),
       ...(aliases.length > 0 ? { platformAliasIds: aliases } : {}),
+    };
+  }
+
+  /**
+   * Send a contact (its first phone; the name split on the first space) or a
+   * location: a venue when it has both a name and an address, which
+   * sendVenue requires, else a plain pin.
+   */
+  async sendDmCard(
+    channel: ResolvedChannel,
+    conversationId: string,
+    card: DmCard,
+    opts?: DmSendOptions,
+  ): Promise<CreatedDm> {
+    const client = this.telegram.forToken(channel.accessToken);
+    const reply = replyOptions(opts);
+    const replyArg: [] | [TgMediaSendOptions] = reply ? [reply] : [];
+    let sent: TgMessage;
+    if ('contact' in card) {
+      const { first, last } = splitContactName(card.contact.name);
+      sent = await client.sendContact(
+        conversationId,
+        {
+          phoneNumber: card.contact.phones[0],
+          firstName: first,
+          ...(last ? { lastName: last } : {}),
+        },
+        ...replyArg,
+      );
+    } else {
+      const { latitude, longitude, name, address } = card.location;
+      sent =
+        name && address
+          ? await client.sendVenue(
+              conversationId,
+              latitude,
+              longitude,
+              name,
+              address,
+              ...replyArg,
+            )
+          : await client.sendLocation(
+              conversationId,
+              latitude,
+              longitude,
+              ...replyArg,
+            );
+    }
+    return {
+      conversationId,
+      platformItemId: String(sent.message_id),
+      text: dmCardText(card),
+      platformCreatedAt: new Date(sent.date * 1000),
     };
   }
 

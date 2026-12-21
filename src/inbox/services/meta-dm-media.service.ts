@@ -66,6 +66,7 @@ const KEPT_TYPES: ReadonlySet<string> = new Set([
 const INBOX_R2_KINDS: readonly R2MediaKind[] = [
   'image',
   'voice',
+  'audio',
   'video',
   'file',
 ];

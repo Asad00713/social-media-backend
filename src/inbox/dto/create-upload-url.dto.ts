@@ -7,7 +7,14 @@ import {
   Min,
 } from 'class-validator';
 
-export const INBOX_UPLOAD_KINDS = ['image', 'voice', 'video', 'file'] as const;
+/** `audio` is a picked audio file; `voice` a note recorded in the Inbox. */
+export const INBOX_UPLOAD_KINDS = [
+  'image',
+  'voice',
+  'audio',
+  'video',
+  'file',
+] as const;
 export type InboxUploadKind = (typeof INBOX_UPLOAD_KINDS)[number];
 
 export class CreateInboxUploadUrlDto {

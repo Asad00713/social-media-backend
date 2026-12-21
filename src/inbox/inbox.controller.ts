@@ -29,7 +29,7 @@ import { CreateScheduledMessageDto } from './dto/create-scheduled-message.dto';
 import { UpdateScheduledMessageDto } from './dto/update-scheduled-message.dto';
 import { ListScheduledMessagesDto } from './dto/list-scheduled-messages.dto';
 import { CreateInboxUploadUrlDto } from './dto/create-upload-url.dto';
-import { SendDmDto } from './dto/send-dm.dto';
+import { SendDmDto, toCardOptions } from './dto/send-dm.dto';
 import { SendDmTemplateDto } from './dto/send-dm-template.dto';
 import { toSendOptions } from './dto/send-options.dto';
 import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
@@ -345,7 +345,8 @@ export class InboxController {
         name: a.name,
         size: a.size,
       })),
-      toSendOptions(dto),
+      // A contact card or a location goes instead of text and files.
+      { ...toSendOptions(dto), ...toCardOptions(dto) },
     );
     return {
       ...sent,
