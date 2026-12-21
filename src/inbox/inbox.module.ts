@@ -35,6 +35,8 @@ import { TelegramIngestProcessor } from './processors/telegram-ingest.processor'
 import { DiscordIngestProcessor } from './processors/discord-ingest.processor';
 import { WhatsAppIngestProcessor } from './processors/whatsapp-ingest.processor';
 import { WhatsAppHistoryProcessor } from './processors/whatsapp-history.processor';
+import { MetaMediaRehostProcessor } from './processors/meta-media-rehost.processor';
+import { MetaDmMediaService } from './services/meta-dm-media.service';
 import { WhatsAppIngestService } from './services/whatsapp-ingest.service';
 import { WhatsAppMediaRehostService } from './services/whatsapp-media-rehost.service';
 import { WhatsAppMessageEditsService } from './services/whatsapp-message-edits.service';
@@ -123,6 +125,7 @@ import { BillingModule } from '../billing/billing.module';
       { name: QUEUES.MAESTRO_BRIDGE },
       { name: QUEUES.INBOX_LATER },
       { name: QUEUES.INBOX_RESYNC },
+      { name: QUEUES.META_DM_MEDIA },
     ),
   ],
   controllers: [
@@ -165,6 +168,8 @@ import { BillingModule } from '../billing/billing.module';
     DiscordIngestProcessor,
     WhatsAppIngestService,
     WhatsAppMediaRehostService,
+    MetaDmMediaService,
+    MetaMediaRehostProcessor,
     WhatsAppMessageEditsService,
     WhatsAppEchoIngestService,
     WhatsAppContactsIngestService,

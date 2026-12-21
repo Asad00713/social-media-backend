@@ -51,6 +51,10 @@ import {
 import { InboxService } from '../inbox/inbox.service';
 import { TemplateWebhooksService } from '../whatsapp-templates/template-webhooks.service';
 import { WhatsAppDeliveryStatusService } from '../inbox/services/whatsapp-delivery-status.service';
+import {
+  MetaDmMediaService,
+  metaWebhookAttachments,
+} from '../inbox/services/meta-dm-media.service';
 import { FacebookService } from './services/facebook.service';
 import { InstagramService } from './services/instagram.service';
 import { ChannelService } from './services/channel.service';
@@ -102,6 +106,7 @@ export class WebhooksController {
     @Inject(forwardRef(() => TemplateWebhooksService))
     private readonly templateWebhooks: TemplateWebhooksService,
     private readonly deliveryStatuses: WhatsAppDeliveryStatusService,
+    private readonly metaDmMedia: MetaDmMediaService,
   ) {}
 
   // ==========================================================================
@@ -564,8 +569,9 @@ export class WebhooksController {
    *   { sender: { id: psid }, recipient: { id: pageId }, timestamp,
    *     message: { mid, text, ...(attachments / reactions / etc) } }
    *
-   * For Phase 2.1 we ingest only text messages. Attachments / reactions /
-   * read receipts are logged and dropped — Phase 2.2 will handle them.
+   * Text and file attachments (image / video / audio / file) are kept; an
+   * attachment-only message stores empty text. Stickers, shares, reactions
+   * and read receipts are dropped.
    *
    * Conversation id format:
    *   FB:  `<pageId>:<senderPsid>`   (recipient = page, sender = user)
@@ -681,23 +687,38 @@ export class WebhooksController {
       }
     }
 
+    // Stored with Meta's CDN URLs so the webhook answers fast; the rehost job
+    // copies them to R2 before those URLs expire.
+    const attachments = metaWebhookAttachments(message);
+
     for (const channel of channels) {
-      await this.inbox.upsertDm({
-        workspaceId: channel.workspaceId,
-        channelId: channel.id,
-        platform: source as SupportedPlatform,
-        conversationId,
-        platformItemId: mid,
-        platformParentId: (message.reply_to?.mid as string | undefined) ?? null,
-        authorPlatformId: otherPartyId,
-        authorHandle,
-        authorDisplayName,
-        authorAvatarUrl,
-        text,
-        fromMe,
-        platformCreatedAt: createdAt,
-        metadata: { raw: event },
-      });
+      await this.metaDmMedia.upsertKeepingMedia(
+        {
+          workspaceId: channel.workspaceId,
+          channelId: channel.id,
+          platformItemId: mid,
+        },
+        attachments,
+        (kept) =>
+          this.inbox.upsertDm({
+            workspaceId: channel.workspaceId,
+            channelId: channel.id,
+            platform: source as SupportedPlatform,
+            conversationId,
+            platformItemId: mid,
+            platformParentId:
+              (message.reply_to?.mid as string | undefined) ?? null,
+            authorPlatformId: otherPartyId,
+            authorHandle,
+            authorDisplayName,
+            authorAvatarUrl,
+            text,
+            fromMe,
+            platformCreatedAt: createdAt,
+            metadata: { raw: event },
+            attachments: kept,
+          }),
+      );
     }
 
     this.logger.log(

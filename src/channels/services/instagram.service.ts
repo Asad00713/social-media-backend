@@ -2213,6 +2213,8 @@ export class InstagramService {
             contentType: mime || undefined,
             thumbnailUrl:
               a.image_data?.preview_url ?? a.video_data?.preview_url,
+            // Graph's own file name (documents carry one, photos do not).
+            name: a.name ?? null,
           };
         })
         .filter((x): x is NonNullable<typeof x> => x !== null);
@@ -2334,6 +2336,8 @@ export class InstagramService {
     accessToken: string,
     conversationId: string,
     text: string,
+    /** Meta's id of the message this one quotes; omitted = no quote. */
+    replyToMid?: string,
   ): Promise<CreatedDm> {
     const [, recipientIgsid] = conversationId.split(':');
     if (!recipientIgsid) {
@@ -2349,6 +2353,8 @@ export class InstagramService {
       body: JSON.stringify({
         recipient: { id: recipientIgsid },
         message: { text },
+        // Top-level, beside `message`, per Instagram's "Send a reply" sample.
+        ...(replyToMid ? { reply_to: { mid: replyToMid } } : {}),
       }),
     });
 
@@ -2393,6 +2399,8 @@ export class InstagramService {
       url: string;
     },
     text?: string,
+    /** Quoted by the attachment only: the follow-up text is not a reply. */
+    replyToMid?: string,
   ): Promise<CreatedDm> {
     const [, recipientIgsid] = conversationId.split(':');
     if (!recipientIgsid) {
@@ -2413,6 +2421,7 @@ export class InstagramService {
             payload: { url: attachment.url },
           },
         },
+        ...(replyToMid ? { reply_to: { mid: replyToMid } } : {}),
       }),
     });
 

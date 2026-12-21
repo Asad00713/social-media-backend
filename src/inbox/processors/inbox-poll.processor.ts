@@ -19,6 +19,7 @@ import type { ResolvedChannel } from '../adapters/inbox-adapter.interface';
 import { selectDmConversationsToFetch } from '../lib/dm-poll-window';
 import { NonCommentableMediaError } from '../lib/non-commentable-media.error';
 import { NonCommentableMediaService } from '../services/non-commentable-media.service';
+import { MetaDmMediaService } from '../services/meta-dm-media.service';
 import { YoutubeInboxBudgetService } from '../services/youtube-inbox-budget.service';
 import { livePosts } from '../../posts/soft-delete/soft-delete';
 
@@ -80,8 +81,32 @@ export class InboxPollProcessor extends WorkerHost {
     // LAST on purpose: existing tests construct this positionally, so a new
     // parameter inserted earlier silently shifts every one of them.
     private readonly nonCommentable: NonCommentableMediaService,
+    // After nonCommentable for the same reason: appended, never inserted.
+    private readonly metaDmMedia: MetaDmMediaService,
   ) {
     super();
+  }
+
+  /**
+   * Upsert one polled DM. Messenger / Instagram files go through the Meta
+   * media service, which queues their copy to R2 and keeps an earlier copy
+   * from being overwritten by Meta's URLs when the thread is read again.
+   */
+  private upsertPolledDm(
+    input: Parameters<InboxService['upsertDm']>[0],
+  ): ReturnType<InboxService['upsertDm']> {
+    if (input.platform !== 'facebook' && input.platform !== 'instagram') {
+      return this.inboxService.upsertDm(input);
+    }
+    return this.metaDmMedia.upsertKeepingMedia(
+      {
+        workspaceId: input.workspaceId,
+        channelId: input.channelId,
+        platformItemId: input.platformItemId,
+      },
+      input.attachments,
+      (kept) => this.inboxService.upsertDm({ ...input, attachments: kept }),
+    );
   }
 
   async process(
@@ -469,7 +494,7 @@ export class InboxPollProcessor extends WorkerHost {
                   ? (convo.participant.avatarUrl ?? null)
                   : null);
 
-              const inserted = await this.inboxService.upsertDm({
+              const inserted = await this.upsertPolledDm({
                 workspaceId: channelRow.workspaceId,
                 channelId,
                 platform,
