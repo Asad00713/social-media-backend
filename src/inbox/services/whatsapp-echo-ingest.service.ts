@@ -57,7 +57,11 @@ export class WhatsAppEchoIngestService {
           fromMe: true,
           authoredByUserId: null,
           platformCreatedAt: echo.timestamp,
-          metadata: { echo: true },
+          metadata: {
+            echo: true,
+            ...(echo.location ? { location: echo.location } : {}),
+            ...(echo.contact ? { contact: echo.contact } : {}),
+          },
         };
 
         if (echo.media) {

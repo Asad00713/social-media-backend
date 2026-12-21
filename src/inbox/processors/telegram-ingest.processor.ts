@@ -16,6 +16,86 @@ import {
 import { CloudflareR2Service } from '../../media/cloudflare-r2.service';
 import type { R2MediaKind } from '../../media/cloudflare-r2.service';
 import { ChannelService } from '../../channels/services/channel.service';
+import type {
+  ContactCard,
+  SharedLocation,
+} from '../conversations/dto/contract';
+import {
+  contactCardOf,
+  contactTextOf,
+  locationTextOf,
+  sharedLocationOf,
+} from '../lib/dm-cards';
+
+/**
+ * The Bot API fields of a shared location, venue or contact
+ * (core.telegram.org/bots/api#message). Read as unknown: `TgMessage` does not
+ * declare them, and a malformed one must cost the card, not the message.
+ */
+interface TgCardFields {
+  /** Location: `{ latitude, longitude, ... }`. Also set on a venue. */
+  location?: unknown;
+  /** Venue: `{ location, title, address, ... }`. */
+  venue?: unknown;
+  /** Contact: `{ phone_number, first_name, last_name?, user_id?, vcard? }`. */
+  contact?: unknown;
+}
+
+interface TgCard {
+  text: string;
+  location?: SharedLocation;
+  contact?: ContactCard;
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/**
+ * The card of a location / venue / contact message, or null for any other.
+ * A venue wins over its `location` (it names the place). Unreadable data
+ * keeps the message as 'Location' / 'Contact' without a card.
+ */
+export function telegramCardOf(message: TgCardFields): TgCard | null {
+  if (message.venue !== undefined || message.location !== undefined) {
+    const venue = isRecord(message.venue) ? message.venue : null;
+    const at = venue && isRecord(venue.location) ? venue.location : null;
+    const location = venue
+      ? sharedLocationOf({
+          latitude: at?.latitude,
+          longitude: at?.longitude,
+          name: venue.title,
+          address: venue.address,
+        })
+      : null;
+    const plain =
+      location ??
+      (isRecord(message.location)
+        ? sharedLocationOf({
+            latitude: message.location.latitude,
+            longitude: message.location.longitude,
+          })
+        : null);
+    return plain
+      ? { text: locationTextOf(plain), location: plain }
+      : { text: locationTextOf(null) };
+  }
+  if (message.contact !== undefined) {
+    const c = isRecord(message.contact) ? message.contact : {};
+    const name = [c.first_name, c.last_name]
+      .filter((p): p is string => typeof p === 'string' && p.trim() !== '')
+      .map((p) => p.trim())
+      .join(' ');
+    const contact = contactCardOf({
+      name,
+      phones: [c.phone_number],
+      emails: [],
+    });
+    return contact
+      ? { text: contactTextOf(contact), contact }
+      : { text: contactTextOf(null) };
+  }
+  return null;
+}
 
 @Processor(QUEUES.TELEGRAM_INGEST)
 export class TelegramIngestProcessor extends WorkerHost {
@@ -225,6 +305,10 @@ export class TelegramIngestProcessor extends WorkerHost {
       }
     }
 
+    // A location / venue / contact has no text of its own: it reads as the
+    // place or contact name, and its data rides on metadata.
+    const card = telegramCardOf(message as TgMessage & TgCardFields);
+
     await this.inbox.upsertDm({
       workspaceId,
       channelId: channel.id,
@@ -238,10 +322,14 @@ export class TelegramIngestProcessor extends WorkerHost {
       authorHandle: from?.username ?? null,
       authorDisplayName: displayName,
       authorAvatarUrl,
-      text: resolvedText,
+      text: card && resolvedText === '' ? card.text : resolvedText,
       fromMe: false,
       platformCreatedAt: new Date(message.date * 1000),
-      metadata: { chatType: message.chat.type },
+      metadata: {
+        chatType: message.chat.type,
+        ...(card?.location ? { location: card.location } : {}),
+        ...(card?.contact ? { contact: card.contact } : {}),
+      },
       attachments: rehosted.length > 0 ? rehosted : undefined,
     });
   }

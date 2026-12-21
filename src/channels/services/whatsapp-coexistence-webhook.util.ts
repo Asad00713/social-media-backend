@@ -1,7 +1,11 @@
+import type {
+  ContactCard,
+  SharedLocation,
+} from '../../inbox/conversations/dto/contract';
 import {
+  cardOf,
   contextIdOf,
   mediaOf,
-  noteOf,
   type ParsedWhatsAppMedia,
 } from './whatsapp-webhook.util';
 
@@ -157,7 +161,10 @@ export interface ParsedEcho {
   text: string;
   isText: boolean;
   media?: ParsedWhatsAppMedia;
+  /** The text of a location / contacts echo: the place or contact name. */
   note?: string;
+  location?: SharedLocation;
+  contact?: ContactCard;
   /** The wamid this echo answers (`context.id`); absent when it answers nothing. */
   parentMessageId?: string;
 }
@@ -191,13 +198,13 @@ export function parseEchoes(change: WhatsAppChange): ParsedEcho[] {
       ...(parentMessageId ? { parentMessageId } : {}),
     };
     const media = mediaOf(type, echo[type]);
-    const note = noteOf(type);
+    const card = cardOf(type, echo);
     if (type === 'text' && typeof echo.text?.body === 'string') {
       out.push({ ...base, text: echo.text.body, isText: true });
     } else if (media) {
       out.push({ ...base, text: media.caption ?? '', isText: false, media });
-    } else if (note) {
-      out.push({ ...base, text: '', isText: false, note });
+    } else if (card) {
+      out.push({ ...base, text: '', isText: false, ...card });
     }
   }
   return out;
@@ -284,6 +291,10 @@ export interface ParsedHistoryMessage {
   text: string;
   kind: 'text' | 'placeholder' | 'media' | 'note';
   media?: ParsedWhatsAppMedia;
+  /** kind 'note': a shared location, when its coordinates are readable. */
+  location?: SharedLocation;
+  /** kind 'note': the first shared contact, when it has a name. */
+  contact?: ContactCard;
   status: string | null;
   /** The wamid this message answers (`context.id`); absent when it answers nothing. */
   parentMessageId?: string;
@@ -335,7 +346,7 @@ function historyMessageOf(
     ...(parentMessageId ? { parentMessageId } : {}),
   };
   const media = mediaOf(type, msg[type]);
-  const note = noteOf(type);
+  const card = cardOf(type, msg);
   if (type === 'media_placeholder') {
     return { ...base, kind: 'placeholder', text: '' };
   }
@@ -345,7 +356,10 @@ function historyMessageOf(
   if (type === 'text' && typeof msg.text?.body === 'string') {
     return { ...base, kind: 'text', text: msg.text.body };
   }
-  if (note) return { ...base, kind: 'note', text: note };
+  if (card) {
+    const { note, ...data } = card;
+    return { ...base, kind: 'note', text: note, ...data };
+  }
   return null;
 }
 

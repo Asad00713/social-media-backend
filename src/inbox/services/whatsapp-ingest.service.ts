@@ -1,10 +1,28 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InboxService } from '../inbox.service';
-import { parseWhatsAppMessages } from '../../channels/services/whatsapp-webhook.util';
+import {
+  parseWhatsAppMessages,
+  type ParsedWhatsAppMessage,
+} from '../../channels/services/whatsapp-webhook.util';
 import { splitWhatsAppChanges } from '../../channels/services/whatsapp-coexistence-webhook.util';
 import { WhatsAppContactsRepository } from '../repositories/whatsapp-contacts.repository';
 import { WhatsAppMediaRehostService } from './whatsapp-media-rehost.service';
 import { WhatsAppMessageEditsService } from './whatsapp-message-edits.service';
+
+/**
+ * The metadata of an inbound row: the ad referral, and the location / contact
+ * card it carries. Undefined when there is none of them.
+ */
+function metadataOf(
+  m: ParsedWhatsAppMessage,
+): Record<string, unknown> | undefined {
+  const metadata: Record<string, unknown> = {
+    ...(m.referral ? { referral: m.referral } : {}),
+    ...(m.location ? { location: m.location } : {}),
+    ...(m.contact ? { contact: m.contact } : {}),
+  };
+  return Object.keys(metadata).length > 0 ? metadata : undefined;
+}
 
 @Injectable()
 export class WhatsAppIngestService {
@@ -89,7 +107,7 @@ export class WhatsAppIngestService {
           `+${m.fromWaId}`,
         fromMe: false,
         platformCreatedAt: m.timestamp,
-        metadata: m.referral ? { referral: m.referral } : undefined,
+        metadata: metadataOf(m),
       };
 
       if (m.media) {

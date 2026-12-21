@@ -365,7 +365,7 @@ describe('parseEchoes', () => {
     expect(echo.isText).toBe(false);
   });
 
-  it('notes location and contacts echoes', () => {
+  it('notes location and contacts echoes without data as Location / Contact', () => {
     const change = changeOf('smb_message_echoes', {
       metadata,
       message_echoes: [
@@ -373,10 +373,50 @@ describe('parseEchoes', () => {
         { from: BIZ, to: '1650', id: 'C', timestamp: '1', type: 'contacts' },
       ],
     });
-    expect(parseEchoes(change).map((e) => e.note)).toEqual([
-      '📍 Location',
-      '👤 Contact',
-    ]);
+    const echoes = parseEchoes(change);
+    expect(echoes.map((e) => e.note)).toEqual(['Location', 'Contact']);
+    for (const e of echoes) {
+      expect(e).not.toHaveProperty('location');
+      expect(e).not.toHaveProperty('contact');
+    }
+  });
+
+  it('keeps the location and the contact card of an echo', () => {
+    const change = changeOf('smb_message_echoes', {
+      metadata,
+      message_echoes: [
+        {
+          from: BIZ,
+          to: '1650',
+          id: 'L',
+          timestamp: '1',
+          type: 'location',
+          location: { latitude: 24.86, longitude: 67.01, name: 'Our shop' },
+        },
+        {
+          from: BIZ,
+          to: '1650',
+          id: 'C',
+          timestamp: '1',
+          type: 'contacts',
+          contacts: [
+            {
+              name: { formatted_name: 'Front desk' },
+              phones: [{ phone: '+92 300 1234567' }],
+            },
+          ],
+        },
+      ],
+    });
+    const [loc, con] = parseEchoes(change);
+    expect(loc).toMatchObject({
+      note: 'Our shop',
+      location: { latitude: 24.86, longitude: 67.01, name: 'Our shop' },
+    });
+    expect(con).toMatchObject({
+      note: 'Front desk',
+      contact: { name: 'Front desk', phones: ['+923001234567'], emails: [] },
+    });
   });
 
   it('ignores other fields', () => {
@@ -666,11 +706,71 @@ describe('parseHistory', () => {
     });
     const [item] = parseHistory(changeOf('history', value));
     if (item.kind !== 'chunk') throw new Error('expected a chunk');
-    expect(item.messages.map((m) => [m.messageId, m.kind])).toEqual([
-      ['wamid.1', 'media'],
-      ['wamid.3', 'note'],
-      ['wamid.4', 'note'],
+    expect(item.messages.map((m) => [m.messageId, m.kind, m.text])).toEqual([
+      ['wamid.1', 'media', 'c'],
+      ['wamid.3', 'note', 'Location'],
+      ['wamid.4', 'note', 'Contact'],
     ]);
+  });
+
+  it('keeps the location and contact card of a history message', () => {
+    const value = historyValue({
+      metadata: { phase: 0, chunk_order: 1, progress: 1 },
+      threads: [
+        {
+          id: '16505551234',
+          context: { wa_id: '16505551234' },
+          messages: [
+            {
+              from: '16505551234',
+              id: 'wamid.L',
+              timestamp: '1',
+              type: 'location',
+              location: { latitude: 1.5, longitude: 2.5, address: 'Elm St' },
+            },
+            {
+              from: '16505551234',
+              id: 'wamid.C',
+              timestamp: '1',
+              type: 'contacts',
+              contacts: [
+                {
+                  name: { formatted_name: 'Ana' },
+                  emails: [{ email: 'ana@x.io' }],
+                },
+              ],
+            },
+            {
+              from: '16505551234',
+              id: 'wamid.J',
+              timestamp: '1',
+              type: 'location',
+              location: { latitude: 'north', longitude: 2 },
+            },
+          ],
+        },
+      ],
+    });
+    const [item] = parseHistory(changeOf('history', value));
+    if (item.kind !== 'chunk') throw new Error('expected a chunk');
+    const [loc, con, junk] = item.messages;
+    expect(loc).toMatchObject({
+      kind: 'note',
+      text: 'Elm St',
+      location: {
+        latitude: 1.5,
+        longitude: 2.5,
+        name: null,
+        address: 'Elm St',
+      },
+    });
+    expect(con).toMatchObject({
+      kind: 'note',
+      text: 'Ana',
+      contact: { name: 'Ana', phones: [], emails: ['ana@x.io'] },
+    });
+    expect(junk).toMatchObject({ kind: 'note', text: 'Location' });
+    expect(junk).not.toHaveProperty('location');
   });
 
   it('skips a chunk without readable metadata and ignores other fields', () => {

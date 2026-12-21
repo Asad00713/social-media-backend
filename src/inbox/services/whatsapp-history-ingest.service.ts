@@ -143,6 +143,8 @@ export class WhatsAppHistoryIngestService {
     const metadata: Record<string, unknown> = {
       history: { phase: source.phase, status: m.status },
     };
+    if (m.location) metadata.location = m.location;
+    if (m.contact) metadata.contact = m.contact;
     if (m.kind === 'placeholder') {
       metadata.mediaPlaceholder = { kind: null };
     } else if (m.kind === 'media' && m.media && !attachment) {

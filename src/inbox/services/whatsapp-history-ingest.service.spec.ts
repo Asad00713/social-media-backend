@@ -249,6 +249,67 @@ describe('WhatsAppHistoryIngestService', () => {
     expect(d.inbox.upsertDm).not.toHaveBeenCalled();
   });
 
+  it('imports a location and a contact with their data on metadata', async () => {
+    const d = make();
+    const message = (id: string, extra: Record<string, unknown>) => ({
+      from: CUSTOMER,
+      id,
+      timestamp: '1739230955',
+      history_context: { status: 'read' },
+      ...extra,
+    });
+    await d.svc.ingest(
+      delivery({
+        metadata,
+        history: [
+          {
+            metadata: { phase: 0, chunk_order: 1, progress: 10 },
+            threads: [
+              {
+                id: CUSTOMER,
+                context: { wa_id: CUSTOMER },
+                messages: [
+                  message('wamid.L', {
+                    type: 'location',
+                    location: { latitude: 9, longitude: 8, name: 'Depot' },
+                  }),
+                  message('wamid.C', {
+                    type: 'contacts',
+                    contacts: [
+                      {
+                        name: { formatted_name: 'Ana' },
+                        phones: [{ phone: '+34 600 111 222' }],
+                      },
+                    ],
+                  }),
+                  message('wamid.J', { type: 'contacts', contacts: [{}] }),
+                ],
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    const [loc, con, junk] = d.inbox.importDms.mock.calls[0][2];
+    expect(loc).toMatchObject({
+      platformItemId: 'wamid.L',
+      text: 'Depot',
+      metadata: {
+        history: { phase: 0, status: 'read' },
+        location: { latitude: 9, longitude: 8, name: 'Depot', address: null },
+      },
+    });
+    expect(con).toMatchObject({
+      platformItemId: 'wamid.C',
+      text: 'Ana',
+      metadata: {
+        contact: { name: 'Ana', phones: ['+34600111222'], emails: [] },
+      },
+    });
+    expect(junk.text).toBe('Contact');
+    expect(junk.metadata).toEqual({ history: { phase: 0, status: 'read' } });
+  });
+
   it('records progress only after the rows are stored', async () => {
     const d = make();
     const order: string[] = [];

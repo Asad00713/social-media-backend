@@ -120,3 +120,116 @@ describe('TelegramIngestProcessor attachments', () => {
     ]);
   });
 });
+
+const firstCall = (inbox: { upsertDm: jest.Mock }) =>
+  (
+    inbox.upsertDm.mock.calls[0] as [
+      {
+        text: string;
+        metadata: Record<string, unknown>;
+        attachments?: unknown;
+      },
+    ]
+  )[0];
+
+describe('TelegramIngestProcessor locations and contacts', () => {
+  it('a location is stored on metadata.location, as Location', async () => {
+    const { proc, inbox } = setup();
+    await run(proc, {
+      location: { latitude: 51.5007, longitude: -0.1246, live_period: 60 },
+    });
+    const row = firstCall(inbox);
+    expect(row.text).toBe('Location');
+    expect(row.metadata).toEqual({
+      chatType: 'private',
+      location: {
+        latitude: 51.5007,
+        longitude: -0.1246,
+        name: null,
+        address: null,
+      },
+    });
+    expect(row.attachments).toBeUndefined();
+  });
+
+  it('a venue keeps its title and address, and reads as its title', async () => {
+    const { proc, inbox } = setup();
+    const at = { latitude: 48.8584, longitude: 2.2945 };
+    await run(proc, {
+      // Telegram sets `location` too on a venue, for older clients.
+      location: at,
+      venue: {
+        location: at,
+        title: 'Eiffel Tower',
+        address: 'Champ de Mars, Paris',
+        foursquare_id: 'x',
+      },
+    });
+    const row = firstCall(inbox);
+    expect(row.text).toBe('Eiffel Tower');
+    expect(row.metadata.location).toEqual({
+      ...at,
+      name: 'Eiffel Tower',
+      address: 'Champ de Mars, Paris',
+    });
+  });
+
+  it('a contact is stored on metadata.contact, as its name', async () => {
+    const { proc, inbox } = setup();
+    await run(proc, {
+      contact: {
+        phone_number: '+44 20 7946 0958',
+        first_name: 'Jane',
+        last_name: 'Doe',
+        user_id: 123,
+      },
+    });
+    const row = firstCall(inbox);
+    expect(row.text).toBe('Jane Doe');
+    expect(row.metadata.contact).toEqual({
+      name: 'Jane Doe',
+      phones: ['+442079460958'],
+      emails: [],
+    });
+  });
+
+  it('a contact without a last name or a +, still reads', async () => {
+    const { proc, inbox } = setup();
+    await run(proc, {
+      contact: { phone_number: '15551234567', first_name: 'Sam' },
+    });
+    expect(firstCall(inbox).metadata.contact).toEqual({
+      name: 'Sam',
+      phones: ['15551234567'],
+      emails: [],
+    });
+  });
+
+  it('junk location / contact never fails the message: Location / Contact, no data', async () => {
+    const { proc, inbox } = setup();
+    // One channel row per job.
+    dbResults.push([CHANNEL], [CHANNEL]);
+    await run(proc, { location: { latitude: 'x' } });
+    await run(proc, { contact: { phone_number: '+1555', first_name: '  ' } });
+    await run(proc, { venue: 'junk' });
+    const rows = (
+      inbox.upsertDm.mock.calls as unknown as [
+        { text: string; metadata: Record<string, unknown> },
+      ][]
+    ).map((c) => c[0]);
+    expect(rows.map((r) => r.text)).toEqual([
+      'Location',
+      'Contact',
+      'Location',
+    ]);
+    for (const r of rows) expect(r.metadata).toEqual({ chatType: 'private' });
+  });
+
+  it('a plain text message gets no location or contact', async () => {
+    const { proc, inbox } = setup();
+    await run(proc, { text: 'hello' });
+    const row = firstCall(inbox);
+    expect(row.text).toBe('hello');
+    expect(row.metadata).toEqual({ chatType: 'private' });
+  });
+});
