@@ -177,6 +177,25 @@ export interface Attachment {
   size?: number | null;
 }
 
+/**
+ * A contact card sent or received in a DM (WhatsApp `contacts`, Telegram
+ * `contact`). `name` is never blank; `phones` are digits with an optional
+ * leading '+'; both lists may be empty.
+ */
+export interface ContactCard {
+  name: string;
+  phones: string[];
+  emails: string[];
+}
+
+/** A location sent or received in a DM. `name` / `address` are null when not given. */
+export interface SharedLocation {
+  latitude: number;
+  longitude: number;
+  name: string | null;
+  address: string | null;
+}
+
 export type TimelineEntry =
   | {
       kind: 'message';
@@ -200,6 +219,10 @@ export type TimelineEntry =
       mediaPlaceholder?: MediaPlaceholder;
       /** ISO time of the last WhatsApp edit of this message. */
       editedAt?: string;
+      /** A contact card (WhatsApp, Telegram). Absent when none or malformed. */
+      contact?: ContactCard;
+      /** A shared location (WhatsApp, Telegram). Absent when none or malformed. */
+      location?: SharedLocation;
       /**
        * The message this one answers, when it is in the thread (Discord,
        * Telegram, Messenger, Instagram, WhatsApp reply); null when the

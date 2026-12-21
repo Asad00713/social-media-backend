@@ -2,9 +2,11 @@ import type { InboxItem } from '../../../drizzle/schema/inbox.schema';
 import type { InboxNote } from '../../../drizzle/schema/inbox-notes.schema';
 import type { ScheduledInboxMessage } from '../../../drizzle/schema/scheduled-inbox-messages.schema';
 import {
+  contactOf,
   deliveryOf,
   dmByPlatformIdOf,
   editedAtOf,
+  locationOf,
   mediaPlaceholderOf,
   messageEntryOf,
   templateOf,
@@ -442,6 +444,84 @@ describe('mediaPlaceholder and editedAt on a message entry', () => {
     const e = messageEntryOf(row(), null, false);
     expect('mediaPlaceholder' in e).toBe(false);
     expect('editedAt' in e).toBe(false);
+  });
+});
+
+describe('contact and location on a message entry', () => {
+  it('reads a stored contact card and location', () => {
+    const contact = {
+      name: 'Ana',
+      phones: ['+16505551234'],
+      emails: ['a@x.io'],
+    };
+    const location = {
+      latitude: 1.5,
+      longitude: -2.5,
+      name: 'Cafe',
+      address: null,
+    };
+    expect(
+      messageEntryOf(row({ metadata: { contact } }), null, false),
+    ).toMatchObject({ contact });
+    expect(
+      messageEntryOf(row({ metadata: { location } }), null, false),
+    ).toMatchObject({ location });
+  });
+
+  it('a row without them has no contact / location key', () => {
+    const e = messageEntryOf(row(), null, false);
+    expect(e).not.toHaveProperty('contact');
+    expect(e).not.toHaveProperty('location');
+  });
+
+  it.each([
+    ['missing latitude', { longitude: 1, name: null, address: null }],
+    ['latitude out of range', { latitude: 91, longitude: 1 }],
+    ['longitude out of range', { latitude: 1, longitude: 181 }],
+    ['NaN', { latitude: NaN, longitude: 1 }],
+    ['not an object', 'Paris'],
+    ['an array', [1, 2]],
+  ])('junk location (%s) → absent', (_label, location) => {
+    expect(locationOf({ location })).toBeUndefined();
+    const e = messageEntryOf(row({ metadata: { location } }), null, false);
+    expect(e).not.toHaveProperty('location');
+  });
+
+  it('a location with junk name / address keeps the place, with null text', () => {
+    expect(
+      locationOf({
+        location: { latitude: 0, longitude: 0, name: 7, address: ' ' },
+      }),
+    ).toEqual({ latitude: 0, longitude: 0, name: null, address: null });
+  });
+
+  it.each([
+    ['no name', { phones: ['+16505551234'], emails: [] }],
+    ['blank name', { name: ' ', phones: [], emails: [] }],
+    ['non-text name', { name: 5, phones: [], emails: [] }],
+    ['not an object', 'Ana'],
+    ['null', null],
+  ])('junk contact (%s) → absent', (_label, contact) => {
+    expect(contactOf({ contact })).toBeUndefined();
+    const e = messageEntryOf(row({ metadata: { contact } }), null, false);
+    expect(e).not.toHaveProperty('contact');
+  });
+
+  it('a contact drops non-text phones / emails and reads a non-list as empty', () => {
+    expect(
+      contactOf({
+        contact: {
+          name: 'Ana',
+          phones: ['+1 650 555 1234', 42, null],
+          emails: 'a@x.io',
+        },
+      }),
+    ).toEqual({ name: 'Ana', phones: ['+16505551234'], emails: [] });
+  });
+
+  it('metadata that is not an object reads no card', () => {
+    expect(contactOf(null)).toBeUndefined();
+    expect(locationOf(['x'] as never)).toBeUndefined();
   });
 });
 

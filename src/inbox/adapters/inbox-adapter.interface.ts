@@ -1,4 +1,5 @@
 import type { SocialMediaChannel } from '../../drizzle/schema/channels.schema';
+import type { DmCard } from '../lib/dm-card';
 
 /**
  * Decoded channel context passed to every adapter call. Caller is responsible
@@ -332,6 +333,19 @@ export interface PlatformDmAdapter {
     conversationId: string,
     text: string,
     attachments: DmAttachmentInput[],
+    opts?: DmSendOptions,
+  ): Promise<CreatedDm>;
+
+  /**
+   * Send a contact card or a location instead of text. Platforms without it
+   * are refused with 400 before anything is sent. The returned `text` is the
+   * row's text: the contact's name, or the place's name / address /
+   * 'Location'. WhatsApp and Telegram implement it.
+   */
+  sendDmCard?(
+    channel: ResolvedChannel,
+    conversationId: string,
+    card: DmCard,
     opts?: DmSendOptions,
   ): Promise<CreatedDm>;
 

@@ -1,11 +1,14 @@
 import type { InboxItem } from '../../../drizzle/schema/inbox.schema';
 import type { InboxNote } from '../../../drizzle/schema/inbox-notes.schema';
 import type { ScheduledInboxMessage } from '../../../drizzle/schema/scheduled-inbox-messages.schema';
+import { contactCardOf, sharedLocationOf } from '../../lib/dm-cards';
 import type {
   Attachment,
+  ContactCard,
   DeliveryInfo,
   MediaPlaceholder,
   SendErrorCode,
+  SharedLocation,
   TemplateHeaderMeta,
   TimelineEntry,
   TimelineTemplate,
@@ -206,6 +209,27 @@ export function editedAtOf(
   return isStr(raw) && raw !== '' ? raw : undefined;
 }
 
+/**
+ * `metadata.contact` of a contact-card message (sent or received). Absent when
+ * missing or malformed: no name, or not an object. Unreadable phones / emails
+ * are dropped.
+ */
+export function contactOf(
+  metadata: InboxItem['metadata'],
+): ContactCard | undefined {
+  return contactCardOf(metadataKey(metadata, 'contact')) ?? undefined;
+}
+
+/**
+ * `metadata.location` of a location message (sent or received). Absent when
+ * missing or malformed: a coordinate that is not a finite number in range.
+ */
+export function locationOf(
+  metadata: InboxItem['metadata'],
+): SharedLocation | undefined {
+  return sharedLocationOf(metadataKey(metadata, 'location')) ?? undefined;
+}
+
 /** One dm row as a conversation-timeline message entry (contract shape). */
 export function messageEntryOf(
   item: InboxItem,
@@ -216,6 +240,8 @@ export function messageEntryOf(
   const delivery = deliveryOf(item.metadata);
   const mediaPlaceholder = mediaPlaceholderOf(item.metadata);
   const editedAt = editedAtOf(item.metadata);
+  const contact = contactOf(item.metadata);
+  const location = locationOf(item.metadata);
   const entry: MessageEntry = {
     kind: 'message',
     id: item.id,
@@ -236,6 +262,8 @@ export function messageEntryOf(
   if (delivery) entry.delivery = delivery;
   if (mediaPlaceholder) entry.mediaPlaceholder = mediaPlaceholder;
   if (editedAt) entry.editedAt = editedAt;
+  if (contact) entry.contact = contact;
+  if (location) entry.location = location;
   return entry;
 }
 

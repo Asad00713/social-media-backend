@@ -228,13 +228,63 @@ describe('WhatsAppEchoIngestService.ingest', () => {
     expectAllOutbound(d.inbox);
   });
 
-  it('stores a location echo as a note', async () => {
+  it('stores a location echo without coordinates as Location, without data', async () => {
     const d = make();
     await d.svc.ingest(
       delivery([textEcho({ type: 'location', text: undefined, location: {} })]),
     );
     expect(d.inbox.upsertDm).toHaveBeenCalledWith(
-      expect.objectContaining({ text: '📍 Location', fromMe: true }),
+      expect.objectContaining({
+        text: 'Location',
+        fromMe: true,
+        metadata: { echo: true },
+      }),
+    );
+    expectAllOutbound(d.inbox);
+  });
+
+  it('stores a location echo and a contact echo with their data', async () => {
+    const d = make();
+    await d.svc.ingest(
+      delivery([
+        textEcho({
+          id: 'wamid.L',
+          type: 'location',
+          text: undefined,
+          location: { latitude: 3, longitude: 4, address: '1 Main St' },
+        }),
+        textEcho({
+          id: 'wamid.C',
+          type: 'contacts',
+          text: undefined,
+          contacts: [{ name: { formatted_name: 'Front desk' } }],
+        }),
+      ]),
+    );
+    expect(d.inbox.upsertDm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        platformItemId: 'wamid.L',
+        text: '1 Main St',
+        metadata: {
+          echo: true,
+          location: {
+            latitude: 3,
+            longitude: 4,
+            name: null,
+            address: '1 Main St',
+          },
+        },
+      }),
+    );
+    expect(d.inbox.upsertDm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        platformItemId: 'wamid.C',
+        text: 'Front desk',
+        metadata: {
+          echo: true,
+          contact: { name: 'Front desk', phones: [], emails: [] },
+        },
+      }),
     );
     expectAllOutbound(d.inbox);
   });

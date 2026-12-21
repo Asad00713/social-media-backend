@@ -1,6 +1,7 @@
 import {
   Injectable,
   Logger,
+  Optional,
   BadRequestException,
   NotFoundException,
   ForbiddenException,
@@ -28,6 +29,9 @@ import {
   type InboxConversationKind,
 } from '../../drizzle/schema/inbox-conversations.schema';
 import { users } from '../../drizzle/schema/users.schema';
+import { dmFileRefusal } from '../lib/dm-file-limits';
+import { inboxR2KindOf } from './meta-dm-media.service';
+import { CloudflareR2Service } from '../../media/cloudflare-r2.service';
 import { workspace } from '../../drizzle/schema/workspace.schema';
 import { workspaceInvitation } from '../../drizzle/schema/workspace-invitation.schema';
 import { QUEUES } from '../../queue/queue.module';
@@ -132,6 +136,10 @@ export class ScheduledMessagesService {
     // → forwardRef on both module imports. Mirrors PostService ↔ CalendarSync.
     private readonly calendarPushSync: CalendarPushSyncService,
     private readonly realtime: InboxRealtimeService,
+    // Tells our own inbox uploads (held to our upload cap) from Library /
+    // Drive / Canva files (the platform's limit only). Optional so
+    // hand-built specs keep their 4 arguments; Nest injects it.
+    @Optional() private readonly r2?: CloudflareR2Service,
   ) {}
 
   /**
@@ -465,6 +473,23 @@ export class ScheduledMessagesService {
     }
   }
 
+  /**
+   * 400 with the send's own copy when a file is over the platform's limit or
+   * of a type it does not take: a schedule that would fail is never saved.
+   */
+  private assertFilesFit(
+    workspaceId: string,
+    platform: SupportedPlatform,
+    attachments: DmAttachmentDto[],
+  ): void {
+    for (const a of attachments) {
+      const refusal = dmFileRefusal(platform, a, {
+        uploadedAs: this.r2 ? inboxR2KindOf(this.r2, a.url, workspaceId) : null,
+      });
+      if (refusal) throw new BadRequestException(refusal);
+    }
+  }
+
   private toStoredAttachments(
     attachments: DmAttachmentDto[],
   ): ScheduledAttachment[] {
@@ -784,6 +809,7 @@ export class ScheduledMessagesService {
       threadKey,
       parentItemId: dto.parentItemId,
     });
+    this.assertFilesFit(workspaceId, target.platform, attachments);
     // A DM's reply target lives in parent_item_id, like a nested comment's parent.
     if (dto.replyToItemId) {
       target.parentItemId = await this.assertDmReplyParent(
@@ -908,6 +934,13 @@ export class ScheduledMessagesService {
         throw new BadRequestException(
           'Attachments can only be scheduled on messages',
         );
+      }
+      if (dto.attachments.length > 0) {
+        const platform = (await this.platformsOf([existing.channelId])).get(
+          existing.channelId,
+        );
+        if (!platform) throw new NotFoundException('Channel not found');
+        this.assertFilesFit(workspaceId, platform, dto.attachments);
       }
       updates.attachments = this.toStoredAttachments(dto.attachments);
     }

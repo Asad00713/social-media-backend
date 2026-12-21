@@ -1,3 +1,14 @@
+import type {
+  ContactCard,
+  SharedLocation,
+} from '../../inbox/conversations/dto/contract';
+import {
+  contactCardOf,
+  contactTextOf,
+  locationTextOf,
+  sharedLocationOf,
+} from '../../inbox/lib/dm-cards';
+
 export interface ParsedWhatsAppMedia {
   mediaId: string;
   kind: 'image' | 'video' | 'audio' | 'voice' | 'file';
@@ -16,17 +27,87 @@ export interface ParsedWhatsAppMessage {
   isText: boolean;
   /** Present for image/video/audio/voice/document/sticker messages. */
   media?: ParsedWhatsAppMedia;
-  /** Placeholder text for non-media, non-text messages (location/contacts). */
+  /** The text of a location / contacts message: the place or contact name. */
   note?: string;
+  /** A shared location; absent when its coordinates are unreadable. */
+  location?: SharedLocation;
+  /** The first shared contact; absent when it has no name. */
+  contact?: ContactCard;
   referral?: Record<string, any>;
   /** The wamid this message answers (`context.id`); absent when it answers nothing. */
   parentMessageId?: string;
 }
 
-/** Placeholder text for a non-media, non-text message we cannot render. */
-export function noteOf(type: string): string | undefined {
-  if (type === 'location') return '📍 Location';
-  if (type === 'contacts') return '👤 Contact';
+/** A location or contacts message: the text it stores and the card it carries. */
+export interface ParsedWhatsAppCard {
+  note: string;
+  location?: SharedLocation;
+  contact?: ContactCard;
+}
+
+type Rec = Record<string, unknown>;
+
+const recordOf = (v: unknown): Rec =>
+  typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Rec) : {};
+
+const filled = (v: unknown): v is string =>
+  typeof v === 'string' && v.trim() !== '';
+
+/** The name of a WhatsApp contact: `formatted_name`, else its parts joined. */
+function contactNameOf(raw: unknown): string {
+  const name = recordOf(raw);
+  if (filled(name.formatted_name)) return name.formatted_name;
+  return [name.prefix, name.first_name, name.middle_name, name.last_name]
+    .filter(filled)
+    .map((p) => p.trim())
+    .join(' ');
+}
+
+/**
+ * A WhatsApp `contacts[]` entry as a ContactCard: a phone without `phone`
+ * falls back to its `wa_id` (an international number without the '+').
+ */
+function whatsAppContactOf(raw: unknown): ContactCard | null {
+  const c = recordOf(raw);
+  const phones = Array.isArray(c.phones)
+    ? c.phones.map((item: unknown): string | undefined => {
+        const p = recordOf(item);
+        if (filled(p.phone)) return p.phone;
+        return filled(p.wa_id) ? `+${p.wa_id.trim()}` : undefined;
+      })
+    : [];
+  const emails = Array.isArray(c.emails)
+    ? c.emails.map((item: unknown): unknown => recordOf(item).email)
+    : [];
+  return contactCardOf({ name: contactNameOf(c.name), phones, emails });
+}
+
+/**
+ * The card of a `location` / `contacts` message (`msg` is the whole message),
+ * or undefined for any other type. Shared by inbound messages, echoes and
+ * history. Unreadable data keeps the message as 'Location' / 'Contact'
+ * without a card; only the first of several shared contacts is kept.
+ */
+export function cardOf(
+  type: string,
+  msg: unknown,
+): ParsedWhatsAppCard | undefined {
+  const m = recordOf(msg);
+  if (type === 'location') {
+    const location = sharedLocationOf(m.location);
+    return location
+      ? { note: locationTextOf(location), location }
+      : { note: locationTextOf(null) };
+  }
+  if (type === 'contacts') {
+    const first: unknown = Array.isArray(m.contacts)
+      ? m.contacts[0]
+      : undefined;
+    const contact = whatsAppContactOf(first);
+    return contact
+      ? { note: contactTextOf(contact), contact }
+      : { note: contactTextOf(null) };
+  }
   return undefined;
 }
 
@@ -111,7 +192,7 @@ export function parseWhatsAppMessages(payload: any): ParsedWhatsAppMessage[] {
         };
         const type = msg?.type as string | undefined;
         const mediaNode = type ? mediaOf(type, msg?.[type]) : null;
-        const note = type ? noteOf(type) : undefined;
+        const card = type ? cardOf(type, msg) : undefined;
 
         if (type === 'text' && typeof msg?.text?.body === 'string') {
           out.push({ ...base, text: String(msg.text.body), isText: true });
@@ -122,8 +203,8 @@ export function parseWhatsAppMessages(payload: any): ParsedWhatsAppMessage[] {
             isText: false,
             media: mediaNode,
           });
-        } else if (note) {
-          out.push({ ...base, text: '', isText: false, note });
+        } else if (card) {
+          out.push({ ...base, text: '', isText: false, ...card });
         }
         // else: unsupported (reaction/button/system/...) — skip
       }

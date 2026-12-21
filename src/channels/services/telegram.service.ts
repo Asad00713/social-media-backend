@@ -205,6 +205,74 @@ export class TelegramClient {
     });
   }
 
+  /**
+   * Send a phone contact. `reply` makes it a reply to that message.
+   * https://core.telegram.org/bots/api#sendcontact
+   */
+  async sendContact(
+    chatId: string | number,
+    contact: {
+      phoneNumber: string;
+      firstName: string;
+      lastName?: string;
+      /** "Additional data about the contact in the form of a vCard, 0-2048 bytes". */
+      vcard?: string;
+    },
+    reply: TgMediaSendOptions = {},
+  ): Promise<TgMessage> {
+    return this.callJson<TgMessage>('sendContact', {
+      chat_id: chatId,
+      phone_number: contact.phoneNumber,
+      first_name: contact.firstName,
+      ...(contact.lastName && { last_name: contact.lastName }),
+      ...(contact.vcard && { vcard: contact.vcard }),
+      ...(reply.replyToMessageId && {
+        reply_parameters: replyParameters(reply.replyToMessageId),
+      }),
+    });
+  }
+
+  /** A point on the map. https://core.telegram.org/bots/api#sendlocation */
+  async sendLocation(
+    chatId: string | number,
+    latitude: number,
+    longitude: number,
+    reply: TgMediaSendOptions = {},
+  ): Promise<TgMessage> {
+    return this.callJson<TgMessage>('sendLocation', {
+      chat_id: chatId,
+      latitude,
+      longitude,
+      ...(reply.replyToMessageId && {
+        reply_parameters: replyParameters(reply.replyToMessageId),
+      }),
+    });
+  }
+
+  /**
+   * A named place: title and address are both required.
+   * https://core.telegram.org/bots/api#sendvenue
+   */
+  async sendVenue(
+    chatId: string | number,
+    latitude: number,
+    longitude: number,
+    title: string,
+    address: string,
+    reply: TgMediaSendOptions = {},
+  ): Promise<TgMessage> {
+    return this.callJson<TgMessage>('sendVenue', {
+      chat_id: chatId,
+      latitude,
+      longitude,
+      title,
+      address,
+      ...(reply.replyToMessageId && {
+        reply_parameters: replyParameters(reply.replyToMessageId),
+      }),
+    });
+  }
+
   async editMessageText(
     chatId: string | number,
     messageId: number,

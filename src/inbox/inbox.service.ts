@@ -54,6 +54,19 @@ import {
   assertDmRepliesSupported,
   checkDmReplyTarget,
 } from './lib/dm-reply-target';
+import {
+  CARD_WITHOUT_FILES,
+  CARD_WITHOUT_TEXT,
+  ONE_CARD,
+  cardNotSupported,
+  dmCardMetadata,
+  type ContactCard,
+  type DmCard,
+  type SharedLocation,
+} from './lib/dm-card';
+import { dmFileRefusal } from './lib/dm-file-limits';
+import { inboxR2KindOf } from './services/meta-dm-media.service';
+import { CloudflareR2Service } from '../media/cloudflare-r2.service';
 import { InboxRealtimeService } from './conversations/services/inbox-realtime.service';
 import { ConversationSyncService } from './conversations/services/conversation-sync.service';
 import { ConversationResyncService } from './conversations/services/conversation-resync.service';
@@ -125,6 +138,12 @@ export interface SendOptions {
    * the parent long before it fires, and the message should still go out.
    */
   replyIfPresent?: boolean;
+  /**
+   * DMs only: send this contact card / location instead of text and files
+   * (WhatsApp and Telegram). Never both; never with attachments.
+   */
+  contact?: ContactCard;
+  location?: SharedLocation;
 }
 
 export interface CommentThreadSummary {
@@ -595,6 +614,10 @@ export class InboxService {
     private readonly sendLock: SendLockService,
     // Optional so hand-built specs keep their 12 arguments; Nest injects it.
     @Optional() private readonly templateImages?: TemplateImageService,
+    // Tells our own inbox uploads (held to our upload cap) from Library /
+    // Drive / Canva files (held to the platform's limit only). Optional for
+    // the same reason; without it no file is held to our cap.
+    @Optional() private readonly r2?: CloudflareR2Service,
   ) {}
 
   /**
@@ -3393,6 +3416,29 @@ export class InboxService {
   }
 
   /**
+   * The contact card or location a DM send carries, or null. 400 when it
+   * comes with another card, with files or with text: a card goes alone.
+   */
+  private dmCardOfSend(
+    text: string,
+    attachments: ReadonlyArray<unknown> | undefined,
+    opts: SendOptions,
+  ): DmCard | null {
+    const card: DmCard | null = opts.contact
+      ? { contact: opts.contact }
+      : opts.location
+        ? { location: opts.location }
+        : null;
+    if (!card) return null;
+    if (opts.contact && opts.location) throw new BadRequestException(ONE_CARD);
+    if (attachments && attachments.length > 0) {
+      throw new BadRequestException(CARD_WITHOUT_FILES);
+    }
+    if (text.trim()) throw new BadRequestException(CARD_WITHOUT_TEXT);
+    return card;
+  }
+
+  /**
    * Send a DM in an existing conversation. Looks up the channel + platform,
    * checks the reply window (FB/IG), dispatches to the platform adapter, and
    * persists our outbound row.
@@ -3425,6 +3471,18 @@ export class InboxService {
     if (opts.replyToItemId) assertDmRepliesSupported(platform);
 
     const adapter = this.dispatcher.getDm(platform);
+
+    // A card, the files' limits: refused before anything is sent, so a
+    // send never goes out in part.
+    const card = this.dmCardOfSend(text, attachments, opts);
+    if (card && !adapter.sendDmCard) throw cardNotSupported(platform, card);
+    for (const a of attachments ?? []) {
+      const refusal = dmFileRefusal(platform, a, {
+        uploadedAs: this.r2 ? inboxR2KindOf(this.r2, a.url, workspaceId) : null,
+      });
+      if (refusal) throw new BadRequestException(refusal);
+    }
+
     const channel = await this.sendStep(() =>
       this.resolveChannel(channelId, workspaceId, true),
     );
@@ -3496,15 +3554,17 @@ export class InboxService {
         const sendOpts = replyToPlatformId ? [{ replyToPlatformId }] : [];
 
         const created = await this.sendStep(() =>
-          hasAttachments
-            ? adapter.sendDmWithAttachments!(
-                channel,
-                conversationId,
-                text,
-                attachments,
-                ...sendOpts,
-              )
-            : adapter.sendDm(channel, conversationId, text, ...sendOpts),
+          card
+            ? adapter.sendDmCard!(channel, conversationId, card, ...sendOpts)
+            : hasAttachments
+              ? adapter.sendDmWithAttachments!(
+                  channel,
+                  conversationId,
+                  text,
+                  attachments,
+                  ...sendOpts,
+                )
+              : adapter.sendDm(channel, conversationId, text, ...sendOpts),
         );
         // From here on the DM is delivered (I1): no step below may fail the
         // call.
@@ -3522,6 +3582,7 @@ export class InboxService {
         const sentMeta: Record<string, unknown> = {
           ...(replyToPlatformId ? { replyChosen: true } : {}),
           ...(aliases.length > 0 ? { platformAliases: aliases } : {}),
+          ...(card ? dmCardMetadata(card) : {}),
         };
         const newRow = await this.afterDelivery('DM row write', () =>
           this.upsertDm({

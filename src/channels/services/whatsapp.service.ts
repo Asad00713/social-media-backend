@@ -4,6 +4,8 @@ import {
   metaNetworkError,
   whatsappGraphBase,
 } from './meta-graph';
+import type { ContactCard, SharedLocation } from '../../inbox/lib/dm-card';
+import { splitContactName } from '../../inbox/lib/dm-card';
 
 /** The number already has two-step verification on, and our PIN is not its PIN. */
 export const WA_ERROR_PIN_MISMATCH = 133005;
@@ -104,6 +106,116 @@ export class WhatsAppService {
       );
     }
     return { messageId: data?.messages?.[0]?.id ?? '' };
+  }
+
+  /**
+   * POST one message to `/<phone-number-id>/messages`. `contextMessageId`
+   * makes it a reply that quotes that message (valid on every message type:
+   * https://developers.facebook.com/docs/whatsapp/cloud-api/reference/messages).
+   */
+  private async sendMessage(
+    accessToken: string,
+    phoneNumberId: string,
+    toWaId: string,
+    message: Record<string, unknown>,
+    failure: string,
+    contextMessageId?: string,
+  ): Promise<{ messageId: string }> {
+    const res = await this.graphFetch(
+      `${whatsappGraphBase()}/${phoneNumberId}/messages`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          recipient_type: 'individual',
+          to: toWaId,
+          ...message,
+          ...(contextMessageId
+            ? { context: { message_id: contextMessageId } }
+            : {}),
+        }),
+      },
+    );
+    const data = (await this.graphJson(res)) as {
+      messages?: Array<{ id?: string }>;
+    } | null;
+    if (!res.ok) {
+      throw metaGraphErrorFrom(res.status, data, `${failure} (${res.status})`);
+    }
+    return { messageId: data?.messages?.[0]?.id ?? '' };
+  }
+
+  /**
+   * Send a contact card (`type: "contacts"`). `formatted_name` is the one
+   * required name field; no `wa_id`, so WhatsApp shows the card's own buttons
+   * for a number it cannot match.
+   * https://developers.facebook.com/docs/whatsapp/cloud-api/messages/contacts-messages
+   */
+  async sendContacts(
+    accessToken: string,
+    phoneNumberId: string,
+    toWaId: string,
+    contact: ContactCard,
+    contextMessageId?: string,
+  ): Promise<{ messageId: string }> {
+    const { first } = splitContactName(contact.name);
+    return this.sendMessage(
+      accessToken,
+      phoneNumberId,
+      toWaId,
+      {
+        type: 'contacts',
+        contacts: [
+          {
+            name: { formatted_name: contact.name, first_name: first },
+            phones: contact.phones.map((phone) => ({ phone, type: 'CELL' })),
+            ...(contact.emails.length > 0
+              ? {
+                  emails: contact.emails.map((email) => ({
+                    email,
+                    type: 'WORK',
+                  })),
+                }
+              : {}),
+          },
+        ],
+      },
+      'WhatsApp contact send failed',
+      contextMessageId,
+    );
+  }
+
+  /**
+   * Send a location pin (`type: "location"`); name and address are optional.
+   * https://developers.facebook.com/docs/whatsapp/cloud-api/messages/location-messages
+   */
+  async sendLocation(
+    accessToken: string,
+    phoneNumberId: string,
+    toWaId: string,
+    location: SharedLocation,
+    contextMessageId?: string,
+  ): Promise<{ messageId: string }> {
+    return this.sendMessage(
+      accessToken,
+      phoneNumberId,
+      toWaId,
+      {
+        type: 'location',
+        location: {
+          latitude: location.latitude,
+          longitude: location.longitude,
+          ...(location.name ? { name: location.name } : {}),
+          ...(location.address ? { address: location.address } : {}),
+        },
+      },
+      'WhatsApp location send failed',
+      contextMessageId,
+    );
   }
 
   /** Mark an inbound message read (blue ticks). Best-effort. */

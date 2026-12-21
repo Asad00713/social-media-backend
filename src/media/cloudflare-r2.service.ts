@@ -33,6 +33,7 @@ export interface PresignedUploadResult {
 export type R2MediaKind =
   | 'image'
   | 'voice'
+  | 'audio'
   | 'video'
   | 'file'
   | 'composer-video'
@@ -46,6 +47,10 @@ export type R2MediaKind =
 const KIND_TO_PREFIX: Record<R2MediaKind, string> = {
   image: 'inbox/images',
   voice: 'inbox/voice',
+  // An audio FILE picked from disk (a song, a recorded call), not a voice
+  // note recorded in the Inbox. Same type and size rules as `voice`; its own
+  // prefix so the two can be told apart later.
+  audio: 'inbox/audio',
   video: 'inbox/videos',
   file: 'inbox/files',
   // Composer media gets its own top-level prefix so lifecycle rules + billing
@@ -99,6 +104,7 @@ export function avatarKeyFolder(userId: string): string {
 const MAX_BYTES: Record<R2MediaKind, number> = {
   image: 10 * 1024 * 1024, // 10 MB
   voice: 25 * 1024 * 1024, // 25 MB (~25 min of opus @ 128kbps)
+  audio: 25 * 1024 * 1024, // the voice cap
   video: 100 * 1024 * 1024, // 100 MB
   file: 25 * 1024 * 1024,
   // TikTok's published Direct Post API limit is 4 GB; this matches the cap
@@ -125,6 +131,11 @@ const MAX_BYTES: Record<R2MediaKind, number> = {
   'wa-template-media': MEDIA.DOCUMENT.maxBytes,
 };
 
+/** The most bytes an upload of `kind` may have (the presign refuses more). */
+export function r2MaxBytes(kind: R2MediaKind): number {
+  return MAX_BYTES[kind];
+}
+
 /** The five types LinkedIn's Documents API takes, without parameters. */
 const DOCUMENT_MIME =
   /^application\/(pdf|msword|vnd\.ms-powerpoint|vnd\.openxmlformats-officedocument\.(presentationml\.presentation|wordprocessingml\.document))$/i;
@@ -134,9 +145,11 @@ const DOCUMENT_MIME =
 // including codec params, so the bare-type regexes would reject every voice
 // upload. The full Content-Type is still passed to R2 verbatim — the suffix
 // only matters for the allow-check.
+const VOICE_MIME = /^audio\/(webm|ogg|mp4|mpeg|wav|aac|x-m4a)(;.*)?$/i;
 const ALLOWED_MIME: Record<R2MediaKind, RegExp> = {
   image: /^image\/(jpeg|png|gif|webp|heic)(;.*)?$/i,
-  voice: /^audio\/(webm|ogg|mp4|mpeg|wav|aac|x-m4a)(;.*)?$/i,
+  voice: VOICE_MIME,
+  audio: VOICE_MIME,
   video: /^video\/(mp4|webm|quicktime)(;.*)?$/i,
   file: /.*/,
   'composer-video': /^video\/(mp4|webm|quicktime)(;.*)?$/i,

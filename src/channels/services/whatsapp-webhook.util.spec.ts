@@ -183,15 +183,112 @@ describe('parseWhatsAppMessages — media', () => {
     expect(m.media?.kind).toBe('video');
   });
 
-  it('emits a note for location and contacts', () => {
+  it('parses a location: its data, and its name as the note', () => {
     const [loc] = parseWhatsAppMessages(
+      wrap({
+        type: 'location',
+        location: {
+          latitude: 37.4847,
+          longitude: -122.1477,
+          name: 'Philz Coffee',
+          address: '101 Forest Ave, Palo Alto',
+          url: 'https://philzcoffee.com',
+        },
+      }),
+    );
+    expect(loc.isText).toBe(false);
+    expect(loc.note).toBe('Philz Coffee');
+    expect(loc.location).toEqual({
+      latitude: 37.4847,
+      longitude: -122.1477,
+      name: 'Philz Coffee',
+      address: '101 Forest Ave, Palo Alto',
+    });
+  });
+
+  it('a location without a name reads its address, else Location', () => {
+    const [byAddress] = parseWhatsAppMessages(
+      wrap({
+        type: 'location',
+        location: { latitude: 1, longitude: 2, address: '12 Elm St' },
+      }),
+    );
+    expect(byAddress.note).toBe('12 Elm St');
+    const [bare] = parseWhatsAppMessages(
       wrap({ type: 'location', location: { latitude: 1, longitude: 2 } }),
     );
-    expect(loc.note).toBe('📍 Location');
-    const [con] = parseWhatsAppMessages(
-      wrap({ type: 'contacts', contacts: [{ name: { formatted_name: 'X' } }] }),
+    expect(bare.note).toBe('Location');
+    expect(bare.location).toEqual({
+      latitude: 1,
+      longitude: 2,
+      name: null,
+      address: null,
+    });
+  });
+
+  it('a location without coordinates keeps the message, without a location', () => {
+    const [junk] = parseWhatsAppMessages(
+      wrap({ type: 'location', location: { name: 'Somewhere' } }),
     );
-    expect(con.note).toBe('👤 Contact');
+    expect(junk.note).toBe('Location');
+    expect(junk).not.toHaveProperty('location');
+    const [missing] = parseWhatsAppMessages(wrap({ type: 'location' }));
+    expect(missing.note).toBe('Location');
+    expect(missing).not.toHaveProperty('location');
+  });
+
+  it('parses the first shared contact: name, phones and emails', () => {
+    const [con] = parseWhatsAppMessages(
+      wrap({
+        type: 'contacts',
+        contacts: [
+          {
+            name: { formatted_name: 'Barbara J. Johnson', first_name: 'B' },
+            phones: [
+              {
+                phone: '+1 (940) 555-1234',
+                wa_id: '19405551234',
+                type: 'HOME',
+              },
+              { wa_id: '16505550000' },
+            ],
+            emails: [{ email: 'bjohnson@example.com', type: 'WORK' }],
+          },
+          { name: { formatted_name: 'Second' } },
+        ],
+      }),
+    );
+    expect(con.note).toBe('Barbara J. Johnson');
+    expect(con.contact).toEqual({
+      name: 'Barbara J. Johnson',
+      // A phone without `phone` falls back to its wa_id.
+      phones: ['+19405551234', '+16505550000'],
+      emails: ['bjohnson@example.com'],
+    });
+  });
+
+  it('a contact without formatted_name is named from its parts', () => {
+    const [con] = parseWhatsAppMessages(
+      wrap({
+        type: 'contacts',
+        contacts: [{ name: { first_name: 'Ana', last_name: 'Diaz' } }],
+      }),
+    );
+    expect(con.note).toBe('Ana Diaz');
+    expect(con.contact).toEqual({ name: 'Ana Diaz', phones: [], emails: [] });
+  });
+
+  it('a contact without a name keeps the message as Contact, without a card', () => {
+    for (const contacts of [
+      [{ phones: [{ phone: '+16505551234' }] }],
+      [],
+      'junk',
+      undefined,
+    ]) {
+      const [con] = parseWhatsAppMessages(wrap({ type: 'contacts', contacts }));
+      expect(con.note).toBe('Contact');
+      expect(con).not.toHaveProperty('contact');
+    }
   });
 
   it('skips unsupported types (e.g. reaction)', () => {

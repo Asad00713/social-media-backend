@@ -10,6 +10,7 @@ import type {
   DmAttachmentInput,
   DmSendOptions,
 } from './inbox-adapter.interface';
+import { dmCardText, type DmCard } from '../lib/dm-card';
 
 const WINDOW_MS = 24 * 60 * 60 * 1000;
 
@@ -157,6 +158,45 @@ export class WhatsAppDmAdapter implements PlatformDmAdapter {
       text,
       platformCreatedAt: new Date(),
       ...(aliases.length > 0 ? { platformAliasIds: aliases } : {}),
+    };
+  }
+
+  /**
+   * Send a contact card or a location pin. Like any send it is valid only
+   * inside the 24-hour window, and a reply quotes the chosen message.
+   */
+  async sendDmCard(
+    channel: ResolvedChannel,
+    conversationId: string,
+    card: DmCard,
+    opts?: DmSendOptions,
+  ): Promise<CreatedDm> {
+    const phoneNumberId = String(
+      channel.metadata?.phoneNumberId ?? channel.platformAccountId,
+    );
+    const toWaId = conversationId.slice(conversationId.lastIndexOf(':') + 1);
+    const reply = contextArg(opts?.replyToPlatformId);
+    const { messageId } =
+      'contact' in card
+        ? await this.whatsapp.sendContacts(
+            channel.accessToken,
+            phoneNumberId,
+            toWaId,
+            card.contact,
+            ...reply,
+          )
+        : await this.whatsapp.sendLocation(
+            channel.accessToken,
+            phoneNumberId,
+            toWaId,
+            card.location,
+            ...reply,
+          );
+    return {
+      conversationId,
+      platformItemId: messageId,
+      text: dmCardText(card),
+      platformCreatedAt: new Date(),
     };
   }
 

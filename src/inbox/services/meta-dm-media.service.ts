@@ -66,6 +66,7 @@ const KEPT_TYPES: ReadonlySet<string> = new Set([
 const INBOX_R2_KINDS: readonly R2MediaKind[] = [
   'image',
   'voice',
+  'audio',
   'video',
   'file',
 ];
@@ -100,13 +101,27 @@ export function metaWebhookAttachments(message: unknown): MetaDmAttachment[] {
   return out;
 }
 
+/**
+ * The inbox R2 kind whose folder holds `url` (an upload through our inbox
+ * presign, of this workspace), or null when it is not one of ours.
+ */
+export function inboxR2KindOf(
+  r2: CloudflareR2Service,
+  url: string,
+  workspaceId: string,
+): R2MediaKind | null {
+  return (
+    INBOX_R2_KINDS.find((k) => r2.isOwnPublicUrl(url, k, workspaceId)) ?? null
+  );
+}
+
 /** True when `url` is already one of our own R2 inbox objects. */
 export function isOnOurR2(
   r2: CloudflareR2Service,
   url: string,
   workspaceId: string,
 ): boolean {
-  return INBOX_R2_KINDS.some((k) => r2.isOwnPublicUrl(url, k, workspaceId));
+  return inboxR2KindOf(r2, url, workspaceId) !== null;
 }
 
 /**

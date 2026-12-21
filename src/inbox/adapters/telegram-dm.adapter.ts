@@ -14,7 +14,59 @@ import type {
   DmAttachmentInput,
   DmSendOptions,
 } from './inbox-adapter.interface';
-import type { TgMediaSendOptions } from '../../channels/services/telegram.service';
+import type {
+  TgMediaSendOptions,
+  TgMessage,
+} from '../../channels/services/telegram.service';
+import {
+  dmCardText,
+  splitContactName,
+  type ContactCard,
+  type DmCard,
+} from '../lib/dm-card';
+
+/** sendContact's `vcard`: "0-2048 bytes". */
+const VCARD_MAX_BYTES = 2048;
+
+/** A vCard 3.0 text value: backslash, comma, semicolon and newlines escaped (RFC 2426 §4). */
+function vcardText(v: string): string {
+  return v
+    .replace(/\\/g, '\\\\')
+    .replace(/,/g, '\\,')
+    .replace(/;/g, '\\;')
+    .replace(/\r\n|\r|\n/g, '\\n');
+}
+
+/**
+ * The whole card as a vCard 3.0 for sendContact, so the customer gets every
+ * phone and email we store, not only the first phone. Over Telegram's 2048
+ * bytes, phones / emails are dropped from the end until it fits; undefined
+ * when even the bare name does not.
+ */
+export function telegramContactVcard(contact: ContactCard): string | undefined {
+  const { first, last } = splitContactName(contact.name);
+  const head = [
+    'BEGIN:VCARD',
+    'VERSION:3.0',
+    `N:${vcardText(last ?? '')};${vcardText(first)};;;`,
+    `FN:${vcardText(contact.name.trim())}`,
+  ];
+  const entries = [
+    ...contact.phones.map((p) => `TEL;TYPE=CELL:${vcardText(p)}`),
+    ...contact.emails.map((e) => `EMAIL;TYPE=INTERNET:${vcardText(e)}`),
+  ];
+  for (let n = entries.length; n >= 0; n--) {
+    const vcard = [...head, ...entries.slice(0, n), 'END:VCARD'].join('\r\n');
+    if (Buffer.byteLength(vcard, 'utf8') <= VCARD_MAX_BYTES) return vcard;
+  }
+  return undefined;
+}
+
+/** Coordinates as a venue's address line: "24.8607, 67.0011". */
+function coordinatesText(latitude: number, longitude: number): string {
+  const round = (n: number) => String(Number(n.toFixed(6)));
+  return `${round(latitude)}, ${round(longitude)}`;
+}
 
 /** Telegram message ids are numbers; anything else replies to nothing. */
 function replyOptions(opts?: DmSendOptions): TgMediaSendOptions | null {
@@ -184,6 +236,63 @@ export class TelegramDmAdapter implements PlatformDmAdapter {
       text,
       platformCreatedAt: new Date(lastDate * 1000),
       ...(aliases.length > 0 ? { platformAliasIds: aliases } : {}),
+    };
+  }
+
+  /**
+   * Send a contact (its first phone as `phone_number`, the name split on the
+   * first space, and the whole card as a vCard) or a location: a venue when
+   * it has a name or an address (sendVenue requires both: a missing one is
+   * filled from what there is, the address line by the coordinates), else a
+   * plain pin.
+   */
+  async sendDmCard(
+    channel: ResolvedChannel,
+    conversationId: string,
+    card: DmCard,
+    opts?: DmSendOptions,
+  ): Promise<CreatedDm> {
+    const client = this.telegram.forToken(channel.accessToken);
+    const reply = replyOptions(opts);
+    const replyArg: [] | [TgMediaSendOptions] = reply ? [reply] : [];
+    let sent: TgMessage;
+    if ('contact' in card) {
+      const { first, last } = splitContactName(card.contact.name);
+      const vcard = telegramContactVcard(card.contact);
+      sent = await client.sendContact(
+        conversationId,
+        {
+          phoneNumber: card.contact.phones[0],
+          firstName: first,
+          ...(last ? { lastName: last } : {}),
+          ...(vcard ? { vcard } : {}),
+        },
+        ...replyArg,
+      );
+    } else {
+      const { latitude, longitude, name, address } = card.location;
+      const title = name || address;
+      sent = title
+        ? await client.sendVenue(
+            conversationId,
+            latitude,
+            longitude,
+            title,
+            name && address ? address : coordinatesText(latitude, longitude),
+            ...replyArg,
+          )
+        : await client.sendLocation(
+            conversationId,
+            latitude,
+            longitude,
+            ...replyArg,
+          );
+    }
+    return {
+      conversationId,
+      platformItemId: String(sent.message_id),
+      text: dmCardText(card),
+      platformCreatedAt: new Date(sent.date * 1000),
     };
   }
 

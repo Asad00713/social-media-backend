@@ -222,13 +222,84 @@ describe('WhatsAppIngestService.ingest', () => {
     );
   });
 
-  it('stores a placeholder note for location', async () => {
+  it('stores a location with its data on metadata.location', async () => {
     const d = makeDeps();
     await build(d).ingest(
-      wrap({ type: 'location', location: { latitude: 1, longitude: 2 } }),
+      wrap({
+        type: 'location',
+        location: { latitude: 1, longitude: 2, name: 'Cafe Uno' },
+      }),
+    );
+    expect(d.inbox.upsertDm).toHaveBeenCalledTimes(1);
+    expect(d.inbox.upsertDm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: 'Cafe Uno',
+        metadata: {
+          location: {
+            latitude: 1,
+            longitude: 2,
+            name: 'Cafe Uno',
+            address: null,
+          },
+        },
+      }),
+    );
+  });
+
+  it('stores a contact card on metadata.contact', async () => {
+    const d = makeDeps();
+    await build(d).ingest(
+      wrap({
+        type: 'contacts',
+        contacts: [
+          {
+            name: { formatted_name: 'Ana Diaz' },
+            phones: [{ phone: '+1 650 555 1234' }],
+          },
+        ],
+      }),
     );
     expect(d.inbox.upsertDm).toHaveBeenCalledWith(
-      expect.objectContaining({ text: '📍 Location' }),
+      expect.objectContaining({
+        text: 'Ana Diaz',
+        metadata: {
+          contact: { name: 'Ana Diaz', phones: ['+16505551234'], emails: [] },
+        },
+      }),
+    );
+  });
+
+  it('a junk location or contact is still stored, as Location / Contact without data', async () => {
+    const d = makeDeps();
+    await build(d).ingest(
+      wrap({ type: 'location', location: { latitude: 1 } }),
+    );
+    await build(d).ingest(wrap({ type: 'contacts', contacts: [{}] }));
+    const [[loc], [con]] = d.inbox.upsertDm.mock.calls as [
+      { text: string; metadata?: unknown },
+    ][];
+    expect(loc.text).toBe('Location');
+    expect(loc.metadata).toBeUndefined();
+    expect(con.text).toBe('Contact');
+    expect(con.metadata).toBeUndefined();
+  });
+
+  it('a location keeps the referral next to it', async () => {
+    const d = makeDeps();
+    await build(d).ingest(
+      wrap({
+        type: 'location',
+        location: { latitude: 1, longitude: 2 },
+        referral: { source_id: 'ad1' },
+      }),
+    );
+    expect(d.inbox.upsertDm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        metadata: {
+          referral: { source_id: 'ad1' },
+          location: { latitude: 1, longitude: 2, name: null, address: null },
+        },
+      }),
     );
   });
 
