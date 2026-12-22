@@ -235,6 +235,56 @@ describe('TelegramIngestProcessor locations and contacts', () => {
   });
 });
 
+describe('TelegramIngestProcessor message ids are per chat', () => {
+  // Telegram numbers messages per chat, and inbox_items is unique on
+  // (channel_id, platform_item_id): a bare message_id lets chat B's 5
+  // overwrite chat A's 5 on the same bot.
+  const idsOf = (inbox: { upsertDm: jest.Mock }) =>
+    (
+      inbox.upsertDm.mock.calls as [
+        {
+          conversationId: string;
+          platformItemId: string;
+          platformParentId: string | null;
+        },
+      ][]
+    ).map(([row]) => row);
+
+  it('two chats on one bot, each sending message 5, store two distinct platform ids', async () => {
+    const { proc, inbox } = setup();
+    await run(proc, { message_id: 5, chat: { id: 100, type: 'private' } });
+    dbResults.push([CHANNEL]);
+    await run(proc, { message_id: 5, chat: { id: 200, type: 'private' } });
+    const [a, b] = idsOf(inbox);
+    expect(a).toMatchObject({ conversationId: '100', platformItemId: '100:5' });
+    expect(b).toMatchObject({ conversationId: '200', platformItemId: '200:5' });
+    expect(a.platformItemId).not.toBe(b.platformItemId);
+  });
+
+  it('a reply is qualified by the same chat; a group chat id keeps its minus sign', async () => {
+    const { proc, inbox } = setup();
+    await run(proc, {
+      message_id: 8,
+      chat: { id: -1001234, type: 'supergroup' },
+      text: 'yes',
+      reply_to_message: {
+        message_id: 3,
+        date: 1766299000,
+        chat: { id: -1001234, type: 'supergroup' },
+      },
+    });
+    const [row] = idsOf(inbox);
+    expect(row.platformItemId).toBe('-1001234:8');
+    expect(row.platformParentId).toBe('-1001234:3');
+  });
+
+  it('a message that replies to nothing has no parent', async () => {
+    const { proc, inbox } = setup();
+    await run(proc, { text: 'hi' });
+    expect(idsOf(inbox)[0].platformParentId).toBeNull();
+  });
+});
+
 describe('TelegramIngestProcessor edits and reactions', () => {
   function setupFull() {
     dbResults.length = 0;
@@ -286,11 +336,11 @@ describe('TelegramIngestProcessor edits and reactions', () => {
     expect(inbox.editDmByPlatformItemId).toHaveBeenCalledWith({
       workspaceId: 'ws',
       channelId: 7,
-      platformItemId: '42',
+      platformItemId: '5:42',
       text: 'resolved:fixed typo',
       editedAt: new Date(1766300100 * 1000),
     });
-    expect(reactions.notifyChanged).toHaveBeenCalledWith(7, '42');
+    expect(reactions.notifyChanged).toHaveBeenCalledWith(7, '5:42');
     expect(inbox.upsertDm).not.toHaveBeenCalled();
   });
 
@@ -356,7 +406,7 @@ describe('TelegramIngestProcessor edits and reactions', () => {
     );
     expect(reactions.applyReaction).toHaveBeenCalledWith({
       channelId: 7,
-      targetPlatformItemId: '42',
+      targetPlatformItemId: '5:42',
       actorKey: '11',
       emoji: '🔥',
       conversationId: '5',
@@ -387,5 +437,38 @@ describe('TelegramIngestProcessor edits and reactions', () => {
     const b = setupFull();
     await runUpdate(b.proc, reaction({ user: undefined }));
     expect(b.reactions.applyReaction).not.toHaveBeenCalled();
+  });
+
+  it('an edit and a reaction in a group chat look up the chat-qualified id', async () => {
+    const group = { id: -1001234, type: 'supergroup' };
+    const a = setupFull();
+    dbResults.push([{ id: 'row' }]);
+    await runUpdate(a.proc, edited({ message_id: 5, chat: group }));
+    expect(a.inbox.editDmByPlatformItemId).toHaveBeenCalledWith(
+      expect.objectContaining({ platformItemId: '-1001234:5' }),
+    );
+    expect(a.reactions.notifyChanged).toHaveBeenCalledWith(7, '-1001234:5');
+
+    const b = setupFull();
+    await runUpdate(b.proc, reaction({ message_id: 5, chat: group }));
+    expect(b.reactions.applyReaction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        targetPlatformItemId: '-1001234:5',
+        conversationId: '-1001234',
+      }),
+    );
+  });
+
+  it('the same message id in two chats targets two different messages', async () => {
+    const a = setupFull();
+    await runUpdate(a.proc, reaction({ message_id: 5, chat: { id: 100 } }));
+    dbResults.push([CHANNEL]);
+    await runUpdate(a.proc, reaction({ message_id: 5, chat: { id: 200 } }));
+    const targets = (
+      a.reactions.applyReaction.mock.calls as unknown as [
+        { targetPlatformItemId: string },
+      ][]
+    ).map(([i]) => i.targetPlatformItemId);
+    expect(targets).toEqual(['100:5', '200:5']);
   });
 });

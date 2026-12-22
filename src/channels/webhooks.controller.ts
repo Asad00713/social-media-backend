@@ -1192,7 +1192,7 @@ export class WebhooksController {
       );
       throw new HttpException('Forbidden', HttpStatus.FORBIDDEN);
     }
-    // The ingest itself is idempotent (it upserts on `message_id`), so this
+    // The ingest itself is idempotent (it upserts on `chat:message_id`), so this
     // is not correctness - it stops a replayed update doing the work, and the
     // profile fetches inside it, a second time.
     await this.telegramQueue.add(

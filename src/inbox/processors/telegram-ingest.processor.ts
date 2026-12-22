@@ -27,6 +27,7 @@ import {
   locationTextOf,
   sharedLocationOf,
 } from '../lib/dm-cards';
+import { telegramItemId } from '../lib/telegram-item-id';
 
 /**
  * The Bot API fields of a shared location, venue or contact
@@ -215,7 +216,8 @@ export class TelegramIngestProcessor extends WorkerHost {
   /**
    * A user's reaction changed. Telegram sends the whole new list; we keep one
    * emoji per user, so the first emoji of it, or a removal when none is left.
-   * Message ids repeat across chats, so the chat scopes the lookup.
+   * Message ids repeat across chats: the stored id is chat-qualified, and
+   * the chat scopes the lookup too.
    */
   private async applyReaction(
     channelId: number,
@@ -228,7 +230,7 @@ export class TelegramIngestProcessor extends WorkerHost {
     if (chatId == null || messageId == null || actor == null) return;
     await this.reactions.applyReaction({
       channelId,
-      targetPlatformItemId: String(messageId),
+      targetPlatformItemId: telegramItemId(chatId, messageId),
       // Telegram sends no update for a bot's own reactions; just in case.
       actorKey: Number(actor) === botId ? 'me' : String(actor),
       emoji: telegramReactionEmojiOf(r.new_reaction),
@@ -239,7 +241,8 @@ export class TelegramIngestProcessor extends WorkerHost {
   /**
    * A message the user edited: the stored text is replaced (and `editedAt`
    * stamped) and an open chat refetches. Only a message we hold in THIS chat
-   * (ids repeat across chats), and only a text or caption edit: a live
+   * (ids repeat across chats, so the stored id is chat-qualified), and only
+   * a text or caption edit: a live
    * location sends an `edited_message` on every move and has no text.
    */
   private async applyEdit(
@@ -250,7 +253,7 @@ export class TelegramIngestProcessor extends WorkerHost {
   ): Promise<void> {
     const raw = message.text ?? message.caption;
     if (typeof raw !== 'string') return;
-    const platformItemId = String(message.message_id);
+    const platformItemId = telegramItemId(message.chat.id, message.message_id);
     const [held] = await db
       .select({ id: inboxItems.id })
       .from(inboxItems)
@@ -441,9 +444,11 @@ export class TelegramIngestProcessor extends WorkerHost {
       channelId: channel.id,
       platform: 'telegram',
       conversationId: chatIdStr,
-      platformItemId: String(message.message_id),
+      // Chat-qualified: Telegram numbers messages per chat. A reply_to_message
+      // is always in the same chat (another chat's is an external_reply).
+      platformItemId: telegramItemId(chatIdStr, message.message_id),
       platformParentId: message.reply_to_message
-        ? String(message.reply_to_message.message_id)
+        ? telegramItemId(chatIdStr, message.reply_to_message.message_id)
         : null,
       authorPlatformId: from ? String(from.id) : null,
       authorHandle: from?.username ?? null,
