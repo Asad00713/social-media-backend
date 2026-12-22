@@ -59,6 +59,18 @@ class MastodonStatusRefusedError extends BadRequestException {
   }
 }
 
+/** `mention` (lower-cased, with its @) appears in `text` as a whole handle, not inside a longer one. */
+function mentionIn(text: string, mention: string): boolean {
+  let at = text.indexOf(mention);
+  while (at !== -1) {
+    const before = at === 0 ? '' : text[at - 1];
+    const after = text[at + mention.length] ?? '';
+    if (!/[\w@.]/.test(before) && !/[\w@-]/.test(after)) return true;
+    at = text.indexOf(mention, at + 1);
+  }
+  return false;
+}
+
 async function mastodonFetch(
   url: string,
   init: PublicRequestInit = {},
@@ -1585,6 +1597,63 @@ export class MastodonService {
       text: this.toDisplayText(data.content ?? statusBody),
       platformCreatedAt: new Date(data.created_at),
     };
+  }
+
+  /**
+   * Edit the text of a direct message we sent (PUT /api/v1/statuses/:id,
+   * Mastodon 3.5+). A DM reaches only the accounts it @-mentions, and the
+   * stored text has those mentions stripped, so the new text goes out behind
+   * the mentions the status has now (read from it first); one already typed
+   * into the new text is not repeated. The edit endpoint takes no
+   * visibility, so the status stays direct. A content warning is sent back
+   * unchanged, since an edit without `spoiler_text` clears it.
+   * https://docs.joinmastodon.org/methods/statuses/#edit
+   */
+  async editDirectMessage(
+    channel: ResolvedChannel,
+    statusId: string,
+    text: string,
+  ): Promise<void> {
+    const instanceUrl = this.getInstanceFromChannel(channel);
+    const url = `${instanceUrl}/api/v1/statuses/${encodeURIComponent(statusId)}`;
+    const headers = { Authorization: `Bearer ${channel.accessToken}` };
+
+    const current = await mastodonFetch(url, { method: 'GET', headers });
+    if (!current.ok) {
+      const errorData = await current.text();
+      this.logger.error(`Failed to read Mastodon DM to edit: ${errorData}`);
+      throw new BadRequestException(
+        `Failed to edit Mastodon direct message: ${current.status} ${errorData}`,
+      );
+    }
+    const status = (await current.json()) as {
+      spoiler_text?: string;
+      mentions?: Array<{ acct?: string; username?: string }>;
+    };
+
+    const typed = text.toLowerCase();
+    const mentions = (status.mentions ?? [])
+      .map((m) => m.acct || m.username)
+      .filter((acct): acct is string => !!acct)
+      .map((acct) => `@${acct}`)
+      .filter((mention) => !mentionIn(typed, mention.toLowerCase()))
+      .join(' ');
+
+    const response = await mastodonFetch(url, {
+      method: 'PUT',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        status: `${mentions} ${text}`.trim(),
+        ...(status.spoiler_text ? { spoiler_text: status.spoiler_text } : {}),
+      }),
+    });
+    if (!response.ok) {
+      const errorData = await response.text();
+      this.logger.error(`Failed to edit Mastodon DM: ${errorData}`);
+      throw new BadRequestException(
+        `Failed to edit Mastodon direct message: ${response.status} ${errorData}`,
+      );
+    }
   }
 
   /**

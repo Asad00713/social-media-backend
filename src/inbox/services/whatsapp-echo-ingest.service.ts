@@ -3,7 +3,12 @@ import { InboxService } from '../inbox.service';
 import { WhatsAppMediaRehostService } from './whatsapp-media-rehost.service';
 import { WhatsAppMessageEditsService } from './whatsapp-message-edits.service';
 import {
+  InboxReactionsService,
+  OUR_REACTION_KEY,
+} from './inbox-reactions.service';
+import {
   parseEchoes,
+  parseEchoReactions,
   splitWhatsAppChanges,
 } from '../../channels/services/whatsapp-coexistence-webhook.util';
 
@@ -11,8 +16,8 @@ import {
  * `smb_message_echoes`: what the business sent from the Business app on the
  * phone. Each one is stored as OUR message: `fromMe: true`, written by no
  * teammate (`authoredByUserId: null`), authored by the channel itself, as a
- * message sent from Schedura is. An echo is never stored as inbound. Edits
- * and deletions in the same delivery change existing rows only.
+ * message sent from Schedura is. An echo is never stored as inbound. Edits,
+ * deletions and reactions in the same delivery change existing rows only.
  */
 @Injectable()
 export class WhatsAppEchoIngestService {
@@ -22,6 +27,7 @@ export class WhatsAppEchoIngestService {
     private readonly inbox: InboxService,
     private readonly rehost: WhatsAppMediaRehostService,
     private readonly edits: WhatsAppMessageEditsService,
+    private readonly reactions: InboxReactionsService,
   ) {}
 
   async ingest(payload: unknown): Promise<void> {
@@ -99,6 +105,16 @@ export class WhatsAppEchoIngestService {
       }
 
       await this.edits.apply(change);
+
+      // The business reacting on the phone is our reaction.
+      for (const r of parseEchoReactions(change)) {
+        await this.reactions.applyReaction({
+          channelId: channel.id,
+          targetPlatformItemId: r.targetId,
+          actorKey: OUR_REACTION_KEY,
+          emoji: r.emoji,
+        });
+      }
     }
   }
 }

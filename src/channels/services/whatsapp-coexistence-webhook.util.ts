@@ -6,7 +6,9 @@ import {
   cardOf,
   contextIdOf,
   mediaOf,
+  reactionOf,
   type ParsedWhatsAppMedia,
+  type WhatsAppReactionNode,
 } from './whatsapp-webhook.util';
 
 /**
@@ -206,6 +208,35 @@ export function parseEchoes(change: WhatsAppChange): ParsedEcho[] {
     } else if (card) {
       out.push({ ...base, text: '', isText: false, ...card });
     }
+  }
+  return out;
+}
+
+// ---- reactions the business made in the app --------------------------------
+
+/** A reaction the business set or removed in the WhatsApp Business app. */
+export interface ParsedEchoReaction extends WhatsAppReactionNode {
+  phoneNumberId: string;
+}
+
+/**
+ * `reaction` echoes: the business reacted on the phone. Theirs is ours, so
+ * the inbox stores it under the actor key 'me'. Meta's echo reference lists
+ * the same `reaction` node as an inbound message; read defensively all the
+ * same, and drop an echo that has no target.
+ */
+export function parseEchoReactions(
+  change: WhatsAppChange,
+): ParsedEchoReaction[] {
+  const out: ParsedEchoReaction[] = [];
+  if (change.field !== 'smb_message_echoes' || !change.phoneNumberId) {
+    return out;
+  }
+  const value: unknown = change.value;
+  const echoes: unknown = isRecord(value) ? value.message_echoes : undefined;
+  for (const echo of arrayOf(echoes)) {
+    const node = reactionOf(echo);
+    if (node) out.push({ ...node, phoneNumberId: change.phoneNumberId });
   }
   return out;
 }

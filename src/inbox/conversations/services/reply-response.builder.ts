@@ -95,6 +95,35 @@ export class ReplyResponseBuilder {
     return { entry, row: await this.rowOf(workspaceId, item) };
   }
 
+  /**
+   * A DM that changed in place (edited, reacted to): its entry as the
+   * timeline shows it, with its own author as `sentBy` (not the caller, who
+   * may only have reacted). No row: a reaction does not change the list.
+   */
+  async entryOfDm(workspaceId: string, item: InboxItem): Promise<MessageEntry> {
+    const [sentBy, replyTo] = await Promise.all([
+      item.authoredByUserId
+        ? this.inbox.userRefOf(item.authoredByUserId)
+        : Promise.resolve(null),
+      loadDmReplyTo(this.db, workspaceId, item),
+    ]);
+    const entry = messageEntryOf(item, sentBy, this.canDeleteDm(item));
+    if (replyTo !== undefined) entry.replyTo = replyTo;
+    return entry;
+  }
+
+  /** `{ entry, row }` of an edited DM: an edit of the last message changes the preview. */
+  async forUpdatedDm(
+    workspaceId: string,
+    item: InboxItem,
+  ): Promise<{ entry: MessageEntry; row: ConversationRow | null }> {
+    const [entry, row] = await Promise.all([
+      this.entryOfDm(workspaceId, item),
+      this.rowOf(workspaceId, item),
+    ]);
+    return { entry, row };
+  }
+
   /** Our own message can be deleted where the platform has a DM delete call. */
   private canDeleteDm(item: InboxItem): boolean {
     if (!item.fromMe) return false;

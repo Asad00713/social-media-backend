@@ -18,7 +18,7 @@ import { createHash } from 'node:crypto';
  * |---|---|
  * | inbox comments and DMs | yes — unique upsert on `(channelId, platformItemId)` |
  * | WhatsApp ingest | yes — goes through `upsertDm` |
- * | Telegram inbox | yes — same upsert, keyed on `message_id` |
+ * | Telegram inbox | yes — same upsert, keyed on `chat_id:message_id` |
  * | Meta Ads `leadgen` | yes — `onConflictDoNothing()` on `meta_leadgen_id` |
  * | Slack events | yes — `jobId: payload.event_id` |
  * | **Maestro bridge** | **no** |

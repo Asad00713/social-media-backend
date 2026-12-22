@@ -82,12 +82,14 @@ function make(found: unknown = channel) {
     }),
   };
   const edits = { apply: jest.fn().mockResolvedValue(undefined) };
+  const reactions = { applyReaction: jest.fn().mockResolvedValue(true) };
   const svc = new WhatsAppEchoIngestService(
     inbox as any,
     rehost as any,
     edits as any,
+    reactions as any,
   );
-  return { inbox, rehost, edits, svc };
+  return { inbox, rehost, edits, reactions, svc };
 }
 
 /** Review focus 2: nothing the echo service writes is ever inbound or teammate-authored. */
@@ -407,5 +409,45 @@ describe('WhatsAppEchoIngestService.ingest — reply context', () => {
     expect((d.inbox.upsertDm.mock.calls[0] as unknown[])[0]).not.toHaveProperty(
       'platformParentId',
     );
+  });
+});
+
+describe('WhatsAppEchoIngestService — reactions', () => {
+  it('a reaction the business made in the app is ours (actor "me"), never a row', async () => {
+    const d = make();
+    await d.svc.ingest(
+      delivery([
+        textEcho({
+          type: 'reaction',
+          text: undefined,
+          reaction: { message_id: 'wamid.T', emoji: '🙏' },
+        }),
+        textEcho({
+          id: 'wamid.E2',
+          type: 'reaction',
+          text: undefined,
+          reaction: { message_id: 'wamid.T2' },
+        }),
+      ]),
+    );
+    expect(d.inbox.upsertDm).not.toHaveBeenCalled();
+    expect(d.reactions.applyReaction.mock.calls).toEqual([
+      [
+        {
+          channelId: 7,
+          targetPlatformItemId: 'wamid.T',
+          actorKey: 'me',
+          emoji: '🙏',
+        },
+      ],
+      [
+        {
+          channelId: 7,
+          targetPlatformItemId: 'wamid.T2',
+          actorKey: 'me',
+          emoji: null,
+        },
+      ],
+    ]);
   });
 });

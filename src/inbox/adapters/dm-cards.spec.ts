@@ -301,7 +301,7 @@ describe('TelegramDmAdapter.sendDmCard', () => {
     );
     expect(out).toEqual({
       conversationId: '42',
-      platformItemId: '77',
+      platformItemId: '42:77',
       text: 'Sara Khan Ali',
       platformCreatedAt: new Date(1_700_000_000_000),
     });

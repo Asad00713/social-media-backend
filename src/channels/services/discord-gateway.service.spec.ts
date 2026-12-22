@@ -1,6 +1,9 @@
 import { Logger } from '@nestjs/common';
-import { Events } from 'discord.js';
-import { DiscordGatewayService } from './discord-gateway.service';
+import { Client, Events, GatewayIntentBits } from 'discord.js';
+import {
+  DiscordGatewayService,
+  toRawReaction,
+} from './discord-gateway.service';
 
 /** The fake discord.js Client of the latest test: records listeners. */
 const fakeClient = {
@@ -321,5 +324,121 @@ describe('DiscordGatewayService.onModuleInit', () => {
         'Discord gateway shard 0 disconnected (code 4014)',
       ),
     );
+  });
+});
+
+describe('Discord reactions', () => {
+  const BOT = 'bot-1';
+  const packet = (t: string, d: Record<string, unknown> = {}) => ({
+    t,
+    d: {
+      user_id: 'u1',
+      channel_id: 'c1',
+      message_id: 'm1',
+      guild_id: 'g1',
+      emoji: { id: null, name: '👍' },
+      ...d,
+    },
+  });
+
+  it('reads an add and a remove', () => {
+    expect(toRawReaction(packet('MESSAGE_REACTION_ADD'), BOT)).toEqual({
+      id: 'm1',
+      channel_id: 'c1',
+      guild_id: 'g1',
+      user_id: 'u1',
+      is_self: false,
+      emoji: '👍',
+      action: 'add',
+    });
+    expect(
+      toRawReaction(
+        packet('MESSAGE_REACTION_REMOVE', { guild_id: undefined }),
+        BOT,
+      ),
+    ).toEqual({
+      id: 'm1',
+      channel_id: 'c1',
+      user_id: 'u1',
+      is_self: false,
+      emoji: '👍',
+      action: 'remove',
+    });
+  });
+
+  it("marks our bot's own reaction", () => {
+    expect(
+      toRawReaction(packet('MESSAGE_REACTION_ADD', { user_id: BOT }), BOT)
+        ?.is_self,
+    ).toBe(true);
+    // Before ClientReady the bot id is unknown: never "self".
+    expect(
+      toRawReaction(packet('MESSAGE_REACTION_ADD', { user_id: '' }), '')
+        ?.is_self ?? false,
+    ).toBe(false);
+  });
+
+  it('skips custom emoji, other events and junk', () => {
+    for (const p of [
+      packet('MESSAGE_REACTION_ADD', { emoji: { id: '123', name: 'party' } }),
+      packet('MESSAGE_REACTION_ADD', { emoji: { id: null, name: '' } }),
+      packet('MESSAGE_REACTION_ADD', { emoji: null }),
+      packet('MESSAGE_REACTION_ADD', { message_id: 5 }),
+      packet('MESSAGE_REACTION_REMOVE_ALL'),
+      packet('MESSAGE_CREATE'),
+      { t: 'MESSAGE_REACTION_ADD', d: null },
+      null,
+      'x',
+    ]) {
+      expect(toRawReaction(p, BOT)).toBeNull();
+    }
+  });
+
+  it('forwards a reaction to the ingest queue, and nothing else', async () => {
+    const queue = { add: jest.fn(() => Promise.resolve()) };
+    const svc = new DiscordGatewayService(queue as any);
+    await svc.forwardReaction(packet('MESSAGE_REACTION_ADD'));
+    await svc.forwardReaction({ t: 'TYPING_START', d: {} });
+    expect(queue.add).toHaveBeenCalledTimes(1);
+    expect(queue.add).toHaveBeenCalledWith(
+      'reaction',
+      {
+        type: 'reaction',
+        message: expect.objectContaining({
+          id: 'm1',
+          action: 'add',
+        }) as unknown,
+      },
+      { removeOnComplete: true, removeOnFail: 50 },
+    );
+  });
+
+  it('asks for the two reaction intents and listens to raw dispatches', async () => {
+    const env = process.env.DISCORD_GATEWAY_ENABLED;
+    process.env.DISCORD_GATEWAY_ENABLED = 'true';
+    fakeClient.handlers.clear();
+    fakeClient.login.mockReset().mockResolvedValueOnce('token');
+    jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+    try {
+      const svc = new DiscordGatewayService(null as any);
+      await svc.onModuleInit();
+      const calls = (Client as unknown as jest.Mock).mock.calls as unknown[][];
+      const opts = calls[calls.length - 1][0] as {
+        intents: number[];
+      };
+      expect(opts.intents).toEqual(
+        expect.arrayContaining([
+          GatewayIntentBits.GuildMessageReactions,
+          GatewayIntentBits.DirectMessageReactions,
+        ]),
+      );
+      // Still no privileged intent unless asked for.
+      expect(opts.intents).not.toContain(GatewayIntentBits.MessageContent);
+      expect(fakeClient.handlers.has(Events.Raw)).toBe(true);
+    } finally {
+      if (env === undefined) delete process.env.DISCORD_GATEWAY_ENABLED;
+      else process.env.DISCORD_GATEWAY_ENABLED = env;
+      jest.restoreAllMocks();
+    }
   });
 });

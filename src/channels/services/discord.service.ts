@@ -33,6 +33,18 @@ export function readInboxChannelIds(metadata: unknown): string[] {
 }
 
 /**
+ * An emoji as the reaction routes take it, before encoding: a custom one
+ * (`<:name:id>`, `<a:name:id>` or `name:id`) as `name:id`, a Unicode one as
+ * is. discord.js' `Routes` URL-encodes every argument that is not already
+ * URL-safe (as `Message#react` relies on), so encoding here would double it.
+ */
+export function discordReactionEmoji(emoji: string): string {
+  const custom = /^<?a?:?([\w~]+):(\d+)>?$/.exec(emoji.trim());
+  if (custom) return `${custom[1]}:${custom[2]}`;
+  return emoji;
+}
+
+/**
  * Discord REST client (uses the single shared bot token). Handles the OUTBOUND
  * surface for the Discord inbox: create/delete messages, fetch user profiles,
  * download attachments, and the bot-invite OAuth code exchange.
@@ -141,6 +153,42 @@ export class DiscordService {
   async deleteMessage(channelId: string, messageId: string): Promise<boolean> {
     await this.rest.delete(Routes.channelMessage(channelId, messageId));
     return true;
+  }
+
+  /**
+   * Add (`on`) or remove the bot's own reaction. The emoji goes in the path
+   * URL-encoded ("or the request will fail with 10014: Unknown Emoji"), which
+   * `Routes` does; a custom emoji as `name:id`.
+   * https://discord.com/developers/docs/resources/message#create-reaction
+   * https://discord.com/developers/docs/resources/message#delete-own-reaction
+   */
+  async setOwnReaction(
+    channelId: string,
+    messageId: string,
+    emoji: string,
+    on: boolean,
+  ): Promise<void> {
+    const route = Routes.channelMessageOwnReaction(
+      channelId,
+      messageId,
+      discordReactionEmoji(emoji),
+    );
+    if (on) await this.rest.put(route);
+    else await this.rest.delete(route);
+  }
+
+  /**
+   * Replace the content of a message the bot authored (only the author may).
+   * https://discord.com/developers/docs/resources/message#edit-message
+   */
+  async editMessage(
+    channelId: string,
+    messageId: string,
+    content: string,
+  ): Promise<void> {
+    await this.rest.patch(Routes.channelMessage(channelId, messageId), {
+      body: { content },
+    });
   }
 
   /** Open (or fetch the existing) DM channel with a user. Used by the `/ask`

@@ -149,7 +149,7 @@ describe('Telegram voice notes', () => {
       'audio/ogg',
       'listen',
     );
-    expect(res.platformItemId).toBe('7');
+    expect(res.platformItemId).toBe('42:7');
   });
 });
 

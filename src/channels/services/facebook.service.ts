@@ -2351,6 +2351,38 @@ export class FacebookService {
     return true;
   }
 
+  /**
+   * Set the Page's reaction on a Messenger message (`sender_action: react`),
+   * or remove it (`unreact`, payload with the message id only) when `emoji`
+   * is null. Repeating `react` with another emoji replaces ours.
+   * https://developers.facebook.com/docs/messenger-platform/send-messages/sender-actions
+   */
+  async setMessengerReaction(
+    pageAccessToken: string,
+    recipientPsid: string,
+    messageId: string,
+    emoji: string | null,
+  ): Promise<void> {
+    const url = new URL(`${this.graphApiUrl}/me/messages`);
+    url.searchParams.set('access_token', pageAccessToken);
+    const res = await fetch(url.toString(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        recipient: { id: recipientPsid },
+        sender_action: emoji ? 'react' : 'unreact',
+        payload: emoji
+          ? { message_id: messageId, reaction: emoji }
+          : { message_id: messageId },
+      }),
+    });
+    if (!res.ok) {
+      const err = await res.text();
+      this.logger.error(`Messenger reaction failed: ${err}`);
+      throw new Error(`Messenger reaction failed: ${res.status} ${err}`);
+    }
+  }
+
   async sendMessengerMessage(
     pageId: string,
     pageAccessToken: string,

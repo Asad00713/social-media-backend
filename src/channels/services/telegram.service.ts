@@ -176,11 +176,16 @@ export class TelegramClient {
     return this.callJson<true>('setWebhook', {
       url,
       secret_token: secretToken,
+      // `message_reaction` must be named explicitly: an empty list (and the
+      // default) leaves it out. Kept by Telegram until the next setWebhook,
+      // so only bots connected after it was added receive reactions.
+      // https://core.telegram.org/bots/api#setwebhook
       allowed_updates: [
         'message',
         'edited_message',
         'callback_query',
         'my_chat_member',
+        'message_reaction',
       ],
     });
   }
@@ -273,6 +278,25 @@ export class TelegramClient {
     });
   }
 
+  /**
+   * Set the bot's reaction on a message, replacing the one it had; `null`
+   * removes it (an empty list). A bot sets at most one reaction, and only
+   * from the emoji Telegram allows (anything else is REACTION_INVALID).
+   * https://core.telegram.org/bots/api#setmessagereaction
+   */
+  async setMessageReaction(
+    chatId: string | number,
+    messageId: number,
+    emoji: string | null,
+  ): Promise<true> {
+    return this.callJson<true>('setMessageReaction', {
+      chat_id: chatId,
+      message_id: messageId,
+      reaction: emoji ? [{ type: 'emoji', emoji }] : [],
+    });
+  }
+
+  /** Replace a text message's text. https://core.telegram.org/bots/api#editmessagetext */
   async editMessageText(
     chatId: string | number,
     messageId: number,

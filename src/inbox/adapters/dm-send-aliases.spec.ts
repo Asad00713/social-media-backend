@@ -120,8 +120,9 @@ describe('Telegram', () => {
       'look',
       [photo(1), photo(2), photo(3)],
     );
-    expect(out.platformItemId).toBe('13');
-    expect(out.platformAliasIds).toEqual(['11', '12']);
+    // Chat-qualified: Telegram numbers messages per chat.
+    expect(out.platformItemId).toBe('42:13');
+    expect(out.platformAliasIds).toEqual(['42:11', '42:12']);
   });
 
   it('one photo: no aliases key', async () => {

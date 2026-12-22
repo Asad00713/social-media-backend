@@ -59,11 +59,73 @@ interface RawDiscordMessage {
   timestamp: string;
 }
 
+/** A reaction added or removed, forwarded to the ingest queue. */
+export interface RawDiscordReaction {
+  /** The message reacted to. */
+  id: string;
+  channel_id: string;
+  guild_id?: string;
+  /** Who reacted. */
+  user_id: string;
+  /** True when our bot reacted (a reaction sent from the inbox, echoed). */
+  is_self: boolean;
+  /** The unicode emoji. */
+  emoji: string;
+  action: 'add' | 'remove';
+}
+
+const REACTION_EVENTS: Record<string, RawDiscordReaction['action']> = {
+  MESSAGE_REACTION_ADD: 'add',
+  MESSAGE_REACTION_REMOVE: 'remove',
+};
+
+/**
+ * A gateway dispatch as a reaction to forward, or null for anything else.
+ * Read from the raw packet, not discord.js's `messageReactionAdd`: that one
+ * fires for an uncached message only with the Message partial, and turning
+ * that partial on would also change how every uncached message update and
+ * delete arrives. A custom server emoji (`emoji.id` set) is skipped: the
+ * inbox cannot draw it, and `<:name:id>` text would show as a raw code.
+ * Docs: discord.com/developers/docs/events/gateway-events#message-reaction-add
+ */
+export function toRawReaction(
+  packet: unknown,
+  botUserId: string,
+): RawDiscordReaction | null {
+  if (typeof packet !== 'object' || packet === null) return null;
+  const { t, d } = packet as { t?: unknown; d?: unknown };
+  const action = typeof t === 'string' ? REACTION_EVENTS[t] : undefined;
+  if (!action || typeof d !== 'object' || d === null) return null;
+  const data = d as Record<string, unknown>;
+  const emoji = (data.emoji ?? {}) as { id?: unknown; name?: unknown };
+  if (emoji.id != null) return null;
+  const { message_id, channel_id, user_id, guild_id } = data;
+  if (
+    typeof emoji.name !== 'string' ||
+    emoji.name === '' ||
+    typeof message_id !== 'string' ||
+    typeof channel_id !== 'string' ||
+    typeof user_id !== 'string'
+  ) {
+    return null;
+  }
+  return {
+    id: message_id,
+    channel_id,
+    ...(typeof guild_id === 'string' ? { guild_id } : {}),
+    user_id,
+    is_self: botUserId !== '' && user_id === botUserId,
+    emoji: emoji.name,
+    action,
+  };
+}
+
 /**
  * Owns the single persistent Discord Gateway (WebSocket) connection for the
  * whole platform. discord.js manages heartbeat / resume / reconnect internally.
  *
- * Receives MESSAGE_CREATE / UPDATE / DELETE, filters to DMs + bot @mentions
+ * Receives MESSAGE_CREATE / UPDATE / DELETE and MESSAGE_REACTION_ADD /
+ * REMOVE, filters messages to DMs + bot @mentions
  * (every guild message with DISCORD_INGEST_CHANNEL_MESSAGES=true), and enqueues
  * a normalized payload to DISCORD_INGEST. Which channels a workspace keeps is
  * decided by the ingest processor. It never touches the DB, which keeps it thin
@@ -124,6 +186,9 @@ export class DiscordGatewayService implements OnModuleInit, OnModuleDestroy {
       GatewayIntentBits.Guilds,
       GatewayIntentBits.GuildMessages,
       GatewayIntentBits.DirectMessages,
+      // Reactions on messages in the inbox. Not privileged: no Portal toggle.
+      GatewayIntentBits.GuildMessageReactions,
+      GatewayIntentBits.DirectMessageReactions,
     ];
     if (this.ingestChannelMessages) {
       intents.push(GatewayIntentBits.MessageContent);
@@ -161,6 +226,9 @@ export class DiscordGatewayService implements OnModuleInit, OnModuleDestroy {
     });
     this.client.on(Events.MessageDelete, (m) => {
       void this.forwardDelete(m);
+    });
+    this.client.on(Events.Raw, (packet: unknown) => {
+      void this.forwardReaction(packet);
     });
     this.client.on(Events.InteractionCreate, (i) => {
       void this.handleInteraction(i);
@@ -307,6 +375,22 @@ export class DiscordGatewayService implements OnModuleInit, OnModuleDestroy {
       );
     } catch (err) {
       this.logger.error(`Failed to forward Discord delete: ${String(err)}`);
+    }
+  }
+
+  /** A reaction add / remove, for any message: the ingest changes only the
+   *  rows it holds. Public for tests. */
+  async forwardReaction(packet: unknown): Promise<void> {
+    try {
+      const reaction = toRawReaction(packet, this.botUserId);
+      if (!reaction) return;
+      await this.queue.add(
+        'reaction',
+        { type: 'reaction', message: reaction },
+        { removeOnComplete: true, removeOnFail: 50 },
+      );
+    } catch (err) {
+      this.logger.error(`Failed to forward Discord reaction: ${String(err)}`);
     }
   }
 

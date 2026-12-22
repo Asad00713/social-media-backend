@@ -107,6 +107,16 @@ export class MastodonDmAdapter implements PlatformDmAdapter {
     );
   }
 
+  /** Edit our DM's text; its recipients' mentions are kept (see the service). */
+  async editDm(
+    channel: ResolvedChannel,
+    _conversationId: string,
+    platformItemId: string,
+    text: string,
+  ): Promise<void> {
+    await this.mastodonService.editDirectMessage(channel, platformItemId, text);
+  }
+
   // Mastodon DMs are statuses (visibility=direct) — same delete endpoint
   // as regular statuses.
   async deleteDm(

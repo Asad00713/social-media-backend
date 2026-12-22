@@ -252,4 +252,60 @@ describe('ReplyResponseBuilder', () => {
       expect(b.entry).not.toHaveProperty('replyTo');
     });
   });
+
+  describe('an edited or reacted-to DM', () => {
+    const DM = item({
+      type: 'dm',
+      platform: 'telegram',
+      platformItemId: '42',
+      platformPostId: null,
+      platformParentId: null,
+      conversationId: 'conv',
+      threadKey: '7:conv',
+      authoredByUserId: 'u-author',
+      metadata: {
+        editedAt: '2026-12-22T10:00:00.000Z',
+        reactions: { me: '👍' },
+      },
+    } as Partial<InboxItem>);
+
+    it('entryOfDm: its own author as sentBy, reactions, canEdit, and no row', async () => {
+      const c = build({ canDeleteDm: true });
+      c.inbox.userRefOf.mockResolvedValue({
+        id: 'u-author',
+        name: 'Ali',
+        avatarUrl: null,
+      });
+      const entry = await c.builder.entryOfDm(WS, DM);
+      expect(c.inbox.userRefOf).toHaveBeenCalledWith('u-author');
+      expect(entry).toMatchObject({
+        id: 'item-1',
+        sentBy: { id: 'u-author', name: 'Ali' },
+        canDelete: true,
+        canEdit: true,
+        editedAt: '2026-12-22T10:00:00.000Z',
+        reactions: [{ emoji: '👍', count: 1, isMine: true }],
+      });
+      expect(c.presenter.loadRowByThreadKey).not.toHaveBeenCalled();
+    });
+
+    it('entryOfDm: an inbound message has no sentBy', async () => {
+      const c = build();
+      const entry = await c.builder.entryOfDm(
+        WS,
+        item({ ...DM, fromMe: false, authoredByUserId: null }),
+      );
+      expect(c.inbox.userRefOf).not.toHaveBeenCalled();
+      expect(entry.sentBy).toBeNull();
+      expect(entry).not.toHaveProperty('canEdit');
+    });
+
+    it('forUpdatedDm returns the entry and the row', async () => {
+      const c = build();
+      const out = await c.builder.forUpdatedDm(WS, DM);
+      expect(out.entry).toMatchObject({ id: 'item-1', canEdit: true });
+      expect(c.presenter.loadRowByThreadKey).toHaveBeenCalledWith(WS, '7:conv');
+      expect(out.row).toEqual({ id: 'conv-1' });
+    });
+  });
 });

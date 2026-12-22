@@ -2,7 +2,9 @@ import {
   contextIdOf,
   mediaOf,
   parseWhatsAppMessages,
+  parseWhatsAppReactions,
   parseWhatsAppStatuses,
+  reactionOf,
 } from './whatsapp-webhook.util';
 
 const payload = {
@@ -679,5 +681,121 @@ describe('parseWhatsAppStatuses', () => {
     ]) {
       expect(parseWhatsAppStatuses(junk)).toEqual([]);
     }
+  });
+});
+
+describe('parseWhatsAppReactions', () => {
+  const delivery = (messages: unknown[], phoneNumberId: unknown = '1010') => ({
+    object: 'whatsapp_business_account',
+    entry: [
+      {
+        id: 'WABA',
+        changes: [
+          {
+            field: 'messages',
+            value: {
+              metadata: { phone_number_id: phoneNumberId },
+              contacts: [{ profile: { name: 'Asad' }, wa_id: '15551234567' }],
+              messages,
+            },
+          },
+        ],
+      },
+    ],
+  });
+  const reaction = (reactionNode: unknown, over: object = {}) => ({
+    from: '15551234567',
+    id: 'wamid.R1',
+    timestamp: '1719400000',
+    type: 'reaction',
+    reaction: reactionNode,
+    ...over,
+  });
+
+  it('reads a reaction: its target, emoji and sender', () => {
+    expect(
+      parseWhatsAppReactions(
+        delivery([reaction({ message_id: 'wamid.T', emoji: '👍' })]),
+      ),
+    ).toEqual([
+      {
+        phoneNumberId: '1010',
+        from: '15551234567',
+        messageId: 'wamid.R1',
+        targetId: 'wamid.T',
+        emoji: '👍',
+      },
+    ]);
+  });
+
+  it('keeps the "U+..." text as sent (the inbox turns it into the character)', () => {
+    const [r] = parseWhatsAppReactions(
+      delivery([reaction({ message_id: 'wamid.T', emoji: 'U+1F44D' })]),
+    );
+    expect(r.emoji).toBe('U+1F44D');
+  });
+
+  it('a removal has no emoji key → emoji null', () => {
+    const [r] = parseWhatsAppReactions(
+      delivery([reaction({ message_id: 'wamid.T' })]),
+    );
+    expect(r).toMatchObject({ targetId: 'wamid.T', emoji: null });
+    const [blank] = parseWhatsAppReactions(
+      delivery([reaction({ message_id: 'wamid.T', emoji: '' })]),
+    );
+    expect(blank.emoji).toBeNull();
+  });
+
+  it('falls back to the BSUID when there is no phone', () => {
+    const [r] = parseWhatsAppReactions(
+      delivery([
+        reaction(
+          { message_id: 'wamid.T', emoji: '😂' },
+          { from: undefined, from_user_id: 'US.123' },
+        ),
+      ]),
+    );
+    expect(r.from).toBe('US.123');
+  });
+
+  it('drops junk: no target, a non-text emoji, no sender, no number, other types', () => {
+    expect(
+      parseWhatsAppReactions(
+        delivery([
+          reaction({ emoji: '👍' }),
+          reaction({ message_id: '', emoji: '👍' }),
+          reaction({ message_id: 'wamid.T', emoji: 42 }),
+          reaction('not an object'),
+          reaction(null),
+          reaction({ message_id: 'wamid.T', emoji: '👍' }, { from: '' }),
+          { type: 'text', text: { body: 'hi' }, from: '1', id: 'w' },
+          null,
+          'junk',
+        ]),
+      ),
+    ).toEqual([]);
+    expect(
+      parseWhatsAppReactions(
+        delivery([reaction({ message_id: 'wamid.T', emoji: '👍' })], ''),
+      ),
+    ).toEqual([]);
+    for (const junk of [null, undefined, {}, { object: 'page' }, 'x', 3]) {
+      expect(parseWhatsAppReactions(junk)).toEqual([]);
+    }
+  });
+
+  it('stays out of parseWhatsAppMessages, so a reaction never becomes a row (or a Maestro turn)', () => {
+    expect(
+      parseWhatsAppMessages(
+        delivery([reaction({ message_id: 'wamid.T', emoji: '👍' })]),
+      ),
+    ).toEqual([]);
+  });
+
+  it('reactionOf ignores every other message type', () => {
+    expect(reactionOf({ type: 'text', reaction: { message_id: 'x' } })).toBe(
+      null,
+    );
+    expect(reactionOf(undefined)).toBeNull();
   });
 });

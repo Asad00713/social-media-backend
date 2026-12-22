@@ -7,11 +7,17 @@ import { db } from '../../drizzle/db';
 import { inboxItems, socialMediaChannels } from '../../drizzle/schema';
 import { QUEUES } from '../../queue/queue.module';
 import { InboxService } from '../inbox.service';
+import {
+  InboxReactionsService,
+  OUR_REACTION_KEY,
+} from '../services/inbox-reactions.service';
 import { DiscordService } from '../../channels/services/discord.service';
 import { CloudflareR2Service } from '../../media/cloudflare-r2.service';
 import type { R2MediaKind } from '../../media/cloudflare-r2.service';
 import { pickDmRows } from './discord-dm-routing';
 import { keepsGuildMessage } from './discord-inbox-filter';
+
+type DiscordJobType = 'create' | 'update' | 'delete' | 'ask' | 'reaction';
 
 /** How long a delete that found no message waits before its one retry. The
  *  create it raced may still be rehosting attachments (concurrency 5). */
@@ -47,6 +53,7 @@ function editedAtOf(v: unknown): Date {
  *     update of a message never stored upserts it like a create.
  *   - `delete` → soft-delete the matching row.
  *   - `ask` → the /ask slash command, threaded as a DM.
+ *   - `reaction` → set / clear the reacting user's emoji on a stored message.
  *
  * A guild message reaches a workspace only when its row chose the channel (or
  * the thread's parent), or the message mentions the bot ({@link keepsGuildMessage}).
@@ -65,14 +72,19 @@ export class DiscordIngestProcessor extends WorkerHost {
     private readonly discord: DiscordService,
     private readonly r2: CloudflareR2Service,
     @InjectQueue(QUEUES.DISCORD_INGEST) private readonly queue: Queue,
+    private readonly reactions: InboxReactionsService,
   ) {
     super();
   }
 
   async process(
-    job: Job<{ type: 'create' | 'update' | 'delete' | 'ask'; message: any }>,
+    job: Job<{ type: DiscordJobType; message: any }>,
   ): Promise<void> {
     const { type, message: msg } = job.data;
+    if (type === 'reaction') {
+      await this.applyReaction(msg);
+      return;
+    }
 
     // During process(), attemptsMade counts only the attempts that already
     // failed, so this run is the last when one more reaches the limit.
@@ -121,6 +133,38 @@ export class DiscordIngestProcessor extends WorkerHost {
     // later, so a message deleted on Discord does not stay in the inbox.
     if (type === 'delete' && missed && !retried) {
       await this.requeueDelete(msg);
+    }
+  }
+
+  /**
+   * A reaction added or removed on Discord. Only rows already stored change,
+   * so every live row of the server (or, in a DM, every row holding the
+   * conversation) is offered it; the channel filter is not needed. One
+   * emoji per user: a removal clears it only while it is still that emoji,
+   * so removing an older one keeps the newer one shown. A reaction our bot
+   * made (from the inbox) is 'me'.
+   */
+  private async applyReaction(msg: {
+    id?: string;
+    channel_id?: string;
+    guild_id?: string;
+    user_id?: string;
+    is_self?: boolean;
+    emoji?: string;
+    action?: 'add' | 'remove';
+  }): Promise<void> {
+    if (!msg.id || !msg.channel_id || !msg.user_id || !msg.emoji) return;
+    const rows = await this.resolveChannels(msg, 'reaction');
+    const actorKey = msg.is_self === true ? OUR_REACTION_KEY : msg.user_id;
+    for (const channel of rows) {
+      await this.reactions.applyReaction({
+        channelId: channel.id,
+        targetPlatformItemId: msg.id,
+        actorKey,
+        emoji: msg.action === 'remove' ? null : msg.emoji,
+        ...(msg.action === 'remove' ? { onlyIfCurrent: msg.emoji } : {}),
+        conversationId: msg.channel_id,
+      });
     }
   }
 
@@ -276,7 +320,7 @@ export class DiscordIngestProcessor extends WorkerHost {
    *  {@link resolveDmChannels}. */
   private async resolveChannels(
     msg: { guild_id?: string; channel_id?: string; author?: { id?: string } },
-    type: 'create' | 'update' | 'delete' | 'ask',
+    type: DiscordJobType,
     lastTry = true,
   ) {
     if (msg.guild_id) {
@@ -312,7 +356,7 @@ export class DiscordIngestProcessor extends WorkerHost {
    */
   private async resolveDmChannels(
     msg: { channel_id?: string; author?: { id?: string } },
-    type: 'create' | 'update' | 'delete' | 'ask',
+    type: DiscordJobType,
     lastTry: boolean,
   ) {
     const rows = await db
@@ -336,8 +380,10 @@ export class DiscordIngestProcessor extends WorkerHost {
       );
     const holding = new Set(holdingRes.map((r) => r.channelId));
 
+    // A delete or a reaction carries no author (a reaction's user is not the
+    // message's author): only the rows holding the conversation.
     const authorId = msg.author?.id;
-    if (type === 'delete' || !authorId) {
+    if (type === 'delete' || type === 'reaction' || !authorId) {
       return rows.filter((r) => holding.has(r.id));
     }
 

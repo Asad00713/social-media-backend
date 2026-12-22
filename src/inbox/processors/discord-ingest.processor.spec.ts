@@ -84,6 +84,7 @@ describe('DiscordIngestProcessor delete that beats its create', () => {
       {} as never,
       {} as never,
       queue as never,
+      {} as never,
     );
     jest
       .spyOn(
@@ -156,6 +157,7 @@ describe('DiscordIngestProcessor guild-less DM routing', () => {
       discord as never,
       {} as never,
       queue as never,
+      {} as never,
     );
     return { proc, inbox, discord, queue };
   };
@@ -317,6 +319,7 @@ describe('DiscordIngestProcessor guild channels chosen for the inbox', () => {
       discord as never,
       r2 as never,
       { add: jest.fn() } as never,
+      {} as never,
     );
     return { proc, inbox, discord, r2 };
   };
@@ -538,5 +541,113 @@ describe('DiscordIngestProcessor guild channels chosen for the inbox', () => {
         editedAt: expect.any(Date) as unknown,
       }),
     );
+  });
+});
+
+describe('DiscordIngestProcessor reactions', () => {
+  const setup = () => {
+    dbResults.length = 0;
+    const reactions = { applyReaction: jest.fn(() => Promise.resolve(true)) };
+    const discord = { isGuildMember: jest.fn(() => Promise.resolve(true)) };
+    const proc = new DiscordIngestProcessor(
+      {} as never,
+      discord as never,
+      {} as never,
+      { add: jest.fn() } as never,
+      reactions as never,
+    );
+    return { proc, reactions, discord };
+  };
+  const run = (proc: DiscordIngestProcessor, message: object) =>
+    proc.process({ data: { type: 'reaction', message } } as never);
+  const REACTION = {
+    id: 'm1',
+    channel_id: 'c1',
+    guild_id: 'g1',
+    user_id: 'u1',
+    is_self: false,
+    emoji: '👍',
+    action: 'add',
+  };
+
+  it('an add lands on every live row of the server, under the user id', async () => {
+    const { proc, reactions } = setup();
+    dbResults.push([
+      { id: 7, workspaceId: 'w1', metadata: { channelIds: ['other'] } },
+      { id: 8, workspaceId: 'w2', metadata: null },
+    ]);
+    await run(proc, REACTION);
+    expect(reactions.applyReaction.mock.calls).toEqual([
+      [
+        {
+          channelId: 7,
+          targetPlatformItemId: 'm1',
+          actorKey: 'u1',
+          emoji: '👍',
+          conversationId: 'c1',
+        },
+      ],
+      [
+        {
+          channelId: 8,
+          targetPlatformItemId: 'm1',
+          actorKey: 'u1',
+          emoji: '👍',
+          conversationId: 'c1',
+        },
+      ],
+    ]);
+  });
+
+  it('a remove clears theirs only while it is still that emoji', async () => {
+    const { proc, reactions } = setup();
+    dbResults.push([{ id: 7, workspaceId: 'w1' }]);
+    await run(proc, { ...REACTION, action: 'remove' });
+    expect(reactions.applyReaction).toHaveBeenCalledWith({
+      channelId: 7,
+      targetPlatformItemId: 'm1',
+      actorKey: 'u1',
+      emoji: null,
+      onlyIfCurrent: '👍',
+      conversationId: 'c1',
+    });
+  });
+
+  it("our bot's reaction is 'me'", async () => {
+    const { proc, reactions } = setup();
+    dbResults.push([{ id: 7, workspaceId: 'w1' }]);
+    await run(proc, { ...REACTION, user_id: 'bot', is_self: true });
+    expect(reactions.applyReaction).toHaveBeenCalledWith(
+      expect.objectContaining({ actorKey: 'me' }),
+    );
+  });
+
+  it('a DM reaction goes only to the rows holding the conversation, with no membership check', async () => {
+    const { proc, reactions, discord } = setup();
+    dbResults.push(
+      [
+        { id: 7, workspaceId: 'w1', platformAccountId: 'g1' },
+        { id: 8, workspaceId: 'w2', platformAccountId: 'g2' },
+      ],
+      [{ channelId: 8 }],
+    );
+    await run(proc, { ...REACTION, guild_id: undefined });
+    expect(discord.isGuildMember).not.toHaveBeenCalled();
+    expect(reactions.applyReaction).toHaveBeenCalledTimes(1);
+    expect(reactions.applyReaction).toHaveBeenCalledWith(
+      expect.objectContaining({ channelId: 8 }),
+    );
+  });
+
+  it('a reaction missing its message, user or emoji does nothing', async () => {
+    const { proc, reactions } = setup();
+    for (const bad of [
+      { ...REACTION, id: undefined },
+      { ...REACTION, user_id: '' },
+      { ...REACTION, emoji: undefined },
+    ]) {
+      await run(proc, bad);
+    }
+    expect(reactions.applyReaction).not.toHaveBeenCalled();
   });
 });

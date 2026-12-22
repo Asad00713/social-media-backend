@@ -24,6 +24,11 @@ import {
   type ContactCard,
   type DmCard,
 } from '../lib/dm-card';
+import {
+  parseTelegramItemId,
+  telegramItemId,
+  telegramMessageId,
+} from '../lib/telegram-item-id';
 
 /** sendContact's `vcard`: "0-2048 bytes". */
 const VCARD_MAX_BYTES = 2048;
@@ -68,12 +73,18 @@ function coordinatesText(latitude: number, longitude: number): string {
   return `${round(latitude)}, ${round(longitude)}`;
 }
 
-/** Telegram message ids are numbers; anything else replies to nothing. */
-function replyOptions(opts?: DmSendOptions): TgMediaSendOptions | null {
-  const id = Number(opts?.replyToPlatformId);
-  return opts?.replyToPlatformId && Number.isInteger(id) && id > 0
-    ? { replyToMessageId: id }
-    : null;
+/**
+ * The reply to send in chat `chatId`. The parent is a stored platform id
+ * (`chat:message`, or a bare legacy message id); an unreadable one replies to
+ * nothing, as before, and one of another chat is a 400 before any call.
+ */
+function replyOptions(
+  chatId: string,
+  opts?: DmSendOptions,
+): TgMediaSendOptions | null {
+  const parent = opts?.replyToPlatformId;
+  if (!parent || !parseTelegramItemId(parent)) return null;
+  return { replyToMessageId: telegramMessageId(parent, chatId) };
 }
 
 /** Telegram DM adapter. Bot API limitations baked in:
@@ -109,13 +120,13 @@ export class TelegramDmAdapter implements PlatformDmAdapter {
     opts?: DmSendOptions,
   ): Promise<CreatedDm> {
     const client = this.telegram.forToken(channel.accessToken);
-    const reply = replyOptions(opts);
+    const reply = replyOptions(conversationId, opts);
     const res = reply
       ? await client.sendMessage(conversationId, text, reply)
       : await client.sendMessage(conversationId, text);
     return {
       conversationId,
-      platformItemId: String(res.message_id),
+      platformItemId: telegramItemId(conversationId, res.message_id),
       text,
       platformCreatedAt: new Date(res.date * 1000),
     };
@@ -132,11 +143,11 @@ export class TelegramDmAdapter implements PlatformDmAdapter {
       return this.sendDm(channel, conversationId, text, opts);
     }
     // A reply quotes from the first upload only; the rest are not replies.
-    const reply = replyOptions(opts);
+    const reply = replyOptions(conversationId, opts);
 
     const client = this.telegram.forToken(channel.accessToken);
+    // Chat-qualified, like every stored Telegram id: ids repeat across chats.
     const sentIds: string[] = [];
-    let lastMessageId = 0;
     let lastDate = Math.floor(Date.now() / 1000);
     let successCount = 0;
 
@@ -166,7 +177,7 @@ export class TelegramDmAdapter implements PlatformDmAdapter {
       const replyArg: [] | [TgMediaSendOptions] =
         i === 0 && reply ? [reply] : [];
 
-      let sent;
+      let sent: TgMessage;
       switch (att.kind) {
         case 'image':
           sent = await client.sendPhoto(
@@ -222,8 +233,7 @@ export class TelegramDmAdapter implements PlatformDmAdapter {
           );
           break;
       }
-      lastMessageId = sent.message_id;
-      sentIds.push(String(lastMessageId));
+      sentIds.push(telegramItemId(conversationId, sent.message_id));
       lastDate = sent.date;
       successCount++;
     }
@@ -232,7 +242,7 @@ export class TelegramDmAdapter implements PlatformDmAdapter {
     const aliases = sentIds.slice(0, -1);
     return {
       conversationId,
-      platformItemId: String(lastMessageId),
+      platformItemId: sentIds[sentIds.length - 1],
       text,
       platformCreatedAt: new Date(lastDate * 1000),
       ...(aliases.length > 0 ? { platformAliasIds: aliases } : {}),
@@ -253,7 +263,7 @@ export class TelegramDmAdapter implements PlatformDmAdapter {
     opts?: DmSendOptions,
   ): Promise<CreatedDm> {
     const client = this.telegram.forToken(channel.accessToken);
-    const reply = replyOptions(opts);
+    const reply = replyOptions(conversationId, opts);
     const replyArg: [] | [TgMediaSendOptions] = reply ? [reply] : [];
     let sent: TgMessage;
     if ('contact' in card) {
@@ -290,7 +300,7 @@ export class TelegramDmAdapter implements PlatformDmAdapter {
     }
     return {
       conversationId,
-      platformItemId: String(sent.message_id),
+      platformItemId: telegramItemId(conversationId, sent.message_id),
       text: dmCardText(card),
       platformCreatedAt: new Date(sent.date * 1000),
     };
@@ -314,8 +324,47 @@ export class TelegramDmAdapter implements PlatformDmAdapter {
     platformItemId: string,
   ): Promise<boolean> {
     const client = this.telegram.forToken(channel.accessToken);
-    await client.deleteMessage(conversationId, Number(platformItemId));
+    await client.deleteMessage(
+      conversationId,
+      telegramMessageId(platformItemId, conversationId),
+    );
     return true;
+  }
+
+  /**
+   * Set or remove (`emoji: null`) the bot's reaction on a message in this
+   * chat. https://core.telegram.org/bots/api#setmessagereaction
+   */
+  async reactToDm(
+    channel: ResolvedChannel,
+    conversationId: string,
+    platformItemId: string,
+    emoji: string | null,
+  ): Promise<void> {
+    const client = this.telegram.forToken(channel.accessToken);
+    await client.setMessageReaction(
+      conversationId,
+      telegramMessageId(platformItemId, conversationId),
+      emoji,
+    );
+  }
+
+  /**
+   * Replace the text of a text message the bot sent.
+   * https://core.telegram.org/bots/api#editmessagetext
+   */
+  async editDm(
+    channel: ResolvedChannel,
+    conversationId: string,
+    platformItemId: string,
+    text: string,
+  ): Promise<void> {
+    const client = this.telegram.forToken(channel.accessToken);
+    await client.editMessageText(
+      conversationId,
+      telegramMessageId(platformItemId, conversationId),
+      text,
+    );
   }
 
   /**

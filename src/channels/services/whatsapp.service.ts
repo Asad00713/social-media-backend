@@ -150,6 +150,29 @@ export class WhatsAppService {
   }
 
   /**
+   * React to a message the customer sent (`type: "reaction"`), replacing the
+   * reaction we had on it; an empty `emoji` removes ours. A reaction raises
+   * only a `sent` status, and one to a message over 30 days old fails later
+   * by webhook (131009), not here.
+   * https://developers.facebook.com/docs/whatsapp/cloud-api/messages/reaction-messages
+   */
+  async sendReaction(
+    accessToken: string,
+    phoneNumberId: string,
+    toWaId: string,
+    messageId: string,
+    emoji: string,
+  ): Promise<{ messageId: string }> {
+    return this.sendMessage(
+      accessToken,
+      phoneNumberId,
+      toWaId,
+      { type: 'reaction', reaction: { message_id: messageId, emoji } },
+      'WhatsApp reaction failed',
+    );
+  }
+
+  /**
    * Send a contact card (`type: "contacts"`). `formatted_name` is the one
    * required name field; no `wa_id`, so WhatsApp shows the card's own buttons
    * for a number it cannot match.

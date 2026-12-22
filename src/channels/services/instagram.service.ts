@@ -2331,6 +2331,43 @@ export class InstagramService {
     };
   }
 
+  /**
+   * Set our reaction on an Instagram message (`sender_action: react`), or
+   * remove it (`unreact`, payload with the message id only) when `emoji` is
+   * null. Repeating `react` with another emoji replaces ours.
+   * https://developers.facebook.com/docs/instagram-platform/instagram-api-with-instagram-login/messaging-api/
+   */
+  async setDirectReaction(
+    igUserId: string,
+    accessToken: string,
+    conversationId: string,
+    messageId: string,
+    emoji: string | null,
+  ): Promise<void> {
+    const [, recipientIgsid] = conversationId.split(':');
+    if (!recipientIgsid) {
+      throw new Error(`Invalid IG conversation id: ${conversationId}`);
+    }
+    const url = new URL(`${this.instagramApiUrl}/${igUserId}/messages`);
+    url.searchParams.set('access_token', accessToken);
+    const res = await fetch(url.toString(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        recipient: { id: recipientIgsid },
+        sender_action: emoji ? 'react' : 'unreact',
+        payload: emoji
+          ? { message_id: messageId, reaction: emoji }
+          : { message_id: messageId },
+      }),
+    });
+    if (!res.ok) {
+      const err = await res.text();
+      this.logger.error(`IG Direct reaction failed: ${err}`);
+      throw new Error(`IG Direct reaction failed: ${res.status} ${err}`);
+    }
+  }
+
   async sendDirectMessage(
     igUserId: string,
     accessToken: string,
