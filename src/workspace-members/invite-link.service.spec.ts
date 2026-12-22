@@ -108,6 +108,7 @@ describe('InviteLinkService code collisions', () => {
       {} as never,
       {} as never,
       links as never,
+      {} as never,
     );
   }
 
@@ -141,5 +142,133 @@ describe('InviteLinkService code collisions', () => {
 
     await expect(service.reset('ws-1')).rejects.toThrow('connection lost');
     expect(returning).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('InviteLinkService join onboarding', () => {
+  const CODE = 'rw-0123456789';
+
+  function build(
+    opts: {
+      linkOpen?: boolean;
+      ownerId?: string;
+      existingMember?: boolean;
+      free?: number;
+    } = {},
+  ) {
+    const {
+      linkOpen = true,
+      ownerId = 'owner-1',
+      existingMember = false,
+      free = 1,
+    } = opts;
+    const order: string[] = [];
+    const ws = { id: 'ws-1', name: 'Rehman Works', ownerId, timezone: 'UTC' };
+
+    // Answers lockLiveAccount (FOR KEY SHARE) and the locked workspace read.
+    const select = jest.fn(() => ({
+      from: () => ({
+        where: () => ({
+          for: (mode: string) =>
+            Promise.resolve(mode === 'key share' ? [{ id: 'user-1' }] : [ws]),
+        }),
+      }),
+    }));
+    const tx = {
+      select,
+      execute: jest.fn().mockResolvedValue(undefined),
+      query: {
+        workspace: {
+          findFirst: jest
+            .fn()
+            .mockResolvedValue(linkOpen ? { id: ws.id } : undefined),
+        },
+        workspaceInvitation: {
+          findFirst: jest
+            .fn()
+            .mockResolvedValue(existingMember ? { id: 'inv-0' } : undefined),
+        },
+      },
+      delete: () => ({ where: () => Promise.resolve() }),
+      insert: () => ({
+        values: () => ({
+          returning: () =>
+            Promise.resolve([
+              { id: 'inv-1', role: 'MEMBER', acceptedAt: new Date() },
+            ]),
+        }),
+      }),
+    };
+    const db = {
+      query: {
+        users: {
+          findFirst: jest.fn().mockResolvedValue({
+            id: 'user-1',
+            name: 'New Person',
+            email: 'new@example.test',
+          }),
+        },
+      },
+      transaction: async (fn: (t: typeof tx) => Promise<unknown>) => {
+        const result = await fn(tx);
+        order.push('commit');
+        return result;
+      },
+    };
+    const members = {
+      freeSeats: jest.fn().mockResolvedValue(free),
+      notifyInviterOfAcceptance: jest.fn(() => {
+        order.push('notify');
+        return Promise.resolve();
+      }),
+    };
+    const usersService = {
+      markOnboardingCompleted: jest.fn(() => {
+        order.push('onboarded');
+        return Promise.resolve();
+      }),
+    };
+    const service = new InviteLinkService(
+      db as never,
+      { incrementMemberCount: jest.fn() } as never,
+      members as never,
+      {} as never,
+      usersService as never,
+    );
+    return { service, usersService, order };
+  }
+
+  it('marks the joiner onboarded, after the join commits', async () => {
+    const { service, usersService, order } = build();
+
+    await expect(service.join(CODE, 'user-1')).resolves.toEqual({
+      workspaceId: 'ws-1',
+    });
+    expect(usersService.markOnboardingCompleted).toHaveBeenCalledTimes(1);
+    expect(usersService.markOnboardingCompleted).toHaveBeenCalledWith('user-1');
+    expect(order).toEqual(['commit', 'onboarded', 'notify']);
+  });
+
+  it('still succeeds when the stamp fails: the join is committed', async () => {
+    const { service, usersService, order } = build();
+    usersService.markOnboardingCompleted.mockRejectedValue(new Error('down'));
+
+    await expect(service.join(CODE, 'user-1')).resolves.toEqual({
+      workspaceId: 'ws-1',
+    });
+    expect(usersService.markOnboardingCompleted).toHaveBeenCalledWith('user-1');
+    expect(order).toEqual(['commit', 'notify']);
+  });
+
+  it.each([
+    ['a link that is off, reset or unknown', { linkOpen: false }],
+    ['the owner', { ownerId: 'user-1' }],
+    ['an existing member', { existingMember: true }],
+    ['a full workspace', { free: 0 }],
+  ])('does not mark onboarding for %s', async (_case, opts) => {
+    const { service, usersService } = build(opts);
+
+    await expect(service.join(CODE, 'user-1')).rejects.toThrow();
+    expect(usersService.markOnboardingCompleted).not.toHaveBeenCalled();
   });
 });
