@@ -58,6 +58,15 @@ export interface ActionFlag {
   reason?: string;
 }
 
+/** What a reaction in the list row names: the emoji, and the message it was put on. */
+export interface SnippetReaction {
+  emoji: string;
+  /** The reacted-to message's text ('' when it has none). */
+  targetText: string;
+  /** The reacted-to message's first attachment, for "Photo" and its icon when it has no text. */
+  targetAttachment: Attachment['kind'] | null;
+}
+
 export interface ConversationRow {
   id: string;
   kind: ConversationKind;
@@ -75,6 +84,12 @@ export interface ConversationRow {
     fromMe: boolean;
     /** Kind of the latest message's first attachment ("📷 Photo"). */
     attachment: Attachment['kind'] | null;
+    /**
+     * The latest reaction, when it is newer than the latest message (WhatsApp: "You reacted 😂 to: “…”"). Then
+     * `fromMe` and `authorLabel` describe who reacted (`authorLabel` null: the row's title), and `text` repeats the
+     * reacted-to message's text, for a client that does not know `reaction`.
+     */
+    reaction?: SnippetReaction;
   };
   /** Several people in one conversation (today: a Discord server channel). */
   isGroup: boolean;
