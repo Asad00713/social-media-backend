@@ -53,6 +53,7 @@ import { ContactsReadService } from './contacts/contacts-read.service';
 import { ContactImportsService } from './contacts/contact-imports.service';
 import { KnownPeopleSyncService } from './contacts/known-people-sync.service';
 import { WhatsAppDeliveryStatusService } from './services/whatsapp-delivery-status.service';
+import { InboxReactionsService } from './services/inbox-reactions.service';
 import { InboxPollProcessor } from './processors/inbox-poll.processor';
 import { InboxPollScheduler } from './schedulers/inbox-poll.scheduler';
 import { ScheduledInboxProcessor } from './processors/scheduled-inbox.processor';
@@ -182,6 +183,7 @@ import { BillingModule } from '../billing/billing.module';
     ContactImportsService,
     KnownPeopleSyncService,
     WhatsAppDeliveryStatusService,
+    InboxReactionsService,
     WhatsAppIngestProcessor,
     WhatsAppHistoryProcessor,
     InboxPollProcessor,
@@ -200,6 +202,7 @@ import { BillingModule } from '../billing/billing.module';
   ],
   exports: [
     InboxService,
+    InboxReactionsService,
     ConversationSyncService,
     ConversationResyncService,
     InboxNotifyService,

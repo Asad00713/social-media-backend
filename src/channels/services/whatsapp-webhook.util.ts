@@ -206,7 +206,93 @@ export function parseWhatsAppMessages(payload: any): ParsedWhatsAppMessage[] {
         } else if (card) {
           out.push({ ...base, text: '', isText: false, ...card });
         }
-        // else: unsupported (reaction/button/system/...) — skip
+        // else: unsupported (button/system/...) — skip. A reaction is not a
+        // message either: `parseWhatsAppReactions` reads it.
+      }
+    }
+  }
+  return out;
+}
+
+/** The target and emoji of a `reaction` message, before anyone is attached to it. */
+export interface WhatsAppReactionNode {
+  /** The wamid reacted to (`reaction.message_id`). */
+  targetId: string;
+  /**
+   * The emoji as Meta sent it: a character or "U+1F44D" text (the inbox
+   * normalises it). Null when the reaction was removed: Meta then omits
+   * `emoji`.
+   */
+  emoji: string | null;
+}
+
+/**
+ * The `reaction` node of a WhatsApp message (`msg` is the whole message), or
+ * null when it is not a readable reaction: another type, no target, or an
+ * `emoji` that is not text. Shared by inbound messages and echoes.
+ * Docs: developers.facebook.com/docs/whatsapp/cloud-api/webhooks/reference/messages/reaction
+ */
+export function reactionOf(msg: unknown): WhatsAppReactionNode | null {
+  const m = recordOf(msg);
+  if (m.type !== 'reaction') return null;
+  const reaction = recordOf(m.reaction);
+  if (!filled(reaction.message_id)) return null;
+  const emoji = reaction.emoji;
+  if (emoji !== undefined && emoji !== null && typeof emoji !== 'string') {
+    return null;
+  }
+  return {
+    targetId: reaction.message_id,
+    emoji: typeof emoji === 'string' && emoji.trim() !== '' ? emoji : null,
+  };
+}
+
+/** A customer's reaction to a message in a chat (inbound `messages` field). */
+export interface ParsedWhatsAppReaction extends WhatsAppReactionNode {
+  phoneNumberId: string;
+  /** The sender: wa_id, else the BSUID (the same key the inbound row uses). */
+  from: string;
+  /** The reaction's own wamid. */
+  messageId: string;
+}
+
+/**
+ * The reactions of a WhatsApp `messages` delivery. Separate from
+ * `parseWhatsAppMessages`: a reaction changes the message it names and is
+ * never a row of its own. Entries without a sender are dropped.
+ */
+export function parseWhatsAppReactions(
+  payload: unknown,
+): ParsedWhatsAppReaction[] {
+  const out: ParsedWhatsAppReaction[] = [];
+  const body = recordOf(payload);
+  if (body.object !== 'whatsapp_business_account') return out;
+  const entries: unknown[] = Array.isArray(body.entry) ? body.entry : [];
+  for (const entry of entries) {
+    const changes = recordOf(entry).changes;
+    for (const change of Array.isArray(changes) ? changes : []) {
+      const c = recordOf(change);
+      if (c.field !== 'messages') continue;
+      const value = recordOf(c.value);
+      const phoneNumberId = recordOf(value.metadata).phone_number_id;
+      if (!filled(phoneNumberId) && typeof phoneNumberId !== 'number') continue;
+      const messages = Array.isArray(value.messages) ? value.messages : [];
+      for (const msg of messages) {
+        const node = reactionOf(msg);
+        if (!node) continue;
+        const m = recordOf(msg);
+        const from = filled(m.from)
+          ? m.from
+          : filled(m.from_user_id)
+            ? m.from_user_id
+            : '';
+        if (from === '') continue;
+        out.push({
+          ...node,
+          phoneNumberId: String(phoneNumberId),
+          from,
+          messageId: filled(m.id) ? m.id : '',
+        });
       }
     }
   }

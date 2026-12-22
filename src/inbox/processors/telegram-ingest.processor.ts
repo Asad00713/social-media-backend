@@ -8,6 +8,7 @@ import { socialMediaChannels } from '../../drizzle/schema/channels.schema';
 import { inboxItems } from '../../drizzle/schema/inbox.schema';
 import { QUEUES } from '../../queue/queue.module';
 import { InboxService } from '../inbox.service';
+import { InboxReactionsService } from '../services/inbox-reactions.service';
 import {
   TelegramService,
   TelegramClient,
@@ -39,6 +40,43 @@ interface TgCardFields {
   venue?: unknown;
   /** Contact: `{ phone_number, first_name, last_name?, user_id?, vcard? }`. */
   contact?: unknown;
+}
+
+/**
+ * A `message_reaction` update (core.telegram.org/bots/api#messagereactionupdated).
+ * Local and narrow: `TgMessage` lives with the Telegram client, and every
+ * field is read defensively.
+ */
+interface TgReactionUpdate {
+  chat?: { id?: number | string };
+  message_id?: number | string;
+  /** Absent when the reaction is anonymous (`actor_chat` then). */
+  user?: { id?: number | string; is_bot?: boolean };
+  actor_chat?: { id?: number | string };
+  new_reaction?: unknown;
+}
+
+/** An `edited_message`: a Message, plus the time of the edit. */
+type TgEditedMessage = TgMessage & { edit_date?: number };
+
+/**
+ * The reaction a Telegram user now shows on a message: the first emoji of
+ * `new_reaction`. An empty list, or only custom / paid reactions, is null:
+ * the user no longer shows an emoji we can display, so theirs is removed.
+ */
+export function telegramReactionEmojiOf(newReaction: unknown): string | null {
+  if (!Array.isArray(newReaction)) return null;
+  for (const r of newReaction) {
+    if (
+      isRecord(r) &&
+      r.type === 'emoji' &&
+      typeof r.emoji === 'string' &&
+      r.emoji !== ''
+    ) {
+      return r.emoji;
+    }
+  }
+  return null;
 }
 
 interface TgCard {
@@ -111,6 +149,7 @@ export class TelegramIngestProcessor extends WorkerHost {
     private readonly telegram: TelegramService,
     private readonly r2: CloudflareR2Service,
     private readonly channelService: ChannelService,
+    private readonly reactions: InboxReactionsService,
   ) {
     super();
   }
@@ -139,17 +178,105 @@ export class TelegramIngestProcessor extends WorkerHost {
       return;
     }
     const botId = Number(channel.platformAccountId);
+
+    // A reaction needs no token: it only changes a row we already hold.
+    if (isRecord(update.message_reaction)) {
+      await this.applyReaction(
+        channel.id,
+        botId,
+        update.message_reaction as unknown as TgReactionUpdate,
+      );
+      return;
+    }
+
     const token = await this.channelService.getAccessToken(
       channelId,
       workspaceId,
     );
     const tg = this.telegram.forToken(token);
 
+    if (isRecord(update.edited_message)) {
+      await this.applyEdit(
+        tg,
+        channel.id,
+        workspaceId,
+        update.edited_message as unknown as TgEditedMessage,
+      );
+      return;
+    }
+
     const message = update.message as TgMessage | undefined;
-    if (!message) return; // edited_message / callback_query / my_chat_member: ignored in this phase
+    if (!message) return; // callback_query / my_chat_member: ignored
     if (message.from?.is_bot && message.from.id === botId) return;
 
     await this.ingestPlainMessage(tg, channel, workspaceId, message);
+  }
+
+  /**
+   * A user's reaction changed. Telegram sends the whole new list; we keep one
+   * emoji per user, so the first emoji of it, or a removal when none is left.
+   * Message ids repeat across chats, so the chat scopes the lookup.
+   */
+  private async applyReaction(
+    channelId: number,
+    botId: number,
+    r: TgReactionUpdate,
+  ): Promise<void> {
+    const chatId = r.chat?.id;
+    const messageId = r.message_id;
+    const actor = r.user?.id ?? r.actor_chat?.id;
+    if (chatId == null || messageId == null || actor == null) return;
+    await this.reactions.applyReaction({
+      channelId,
+      targetPlatformItemId: String(messageId),
+      // Telegram sends no update for a bot's own reactions; just in case.
+      actorKey: Number(actor) === botId ? 'me' : String(actor),
+      emoji: telegramReactionEmojiOf(r.new_reaction),
+      conversationId: String(chatId),
+    });
+  }
+
+  /**
+   * A message the user edited: the stored text is replaced (and `editedAt`
+   * stamped) and an open chat refetches. Only a message we hold in THIS chat
+   * (ids repeat across chats), and only a text or caption edit: a live
+   * location sends an `edited_message` on every move and has no text.
+   */
+  private async applyEdit(
+    tg: TelegramClient,
+    channelId: number,
+    workspaceId: string,
+    message: TgEditedMessage,
+  ): Promise<void> {
+    const raw = message.text ?? message.caption;
+    if (typeof raw !== 'string') return;
+    const platformItemId = String(message.message_id);
+    const [held] = await db
+      .select({ id: inboxItems.id })
+      .from(inboxItems)
+      .where(
+        and(
+          eq(inboxItems.channelId, channelId),
+          eq(inboxItems.platformItemId, platformItemId),
+          eq(inboxItems.conversationId, String(message.chat.id)),
+        ),
+      )
+      .limit(1);
+    if (!held) return;
+
+    const text = tg.resolveEntities(
+      raw,
+      message.entities ?? message.caption_entities,
+    );
+    const seconds = message.edit_date ?? message.date;
+    const edited = await this.inbox.editDmByPlatformItemId({
+      workspaceId,
+      channelId,
+      platformItemId,
+      text,
+      editedAt: seconds ? new Date(seconds * 1000) : new Date(),
+    });
+    if (edited) await this.reactions.notifyChanged(channelId, platformItemId);
   }
 
   private async ingestPlainMessage(

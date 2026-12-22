@@ -2,12 +2,14 @@ import { Injectable, Logger } from '@nestjs/common';
 import { InboxService } from '../inbox.service';
 import {
   parseWhatsAppMessages,
+  parseWhatsAppReactions,
   type ParsedWhatsAppMessage,
 } from '../../channels/services/whatsapp-webhook.util';
 import { splitWhatsAppChanges } from '../../channels/services/whatsapp-coexistence-webhook.util';
 import { WhatsAppContactsRepository } from '../repositories/whatsapp-contacts.repository';
 import { WhatsAppMediaRehostService } from './whatsapp-media-rehost.service';
 import { WhatsAppMessageEditsService } from './whatsapp-message-edits.service';
+import { InboxReactionsService } from './inbox-reactions.service';
 
 /**
  * The metadata of an inbound row: the ad referral, and the location / contact
@@ -33,6 +35,7 @@ export class WhatsAppIngestService {
     private readonly contacts: WhatsAppContactsRepository,
     private readonly rehost: WhatsAppMediaRehostService,
     private readonly edits: WhatsAppMessageEditsService,
+    private readonly reactions: InboxReactionsService,
   ) {}
 
   async ingest(payload: any): Promise<void> {
@@ -148,6 +151,29 @@ export class WhatsAppIngestService {
     // never creates one.
     for (const change of splitWhatsAppChanges(payload)) {
       if (change.field === 'messages') await this.edits.apply(change);
+    }
+
+    // A reaction changes the message it names, under the customer's key; a
+    // removal (no emoji) clears theirs only. Same single-channel resolution
+    // as the messages above.
+    for (const r of parseWhatsAppReactions(payload)) {
+      if (!channelOf.has(r.phoneNumberId)) {
+        channelOf.set(
+          r.phoneNumberId,
+          await this.inbox.findChannelByPlatformAccount(
+            'whatsapp',
+            r.phoneNumberId,
+          ),
+        );
+      }
+      const channel = channelOf.get(r.phoneNumberId);
+      if (!channel) continue;
+      await this.reactions.applyReaction({
+        channelId: channel.id,
+        targetPlatformItemId: r.targetId,
+        actorKey: r.from,
+        emoji: r.emoji,
+      });
     }
   }
 }

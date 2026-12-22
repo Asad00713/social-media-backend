@@ -43,7 +43,17 @@ function makeDeps(over: Partial<Record<string, any>> = {}) {
   };
   const contacts = { namesFor: jest.fn().mockResolvedValue(new Map()) };
   const edits = { apply: jest.fn().mockResolvedValue(undefined) };
-  return { inbox, channelService, whatsapp, r2, contacts, edits, ...over };
+  const reactions = { applyReaction: jest.fn().mockResolvedValue(true) };
+  return {
+    inbox,
+    channelService,
+    whatsapp,
+    r2,
+    contacts,
+    edits,
+    reactions,
+    ...over,
+  };
 }
 
 // The real rehost service over the mocks, so the download/upload assertions
@@ -59,6 +69,7 @@ function build(d: ReturnType<typeof makeDeps>) {
     d.contacts as any,
     rehost,
     d.edits as any,
+    d.reactions as any,
   );
 }
 
@@ -396,5 +407,60 @@ describe('WhatsAppIngestService.ingest — reply context', () => {
         (d.inbox.upsertDm.mock.calls[0] as unknown[])[0],
       ).not.toHaveProperty('platformParentId');
     }
+  });
+});
+
+describe('WhatsAppIngestService — reactions', () => {
+  it('applies a customer reaction under their wa_id, and stores no row for it', async () => {
+    const d = makeDeps();
+    await build(d).ingest(
+      wrap({
+        from: '15551234567',
+        id: 'wamid.R',
+        timestamp: '1719400000',
+        type: 'reaction',
+        reaction: { message_id: 'wamid.T', emoji: 'U+1F44D' },
+      }),
+    );
+    expect(d.inbox.upsertDm).not.toHaveBeenCalled();
+    expect(d.inbox.findChannelByPlatformAccount).toHaveBeenCalledWith(
+      'whatsapp',
+      '1010',
+    );
+    expect(d.reactions.applyReaction).toHaveBeenCalledWith({
+      channelId: 7,
+      targetPlatformItemId: 'wamid.T',
+      actorKey: '15551234567',
+      emoji: 'U+1F44D',
+    });
+  });
+
+  it('a removal (no emoji) clears theirs', async () => {
+    const d = makeDeps();
+    await build(d).ingest(
+      wrap({
+        from: '15551234567',
+        id: 'wamid.R',
+        type: 'reaction',
+        reaction: { message_id: 'wamid.T' },
+      }),
+    );
+    expect(d.reactions.applyReaction).toHaveBeenCalledWith(
+      expect.objectContaining({ actorKey: '15551234567', emoji: null }),
+    );
+  });
+
+  it('no channel for the number → nothing applied', async () => {
+    const d = makeDeps();
+    d.inbox.findChannelByPlatformAccount.mockResolvedValue(undefined);
+    await build(d).ingest(
+      wrap({
+        from: '15551234567',
+        id: 'wamid.R',
+        type: 'reaction',
+        reaction: { message_id: 'wamid.T', emoji: '👍' },
+      }),
+    );
+    expect(d.reactions.applyReaction).not.toHaveBeenCalled();
   });
 });

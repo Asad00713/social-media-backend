@@ -3,6 +3,7 @@ import {
   dedupKeysOf,
   digitsOf,
   parseAccountUpdate,
+  parseEchoReactions,
   parseEchoes,
   parseEditsAndRevokes,
   parseHistory,
@@ -1139,5 +1140,57 @@ describe('reply context on echoes and history', () => {
     const media = items.find((i) => i.kind === 'media');
     if (media?.kind !== 'media') throw new Error('expected media');
     expect(media.messages[0].parentMessageId).toBe('wamid.Q');
+  });
+});
+
+describe('parseEchoReactions', () => {
+  const echo = (over: Record<string, unknown>) => ({
+    from: BIZ,
+    to: '16505551234',
+    id: 'wamid.E',
+    timestamp: '1700255121',
+    type: 'reaction',
+    ...over,
+  });
+
+  it('reads a reaction the business made in the app, and its removal', () => {
+    const change = changeOf('smb_message_echoes', {
+      metadata,
+      message_echoes: [
+        echo({ reaction: { message_id: 'wamid.T', emoji: '❤️' } }),
+        echo({ reaction: { message_id: 'wamid.T2' } }),
+      ],
+    });
+    expect(parseEchoReactions(change)).toEqual([
+      { phoneNumberId: PNID, targetId: 'wamid.T', emoji: '❤️' },
+      { phoneNumberId: PNID, targetId: 'wamid.T2', emoji: null },
+    ]);
+  });
+
+  it('drops an echo with no target, other types and other fields', () => {
+    const change = changeOf('smb_message_echoes', {
+      metadata,
+      message_echoes: [
+        echo({}),
+        echo({ reaction: { emoji: '👍' } }),
+        echo({ type: 'text', text: { body: 'hi' } }),
+      ],
+    });
+    expect(parseEchoReactions(change)).toEqual([]);
+    const live = changeOf('messages', {
+      metadata,
+      messages: [echo({ reaction: { message_id: 'wamid.T', emoji: '👍' } })],
+    });
+    expect(parseEchoReactions(live)).toEqual([]);
+  });
+
+  it('still keeps a reaction echo out of parseEchoes', () => {
+    const change = changeOf('smb_message_echoes', {
+      metadata,
+      message_echoes: [
+        echo({ reaction: { message_id: 'wamid.T', emoji: '👍' } }),
+      ],
+    });
+    expect(parseEchoes(change)).toEqual([]);
   });
 });

@@ -52,6 +52,11 @@ import { InboxService } from '../inbox/inbox.service';
 import { TemplateWebhooksService } from '../whatsapp-templates/template-webhooks.service';
 import { WhatsAppDeliveryStatusService } from '../inbox/services/whatsapp-delivery-status.service';
 import {
+  InboxReactionsService,
+  OUR_REACTION_KEY,
+} from '../inbox/services/inbox-reactions.service';
+import { metaReactionOf } from './utils/meta-reaction.util';
+import {
   MetaDmMediaService,
   metaWebhookAttachments,
 } from '../inbox/services/meta-dm-media.service';
@@ -107,6 +112,7 @@ export class WebhooksController {
     private readonly templateWebhooks: TemplateWebhooksService,
     private readonly deliveryStatuses: WhatsAppDeliveryStatusService,
     private readonly metaDmMedia: MetaDmMediaService,
+    private readonly reactions: InboxReactionsService,
   ) {}
 
   // ==========================================================================
@@ -532,6 +538,15 @@ export class WebhooksController {
             );
           } else if (source === 'instagram' && field === 'comments') {
             await this.ingestInstagramComment(accountId, value, eventTime);
+          } else if (source !== 'threads' && field === 'message_reactions') {
+            // A reaction delivered as a change (Instagram Login sends its
+            // messaging fields this way); same inner shape as messaging[].
+            await this.ingestMetaMessagingEvent(
+              source,
+              accountId,
+              value,
+              eventTime,
+            );
           } else if (source === 'instagram' && field === 'messages') {
             // IG Direct DMs arrive via changes[].field='messages' (NOT
             // entry.messaging[] like FB Messenger). Same inner shape though:
@@ -570,8 +585,9 @@ export class WebhooksController {
    *     message: { mid, text, ...(attachments / reactions / etc) } }
    *
    * Text and file attachments (image / video / audio / file) are kept; an
-   * attachment-only message stores empty text. Stickers, shares, reactions
-   * and read receipts are dropped.
+   * attachment-only message stores empty text. A reaction (`event.reaction`,
+   * no `message`) goes to `ingestMetaReaction`. Stickers, shares and read
+   * receipts are dropped.
    *
    * Conversation id format:
    *   FB:  `<pageId>:<senderPsid>`   (recipient = page, sender = user)
@@ -590,6 +606,14 @@ export class WebhooksController {
     const senderId = event?.sender?.id as string | undefined;
     const recipientId = event?.recipient?.id as string | undefined;
     const message = event?.message;
+
+    // A reaction has no `message`: it changes the message it names.
+    const reaction: unknown = (event as { reaction?: unknown } | null)
+      ?.reaction;
+    if (!message && reaction) {
+      await this.ingestMetaReaction(source, accountId, event);
+      return;
+    }
 
     if (!senderId || !recipientId || !message) {
       this.logger.verbose(
@@ -724,6 +748,40 @@ export class WebhooksController {
     this.logger.log(
       `${source} DM ingested: convo=${conversationId} mid=${mid} fromMe=${fromMe} channels=${channels.length}`,
     );
+  }
+
+  /**
+   * A Messenger / Instagram reaction (`message_reactions`): set or cleared
+   * on the message it names, under the reacting user's id, or 'me' when the
+   * Page / IG account reacted. `unreact` clears that actor only. Fans out to
+   * every workspace the account is connected to, as a message does; a
+   * workspace that never stored the message changes nothing.
+   */
+  private async ingestMetaReaction(
+    source: 'facebook' | 'instagram',
+    accountId: string,
+    event: unknown,
+  ): Promise<void> {
+    const reaction = metaReactionOf(event);
+    if (!reaction) {
+      this.logger.verbose(`${source} reaction event ignored — unreadable`);
+      return;
+    }
+    const channels = await this.resolveWebhookChannels(
+      source as SupportedPlatform,
+      accountId,
+    );
+    for (const channel of channels) {
+      const ours =
+        reaction.senderId === accountId ||
+        reaction.senderId === channel.platformAccountId;
+      await this.reactions.applyReaction({
+        channelId: channel.id,
+        targetPlatformItemId: reaction.mid,
+        actorKey: ours ? OUR_REACTION_KEY : reaction.senderId,
+        emoji: reaction.emoji,
+      });
+    }
   }
 
   // ──────────────────────────────────────────────────────────────────────

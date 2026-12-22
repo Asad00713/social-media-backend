@@ -55,6 +55,7 @@ function setup(buffer: Buffer = Buffer.alloc(3)) {
     telegram as never,
     r2 as never,
     channelService as never,
+    {} as never,
   );
   return { proc, inbox, r2 };
 }
@@ -231,5 +232,160 @@ describe('TelegramIngestProcessor locations and contacts', () => {
     const row = firstCall(inbox);
     expect(row.text).toBe('hello');
     expect(row.metadata).toEqual({ chatType: 'private' });
+  });
+});
+
+describe('TelegramIngestProcessor edits and reactions', () => {
+  function setupFull() {
+    dbResults.length = 0;
+    dbResults.push([CHANNEL]);
+    const inbox = {
+      upsertDm: jest.fn(() => Promise.resolve(null)),
+      editDmByPlatformItemId: jest.fn(() => Promise.resolve(true)),
+    };
+    const tg = { resolveEntities: (text: string) => `resolved:${text}` };
+    const telegram = { forToken: () => tg };
+    const channelService = {
+      getAccessToken: jest.fn(() => Promise.resolve('tok')),
+    };
+    const reactions = {
+      applyReaction: jest.fn(() => Promise.resolve(true)),
+      notifyChanged: jest.fn(() => Promise.resolve()),
+    };
+    const proc = new TelegramIngestProcessor(
+      inbox as never,
+      telegram as never,
+      {} as never,
+      channelService as never,
+      reactions as never,
+    );
+    return { proc, inbox, reactions, channelService };
+  }
+  const runUpdate = (proc: TelegramIngestProcessor, update: object) =>
+    proc.process({
+      id: 'j2',
+      data: { channelId: 7, workspaceId: 'ws', update },
+    } as never);
+
+  const edited = (over: object = {}) => ({
+    edited_message: {
+      message_id: 42,
+      date: 1766300000,
+      edit_date: 1766300100,
+      chat: { id: 5, type: 'private' },
+      from: { id: 11, is_bot: false, first_name: 'Ali' },
+      text: 'fixed typo',
+      ...over,
+    },
+  });
+
+  it('an edited message rewrites the stored text and refreshes the open chat', async () => {
+    const { proc, inbox, reactions } = setupFull();
+    dbResults.push([{ id: 'row-42' }]); // held in chat 5
+    await runUpdate(proc, edited());
+    expect(inbox.editDmByPlatformItemId).toHaveBeenCalledWith({
+      workspaceId: 'ws',
+      channelId: 7,
+      platformItemId: '42',
+      text: 'resolved:fixed typo',
+      editedAt: new Date(1766300100 * 1000),
+    });
+    expect(reactions.notifyChanged).toHaveBeenCalledWith(7, '42');
+    expect(inbox.upsertDm).not.toHaveBeenCalled();
+  });
+
+  it('a caption edit counts; a message we do not hold in that chat changes nothing', async () => {
+    const a = setupFull();
+    dbResults.push([{ id: 'row' }]);
+    await runUpdate(
+      a.proc,
+      edited({ text: undefined, caption: 'new caption' }),
+    );
+    expect(a.inbox.editDmByPlatformItemId).toHaveBeenCalledWith(
+      expect.objectContaining({ text: 'resolved:new caption' }),
+    );
+
+    const b = setupFull();
+    dbResults.push([]); // not held in this chat (ids repeat across chats)
+    await runUpdate(b.proc, edited());
+    expect(b.inbox.editDmByPlatformItemId).not.toHaveBeenCalled();
+    expect(b.reactions.notifyChanged).not.toHaveBeenCalled();
+    expect(b.inbox.upsertDm).not.toHaveBeenCalled();
+  });
+
+  it('a live-location move (an edit with no text) is ignored', async () => {
+    const { proc, inbox } = setupFull();
+    await runUpdate(
+      proc,
+      edited({ text: undefined, location: { latitude: 1, longitude: 2 } }),
+    );
+    expect(inbox.editDmByPlatformItemId).not.toHaveBeenCalled();
+  });
+
+  it('an edit that changed no row does not refresh', async () => {
+    const { proc, inbox, reactions } = setupFull();
+    dbResults.push([{ id: 'row' }]);
+    inbox.editDmByPlatformItemId.mockResolvedValue(false);
+    await runUpdate(proc, edited());
+    expect(reactions.notifyChanged).not.toHaveBeenCalled();
+  });
+
+  const reaction = (over: object = {}) => ({
+    message_reaction: {
+      chat: { id: 5, type: 'private' },
+      message_id: 42,
+      user: { id: 11, is_bot: false, first_name: 'Ali' },
+      date: 1766300200,
+      old_reaction: [],
+      new_reaction: [{ type: 'emoji', emoji: '👍' }],
+      ...over,
+    },
+  });
+
+  it('a reaction applies the first emoji under the user id, scoped to the chat', async () => {
+    const { proc, reactions, channelService } = setupFull();
+    await runUpdate(
+      proc,
+      reaction({
+        new_reaction: [
+          { type: 'custom_emoji', custom_emoji_id: 'x' },
+          { type: 'emoji', emoji: '🔥' },
+          { type: 'emoji', emoji: '👍' },
+        ],
+      }),
+    );
+    expect(reactions.applyReaction).toHaveBeenCalledWith({
+      channelId: 7,
+      targetPlatformItemId: '42',
+      actorKey: '11',
+      emoji: '🔥',
+      conversationId: '5',
+    });
+    // No token needed for a reaction.
+    expect(channelService.getAccessToken).not.toHaveBeenCalled();
+  });
+
+  it('an empty new_reaction (or only custom / paid) removes theirs', async () => {
+    for (const newReaction of [[], [{ type: 'paid' }], undefined]) {
+      const { proc, reactions } = setupFull();
+      await runUpdate(proc, reaction({ new_reaction: newReaction }));
+      expect(reactions.applyReaction).toHaveBeenCalledWith(
+        expect.objectContaining({ actorKey: '11', emoji: null }),
+      );
+    }
+  });
+
+  it('an anonymous reaction uses the actor chat; one with no actor is dropped', async () => {
+    const a = setupFull();
+    await runUpdate(
+      a.proc,
+      reaction({ user: undefined, actor_chat: { id: -100 } }),
+    );
+    expect(a.reactions.applyReaction).toHaveBeenCalledWith(
+      expect.objectContaining({ actorKey: '-100' }),
+    );
+    const b = setupFull();
+    await runUpdate(b.proc, reaction({ user: undefined }));
+    expect(b.reactions.applyReaction).not.toHaveBeenCalled();
   });
 });
