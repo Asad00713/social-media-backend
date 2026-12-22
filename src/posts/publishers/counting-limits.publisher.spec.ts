@@ -99,9 +99,9 @@ describe('Mastodon — 23 per link, and the content warning counts', () => {
 describe('Threads — emoji bytes, 20 items', () => {
   const threads = new ThreadsPublisher(svc);
   it('refuses 126 emoji (504 bytes)', () => {
-    expect(() =>
-      threads.validate(opts({ content: '😀'.repeat(126) })),
-    ).toThrow('504 chars');
+    expect(() => threads.validate(opts({ content: '😀'.repeat(126) }))).toThrow(
+      '504 chars',
+    );
   });
   it('takes 20 items and refuses 21', () => {
     const items = (n: number) => Array.from({ length: n }, () => image);
@@ -131,7 +131,9 @@ describe('YouTube — bytes, angle brackets, tags, Shorts', () => {
 
   it('refuses < and >', () => {
     expect(() =>
-      yt.validate(opts({ mediaItems: [video()], metadata: { title: 'a <b>' } })),
+      yt.validate(
+        opts({ mediaItems: [video()], metadata: { title: 'a <b>' } }),
+      ),
     ).toThrow('< or >');
   });
 
@@ -231,15 +233,24 @@ describe('Pinterest — the destination link', () => {
 
   it('refuses a link that is not a web address', () => {
     expect(() =>
-      pin.validate(opts({ mediaItems: [image], metadata: meta('example.com') })),
-    ).toThrow('full web address');
-  });
-
-  it('takes an https link', () => {
+      pin.validate(opts({ mediaItems: [image], metadata: meta('not a link') })),
+    ).toThrow('not a web address');
     expect(() =>
       pin.validate(
-        opts({ mediaItems: [image], metadata: meta('https://example.com') }),
+        opts({ mediaItems: [image], metadata: meta('mailto:a@b.co') }),
       ),
-    ).not.toThrow();
+    ).toThrow('not a web address');
+  });
+
+  it('takes a link typed without https:// (a customer report, 2026-12-22)', () => {
+    for (const link of [
+      'www.example.com',
+      'example.com/shop',
+      'https://example.com',
+    ]) {
+      expect(() =>
+        pin.validate(opts({ mediaItems: [image], metadata: meta(link) })),
+      ).not.toThrow();
+    }
   });
 });

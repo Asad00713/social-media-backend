@@ -35,6 +35,28 @@ describe('PinterestService.createPin — the request body', () => {
     return JSON.parse(fetchMock.mock.calls[0][1].body as string);
   };
 
+  // The title is optional on PinCreate: none is no `title` key, not "".
+  it('sends no title key for a Pin without a title', async () => {
+    await service.createPin(
+      'token',
+      'board-1',
+      undefined,
+      'Description',
+      'https://example.test/a.jpg',
+    );
+    const [, init] = (fetchMock.mock.calls as [string, RequestInit][])[0];
+    const body = JSON.parse(init.body as string) as Record<string, unknown>;
+
+    expect('title' in body).toBe(false);
+    expect(body.board_id).toBe('board-1');
+  });
+
+  it('sends the title when there is one', async () => {
+    const body = (await bodyFor()) as Record<string, unknown>;
+
+    expect(body.title).toBe('Title');
+  });
+
   it('names alt text as Pinterest spells it', async () => {
     const body = await bodyFor({ altText: 'A flat white on a wooden table' });
 

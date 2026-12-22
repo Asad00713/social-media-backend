@@ -11,6 +11,7 @@ import {
   PublishItemResult,
 } from '../../drizzle/schema/posts.schema';
 import { SupportedPlatform } from '../../drizzle/schema/channels.schema';
+import { normalizeWebLink } from '../../common/net/web-link';
 
 @Injectable()
 export class PinterestPublisher extends BasePublisher {
@@ -36,20 +37,17 @@ export class PinterestPublisher extends BasePublisher {
       throw new Error('Pinterest board ID is required');
     }
 
-    // Pinterest pins need a title — composer enforces this client-side,
-    // but the publisher guards too.
-    if (!metadata?.title?.trim()) {
-      throw new Error('Pinterest pin title is required');
-    }
-
     // Check media type
     const mediaType = mediaItems[0].type;
     if (mediaType !== 'image' && mediaType !== 'video') {
       throw new Error('Pinterest pins only support images and videos');
     }
 
-    // Check title length (max 100 chars)
-    if (metadata.title.length > 100) {
+    // The title is optional: PinCreate needs only a board and media, and a
+    // Pin with no title publishes (it shows none in the feed). Requiring
+    // one blocked a customer's posts (2026-12-20). At most 100 characters.
+    const title = pickTitle(metadata);
+    if (title && title.length > 100) {
       throw new Error('Pinterest pin title cannot exceed 100 characters');
     }
 
@@ -59,14 +57,17 @@ export class PinterestPublisher extends BasePublisher {
     // The destination link: a web address of at most 2048 characters
     // (`PinCreate.link`, v5 OpenAPI). Refused here with the reason rather
     // than as Pinterest's 400 after the media is uploaded.
-    const link: unknown = metadata?.destinationLink ?? metadata?.link;
-    if (typeof link === 'string' && link.trim()) {
-      if (!/^https?:\/\/[^\s/$.?#].[^\s]*$/i.test(link.trim())) {
+    // `www.example.com` is taken as https://www.example.com (see
+    // `normalizeWebLink`); only something that is no web address is refused.
+    const typedLink: unknown = metadata?.destinationLink ?? metadata?.link;
+    if (typeof typedLink === 'string' && typedLink.trim()) {
+      const link = normalizeWebLink(typedLink);
+      if (!link) {
         throw new Error(
-          'Pinterest pin link must be a full web address starting with http(s)://',
+          'Pinterest pin link is not a web address, like www.example.com',
         );
       }
-      if (link.trim().length > 2048) {
+      if (link.length > 2048) {
         throw new Error('Pinterest pin link cannot exceed 2048 characters');
       }
     }
@@ -84,16 +85,21 @@ export class PinterestPublisher extends BasePublisher {
   }
 
   async publish(options: PublishOptions): Promise<PublishResult> {
-    const { content, mediaItems, accessToken, metadata, previousItemResults } =
-      options;
+    const { mediaItems, accessToken, metadata, previousItemResults } = options;
 
     this.validate(options);
 
     const boardId = resolveBoardId(metadata)!;
-    const title = metadata?.title || content?.slice(0, 100) || 'Pin';
+    // No title is sent as none. It used to fall back to the first 100
+    // characters of the caption (or "Pin"), which the Pin then showed as a
+    // title nobody wrote.
+    const title = pickTitle(metadata);
     // Composer sends `destinationLink` (matches the frontend PinterestFields).
-    // Accept legacy `link` too for backwards compat.
-    const link = metadata?.destinationLink ?? metadata?.link;
+    // Accept legacy `link` too for backwards compat. Sent as the web address
+    // the person meant: `www.example.com` goes out with its https://.
+    const link =
+      normalizeWebLink(metadata?.destinationLink ?? metadata?.link) ??
+      undefined;
     const mediaType = mediaItems[0].type as 'image' | 'video';
 
     // The Pin card's own Description field, and nothing else: see
@@ -289,6 +295,14 @@ export function pickDominantColor(
 
 /** Pinterest's limit on a Pin's `description`. */
 export const PINTEREST_MAX_DESCRIPTION = 800;
+
+/** The Pin's own title, trimmed; `undefined` when there is none. */
+export function pickTitle(
+  metadata: Record<string, any> | undefined,
+): string | undefined {
+  const title: unknown = metadata?.title;
+  return typeof title === 'string' && title.trim() ? title.trim() : undefined;
+}
 
 /**
  * The Pin's description: the Pin card's own Description field.
