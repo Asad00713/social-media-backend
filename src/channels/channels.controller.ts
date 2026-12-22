@@ -141,6 +141,7 @@ import {
   type StateOwner,
 } from './connect-links/lib/connect-link-rules';
 import { teamOAuthStateData } from './lib/team-oauth-state';
+import { normalizeWebLink } from '../common/net/web-link';
 import {
   callbackTarget,
   connectLinkIdOf,
@@ -2049,11 +2050,13 @@ export class ChannelsController {
     const result = await this.pinterestService.createPin(
       accessToken,
       dto.boardId,
-      dto.title,
+      dto.title?.trim() || undefined,
       dto.description || '',
       dto.mediaUrl,
       {
-        link: dto.link,
+        // `www.example.com` as the address meant, like the publisher; a
+        // link that is no web address is left out rather than sent to fail.
+        link: normalizeWebLink(dto.link) ?? undefined,
         mediaType: dto.mediaType || 'image',
         videoCoverImageUrl: dto.videoCoverImageUrl,
       },

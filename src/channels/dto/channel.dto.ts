@@ -421,9 +421,10 @@ export class CreatePinterestPinDto {
   @MinLength(1)
   boardId: string;
 
+  /** Optional on PinCreate: a Pin publishes without one. */
   @IsString()
-  @MinLength(1)
-  title: string;
+  @IsOptional()
+  title?: string;
 
   @IsString()
   @IsOptional()

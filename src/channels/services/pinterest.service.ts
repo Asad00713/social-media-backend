@@ -399,7 +399,8 @@ export class PinterestService {
   async createPin(
     accessToken: string,
     boardId: string,
-    title: string,
+    /** Optional on PinCreate: `undefined` sends no title. */
+    title: string | undefined,
     description: string,
     mediaUrl: string,
     options?: {
@@ -447,7 +448,8 @@ export class PinterestService {
 
     const body: Record<string, any> = {
       board_id: boardId,
-      title,
+      // An optional field: no title is no `title` key, never "".
+      ...(title ? { title } : {}),
       description,
       // A video's media_source is built in createVideoPin, once the
       // upload has a media_id; this branch is never sent. It used to
@@ -535,7 +537,8 @@ export class PinterestService {
   private async createVideoPin(
     accessToken: string,
     boardId: string,
-    title: string,
+    /** Optional on PinCreate: `undefined` sends no title. */
+    title: string | undefined,
     description: string,
     videoUrl: string,
     options?: {
@@ -638,7 +641,7 @@ export class PinterestService {
 
     const pinBody: Record<string, any> = {
       board_id: boardId,
-      title,
+      ...(title ? { title } : {}),
       description,
       media_source: mediaSource,
     };
