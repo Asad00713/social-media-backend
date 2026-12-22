@@ -160,6 +160,25 @@ export class FacebookDmAdapter implements PlatformDmAdapter {
     );
   }
 
+  /** Set or remove (`emoji: null`) the Page's reaction on a message. */
+  async reactToDm(
+    channel: ResolvedChannel,
+    conversationId: string,
+    platformItemId: string,
+    emoji: string | null,
+  ): Promise<void> {
+    const [, recipientPsid] = conversationId.split(':');
+    if (!recipientPsid) {
+      throw new Error(`Invalid FB conversation id: ${conversationId}`);
+    }
+    await this.facebookService.setMessengerReaction(
+      channel.accessToken,
+      recipientPsid,
+      platformItemId,
+      emoji,
+    );
+  }
+
   async getReplyWindowState(
     _channel: ResolvedChannel,
     _conversationId: string,

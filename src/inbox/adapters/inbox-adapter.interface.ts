@@ -319,6 +319,37 @@ export interface PlatformDmAdapter {
   ): Promise<boolean>;
 
   /**
+   * Set our account's reaction on a message (`platformItemId`, the platform's
+   * own id), replacing the one we had; `emoji: null` removes ours. Platform
+   * refusals throw like a send does (the caller maps them with
+   * `withSendError`). Implemented by WhatsApp, Telegram, Messenger, Instagram
+   * and Discord only.
+   *
+   * `previousEmoji` is the reaction we had on it, when there was one. Discord
+   * keys a removal by emoji and lets one account hold several reactions, so
+   * it needs it to remove or replace ours; the others ignore it.
+   */
+  reactToDm?(
+    channel: ResolvedChannel,
+    conversationId: string,
+    platformItemId: string,
+    emoji: string | null,
+    previousEmoji?: string,
+  ): Promise<void>;
+
+  /**
+   * Replace the text of a text-only message our account sent. Implemented by
+   * Telegram, Discord, Mastodon and Slack only; the caller checks the row is
+   * ours, text-only and not deleted before calling.
+   */
+  editDm?(
+    channel: ResolvedChannel,
+    conversationId: string,
+    platformItemId: string,
+    text: string,
+  ): Promise<void>;
+
+  /**
    * Send a DM with one or more pre-uploaded R2 media URLs. Adapters that
    * support attachments override this; the default `sendDm` is text-only.
    *

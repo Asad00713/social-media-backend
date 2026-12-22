@@ -240,6 +240,31 @@ export class WhatsAppDmAdapter implements PlatformDmAdapter {
     };
   }
 
+  /**
+   * React to the customer's message, or remove ours (`emoji: null`). Removal
+   * sends an empty emoji: the reaction-messages page names no other way, and
+   * an inbound removal arrives the same way (the emoji omitted).
+   * https://developers.facebook.com/docs/whatsapp/cloud-api/messages/reaction-messages
+   */
+  async reactToDm(
+    channel: ResolvedChannel,
+    conversationId: string,
+    platformItemId: string,
+    emoji: string | null,
+  ): Promise<void> {
+    const phoneNumberId = String(
+      channel.metadata?.phoneNumberId ?? channel.platformAccountId,
+    );
+    const toWaId = conversationId.slice(conversationId.lastIndexOf(':') + 1);
+    await this.whatsapp.sendReaction(
+      channel.accessToken,
+      phoneNumberId,
+      toWaId,
+      platformItemId,
+      emoji ?? '',
+    );
+  }
+
   async getReplyWindowState(
     _channel: ResolvedChannel,
     _conversationId: string,

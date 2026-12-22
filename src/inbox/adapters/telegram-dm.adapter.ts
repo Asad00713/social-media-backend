@@ -68,6 +68,17 @@ function coordinatesText(latitude: number, longitude: number): string {
   return `${round(latitude)}, ${round(longitude)}`;
 }
 
+/** A stored Telegram message id as the number the Bot API takes; refused before any call otherwise. */
+function telegramMessageId(platformItemId: string): number {
+  const id = Number(platformItemId);
+  if (!Number.isInteger(id) || id <= 0) {
+    throw new BadRequestException(
+      `Not a Telegram message id: "${platformItemId}"`,
+    );
+  }
+  return id;
+}
+
 /** Telegram message ids are numbers; anything else replies to nothing. */
 function replyOptions(opts?: DmSendOptions): TgMediaSendOptions | null {
   const id = Number(opts?.replyToPlatformId);
@@ -316,6 +327,42 @@ export class TelegramDmAdapter implements PlatformDmAdapter {
     const client = this.telegram.forToken(channel.accessToken);
     await client.deleteMessage(conversationId, Number(platformItemId));
     return true;
+  }
+
+  /**
+   * Set or remove (`emoji: null`) the bot's reaction on a message in this
+   * chat. https://core.telegram.org/bots/api#setmessagereaction
+   */
+  async reactToDm(
+    channel: ResolvedChannel,
+    conversationId: string,
+    platformItemId: string,
+    emoji: string | null,
+  ): Promise<void> {
+    const client = this.telegram.forToken(channel.accessToken);
+    await client.setMessageReaction(
+      conversationId,
+      telegramMessageId(platformItemId),
+      emoji,
+    );
+  }
+
+  /**
+   * Replace the text of a text message the bot sent.
+   * https://core.telegram.org/bots/api#editmessagetext
+   */
+  async editDm(
+    channel: ResolvedChannel,
+    conversationId: string,
+    platformItemId: string,
+    text: string,
+  ): Promise<void> {
+    const client = this.telegram.forToken(channel.accessToken);
+    await client.editMessageText(
+      conversationId,
+      telegramMessageId(platformItemId),
+      text,
+    );
   }
 
   /**

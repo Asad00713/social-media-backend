@@ -93,6 +93,46 @@ export class DiscordDmAdapter implements PlatformDmAdapter {
     return { canReply: true };
   }
 
+  /**
+   * Set our reaction to `emoji`, or remove ours (`null`). Discord keys a
+   * removal by emoji and lets one account hold several reactions, so the
+   * previous one is removed first when it differs: the inbox keeps one per
+   * account, as the other platforms do.
+   */
+  async reactToDm(
+    _channel: ResolvedChannel,
+    conversationId: string,
+    platformItemId: string,
+    emoji: string | null,
+    previousEmoji?: string,
+  ): Promise<void> {
+    if (previousEmoji && previousEmoji !== emoji) {
+      await this.discord.setOwnReaction(
+        conversationId,
+        platformItemId,
+        previousEmoji,
+        false,
+      );
+    }
+    if (emoji) {
+      await this.discord.setOwnReaction(
+        conversationId,
+        platformItemId,
+        emoji,
+        true,
+      );
+    }
+  }
+
+  async editDm(
+    _channel: ResolvedChannel,
+    conversationId: string,
+    platformItemId: string,
+    text: string,
+  ): Promise<void> {
+    await this.discord.editMessage(conversationId, platformItemId, text);
+  }
+
   async deleteDm(
     _channel: ResolvedChannel,
     conversationId: string,

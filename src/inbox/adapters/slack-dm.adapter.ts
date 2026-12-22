@@ -202,6 +202,27 @@ export class SlackDmAdapter implements PlatformDmAdapter {
     );
   }
 
+  /** Edit the text of a message the bot posted. An uploaded file's row
+   *  (`slack-file:<id>`) has no message ts to update: refused. */
+  async editDm(
+    channel: ResolvedChannel,
+    conversationId: string,
+    platformItemId: string,
+    text: string,
+  ): Promise<void> {
+    if (platformItemId.startsWith('slack-file:')) {
+      throw new BadRequestException(
+        "Slack doesn't let you edit a sent file's message.",
+      );
+    }
+    await this.slack.updateMessage(
+      channel.accessToken,
+      conversationId,
+      platformItemId,
+      text,
+    );
+  }
+
   async getReplyWindowState(): Promise<{
     canReply: boolean;
     reason?: string;

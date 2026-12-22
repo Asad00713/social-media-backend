@@ -409,6 +409,22 @@ export class SlackService {
     return true;
   }
 
+  /** Replace the text of a message the bot posted. Slack lets a bot update
+   *  only its own messages; `chat:write`, which we already hold.
+   *  https://docs.slack.dev/reference/methods/chat.update */
+  async updateMessage(
+    botToken: string,
+    channel: string,
+    ts: string,
+    text: string,
+  ): Promise<void> {
+    const client = new WebClient(botToken);
+    const res = await client.chat.update({ channel, ts, text });
+    if (!res.ok) {
+      throw new BadRequestException(`chat.update failed: ${res.error}`);
+    }
+  }
+
   /** Delete a file the bot uploaded via files.uploadV2. Slack has no
    *  per-share delete, so this unshares the file from EVERY channel it was
    *  posted to. We rely on it for attachment DMs because uploadV2 returns no

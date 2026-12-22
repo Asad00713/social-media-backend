@@ -145,6 +145,22 @@ export class InstagramDmAdapter implements PlatformDmAdapter {
     );
   }
 
+  /** Set or remove (`emoji: null`) our reaction on a message. */
+  async reactToDm(
+    channel: ResolvedChannel,
+    conversationId: string,
+    platformItemId: string,
+    emoji: string | null,
+  ): Promise<void> {
+    await this.instagramService.setDirectReaction(
+      channel.platformAccountId,
+      channel.accessToken,
+      conversationId,
+      platformItemId,
+      emoji,
+    );
+  }
+
   async getReplyWindowState(
     _channel: ResolvedChannel,
     _conversationId: string,
