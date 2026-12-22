@@ -11,6 +11,7 @@ import { TemplateWebhooksService } from '../whatsapp-templates/template-webhooks
 import { WhatsAppDeliveryStatusService } from '../inbox/services/whatsapp-delivery-status.service';
 import { MetaDmMediaService } from '../inbox/services/meta-dm-media.service';
 import { InboxReactionsService } from '../inbox/services/inbox-reactions.service';
+import { AvatarRehostService } from '../inbox/services/avatar-rehost.service';
 import { QUEUES } from '../queue/queue.module';
 import { db } from '../drizzle/db';
 
@@ -69,6 +70,7 @@ describe('WebhooksController — Meta DM attachments', () => {
         { provide: TemplateWebhooksService, useValue: {} },
         { provide: WhatsAppDeliveryStatusService, useValue: {} },
         { provide: InboxReactionsService, useValue: {} },
+        { provide: AvatarRehostService, useValue: { rehost: jest.fn() } },
         {
           provide: MetaDmMediaService,
           useValue: new MetaDmMediaService(mediaQueue as any, r2 as any),

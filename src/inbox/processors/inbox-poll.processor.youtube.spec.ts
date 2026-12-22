@@ -25,6 +25,8 @@ describe('InboxPollProcessor.selectYoutubeTargets', () => {
       {} as any,
       // The Meta DM media service: DM-only, never reached here either.
       {} as any,
+      // The avatar rehost: Meta DM-only, never reached here either.
+      {} as any,
     );
   }
 

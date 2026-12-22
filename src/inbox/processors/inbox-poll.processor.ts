@@ -20,6 +20,7 @@ import { selectDmConversationsToFetch } from '../lib/dm-poll-window';
 import { NonCommentableMediaError } from '../lib/non-commentable-media.error';
 import { NonCommentableMediaService } from '../services/non-commentable-media.service';
 import { MetaDmMediaService } from '../services/meta-dm-media.service';
+import { AvatarRehostService } from '../services/avatar-rehost.service';
 import { YoutubeInboxBudgetService } from '../services/youtube-inbox-budget.service';
 import { livePosts } from '../../posts/soft-delete/soft-delete';
 
@@ -83,6 +84,8 @@ export class InboxPollProcessor extends WorkerHost {
     private readonly nonCommentable: NonCommentableMediaService,
     // After nonCommentable for the same reason: appended, never inserted.
     private readonly metaDmMedia: MetaDmMediaService,
+    // Appended last, same reason.
+    private readonly avatars: AvatarRehostService,
   ) {
     super();
   }
@@ -91,13 +94,24 @@ export class InboxPollProcessor extends WorkerHost {
    * Upsert one polled DM. Messenger / Instagram files go through the Meta
    * media service, which queues their copy to R2 and keeps an earlier copy
    * from being overwritten by Meta's URLs when the thread is read again.
+   * The author's picture is our R2 copy too (Meta's `profile_pic` expires):
+   * null when the copy fails, which keeps the avatar already stored.
    */
-  private upsertPolledDm(
+  private async upsertPolledDm(
     input: Parameters<InboxService['upsertDm']>[0],
   ): ReturnType<InboxService['upsertDm']> {
-    if (input.platform !== 'facebook' && input.platform !== 'instagram') {
+    const platform = input.platform;
+    if (platform !== 'facebook' && platform !== 'instagram') {
       return this.inboxService.upsertDm(input);
     }
+    const authorAvatarUrl =
+      input.authorAvatarUrl && input.authorPlatformId
+        ? await this.avatars.rehost({
+            platform,
+            platformUserId: input.authorPlatformId,
+            sourceUrl: input.authorAvatarUrl,
+          })
+        : null;
     return this.metaDmMedia.upsertKeepingMedia(
       {
         workspaceId: input.workspaceId,
@@ -105,7 +119,12 @@ export class InboxPollProcessor extends WorkerHost {
         platformItemId: input.platformItemId,
       },
       input.attachments,
-      (kept) => this.inboxService.upsertDm({ ...input, attachments: kept }),
+      (kept) =>
+        this.inboxService.upsertDm({
+          ...input,
+          authorAvatarUrl,
+          attachments: kept,
+        }),
     );
   }
 

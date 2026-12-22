@@ -11,6 +11,7 @@ import { TemplateWebhooksService } from '../whatsapp-templates/template-webhooks
 import { WhatsAppDeliveryStatusService } from '../inbox/services/whatsapp-delivery-status.service';
 import { MetaDmMediaService } from '../inbox/services/meta-dm-media.service';
 import { InboxReactionsService } from '../inbox/services/inbox-reactions.service';
+import { AvatarRehostService } from '../inbox/services/avatar-rehost.service';
 import { QUEUES } from '../queue/queue.module';
 import { metaReactionOf } from './utils/meta-reaction.util';
 
@@ -92,6 +93,7 @@ describe('WebhooksController — Meta reactions', () => {
         { provide: WhatsAppDeliveryStatusService, useValue: {} },
         { provide: MetaDmMediaService, useValue: {} },
         { provide: InboxReactionsService, useValue: reactions },
+        { provide: AvatarRehostService, useValue: { rehost: jest.fn() } },
         ...queueNames.map((q) => ({
           provide: getQueueToken(q),
           useValue: { add: jest.fn() },

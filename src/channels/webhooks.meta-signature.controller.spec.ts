@@ -13,6 +13,7 @@ import { WhatsAppDeliveryStatusService } from '../inbox/services/whatsapp-delive
 import { QUEUES } from '../queue/queue.module';
 import { MetaDmMediaService } from '../inbox/services/meta-dm-media.service';
 import { InboxReactionsService } from '../inbox/services/inbox-reactions.service';
+import { AvatarRehostService } from '../inbox/services/avatar-rehost.service';
 
 // No real request may leave this spec: the global fetch and undici's are both
 // stubbed (the WhatsApp delivery cases below run the real controller code).
@@ -68,6 +69,7 @@ describe('WebhooksController — Meta signature + verify token', () => {
         // The Meta DM path is not under test here.
         { provide: MetaDmMediaService, useValue: {} },
         { provide: InboxReactionsService, useValue: {} },
+        { provide: AvatarRehostService, useValue: { rehost: jest.fn() } },
         { provide: WhatsAppDeliveryStatusService, useValue: deliveryStatuses },
         ...queueNames.map((q) => ({
           provide: getQueueToken(q),

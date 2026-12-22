@@ -37,6 +37,8 @@ import { WhatsAppIngestProcessor } from './processors/whatsapp-ingest.processor'
 import { WhatsAppHistoryProcessor } from './processors/whatsapp-history.processor';
 import { MetaMediaRehostProcessor } from './processors/meta-media-rehost.processor';
 import { MetaDmMediaService } from './services/meta-dm-media.service';
+import { AvatarRehostService } from './services/avatar-rehost.service';
+import { AvatarBackfillService } from './services/avatar-backfill.service';
 import { WhatsAppIngestService } from './services/whatsapp-ingest.service';
 import { WhatsAppMediaRehostService } from './services/whatsapp-media-rehost.service';
 import { WhatsAppMessageEditsService } from './services/whatsapp-message-edits.service';
@@ -171,6 +173,8 @@ import { BillingModule } from '../billing/billing.module';
     WhatsAppMediaRehostService,
     MetaDmMediaService,
     MetaMediaRehostProcessor,
+    AvatarRehostService,
+    AvatarBackfillService,
     WhatsAppMessageEditsService,
     WhatsAppEchoIngestService,
     WhatsAppContactsIngestService,
