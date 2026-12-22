@@ -73,11 +73,16 @@ describe('AvatarRehostService', () => {
     expect(AVATAR_SUCCESS_TTL_SECONDS).toBe(24 * 60 * 60);
   });
 
-  it('downloads https only, capped at 2 MiB, with a timeout', async () => {
+  it('downloads https only, capped at 2 MiB, with a 5 s timeout', async () => {
     fetchMock.mockResolvedValue(imageResponse());
     const { service } = setup();
+    // It sits in front of the message upsert on a cache miss: keep it short.
+    const timeout = jest.spyOn(AbortSignal, 'timeout');
 
     await service.rehost(INPUT);
+
+    expect(timeout).toHaveBeenCalledWith(5000);
+    timeout.mockRestore();
 
     expect(fetchMock).toHaveBeenCalledWith(INPUT.sourceUrl, {
       httpsOnly: true,

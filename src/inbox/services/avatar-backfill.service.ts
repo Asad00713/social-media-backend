@@ -23,7 +23,14 @@ import {
 
 /** The Redis calls the backfill makes (ioredis satisfies this). */
 export interface AvatarBackfillRedis {
+  get(key: string): Promise<string | null>;
   set(key: string, value: string): Promise<unknown>;
+  set(
+    key: string,
+    value: string,
+    mode: 'EX',
+    ttlSeconds: number,
+  ): Promise<unknown>;
   set(
     key: string,
     value: string,
@@ -31,15 +38,27 @@ export interface AvatarBackfillRedis {
     ttlSeconds: number,
     flag: 'NX',
   ): Promise<'OK' | null>;
+  expire(key: string, ttlSeconds: number): Promise<number>;
   del(key: string): Promise<number>;
 }
 
-/** Held while a run is in progress, then `done` for good. */
+/**
+ * `running` while a worker holds the run, `partial` for a day after a run
+ * that had to skip channels, then `done` for good.
+ */
 export const AVATAR_BACKFILL_FLAG = 'inbox:avatar-backfill:v1';
-/** A crashed instance's claim lapses after this, so a later boot resumes. */
-const RUNNING_TTL_SECONDS = 6 * 60 * 60;
+/**
+ * The claim is short and renewed after every batch: Railway never runs a
+ * graceful shutdown, so a SIGKILLed worker's claim must lapse in minutes,
+ * and a long run must never outlive its claim and overlap another worker.
+ */
+const CLAIM_TTL_SECONDS = 10 * 60;
+/** How long a run that skipped channels waits before it retries them. */
+const PARTIAL_TTL_SECONDS = 24 * 60 * 60;
 /** After boot settles: never on the startup path. */
 const START_DELAY_MS = 60_000;
+/** Tries the claim again until the flag reads `done`: a killed run resumes. */
+const RETRY_EVERY_MS = 15 * 60_000;
 const BATCH_SIZE = 50;
 /** About one profile call per second (Meta's per-page rate limit is far above). */
 const PROFILE_GAP_MS = 1000;
@@ -98,7 +117,9 @@ function rowsOf<T>(result: unknown): T[] {
  * their rows and refreshes the conversations they appear in.
  *
  * Runs in the background after boot, on a process that runs crons, once ever
- * across every instance. `INBOX_AVATAR_BACKFILL=off` disables it.
+ * across every instance: a short claim renewed per batch, retried every 15
+ * minutes until the flag reads `done`. Only live channels (not disconnected,
+ * not locked by a plan). `INBOX_AVATAR_BACKFILL=off` disables it.
  */
 @Injectable()
 export class AvatarBackfillService
@@ -106,7 +127,13 @@ export class AvatarBackfillService
 {
   private readonly logger = new Logger(AvatarBackfillService.name);
   private timer: NodeJS.Timeout | null = null;
+  private retry: NodeJS.Timeout | null = null;
   private stopping = false;
+  /** One run at a time on this worker, however long it takes. */
+  private running = false;
+  /** Set when a renewal finds the claim gone: another worker may have it. */
+  private claimLost = false;
+  private stoppedChannelIds: number[] = [];
 
   constructor(
     private readonly config: ConfigService,
@@ -126,26 +153,58 @@ export class AvatarBackfillService
     if (!this.r2.isReady()) return;
     this.timer = setTimeout(() => {
       this.timer = null;
-      void this.runOnce();
+      void this.tick();
     }, START_DELAY_MS);
     this.timer.unref?.();
+    this.retry = setInterval(() => void this.tick(), RETRY_EVERY_MS);
+    this.retry.unref?.();
   }
 
   onApplicationShutdown(): void {
     this.stopping = true;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
+    this.stopRetrying();
+  }
+
+  /** One attempt: nothing once the flag reads `done`, else try the claim. */
+  private async tick(): Promise<void> {
+    if (this.stopping || this.running) return;
+    try {
+      if ((await this.redis.get(AVATAR_BACKFILL_FLAG)) === 'done') {
+        this.stopRetrying();
+        return;
+      }
+    } catch {
+      return; // Redis unavailable: the next tick tries again.
+    }
+    await this.runOnce();
+  }
+
+  private stopRetrying(): void {
+    if (this.retry) clearInterval(this.retry);
+    this.retry = null;
   }
 
   /** The whole backfill. Null when another instance has it, or it failed. */
   async runOnce(): Promise<AvatarBackfillTotals | null> {
+    if (this.running) return null;
+    this.running = true;
+    try {
+      return await this.claimAndRun();
+    } finally {
+      this.running = false;
+    }
+  }
+
+  private async claimAndRun(): Promise<AvatarBackfillTotals | null> {
     let claimed: 'OK' | null;
     try {
       claimed = await this.redis.set(
         AVATAR_BACKFILL_FLAG,
         'running',
         'EX',
-        RUNNING_TTL_SECONDS,
+        CLAIM_TTL_SECONDS,
         'NX',
       );
     } catch (err) {
@@ -156,6 +215,8 @@ export class AvatarBackfillService
     }
     if (claimed !== 'OK') return null;
 
+    this.claimLost = false;
+    this.stoppedChannelIds = [];
     let totals: AvatarBackfillTotals;
     try {
       totals = await this.backfill();
@@ -172,15 +233,54 @@ export class AvatarBackfillService
       );
       return totals;
     }
-    try {
-      await this.redis.set(AVATAR_BACKFILL_FLAG, 'done');
-    } catch (err) {
+    if (this.claimLost) {
+      // Not ours any more: neither marked done nor released.
       this.logger.warn(
-        `Avatar backfill done, flag not saved: ${(err as Error).message}`,
+        `Avatar backfill stopped, its claim lapsed: ${JSON.stringify(totals)}`,
       );
+      return totals;
     }
+    if (this.stoppedChannelIds.length > 0) {
+      // A day later the next claim retries what is still missing or on a
+      // Meta CDN host, the stopped channels' authors among them.
+      await this.saveFlag('partial', PARTIAL_TTL_SECONDS);
+      this.logger.log(
+        `Avatar backfill partial, retried in a day; stopped channels ${this.stoppedChannelIds.join(', ')}: ${JSON.stringify(totals)}`,
+      );
+      return totals;
+    }
+    await this.saveFlag('done');
+    this.stopRetrying();
     this.logger.log(`Avatar backfill done: ${JSON.stringify(totals)}`);
     return totals;
+  }
+
+  private async saveFlag(value: string, ttlSeconds?: number): Promise<void> {
+    try {
+      if (ttlSeconds === undefined) {
+        await this.redis.set(AVATAR_BACKFILL_FLAG, value);
+      } else {
+        await this.redis.set(AVATAR_BACKFILL_FLAG, value, 'EX', ttlSeconds);
+      }
+    } catch (err) {
+      this.logger.warn(
+        `Avatar backfill ${value}, flag not saved: ${(err as Error).message}`,
+      );
+    }
+  }
+
+  /** Extends the claim; false when it is gone (lapsed) or cannot be renewed. */
+  private async renewClaim(): Promise<boolean> {
+    try {
+      return (
+        (await this.redis.expire(AVATAR_BACKFILL_FLAG, CLAIM_TTL_SECONDS)) === 1
+      );
+    } catch (err) {
+      this.logger.warn(
+        `Avatar backfill claim not renewed: ${(err as Error).message}`,
+      );
+      return false;
+    }
   }
 
   private async release(): Promise<void> {
@@ -216,6 +316,11 @@ export class AvatarBackfillService
         totals.authorsSeen += 1;
         await this.refreshAuthor(row, channelStates, totals);
       }
+      if (this.stopping) break;
+      if (!(await this.renewClaim())) {
+        this.claimLost = true;
+        break;
+      }
     }
     return totals;
   }
@@ -234,6 +339,7 @@ export class AvatarBackfillService
          AND i.platform IN ('facebook', 'instagram')
          AND i.author_platform_id IS NOT NULL
          AND ${liveChannelSql('c')}
+         AND c.is_active = true
          AND (i.author_avatar_url IS NULL
               OR i.author_avatar_url ~* ${META_CDN_HOST_PATTERN})
          AND (i.channel_id, i.author_platform_id) > (${cursor.channelId}::int, ${cursor.authorId}::text)
@@ -337,6 +443,7 @@ export class AvatarBackfillService
   ): void {
     state.stopped = true;
     totals.channelsStopped += 1;
+    this.stoppedChannelIds.push(channelId);
     this.logger.warn(
       `Avatar backfill: skipping the rest of channel ${channelId} (${reason})`,
     );

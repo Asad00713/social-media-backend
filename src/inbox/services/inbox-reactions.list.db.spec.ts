@@ -180,7 +180,7 @@ describeInboxDb('A reaction in the conversation list x Postgres', () => {
       );
     }));
 
-  it('a later message hides the reaction snippet, and the sync keeps the columns', () =>
+  it('a message stored after the reaction ends it: snippet and columns', () =>
     withInboxDb(async (db, client) => {
       const w = await world(db, client);
       await w.react('me', '😂');
@@ -194,13 +194,22 @@ describeInboxDb('A reaction in the conversation list x Postgres', () => {
         authorPlatformId: CUSTOMER,
         platformCreatedAt: later,
       });
+      // One transaction gives both the same now(): store it a second later.
+      await client.query(
+        `UPDATE inbox_items SET created_at = now() + interval '1 second'
+          WHERE id = $1`,
+        [msg.id],
+      );
       await w.sync.syncThread(w.workspaceId, msg.threadKey!);
 
       const c = await colsOf(client, w.a);
       expect(c).toMatchObject({
-        last_reaction_emoji: '😂',
-        last_reaction_actor_key: 'me',
-        reacted_at_set: true,
+        last_reaction_emoji: null,
+        last_reaction_from_me: null,
+        last_reaction_actor_label: null,
+        last_reaction_item_id: null,
+        last_reaction_actor_key: null,
+        reacted_at_set: false,
         activity_is_message: true,
       });
       const row = (await w.rows()).find((r) => r.id === w.a)!;

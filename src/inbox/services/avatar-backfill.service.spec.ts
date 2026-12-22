@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import type { SQL } from 'drizzle-orm';
 import {
@@ -40,8 +41,57 @@ function scriptDb(
   return queries;
 }
 
+/** A Redis that honours NX and EX against Date.now() (fake timers move it). */
+class FakeRedis {
+  readonly store = new Map<
+    string,
+    { value: string; expiresAt: number | null }
+  >();
+
+  private live(key: string) {
+    const entry = this.store.get(key);
+    if (!entry) return undefined;
+    if (entry.expiresAt !== null && Date.now() >= entry.expiresAt) {
+      this.store.delete(key);
+      return undefined;
+    }
+    return entry;
+  }
+
+  get = jest.fn((key: string) =>
+    Promise.resolve(this.live(key)?.value ?? null),
+  );
+
+  set = jest.fn(
+    (key: string, value: string, mode?: 'EX', ttl?: number, nx?: 'NX') => {
+      if (nx === 'NX' && this.live(key)) return Promise.resolve(null);
+      this.store.set(key, {
+        value,
+        expiresAt: mode === 'EX' ? Date.now() + ttl! * 1000 : null,
+      });
+      return Promise.resolve('OK' as const);
+    },
+  );
+
+  expire = jest.fn((key: string, ttl: number) => {
+    const entry = this.live(key);
+    if (!entry) return Promise.resolve(0);
+    entry.expiresAt = Date.now() + ttl * 1000;
+    return Promise.resolve(1);
+  });
+
+  del = jest.fn((key: string) =>
+    Promise.resolve(this.store.delete(key) ? 1 : 0),
+  );
+}
+
 function setup(
-  opts: { flag?: string; ready?: boolean; claim?: 'OK' | null } = {},
+  opts: {
+    flag?: string;
+    ready?: boolean;
+    claim?: 'OK' | null;
+    redis?: FakeRedis;
+  } = {},
 ) {
   const config = {
     get: jest.fn((k: string) =>
@@ -49,10 +99,12 @@ function setup(
     ),
   };
   const r2 = { isReady: jest.fn(() => opts.ready ?? true) };
-  const redis = {
-    set: jest.fn(() =>
+  const redis = opts.redis ?? {
+    get: jest.fn(() => Promise.resolve(null as string | null)),
+    set: jest.fn<Promise<'OK' | null>, unknown[]>(() =>
       Promise.resolve(opts.claim === undefined ? 'OK' : opts.claim),
     ),
+    expire: jest.fn<Promise<number>, unknown[]>(() => Promise.resolve(1)),
     del: jest.fn(() => Promise.resolve(1)),
   };
   const channels = { getAccessToken: jest.fn(() => Promise.resolve('tok')) };
@@ -288,6 +340,73 @@ describe('AvatarBackfillService.runOnce', () => {
     expect(redis.set).not.toHaveBeenCalledWith(AVATAR_BACKFILL_FLAG, 'done');
   });
 
+  it('reads only live channels: not disconnected, not locked (is_active)', async () => {
+    const queries = scriptDb([[]]);
+    const { service } = setup();
+
+    await service.runOnce();
+
+    const select = queries[0];
+    expect(select.sql).toContain("c.connection_status <> 'disconnected'");
+    expect(select.sql).toMatch(/\bc\.is_active = true\b/);
+    expect(select.params).toEqual([META_CDN_HOST_PATTERN, 0, '', 50]);
+  });
+
+  it('claims for ten minutes and renews the claim after every batch', async () => {
+    scriptDb([[fb('p1'), fb('p2')], [fb('p3', 9)], []]);
+    const { service, redis } = setup();
+
+    await service.runOnce();
+
+    expect(redis.set.mock.calls[0]).toEqual([
+      AVATAR_BACKFILL_FLAG,
+      'running',
+      'EX',
+      600,
+      'NX',
+    ]);
+    expect(redis.expire.mock.calls).toEqual([
+      [AVATAR_BACKFILL_FLAG, 600],
+      [AVATAR_BACKFILL_FLAG, 600],
+    ]);
+  });
+
+  it('a claim that lapsed mid-run stops the run, neither done nor released', async () => {
+    const queries = scriptDb([[fb('p1')], [fb('p2')], []]);
+    const { service, redis, facebook } = setup();
+    redis.expire.mockResolvedValue(0);
+
+    await service.runOnce();
+
+    expect(facebook.getMessengerUserProfile).toHaveBeenCalledTimes(1);
+    expect(queries.filter((q) => !q.sql.includes('UPDATE'))).toHaveLength(1);
+    expect(redis.set).not.toHaveBeenCalledWith(AVATAR_BACKFILL_FLAG, 'done');
+    expect(redis.del).not.toHaveBeenCalled();
+  });
+
+  it('stopped channels leave the flag partial for a day and are named in the log', async () => {
+    scriptDb([[fb('p1', 7), fb('p2', 9), fb('p3', 12)]]);
+    const { service, redis, channels } = setup();
+    channels.getAccessToken.mockImplementation(((id: number) =>
+      id === 9
+        ? Promise.resolve('tok')
+        : Promise.reject(new Error('token expired'))) as never);
+    const log = jest.spyOn(Logger.prototype, 'log').mockImplementation();
+
+    await service.runOnce();
+
+    expect(redis.set).toHaveBeenLastCalledWith(
+      AVATAR_BACKFILL_FLAG,
+      'partial',
+      'EX',
+      86_400,
+    );
+    expect(redis.set).not.toHaveBeenCalledWith(AVATAR_BACKFILL_FLAG, 'done');
+    const line = log.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(line).toContain('channels 7, 12');
+    log.mockRestore();
+  });
+
   it('a shutdown mid-run releases the flag instead of marking done', async () => {
     scriptDb([[fb('p1'), fb('p2')]]);
     const { service, redis, facebook } = setup();
@@ -308,15 +427,74 @@ describe('AvatarBackfillService.onApplicationBootstrap', () => {
   beforeEach(() => jest.useFakeTimers());
   afterEach(() => jest.useRealTimers());
 
-  it('starts in the background, later, not during boot', () => {
+  it('starts in the background, later, not during boot', async () => {
     const { service } = setup();
     const run = jest.spyOn(service, 'runOnce').mockResolvedValue(null);
 
     service.onApplicationBootstrap();
     expect(run).not.toHaveBeenCalled();
 
-    jest.advanceTimersByTime(60_000);
+    await jest.advanceTimersByTimeAsync(60_000);
     expect(run).toHaveBeenCalledTimes(1);
+    service.onApplicationShutdown();
+  });
+
+  it('a killed run resumes once its claim lapses, without a deploy, then stops trying', async () => {
+    const redis = new FakeRedis();
+    // A worker was SIGKILLed mid-run: its claim is left, renewed no more.
+    await redis.set(AVATAR_BACKFILL_FLAG, 'running', 'EX', 600, 'NX');
+    redis.set.mockClear();
+    const queries = scriptDb([[fb('p1')], []]);
+    const { service, facebook } = setup({ redis });
+
+    service.onApplicationBootstrap();
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(queries).toHaveLength(0);
+
+    await jest.advanceTimersByTimeAsync(15 * 60_000);
+    expect(facebook.getMessengerUserProfile).toHaveBeenCalledWith('p1', 'tok');
+    expect(await redis.get(AVATAR_BACKFILL_FLAG)).toBe('done');
+
+    const claims = redis.set.mock.calls.length;
+    await jest.advanceTimersByTimeAsync(3 * 15 * 60_000);
+    expect(redis.set.mock.calls.length).toBe(claims);
+    service.onApplicationShutdown();
+  });
+
+  it('never runs while another worker holds the claim', async () => {
+    const redis = new FakeRedis();
+    await redis.set(AVATAR_BACKFILL_FLAG, 'running', 'EX', 600, 'NX');
+    scriptDb([[fb('p1')], []]);
+    const { service } = setup({ redis });
+
+    service.onApplicationBootstrap();
+    // An hour of retries while the other worker renews its claim per batch.
+    for (let i = 0; i < 12; i += 1) {
+      await jest.advanceTimersByTimeAsync(5 * 60_000);
+      await redis.expire(AVATAR_BACKFILL_FLAG, 600);
+    }
+
+    expect(execute).not.toHaveBeenCalled();
+    service.onApplicationShutdown();
+  });
+
+  it('a run longer than the retry interval is never started twice on one worker', async () => {
+    const redis = new FakeRedis();
+    const queries = scriptDb([[fb('p1')], []]);
+    const { service, facebook } = setup({ redis });
+    let finish: (v: null) => void = () => undefined;
+    facebook.getMessengerUserProfile.mockImplementation(
+      () => new Promise((resolve) => (finish = resolve)) as never,
+    );
+
+    service.onApplicationBootstrap();
+    await jest.advanceTimersByTimeAsync(60_000);
+    await jest.advanceTimersByTimeAsync(2 * 15 * 60_000);
+
+    expect(queries).toHaveLength(1);
+    expect(facebook.getMessengerUserProfile).toHaveBeenCalledTimes(1);
+    finish(null);
+    await jest.advanceTimersByTimeAsync(0);
     service.onApplicationShutdown();
   });
 

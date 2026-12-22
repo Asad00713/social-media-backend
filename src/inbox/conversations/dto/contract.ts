@@ -86,8 +86,9 @@ export interface ConversationRow {
     attachment: Attachment['kind'] | null;
     /**
      * The latest reaction, when it is newer than the latest message (WhatsApp: "You reacted 😂 to: “…”"). Then
-     * `fromMe` and `authorLabel` describe who reacted (`authorLabel` null: the row's title), and `text` repeats the
-     * reacted-to message's text, for a client that does not know `reaction`.
+     * `fromMe` and `authorLabel` describe who reacted (`authorLabel` null: the row's title in a 1:1 chat; in a
+     * group, the reactor is unknown (the frontend writes 'Someone')), and `text` repeats the reacted-to message's
+     * text, for a client that does not know `reaction`.
      */
     reaction?: SnippetReaction;
   };

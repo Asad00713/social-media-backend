@@ -31,7 +31,8 @@ export const AVATAR_MAX_BYTES = 2 * 1024 * 1024;
 export const AVATAR_SUCCESS_TTL_SECONDS = 24 * 60 * 60;
 /** A failed download is retried after an hour, not on every message. */
 export const AVATAR_FAILURE_TTL_SECONDS = 60 * 60;
-const DOWNLOAD_TIMEOUT_MS = 10_000;
+/** It sits in front of the message upsert on a cache miss: keep it short. */
+const DOWNLOAD_TIMEOUT_MS = 5_000;
 /** Stored in the cache for a failure: never a valid URL. */
 const FAILED = '';
 const IMAGE_TYPES = /^image\/(jpeg|png|webp|gif)$/;

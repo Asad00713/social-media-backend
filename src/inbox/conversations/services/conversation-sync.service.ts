@@ -17,6 +17,16 @@ import { discordChannelTitle } from '../lib/discord-title';
 import { firstAttachmentKindSql } from '../lib/attachment-kind-sql';
 import { InboxRealtimeService } from './inbox-realtime.service';
 
+/** The list reaction (0118): written by the reaction path, ended by a newer message. */
+const REACTION_COLUMNS = [
+  'last_reaction_at',
+  'last_reaction_emoji',
+  'last_reaction_from_me',
+  'last_reaction_actor_label',
+  'last_reaction_item_id',
+  'last_reaction_actor_key',
+] as const;
+
 type Tx = Parameters<Parameters<DbType['transaction']>[0]>[0];
 
 /** Thrown by syncThreads AFTER every key was tried; lists the ones that failed. */
@@ -66,6 +76,8 @@ type FactsRow = {
   latest_platform_post_id: string | null;
   /** First valid attachment kind of the latest item (attachmentsOf's rule). */
   latest_attachment_kind: string | null;
+  /** Our insert time of the latest live item, as text: keeps the microseconds. */
+  latest_created_at: string | null;
   snapshot_caption: string | null;
   snapshot_thumbnail: string | null;
   inbound_handle: string | null;
@@ -265,7 +277,8 @@ export class ConversationSyncService {
                type AS latest_type, platform_post_id AS latest_platform_post_id,
                -- firstAttachmentKindSql: the first attachment the timeline
                -- would show, else an imported placeholder's kind (0115).
-               ${firstAttachmentKindSql(sql`metadata`)} AS latest_attachment_kind
+               ${firstAttachmentKindSql(sql`metadata`)} AS latest_attachment_kind,
+               created_at::text AS latest_created_at
           FROM inbox_items
          WHERE workspace_id = ${workspaceId}::uuid AND thread_key = ${threadKey}
          ORDER BY is_hidden, platform_created_at DESC, id DESC
@@ -512,9 +525,16 @@ export class ConversationSyncService {
     // and real DMs have none).
     const isGroup = isPersonThread && f.discord_guild_id !== null;
 
-    // last_reaction_* (0118) is written by the reaction path only and is
-    // left out on purpose, so a resync keeps it; last_activity_at is a
-    // generated column and follows last_message_at by itself.
+    // last_reaction_* (0118) is written by the reaction path only, so a
+    // resync keeps it. The one exception: a message we stored after the
+    // reaction ends it. That is judged on created_at (our clock, like
+    // last_reaction_at), never platform_created_at: WhatsApp and Telegram
+    // send whole seconds and a retried or polled Meta message can be minutes
+    // late, so a newer message can carry an older platform time.
+    // last_activity_at is generated and follows both by itself.
+    const endsReaction = sql`(${f.latest_created_at}::timestamptz > inbox_conversations.last_reaction_at)`;
+    const keepUnlessEnded = (column: string) =>
+      sql`${sql.identifier(column)} = CASE WHEN ${endsReaction} THEN NULL ELSE inbox_conversations.${sql.identifier(column)} END`;
     const up = await tx.execute<{ id: string; inserted: boolean }>(sql`
       INSERT INTO inbox_conversations (
         workspace_id, channel_id, platform, kind, thread_key, status,
@@ -572,6 +592,7 @@ export class ConversationSyncService {
         archived_at = EXCLUDED.archived_at,
         is_group = EXCLUDED.is_group,
         last_attachment_kind = EXCLUDED.last_attachment_kind,
+        ${sql.join(REACTION_COLUMNS.map(keepUnlessEnded), sql`, `)},
         updated_at = now()
       RETURNING id, (xmax = 0) AS inserted
     `);
