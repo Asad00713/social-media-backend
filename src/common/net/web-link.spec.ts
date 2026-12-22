@@ -21,6 +21,15 @@ describe('normalizeWebLink', () => {
     ['<https://example.com>', 'https://example.com'],
     ['"example.com"', 'https://example.com'],
     ['example.com.', 'https://example.com'],
+    ['https://example.com,', 'https://example.com'],
+    // Past a path or query, what ends the link is part of it.
+    [
+      'https://example.com/search?q=hello!',
+      'https://example.com/search?q=hello!',
+    ],
+    ['example.com/wow!', 'https://example.com/wow!'],
+    ['example.com/what?', 'https://example.com/what?'],
+    ['example.com/page.html', 'https://example.com/page.html'],
     // A domain that starts with "http" is a domain, not a scheme.
     ['httpbin.org', 'https://httpbin.org'],
     ['https.example.com', 'https://https.example.com'],
@@ -36,6 +45,10 @@ describe('normalizeWebLink', () => {
     'localhost:3000',
     'universalflowhealing',
     'example .com',
+    // A `user@` part hides the real host: this one goes to evil.com.
+    'www.google.com@evil.com',
+    'https://www.google.com@evil.com',
+    'example.com:80@evil.com',
     'not a link',
     '',
     '   ',

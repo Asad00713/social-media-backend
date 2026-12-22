@@ -10,13 +10,16 @@ import { isURL } from 'class-validator';
  * and only something that is not a web address at all is refused.
  *
  * What it does, in order:
- * - trims it, and drops a wrapping `<…>` or quotes and a sentence's trailing
- *   `.`, `,`, `;`, `:`, `!` or `?`;
+ * - trims it, and drops a wrapping `<…>` or quotes, and a sentence's
+ *   trailing `.` or `,` after a bare host (`example.com.`) — never from a
+ *   path or query, where `?q=hi!` or `/page.` is part of the address;
  * - repairs a mistyped scheme: `https//`, `https:/`, `https:`, `HTTP://`;
  * - gives `//example.com` and a bare `example.com` the `https://` scheme;
  * - refuses any other scheme (`mailto:`, `javascript:`, `ftp:`);
- * - checks the result with class-validator's `isURL`: http(s) only, a real
- *   top-level domain, no spaces. `localhost` and a word with no dot fail.
+ * - checks the result with class-validator's `isURL`: http(s) only, a
+ *   top-level domain in its shape, no spaces, and no `user@` part —
+ *   `www.google.com@evil.com` goes to evil.com, so it is refused.
+ *   `localhost` and a word with no dot fail.
  *
  * Returns the address (the person's own text with the scheme put right, so a
  * path or query is never rewritten), or `null` when it is no web address.
@@ -36,8 +39,12 @@ export function normalizeWebLink(raw: unknown): string | null {
     .replace(/^<(.*)>$/s, '$1')
     .replace(/^(["'])(.*)\1$/s, '$2')
     .trim();
-  // The end of a sentence is not part of the address.
-  link = link.replace(/[.,;:!?]+$/, '');
+  // The end of a sentence is not part of the address — but only after a
+  // bare host. Past a `/`, `?` or `#` a trailing `!`, `?` or `.` can be the
+  // address itself, and rewriting it would send people somewhere else.
+  if (!/[/?#]/.test(link.replace(/^[a-z][a-z0-9+.-]*:\/\//i, ''))) {
+    link = link.replace(/[.,]+$/, '');
+  }
   if (!link) return null;
 
   // `https//x`, `https:/x`, `https:x`, `HTTP://x`: the scheme the person
@@ -65,6 +72,7 @@ export function normalizeWebLink(raw: unknown): string | null {
     require_valid_protocol: true,
     require_tld: true,
     allow_underscores: false,
+    disallow_auth: true,
   });
   return isWebAddress ? link : null;
 }

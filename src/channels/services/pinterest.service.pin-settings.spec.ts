@@ -36,11 +36,12 @@ describe('PinterestService.createPin — the request body', () => {
   };
 
   // The title is optional on PinCreate: none is no `title` key, not "".
+  // An empty string, because `undefined` would drop out of JSON anyway.
   it('sends no title key for a Pin without a title', async () => {
     await service.createPin(
       'token',
       'board-1',
-      undefined,
+      '',
       'Description',
       'https://example.test/a.jpg',
     );
