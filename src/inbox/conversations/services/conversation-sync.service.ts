@@ -14,6 +14,7 @@ import { replyWindowClosesAt } from '../lib/reply-window';
 import { NOT_IMPORTED_RAW } from '../../lib/imported';
 import { kindOfItem, type ConversationKind } from '../lib/thread-key';
 import { discordChannelTitle } from '../lib/discord-title';
+import { firstAttachmentKindSql } from '../lib/attachment-kind-sql';
 import { InboxRealtimeService } from './inbox-realtime.service';
 
 type Tx = Parameters<Parameters<DbType['transaction']>[0]>[0];
@@ -262,25 +263,9 @@ export class ConversationSyncService {
                author_handle AS latest_author_handle,
                platform AS latest_platform, channel_id AS latest_channel_id,
                type AS latest_type, platform_post_id AS latest_platform_post_id,
-               -- The first attachment the timeline would show, else the kind
-               -- of an imported message whose media has not arrived (0115).
-               -- A deleted message keeps its attachments but is no photo.
-               CASE WHEN metadata->>'deletedAt' IS NULL THEN COALESCE(
-                 (SELECT a->>'kind'
-                    FROM jsonb_array_elements(
-                           CASE WHEN jsonb_typeof(metadata->'attachments') = 'array'
-                                THEN metadata->'attachments'
-                                ELSE '[]'::jsonb END
-                         ) WITH ORDINALITY AS e(a, n)
-                   WHERE jsonb_typeof(a) = 'object'
-                     AND a->>'kind' IN ('image', 'video', 'audio', 'voice', 'file')
-                     AND jsonb_typeof(a->'url') = 'string'
-                   ORDER BY n
-                   LIMIT 1),
-                 CASE WHEN metadata->'mediaPlaceholder'->>'kind'
-                           IN ('image', 'video', 'audio', 'file')
-                      THEN metadata->'mediaPlaceholder'->>'kind' END
-               ) END AS latest_attachment_kind
+               -- firstAttachmentKindSql: the first attachment the timeline
+               -- would show, else an imported placeholder's kind (0115).
+               ${firstAttachmentKindSql(sql`metadata`)} AS latest_attachment_kind
           FROM inbox_items
          WHERE workspace_id = ${workspaceId}::uuid AND thread_key = ${threadKey}
          ORDER BY is_hidden, platform_created_at DESC, id DESC
@@ -299,11 +284,21 @@ export class ConversationSyncService {
       inb AS (
         SELECT author_handle AS inbound_handle,
                author_display_name AS inbound_name,
-               author_avatar_url AS inbound_avatar,
                author_platform_id AS inbound_platform_id
           FROM inbox_items
          WHERE workspace_id = ${workspaceId}::uuid AND thread_key = ${threadKey}
            AND NOT from_me
+         ORDER BY is_hidden, platform_created_at DESC, id DESC
+         LIMIT 1
+      ),
+      -- The avatar of the newest inbound row that HAS one: a message whose
+      -- profile fetch failed (no avatar) must not blank the conversation's.
+      inav AS (
+        SELECT author_avatar_url AS inbound_avatar
+          FROM inbox_items
+         WHERE workspace_id = ${workspaceId}::uuid AND thread_key = ${threadKey}
+           AND NOT from_me
+           AND NULLIF(btrim(author_avatar_url), '') IS NOT NULL
          ORDER BY is_hidden, platform_created_at DESC, id DESC
          LIMIT 1
       ),
@@ -348,11 +343,12 @@ export class ConversationSyncService {
                   i.platform_created_at DESC, i.id DESC
          LIMIT 1
       )
-      SELECT agg.*, latest.*, snap.*, inb.*, rcp.*, lo.*, dg.*
+      SELECT agg.*, latest.*, snap.*, inb.*, inav.*, rcp.*, lo.*, dg.*
         FROM agg
         LEFT JOIN latest ON true
         LEFT JOIN snap ON true
         LEFT JOIN inb ON true
+        LEFT JOIN inav ON true
         LEFT JOIN rcp ON true
         LEFT JOIN lo ON true
         LEFT JOIN dg ON true
@@ -380,6 +376,14 @@ export class ConversationSyncService {
                participant_name = NULL,
                participant_avatar_url = NULL,
                participant_platform_id = NULL,
+               -- The list reaction (0118) names a person and a message
+               -- that are gone too.
+               last_reaction_at = NULL,
+               last_reaction_emoji = NULL,
+               last_reaction_from_me = NULL,
+               last_reaction_actor_label = NULL,
+               last_reaction_item_id = NULL,
+               last_reaction_actor_key = NULL,
                search_text = '',
                unread_count = 0,
                item_count = 0,
@@ -508,6 +512,9 @@ export class ConversationSyncService {
     // and real DMs have none).
     const isGroup = isPersonThread && f.discord_guild_id !== null;
 
+    // last_reaction_* (0118) is written by the reaction path only and is
+    // left out on purpose, so a resync keeps it; last_activity_at is a
+    // generated column and follows last_message_at by itself.
     const up = await tx.execute<{ id: string; inserted: boolean }>(sql`
       INSERT INTO inbox_conversations (
         workspace_id, channel_id, platform, kind, thread_key, status,

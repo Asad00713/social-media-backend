@@ -3,6 +3,7 @@ import * as schema from '../../drizzle/schema';
 import type { DbType } from '../../drizzle/db';
 import { conversationIdOf } from '../repositories/delivery-status.repository';
 import {
+  conversationReactionWrite,
   InboxReactionsService,
   normalizeReactionEmoji,
   reactionTargetQuery,
@@ -166,8 +167,94 @@ describe('reactionUpdate SQL', () => {
   });
 });
 
+describe('conversationReactionWrite SQL', () => {
+  const dialect = (
+    mockDb as unknown as {
+      dialect: {
+        sqlToQuery: (s: unknown) => { sql: string; params: unknown[] };
+      };
+    }
+  ).dialect;
+  const build = (
+    over: Partial<Parameters<typeof conversationReactionWrite>[0]> = {},
+  ) =>
+    dialect.sqlToQuery(
+      conversationReactionWrite({
+        workspaceId: 'ws',
+        threadKey: '7:a:b',
+        itemIds: ['row-1'],
+        actorKey: '923001234567',
+        emoji: '👍',
+        ...over,
+      }),
+    );
+  const flat = (s: string) => s.replace(/\s+/g, ' ').trim();
+
+  it('a set records the reaction on the thread row, never the unread count', () => {
+    const { sql, params } = build();
+    const q = flat(sql);
+    expect(q.startsWith('UPDATE inbox_conversations c SET')).toBe(true);
+    expect(q).toContain("last_reaction_at = date_trunc('milliseconds', now())");
+    for (const col of [
+      'last_reaction_emoji',
+      'last_reaction_from_me',
+      'last_reaction_actor_label',
+      'last_reaction_item_id',
+      'last_reaction_actor_key',
+    ]) {
+      expect(q).toContain(`${col} =`);
+    }
+    expect(q).toContain('c.workspace_id = $');
+    expect(q).toContain('c.thread_key = $');
+    expect(q).toContain('RETURNING c.id');
+    // A reaction never makes a chat unread; last_activity_at is generated.
+    expect(q).not.toContain('unread_count');
+    expect(q).not.toMatch(/last_activity_at\s*=/);
+    expect(params).toEqual(
+      expect.arrayContaining(['ws', '7:a:b', 'row-1', '923001234567', '👍']),
+    );
+  });
+
+  it("someone else's reaction takes their name from their latest message in the thread", () => {
+    const q = flat(build().sql);
+    expect(q).toContain('FROM inbox_items i');
+    expect(q).toContain('i.author_platform_id = $');
+    expect(q).toContain('NOT i.from_me');
+  });
+
+  it('our own reaction has no name: the client says "You"', () => {
+    const { sql, params } = build({ actorKey: 'me' });
+    const q = flat(sql);
+    expect(q).toContain('last_reaction_actor_label = NULL');
+    expect(q).not.toContain('FROM inbox_items');
+    expect(q).toContain('last_reaction_from_me = true');
+    expect(params).toContain('me');
+  });
+
+  it("a removal clears only that actor's reaction on that message", () => {
+    const { sql, params } = build({ emoji: null, itemIds: ['r1', 'r2'] });
+    const q = flat(sql);
+    expect(q).toContain('last_reaction_at = NULL');
+    expect(q).toContain('last_reaction_emoji = NULL');
+    expect(q).toContain('last_reaction_item_id = NULL');
+    expect(q).toContain('last_reaction_actor_key = NULL');
+    expect(q).toContain('c.last_reaction_item_id IN ($');
+    expect(q).toContain('c.last_reaction_actor_key = $');
+    expect(q).not.toContain('unread_count');
+    expect(params).toEqual(
+      expect.arrayContaining(['r1', 'r2', '923001234567']),
+    );
+  });
+});
+
 describe('InboxReactionsService', () => {
-  const realtime = { timelineAppended: jest.fn() };
+  const realtime = {
+    timelineAppended: jest.fn(),
+    conversationChanged: jest.fn(),
+    countsChanged: jest.fn(),
+  };
+  // What the conversation write returns (the list row it changed).
+  let listRows: unknown[];
   let returned: unknown[];
   let selected: unknown[];
   // What the next select calls return, in order, before `selected`.
@@ -190,6 +277,7 @@ describe('InboxReactionsService', () => {
           ),
       }),
     })),
+    execute: jest.fn(() => Promise.resolve({ rows: listRows })),
   };
   const svc = new InboxReactionsService(db as never, realtime as never);
 
@@ -199,6 +287,7 @@ describe('InboxReactionsService', () => {
     // The target lookup finds the row by its id.
     selected = [{ id: 'r1' }];
     selectQueue = [];
+    listRows = [];
     setArg = undefined;
     convOf.mockResolvedValue('conv-1');
   });
@@ -359,6 +448,58 @@ describe('InboxReactionsService', () => {
       }),
     ).resolves.toBe(true);
     expect(realtime.timelineAppended).not.toHaveBeenCalled();
+  });
+
+  it('a change updates the list row once per thread and tells the list', async () => {
+    returned = [
+      { id: 'r1', workspaceId: 'ws', threadKey: 't' },
+      { id: 'r2', workspaceId: 'ws', threadKey: 't' },
+    ];
+    listRows = [{ id: 'conv-1' }];
+    await svc.applyReaction({
+      channelId: 7,
+      targetPlatformItemId: 'wamid.T',
+      actorKey: 'me',
+      emoji: '👍',
+    });
+    expect(db.execute).toHaveBeenCalledTimes(1);
+    expect(realtime.conversationChanged).toHaveBeenCalledWith('ws', 'conv-1');
+    expect(realtime.countsChanged).toHaveBeenCalledWith('ws');
+    expect(realtime.timelineAppended).toHaveBeenCalledTimes(1);
+  });
+
+  it('a removal that was not the shown reaction leaves the list alone', async () => {
+    returned = [{ id: 'r1', workspaceId: 'ws', threadKey: 't' }];
+    listRows = [];
+    await svc.applyReaction({
+      channelId: 7,
+      targetPlatformItemId: 'wamid.T',
+      actorKey: 'u1',
+      emoji: null,
+    });
+    expect(db.execute).toHaveBeenCalledTimes(1);
+    expect(realtime.conversationChanged).not.toHaveBeenCalled();
+    expect(realtime.countsChanged).not.toHaveBeenCalled();
+    // The open chat still refetches its bubbles.
+    expect(realtime.timelineAppended).toHaveBeenCalledTimes(1);
+  });
+
+  it('nothing changed → no list write', async () => {
+    returned = [];
+    await svc.applyReaction({
+      channelId: 7,
+      targetPlatformItemId: 'wamid.T',
+      actorKey: 'u1',
+      emoji: '👍',
+    });
+    expect(db.execute).not.toHaveBeenCalled();
+  });
+
+  it('notifyChanged (an edit) never writes the list row', async () => {
+    selected = [{ id: 'r1', workspaceId: 'ws', threadKey: 't1' }];
+    await svc.notifyChanged(7, '42');
+    expect(db.execute).not.toHaveBeenCalled();
+    expect(realtime.conversationChanged).not.toHaveBeenCalled();
   });
 
   it('notifyChanged emits once per conversation of the found rows', async () => {

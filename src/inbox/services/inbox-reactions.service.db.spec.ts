@@ -50,7 +50,11 @@ async function world(client: PoolClient) {
   return { workspaceId, channelId, other, base, msg };
 }
 
-const rt = () => ({ timelineAppended: jest.fn() });
+const rt = () => ({
+  timelineAppended: jest.fn(),
+  conversationChanged: jest.fn(),
+  countsChanged: jest.fn(),
+});
 
 describeInboxDb('InboxReactionsService x Postgres', () => {
   it('sets, replaces and removes one actor without touching the others', () =>

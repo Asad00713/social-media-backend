@@ -25,6 +25,8 @@ export const INBOX_MIGRATIONS: string[] = [
   '0111_inbox_open_status.sql',
   // is_group + last_attachment_kind (chat polish).
   '0115_inbox_conversations_is_group.sql',
+  // last_reaction_* + the generated last_activity_at (list order).
+  '0118_inbox_conversations_last_reaction.sql',
 ];
 
 export const describeInboxDb = describeDb;

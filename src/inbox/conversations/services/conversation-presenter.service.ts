@@ -8,6 +8,7 @@ import {
   wallClockToUtc,
 } from '../../../planner/lib/workspace-time';
 import type { ConversationRow, InboxCounts, UserRef } from '../dto/contract';
+import { firstAttachmentKindSql } from '../lib/attachment-kind-sql';
 import { presentRow, type ConversationRecord } from '../lib/present-row';
 import type { ConversationKind } from '../lib/thread-key';
 
@@ -31,6 +32,14 @@ type RawRow = {
   is_group: boolean;
   unread_count: number;
   last_message_at: Date | string;
+  last_activity_at: Date | string;
+  last_reaction_emoji: string | null;
+  last_reaction_from_me: boolean | null;
+  last_reaction_actor_label: string | null;
+  /** True only when the reaction is newer than the message and its target is live. */
+  reaction_shown: boolean | null;
+  reaction_target_text: string | null;
+  reaction_target_attachment_kind: string | null;
   assigned_at: Date | string | null;
   later_until: Date | string | null;
   later_until_reply: boolean;
@@ -83,6 +92,17 @@ function toRecord(r: RawRow): ConversationRecord {
     isGroup: r.is_group,
     unreadCount: r.unread_count,
     lastMessageAt: date(r.last_message_at),
+    lastActivityAt: date(r.last_activity_at),
+    reaction:
+      r.reaction_shown === true && r.last_reaction_emoji !== null
+        ? {
+            emoji: r.last_reaction_emoji,
+            fromMe: r.last_reaction_from_me === true,
+            actorLabel: r.last_reaction_actor_label,
+            targetText: r.reaction_target_text ?? '',
+            targetAttachmentKind: r.reaction_target_attachment_kind,
+          }
+        : null,
     assignedAt: dateOrNull(r.assigned_at),
     laterUntil: dateOrNull(r.later_until),
     laterUntilReply: r.later_until_reply,
@@ -228,7 +248,12 @@ export class ConversationPresenter {
              c.title, c.participant_name, c.participant_handle,
              c.participant_avatar_url, c.thumbnail_url, c.last_author_label,
              c.last_snippet, c.last_from_me, c.unread_count, c.last_message_at,
-             c.last_attachment_kind, c.is_group,
+             c.last_attachment_kind, c.is_group, c.last_activity_at,
+             c.last_reaction_emoji, c.last_reaction_from_me,
+             c.last_reaction_actor_label,
+             rx.shown AS reaction_shown,
+             rx.target_text AS reaction_target_text,
+             rx.target_attachment_kind AS reaction_target_attachment_kind,
              c.assigned_at, c.later_until, c.later_until_reply,
              c.reply_window_closes_at,
              ch.username AS channel_username,
@@ -254,6 +279,20 @@ export class ConversationPresenter {
            LIMIT 1
         ) s ON true
         LEFT JOIN users us ON us.id = s.created_by_user_id
+        -- The reacted-to message (0118), only while the reaction is newer
+        -- than the latest message and that message is still there, live.
+        LEFT JOIN LATERAL (
+          SELECT true AS shown, ri.text AS target_text,
+                 ${firstAttachmentKindSql(sql`ri.metadata`)} AS target_attachment_kind
+            FROM inbox_items ri
+           WHERE c.last_reaction_item_id IS NOT NULL
+             AND c.last_reaction_emoji IS NOT NULL
+             AND c.last_reaction_at > c.last_message_at
+             AND ri.id = c.last_reaction_item_id
+             AND ri.workspace_id = c.workspace_id
+             AND ri.thread_key = c.thread_key
+             AND (ri.metadata->>'deletedAt') IS NULL
+        ) rx ON true
        WHERE ${where}
     `);
     return res.rows.map(toRecord);

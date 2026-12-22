@@ -30,6 +30,17 @@ export interface ConversationRecord {
   isGroup: boolean;
   unreadCount: number;
   lastMessageAt: Date;
+  /**
+   * GREATEST(last message, last reaction) (0118): what the row's time and the
+   * list order follow. Absent → `lastMessageAt`.
+   */
+  lastActivityAt?: Date;
+  /**
+   * The latest reaction, only when it is newer than the latest message and
+   * its target message still exists undeleted (the presenter's query decides).
+   * Absent or null → the latest message's snippet.
+   */
+  reaction?: ConversationReactionRecord | null;
   assignedAt: Date | null;
   laterUntil: Date | null;
   laterUntilReply: boolean;
@@ -44,6 +55,18 @@ export interface ConversationRecord {
     by: UserRef | null;
     status: 'pending' | 'failed';
   } | null;
+}
+
+/** The reaction a list row shows (0118 columns plus its target message). */
+export interface ConversationReactionRecord {
+  emoji: string;
+  /** The business reacted (actor key 'me'). */
+  fromMe: boolean;
+  /** The reactor's name; null → the row's title (a 1:1 DM) or "You". */
+  actorLabel: string | null;
+  targetText: string;
+  /** Raw kind of the target's first attachment; outside the five → none. */
+  targetAttachmentKind: string | null;
 }
 
 const iso = (d: Date | null): string | null => (d ? d.toISOString() : null);
@@ -62,6 +85,26 @@ function attachmentKindOf(raw: string | null): Attachment['kind'] | null {
     : null;
 }
 
+function snippetOf(r: ConversationRecord): ConversationRow['snippet'] {
+  const x = r.reaction;
+  if (x) {
+    const targetAttachment = attachmentKindOf(x.targetAttachmentKind);
+    return {
+      authorLabel: x.actorLabel,
+      text: x.targetText,
+      fromMe: x.fromMe,
+      attachment: targetAttachment,
+      reaction: { emoji: x.emoji, targetText: x.targetText, targetAttachment },
+    };
+  }
+  return {
+    authorLabel: r.lastAuthorLabel,
+    text: r.lastSnippet ?? '',
+    fromMe: r.lastFromMe,
+    attachment: attachmentKindOf(r.lastAttachmentKind),
+  };
+}
+
 export function presentRow(r: ConversationRecord, now: Date): ConversationRow {
   const isThread = r.kind === 'comment_thread';
   return {
@@ -77,15 +120,10 @@ export function presentRow(r: ConversationRecord, now: Date): ConversationRow {
     title: r.title ?? r.participantName ?? r.participantHandle ?? '',
     avatarUrl: isThread ? null : r.participantAvatarUrl,
     thumbnailUrl: isThread ? r.thumbnailUrl : null,
-    snippet: {
-      authorLabel: r.lastAuthorLabel,
-      text: r.lastSnippet ?? '',
-      fromMe: r.lastFromMe,
-      attachment: attachmentKindOf(r.lastAttachmentKind),
-    },
+    snippet: snippetOf(r),
     isGroup: r.isGroup,
     unreadCount: r.unreadCount,
-    lastMessageAt: r.lastMessageAt.toISOString(),
+    lastMessageAt: (r.lastActivityAt ?? r.lastMessageAt).toISOString(),
     assignee: r.assignee,
     assignedBy: r.assignedBy,
     assignedAt: iso(r.assignedAt),

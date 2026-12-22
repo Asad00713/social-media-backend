@@ -1778,3 +1778,117 @@ describeInboxDb(
       }));
   },
 );
+
+describeInboxDb(
+  'ConversationSyncService: avatar and the list reaction (0118)',
+  () => {
+    it('the avatar is the newest inbound one that has an avatar: a failed fetch never blanks it', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId } = await seedWorkspace(client);
+        const ch = await seedChannel(client, workspaceId, 'whatsapp');
+        const base = {
+          workspaceId,
+          channelId: ch,
+          platform: 'whatsapp',
+          type: 'dm' as const,
+          conversationId: '1010:15550177',
+          authorPlatformId: '15550177',
+        };
+        const older = await seedItem(client, {
+          ...base,
+          text: 'a',
+          platformCreatedAt: T0,
+        });
+        const middle = await seedItem(client, {
+          ...base,
+          text: 'b',
+          platformCreatedAt: at(1),
+        });
+        await seedItem(client, {
+          ...base,
+          text: 'c',
+          platformCreatedAt: at(2),
+        });
+        await client.query(
+          `UPDATE inbox_items SET author_avatar_url = $2 WHERE id = $1`,
+          [older.id, 'https://a/old.png'],
+        );
+        // The newest row's profile fetch failed: no avatar; the middle one is blank.
+        await client.query(
+          `UPDATE inbox_items SET author_avatar_url = '  ' WHERE id = $1`,
+          [middle.id],
+        );
+        const key = older.threadKey!;
+        const { service } = build(db);
+        await service.syncThread(workspaceId, key);
+        expect(
+          (await conv(client, workspaceId, key))!.participant_avatar_url,
+        ).toBe('https://a/old.png');
+
+        await client.query(
+          `UPDATE inbox_items SET author_avatar_url = $2 WHERE id = $1`,
+          [middle.id, 'https://a/new.png'],
+        );
+        await service.syncThread(workspaceId, key);
+        expect(
+          (await conv(client, workspaceId, key))!.participant_avatar_url,
+        ).toBe('https://a/new.png');
+      }));
+
+    it('a resync keeps the recorded reaction; an emptied thread kept for its notes drops it', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId, ownerId } = await seedWorkspace(client);
+        const ch = await seedChannel(client, workspaceId, 'whatsapp');
+        const item = await seedItem(client, {
+          workspaceId,
+          channelId: ch,
+          platform: 'whatsapp',
+          type: 'dm',
+          conversationId: '1010:15550177',
+          authorPlatformId: '15550177',
+          authorDisplayName: 'Maya',
+          text: 'hi',
+          platformCreatedAt: T0,
+        });
+        const key = item.threadKey!;
+        const { service } = build(db);
+        await service.syncThread(workspaceId, key);
+        await client.query(
+          `UPDATE inbox_conversations
+            SET last_reaction_at = $3, last_reaction_emoji = '😂',
+                last_reaction_from_me = false, last_reaction_actor_label = 'Maya',
+                last_reaction_item_id = $4, last_reaction_actor_key = '15550177',
+                assignee_user_id = $5
+          WHERE workspace_id = $1 AND thread_key = $2`,
+          [workspaceId, key, at(5), item.id, ownerId],
+        );
+
+        await service.syncThread(workspaceId, key);
+        const kept = (await conv(client, workspaceId, key))!;
+        expect(kept).toMatchObject({
+          last_reaction_emoji: '😂',
+          last_reaction_actor_label: 'Maya',
+          last_reaction_item_id: item.id,
+          last_reaction_actor_key: '15550177',
+        });
+        expect((kept.last_activity_at as Date).toISOString()).toBe(
+          at(5).toISOString(),
+        );
+
+        await client.query(`DELETE FROM inbox_items WHERE id = $1`, [item.id]);
+        await service.syncThread(workspaceId, key);
+        const emptied = (await conv(client, workspaceId, key))!;
+        expect(emptied).toMatchObject({
+          last_reaction_at: null,
+          last_reaction_emoji: null,
+          last_reaction_from_me: null,
+          last_reaction_actor_label: null,
+          last_reaction_item_id: null,
+          last_reaction_actor_key: null,
+        });
+        expect((emptied.last_activity_at as Date).toISOString()).toBe(
+          T0.toISOString(),
+        );
+      }));
+  },
+);

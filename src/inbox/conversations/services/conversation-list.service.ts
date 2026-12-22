@@ -101,7 +101,9 @@ export class ConversationListService {
       keyText = sql`CASE WHEN c.reply_window_closes_at IS NULL THEN 'inf'
         ELSE ${iso(sql`c.reply_window_closes_at`)} END`;
     } else {
-      keyExpr = sql`c.last_message_at`;
+      // Newest / oldest follow the last activity: a message, or a newer
+      // reaction (0118), as WhatsApp moves a chat up when someone reacts.
+      keyExpr = sql`c.last_activity_at`;
       keyText = iso(keyExpr);
     }
     const asc = sort !== 'newest';
