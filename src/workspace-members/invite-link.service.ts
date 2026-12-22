@@ -14,6 +14,7 @@ import { users, workspace, workspaceInvitation } from 'src/drizzle/schema';
 import { UsageService } from 'src/billing/services/usage.service';
 import { AppLinks } from 'src/email/links/app-links';
 import { normalizeEmail } from 'src/users/normalize-email';
+import { UsersService } from 'src/users/users.service';
 import { liveWorkspaces } from 'src/posts/soft-delete/soft-delete';
 import {
   lockWorkspaceSeats,
@@ -99,6 +100,7 @@ export class InviteLinkService {
     private usageService: UsageService,
     private membersService: WorkspaceMembersService,
     private links: AppLinks,
+    private usersService: UsersService,
   ) {}
 
   async get(workspaceId: string): Promise<InviteLinkState> {
@@ -264,6 +266,17 @@ export class InviteLinkService {
       }
       return { ws, member };
     });
+
+    // As accept does: someone who joined a workspace skips create-workspace
+    // onboarding. The email is not verified here, a link proves no inbox.
+    try {
+      await this.usersService.markOnboardingCompleted(userId);
+    } catch (error) {
+      // Log but don't fail: the join is already committed.
+      this.logger.error(
+        `post-join onboarding stamp failed for user ${userId}: ${(error as Error)?.message ?? String(error)}`,
+      );
+    }
 
     await this.membersService.notifyInviterOfAcceptance(
       {

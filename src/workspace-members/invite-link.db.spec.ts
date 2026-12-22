@@ -171,6 +171,7 @@ function run<T>(
       usage as never,
       members,
       appLinks as unknown as AppLinks,
+      { markOnboardingCompleted: jest.fn() } as never,
     );
     return fn({ links, usage, notify }, client);
   });
