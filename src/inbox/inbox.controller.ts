@@ -10,6 +10,7 @@ import {
   ParseUUIDPipe,
   Patch,
   Post,
+  Put,
   Query,
   UseGuards,
 } from '@nestjs/common';
@@ -31,6 +32,7 @@ import { ListScheduledMessagesDto } from './dto/list-scheduled-messages.dto';
 import { CreateInboxUploadUrlDto } from './dto/create-upload-url.dto';
 import { SendDmDto, toCardOptions } from './dto/send-dm.dto';
 import { SendDmTemplateDto } from './dto/send-dm-template.dto';
+import { EditDmDto, ReactDto } from './dto/dm-message-actions.dto';
 import { toSendOptions } from './dto/send-options.dto';
 import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
 import { RequireCapability } from '../workspace-members/require-capability.decorator';
@@ -390,6 +392,46 @@ export class InboxController {
         this.replyResponse.forDm(workspaceId, user.userId, sent),
       )),
     };
+  }
+
+  /** Set (an emoji) or remove (null) our reaction to one message of the thread. */
+  @Put('dms/:threadKey/messages/:itemId/reaction')
+  @RequireCapability('inbox:reply')
+  async reactToDm(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @Param('threadKey') threadKey: string,
+    @Param('itemId', ParseUUIDPipe) itemId: string,
+    @Body() dto: ReactDto,
+    @CurrentUser() user: AuthUser,
+  ) {
+    const item = await this.inboxService.reactToDm(
+      workspaceId,
+      user.userId,
+      threadKey,
+      itemId,
+      dto.emoji,
+    );
+    return { entry: await this.replyResponse.entryOfDm(workspaceId, item) };
+  }
+
+  /** Edit the text of our own text-only message (Telegram, Discord, Mastodon, Slack). */
+  @Patch('dms/:threadKey/messages/:itemId')
+  @RequireCapability('inbox:reply')
+  async editDm(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @Param('threadKey') threadKey: string,
+    @Param('itemId', ParseUUIDPipe) itemId: string,
+    @Body() dto: EditDmDto,
+    @CurrentUser() user: AuthUser,
+  ) {
+    const item = await this.inboxService.editDm(
+      workspaceId,
+      user.userId,
+      threadKey,
+      itemId,
+      dto.text,
+    );
+    return this.replyResponse.forUpdatedDm(workspaceId, item);
   }
 
   @Post('dms/:threadKey/read')

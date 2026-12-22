@@ -865,3 +865,124 @@ describe('dmByPlatformIdOf — every platform id of one send finds its row', () 
     expect([...map.keys()].sort()).toEqual(['m-5', 'm-7', 'm-9']);
   });
 });
+
+describe('reactions on a message entry', () => {
+  const withReactions = (reactions: unknown) =>
+    messageEntryOf(row({ metadata: { reactions } }), null, false).reactions;
+
+  it('groups by emoji, ours first, then by count', () => {
+    expect(
+      withReactions({
+        u1: '❤️',
+        u2: '😂',
+        u3: '😂',
+        me: '👍',
+        u4: '👍',
+        u5: '😂',
+      }),
+    ).toEqual([
+      { emoji: '👍', count: 2, isMine: true },
+      { emoji: '😂', count: 3, isMine: false },
+      { emoji: '❤️', count: 1, isMine: false },
+    ]);
+  });
+
+  it('keeps the first-seen order between equal counts', () => {
+    expect(withReactions({ a: '😮', b: '🙏', c: '😢' })).toEqual([
+      { emoji: '😮', count: 1, isMine: false },
+      { emoji: '🙏', count: 1, isMine: false },
+      { emoji: '😢', count: 1, isMine: false },
+    ]);
+  });
+
+  it('marks ours even when it is the only one', () => {
+    expect(withReactions({ me: '🙏' })).toEqual([
+      { emoji: '🙏', count: 1, isMine: true },
+    ]);
+  });
+
+  it.each([
+    ['no reactions key', undefined],
+    ['an empty object', {}],
+    ['an array', ['👍']],
+    ['a string', '👍'],
+    ['only empty or non-string values', { a: '', b: null, c: 3, d: {} }],
+  ])('is absent for %s', (_name, reactions) => {
+    const entry = messageEntryOf(
+      row({ metadata: reactions === undefined ? {} : { reactions } }),
+      null,
+      false,
+    );
+    expect('reactions' in entry).toBe(false);
+  });
+
+  it('skips malformed values and keeps the rest', () => {
+    expect(withReactions({ a: '', b: 7, me: '👍' })).toEqual([
+      { emoji: '👍', count: 1, isMine: true },
+    ]);
+  });
+});
+
+describe('canEdit on a message entry', () => {
+  const ours = (over: Partial<InboxItem> = {}) =>
+    row({
+      fromMe: true,
+      platform: 'telegram',
+      platformItemId: '42',
+      text: 'hello',
+      ...over,
+    } as Partial<InboxItem>);
+  const canEdit = (it: InboxItem) => messageEntryOf(it, null, false).canEdit;
+
+  it.each(['telegram', 'discord', 'mastodon', 'slack'])(
+    'is true for our text message on %s',
+    (platform) => {
+      expect(canEdit(ours({ platform } as Partial<InboxItem>))).toBe(true);
+    },
+  );
+
+  it.each(['whatsapp', 'facebook', 'instagram', 'bluesky'])(
+    'is absent on %s',
+    (platform) => {
+      expect(canEdit(ours({ platform } as Partial<InboxItem>))).toBeUndefined();
+    },
+  );
+
+  it.each([
+    ['their message', { fromMe: false }],
+    ['a deleted message', { metadata: { deletedAt: '2026-12-22T00:00:00Z' } }],
+    ['no platform id', { platformItemId: '' }],
+    ['no text', { text: '' }],
+    ['null text', { text: null }],
+    [
+      'attachments',
+      {
+        metadata: {
+          attachments: [{ kind: 'image', url: 'https://x/a.jpg' }],
+        },
+      },
+    ],
+    [
+      'a contact card',
+      { metadata: { contact: { name: 'Sara', phones: [], emails: [] } } },
+    ],
+    ['a location', { metadata: { location: { latitude: 1, longitude: 2 } } }],
+    ['a template', { metadata: { template: { name: 't', body: 'b' } } }],
+    ['a media placeholder', { metadata: { mediaPlaceholder: { kind: null } } }],
+  ])('is absent for %s', (_name, over) => {
+    expect(canEdit(ours(over as Partial<InboxItem>))).toBeUndefined();
+  });
+
+  it('stays true after an edit and with reactions', () => {
+    expect(
+      canEdit(
+        ours({
+          metadata: {
+            editedAt: '2026-12-22T00:00:00Z',
+            reactions: { me: '👍' },
+          },
+        }),
+      ),
+    ).toBe(true);
+  });
+});

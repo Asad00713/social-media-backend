@@ -224,6 +224,17 @@ export type TimelineEntry =
       /** A shared location (WhatsApp, Telegram). Absent when none or malformed. */
       location?: SharedLocation;
       /**
+       * Reactions on the message, one per emoji: ours first (`isMine`), then
+       * by count. Absent when there are none.
+       */
+      reactions?: { emoji: string; count: number; isMine: boolean }[];
+      /**
+       * True on our own text-only message on a platform that edits
+       * (Telegram, Discord, Mastodon, Slack), not deleted, with a platform
+       * id, for a viewer who may reply. Absent otherwise.
+       */
+      canEdit?: boolean;
+      /**
        * The message this one answers, when it is in the thread (Discord,
        * Telegram, Messenger, Instagram, WhatsApp reply); null when the
        * answered message is not there. Absent when the message answers

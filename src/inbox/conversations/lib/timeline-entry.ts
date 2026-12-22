@@ -2,6 +2,7 @@ import type { InboxItem } from '../../../drizzle/schema/inbox.schema';
 import type { InboxNote } from '../../../drizzle/schema/inbox-notes.schema';
 import type { ScheduledInboxMessage } from '../../../drizzle/schema/scheduled-inbox-messages.schema';
 import { contactCardOf, sharedLocationOf } from '../../lib/dm-cards';
+import { canEditDm } from './dm-message-actions';
 import type {
   Attachment,
   ContactCard,
@@ -230,6 +231,33 @@ export function locationOf(
   return sharedLocationOf(metadataKey(metadata, 'location')) ?? undefined;
 }
 
+type Reaction = NonNullable<MessageEntry['reactions']>[number];
+
+/**
+ * `metadata.reactions` (actor key → emoji; ours is `me`) grouped by emoji:
+ * ours first, then by count, ties in the order first seen. Values that are
+ * not a non-empty string are skipped. Absent when there is none.
+ */
+export function reactionsOf(
+  metadata: InboxItem['metadata'],
+): Reaction[] | undefined {
+  const raw = metadataKey(metadata, 'reactions');
+  if (!isObj(raw)) return undefined;
+  const groups = new Map<string, Reaction>();
+  for (const [actor, emoji] of Object.entries(raw)) {
+    if (!isStr(emoji) || emoji === '') continue;
+    const group = groups.get(emoji) ?? { emoji, count: 0, isMine: false };
+    group.count += 1;
+    if (actor === 'me') group.isMine = true;
+    groups.set(emoji, group);
+  }
+  if (groups.size === 0) return undefined;
+  // Array.prototype.sort is stable: equal groups keep their first-seen order.
+  return [...groups.values()].sort(
+    (a, b) => Number(b.isMine) - Number(a.isMine) || b.count - a.count,
+  );
+}
+
 /** One dm row as a conversation-timeline message entry (contract shape). */
 export function messageEntryOf(
   item: InboxItem,
@@ -242,6 +270,7 @@ export function messageEntryOf(
   const editedAt = editedAtOf(item.metadata);
   const contact = contactOf(item.metadata);
   const location = locationOf(item.metadata);
+  const reactions = reactionsOf(item.metadata);
   const entry: MessageEntry = {
     kind: 'message',
     id: item.id,
@@ -264,6 +293,8 @@ export function messageEntryOf(
   if (editedAt) entry.editedAt = editedAt;
   if (contact) entry.contact = contact;
   if (location) entry.location = location;
+  if (reactions) entry.reactions = reactions;
+  if (canEditDm(item)) entry.canEdit = true;
   return entry;
 }
 

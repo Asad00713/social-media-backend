@@ -33,6 +33,7 @@ import {
   NewInboxItem,
 } from '../drizzle/schema/inbox.schema';
 import {
+  PLATFORM_CONFIG,
   socialMediaChannels,
   SupportedPlatform,
 } from '../drizzle/schema/channels.schema';
@@ -82,7 +83,19 @@ import {
 } from './conversations/lib/send-error';
 import type { UserRef } from './conversations/dto/contract';
 import { loadDmReplyTo } from './conversations/lib/dm-reply-quote';
-import { messageEntryOf } from './conversations/lib/timeline-entry';
+import {
+  messageEntryOf,
+  platformAliasesOf,
+} from './conversations/lib/timeline-entry';
+import {
+  DM_EDIT_PLATFORMS,
+  DM_REACTION_PLATFORMS,
+  hasPlatformId,
+  isDeletedDm,
+  isTextOnlyDm,
+  myReactionOf,
+} from './conversations/lib/dm-message-actions';
+import { InboxReactionsService } from './services/inbox-reactions.service';
 import { isContentRedacted } from './conversations/lib/content-redaction';
 import type { SyncIntent } from './conversations/lib/lifecycle';
 import { computeLegacyCounts } from './legacy-counts';
@@ -501,6 +514,21 @@ export async function findOurPostIdRows(
 const errMsg = (err: unknown): string =>
   err instanceof Error ? err.message : String(err);
 
+const CANNOT_REACT = "You can't react to that message.";
+const CANNOT_EDIT = "That message can't be edited.";
+const TEXT_ONLY_EDIT = 'Only a text message can be edited.';
+
+/** The platform's name as the product shows it ('WhatsApp', 'Telegram'). */
+const platformLabelOf = (platform: string): string =>
+  PLATFORM_CONFIG[platform as SupportedPlatform]?.name ?? platform;
+
+/** `metadata.deletedPartIds`: the parts of a send a partly failed delete removed. */
+function deletedPartIdsOf(metadata: InboxItem['metadata']): string[] {
+  const raw = (metadata as Record<string, unknown> | null)?.deletedPartIds;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((id): id is string => typeof id === 'string' && id !== '');
+}
+
 /** A WhatsApp conversation `<pnid>:<contactKey>`'s contact key (digits or a BSUID). */
 const lastSegmentOf = (conversationId: string): string =>
   conversationId.slice(conversationId.lastIndexOf(':') + 1);
@@ -618,6 +646,9 @@ export class InboxService {
     // Drive / Canva files (held to the platform's limit only). Optional for
     // the same reason; without it no file is held to our cap.
     @Optional() private readonly r2?: CloudflareR2Service,
+    // Stores reactions (ours and inbound) and tells open chats. Optional for
+    // the same reason; a reaction or edit without it fails loudly.
+    @Optional() private readonly reactions?: InboxReactionsService,
   ) {}
 
   /**
@@ -2027,15 +2058,57 @@ export class InboxService {
 
     const channel = await this.resolveChannel(row.channelId, workspaceId);
 
-    try {
-      await adapter.deleteDm(channel, row.conversationId, row.platformItemId);
-    } catch (err) {
-      this.logger.error(
-        `Delete DM failed (channel=${row.channelId}, item=${row.platformItemId}): ${(err as Error).message}`,
-      );
-      throw new BadRequestException(
-        `Platform refused delete: ${(err as Error).message}`,
-      );
+    // A send that went out as several platform messages (one per photo, a
+    // voice note and its text) is one row: every part goes. Parts deleted by
+    // an earlier, partly failed attempt are skipped, so a retry can finish.
+    const conversationId = row.conversationId;
+    const parts = [
+      ...new Set([row.platformItemId, ...platformAliasesOf(row.metadata)]),
+    ];
+    const gone = new Set(
+      deletedPartIdsOf(row.metadata).filter((id) => parts.includes(id)),
+    );
+    let firstError: unknown = null;
+    for (const id of parts) {
+      if (gone.has(id)) continue;
+      try {
+        await adapter.deleteDm(channel, conversationId, id);
+        gone.add(id);
+      } catch (err) {
+        this.logger.error(
+          `Delete DM failed (channel=${row.channelId}, item=${row.platformItemId}, part=${id}): ${errMsg(err)}`,
+        );
+        firstError ??= err;
+      }
+    }
+    if (gone.size < parts.length) {
+      // Nothing went: the platform's own reason, as before.
+      if (gone.size === 0) {
+        throw new BadRequestException(
+          `Platform refused delete: ${errMsg(firstError)}`,
+        );
+      }
+      // Some went: the row stays (the rest is still on the platform) and
+      // remembers which parts are gone.
+      const deletedPartIds = parts.filter((id) => gone.has(id));
+      try {
+        await db
+          .update(inboxItems)
+          .set({
+            metadata: sql`coalesce(${inboxItems.metadata}, '{}'::jsonb) || ${JSON.stringify({ deletedPartIds })}::jsonb`,
+            updatedAt: new Date(),
+          })
+          .where(eq(inboxItems.id, row.id));
+      } catch (err) {
+        this.logger.error(
+          `Recording deleted parts of ${row.id} failed: ${errMsg(err)}`,
+        );
+      }
+      throw new InboxSendError(HttpStatus.BAD_GATEWAY, {
+        code: 'PLATFORM_ERROR',
+        message: `Deleted ${gone.size} of ${parts.length} parts; try again.`,
+        retryable: true,
+      });
     }
 
     const now = new Date();
@@ -2065,6 +2138,208 @@ export class InboxService {
     });
 
     return { success: true, deletedAt: now.toISOString() };
+  }
+
+  // ==========================================================================
+  // React to / edit a DM (Phase D). Both need `inbox:reply` (the route).
+  // ==========================================================================
+
+  /**
+   * Set (an emoji) or remove (null) our reaction to a DM, ours or theirs, on
+   * the platform, then store it as `metadata.reactions.me`. The same emoji
+   * again, or removing none, changes nothing. Returns the row as it stands.
+   */
+  async reactToDm(
+    workspaceId: string,
+    userId: string,
+    threadKey: string,
+    itemId: string,
+    emoji: string | null,
+  ): Promise<InboxItem> {
+    await this.assertWorkspaceAccess(workspaceId, userId);
+    const row = await this.loadDmOfThread(workspaceId, threadKey, itemId);
+    const conversationId = row.conversationId!;
+
+    const adapter = this.dmAdapterOf(row.platform);
+    if (!DM_REACTION_PLATFORMS.has(row.platform) || !adapter?.reactToDm) {
+      throw new BadRequestException(
+        `${platformLabelOf(row.platform)} doesn't support reactions here.`,
+      );
+    }
+    if (isDeletedDm(row) || !hasPlatformId(row)) {
+      throw new BadRequestException(CANNOT_REACT);
+    }
+    const previous = myReactionOf(row);
+    if ((emoji ?? undefined) === previous) return row;
+
+    const reactions = this.requireReactions();
+    const channel = await this.sendStep(() =>
+      this.resolveChannel(row.channelId, workspaceId, true),
+    );
+    // A WhatsApp / Messenger / Instagram reaction is a message: it needs the
+    // same open window as a send.
+    const lastIncomingAt = await this.lastIncomingAtOf(
+      workspaceId,
+      row.channelId,
+      conversationId,
+    );
+    const windowState = await this.sendStep(() =>
+      adapter.getReplyWindowState(channel, conversationId, lastIncomingAt),
+    );
+    if (!windowState.canReply) {
+      throw new ReplyWindowClosedError(
+        windowState.reason ?? 'Cannot reply to this conversation right now',
+      );
+    }
+
+    await this.sendStep(() =>
+      adapter.reactToDm!(
+        channel,
+        conversationId,
+        row.platformItemId,
+        emoji,
+        previous,
+      ),
+    );
+    const stored = await reactions.applyReaction({
+      channelId: row.channelId,
+      targetPlatformItemId: row.platformItemId,
+      actorKey: 'me',
+      emoji,
+      // Telegram message ids are unique per chat only.
+      conversationId,
+    });
+    if (!stored) {
+      this.logger.warn(
+        `reaction on ${row.id} reached the platform but no row took it`,
+      );
+    }
+    return this.loadItemForResponse(workspaceId, row.id);
+  }
+
+  /**
+   * Edit the text of our own text-only DM on a platform that edits
+   * (DM_EDIT_PLATFORMS): the platform first, then the row's text and
+   * `metadata.editedAt`. The same text changes nothing. Returns the row as
+   * it stands.
+   */
+  async editDm(
+    workspaceId: string,
+    userId: string,
+    threadKey: string,
+    itemId: string,
+    text: string,
+  ): Promise<InboxItem> {
+    await this.assertWorkspaceAccess(workspaceId, userId);
+    const row = await this.loadDmOfThread(workspaceId, threadKey, itemId);
+    const conversationId = row.conversationId!;
+
+    if (!row.fromMe || isDeletedDm(row) || !hasPlatformId(row)) {
+      throw new BadRequestException(CANNOT_EDIT);
+    }
+    const adapter = this.dmAdapterOf(row.platform);
+    if (!DM_EDIT_PLATFORMS.has(row.platform) || !adapter?.editDm) {
+      throw new BadRequestException(
+        `${platformLabelOf(row.platform)} doesn't let you edit a sent message.`,
+      );
+    }
+    if (!isTextOnlyDm(row)) throw new BadRequestException(TEXT_ONLY_EDIT);
+    if (text === row.text) return row;
+
+    const reactions = this.requireReactions();
+    const channel = await this.sendStep(() =>
+      this.resolveChannel(row.channelId, workspaceId, true),
+    );
+    await this.sendStep(() =>
+      adapter.editDm!(channel, conversationId, row.platformItemId, text),
+    );
+
+    const now = new Date();
+    const [updated] = await db
+      .update(inboxItems)
+      .set({
+        text,
+        metadata: sql`coalesce(${inboxItems.metadata}, '{}'::jsonb) || ${JSON.stringify({ editedAt: now.toISOString() })}::jsonb`,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(inboxItems.id, row.id),
+          // Deleted meanwhile (here or on the platform): never revived.
+          sql`(${inboxItems.metadata}->>'deletedAt') IS NULL`,
+        ),
+      )
+      .returning();
+
+    this.emitter.emit(workspaceId, 'inbox.item.updated', {
+      id: row.id,
+      workspaceId,
+      channelId: row.channelId,
+      changes: {},
+    });
+    await reactions.notifyChanged(row.channelId, row.platformItemId);
+    // The list shows the last message's text.
+    await this.syncAfterAction(workspaceId, row.threadKey, { kind: 'refresh' });
+    return updated ?? this.loadItemForResponse(workspaceId, row.id);
+  }
+
+  /** The DM `itemId` of this thread in this workspace; 404 otherwise. */
+  private async loadDmOfThread(
+    workspaceId: string,
+    threadKey: string,
+    itemId: string,
+  ): Promise<InboxItem> {
+    const { channelId, conversationId } = this.decodeDmThreadKey(threadKey);
+    const row = await db.query.inboxItems.findFirst({
+      where: and(
+        eq(inboxItems.id, itemId),
+        eq(inboxItems.workspaceId, workspaceId),
+      ),
+    });
+    if (
+      !row ||
+      row.type !== 'dm' ||
+      row.channelId !== channelId ||
+      row.conversationId !== conversationId
+    ) {
+      throw new NotFoundException('Message not found');
+    }
+    return row;
+  }
+
+  private dmAdapterOf(platform: string) {
+    const p = platform as SupportedPlatform;
+    return this.dispatcher.supportsDm(p) ? this.dispatcher.getDm(p) : null;
+  }
+
+  private requireReactions(): InboxReactionsService {
+    if (!this.reactions) {
+      throw new Error('InboxReactionsService is not provided');
+    }
+    return this.reactions;
+  }
+
+  /** When the customer last wrote in this conversation (live rows only). */
+  private async lastIncomingAtOf(
+    workspaceId: string,
+    channelId: number,
+    conversationId: string,
+  ): Promise<Date | null> {
+    const [last] = await db
+      .select({ at: inboxItems.platformCreatedAt })
+      .from(inboxItems)
+      .where(
+        and(
+          eq(inboxItems.workspaceId, workspaceId),
+          eq(inboxItems.channelId, channelId),
+          eq(inboxItems.conversationId, conversationId),
+          eq(inboxItems.fromMe, false),
+          notImported(),
+        ),
+      )
+      .orderBy(desc(inboxItems.platformCreatedAt))
+      .limit(1);
+    return last?.at ?? null;
   }
 
   // ==========================================================================

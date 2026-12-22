@@ -250,6 +250,8 @@ export class ConversationDetailService {
             it.fromMe &&
             DELETABLE_MESSAGE_PLATFORMS.has(conv.platform),
         );
+        // Editing needs `inbox:reply`, like delete.
+        if (!canReply) delete entry.canEdit;
         const replyTo = replyToOf(it, dmByPlatformId, conv.platform);
         if (replyTo !== undefined) entry.replyTo = replyTo;
         timeline.push(entry);
