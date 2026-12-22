@@ -189,6 +189,17 @@ const messageOf = (e: HttpException): string => {
     : String((body as { message?: unknown }).message);
 };
 
+/** Telegram's client throws a BadRequest that carries the Bot API description. */
+const tgError = (method: string, description: string) =>
+  new BadRequestException(`tg.${method} failed: Bad Request: ${description}`);
+
+/** discord.js REST throws a DiscordAPIError: `code` is Discord's, `status` HTTP. */
+const discordError = (code: number, status: number, message: string) =>
+  Object.assign(new Error(message), { code, status });
+
+const bodyOf = (e: HttpException) =>
+  e.getResponse() as { code?: string; retryable?: boolean };
+
 beforeEach(() => {
   updates.length = 0;
   script.item = dm();
@@ -356,6 +367,71 @@ describe('reactToDm', () => {
     const e = await refusal(react(c, '👍'));
     expect(e.getStatus()).toBe(409);
   });
+
+  it.each([
+    [
+      'telegram',
+      'Telegram',
+      tgError('setMessageReaction', 'message to react not found'),
+    ],
+    [
+      'telegram',
+      'Telegram',
+      tgError('setMessageReaction', 'MESSAGE_ID_INVALID'),
+    ],
+    ['discord', 'Discord', discordError(10008, 404, 'Unknown Message')],
+  ])(
+    'a message gone from %s is a non-retryable 400 and stores nothing',
+    async (platform, label, err) => {
+      const c = build({ reactToDm: jest.fn(() => Promise.reject(err)) });
+      script.item = dm({ platform });
+      const e = await refusal(react(c, '👍'));
+      expect(e).toBeInstanceOf(InboxSendError);
+      expect(e.getStatus()).toBe(400);
+      expect(messageOf(e)).toBe(`That message is no longer on ${label}.`);
+      expect(bodyOf(e).retryable).toBe(false);
+      expect(c.reactions.applyReaction).not.toHaveBeenCalled();
+    },
+  );
+
+  it('another Discord failure still maps like a send', async () => {
+    const c = build({
+      reactToDm: jest.fn(() =>
+        Promise.reject(discordError(10014, 400, 'Unknown Emoji')),
+      ),
+    });
+    script.item = dm({ platform: 'discord' });
+    const e = await refusal(react(c, '👍'));
+    expect(e.getStatus()).toBe(502);
+    expect(bodyOf(e).retryable).toBe(true);
+  });
+
+  it.each([['like'], ['<:party:123>'], ['👍👍']])(
+    'an emoji storage cannot keep (%s) is a 400 before the platform call',
+    async (emoji) => {
+      const c = build();
+      const e = await refusal(react(c, emoji));
+      expect(e).toBeInstanceOf(BadRequestException);
+      expect(messageOf(e)).toBe("That emoji can't be used as a reaction.");
+      expect(c.adapter.reactToDm).not.toHaveBeenCalled();
+      expect(c.reactions.applyReaction).not.toHaveBeenCalled();
+    },
+  );
+
+  it('ℹ️ goes to the platform and is stored as is', async () => {
+    const c = build();
+    await react(c, 'ℹ️');
+    expect(c.adapter.reactToDm).toHaveBeenCalledWith(
+      CHANNEL,
+      'conv',
+      'm1',
+      'ℹ️',
+      undefined,
+    );
+    expect(c.reactions.applyReaction).toHaveBeenCalledWith(
+      expect.objectContaining({ emoji: 'ℹ️' }),
+    );
+  });
 });
 
 describe('editDm', () => {
@@ -481,6 +557,36 @@ describe('editDm', () => {
     expect(c.reactions.notifyChanged).not.toHaveBeenCalled();
   });
 
+  it.each([
+    [
+      'telegram',
+      'Telegram',
+      tgError('editMessageText', 'message to edit not found'),
+    ],
+    ['telegram', 'Telegram', tgError('editMessageText', 'MESSAGE_ID_INVALID')],
+    ['discord', 'Discord', discordError(10008, 404, 'Unknown Message')],
+    ['discord', 'Discord', discordError(0, 404, '404: Not Found')],
+  ])(
+    'a message gone from %s is a non-retryable 400 and stores nothing',
+    async (platform, label, err) => {
+      const c = build({ editDm: jest.fn(() => Promise.reject(err)) });
+      script.item = dm({ platform, platformItemId: '42' });
+      const e = await refusal(edit(c));
+      expect(e).toBeInstanceOf(InboxSendError);
+      expect(e.getStatus()).toBe(400);
+      expect(messageOf(e)).toBe(`That message is no longer on ${label}.`);
+      expect(bodyOf(e).retryable).toBe(false);
+      expect(updates).toHaveLength(0);
+    },
+  );
+
+  it('another Telegram refusal is left as it was', async () => {
+    const err = tgError('editMessageText', 'message is not modified');
+    const c = build({ editDm: jest.fn(() => Promise.reject(err)) });
+    const e = await refusal(edit(c));
+    expect(e).toBe(err);
+  });
+
   it('a row deleted during the edit is answered as it stands', async () => {
     const c = build();
     const gone = dm({ platform: 'telegram', metadata: { deletedAt: 'x' } });
@@ -570,6 +676,45 @@ describe('deleteDm deletes every part of a send', () => {
     });
     const e = await refusal(del(c));
     expect(messageOf(e)).toBe('Deleted 1 of 3 parts; try again.');
+    expect(marked()).toHaveLength(0);
+  });
+
+  it.each([
+    ['telegram', tgError('deleteMessage', 'message to delete not found')],
+    ['telegram', tgError('deleteMessage', 'MESSAGE_ID_INVALID')],
+    ['discord', discordError(10008, 404, 'Unknown Message')],
+  ])(
+    'a part already gone from %s counts as deleted, so a retry finishes',
+    async (platform, err) => {
+      const c = build({
+        deleteDm: jest.fn((_ch, _conv, id: string) =>
+          id === 'm2' ? Promise.reject(err) : Promise.resolve(true),
+        ),
+      });
+      script.item = dm({
+        platform,
+        platformItemId: 'm1',
+        metadata: { platformAliases: ['m2', 'm3'], deletedPartIds: ['m1'] },
+      });
+      const out = await del(c);
+      expect(out.success).toBe(true);
+      expect(c.adapter.deleteDm).toHaveBeenCalledTimes(2);
+      expect(marked()).toHaveLength(1);
+    },
+  );
+
+  it('a Telegram refusal that is not "gone" still fails the part', async () => {
+    const c = build({
+      deleteDm: jest.fn((_ch, _conv, id: string) =>
+        id === 'm2'
+          ? Promise.reject(
+              tgError('deleteMessage', "message can't be deleted for everyone"),
+            )
+          : Promise.resolve(true),
+      ),
+    });
+    const e = await refusal(del(c));
+    expect(messageOf(e)).toBe('Deleted 2 of 3 parts; try again.');
     expect(marked()).toHaveLength(0);
   });
 

@@ -78,7 +78,9 @@ import { TemplateImageService } from '../media/template-image.service';
 import {
   ChannelNotConnectedError,
   InboxSendError,
+  PlatformMessageGoneError,
   ReplyWindowClosedError,
+  isPlatformMessageGone,
   withSendError,
 } from './conversations/lib/send-error';
 import type { UserRef } from './conversations/dto/contract';
@@ -95,7 +97,10 @@ import {
   isTextOnlyDm,
   myReactionOf,
 } from './conversations/lib/dm-message-actions';
-import { InboxReactionsService } from './services/inbox-reactions.service';
+import {
+  InboxReactionsService,
+  normalizeReactionEmoji,
+} from './services/inbox-reactions.service';
 import { isContentRedacted } from './conversations/lib/content-redaction';
 import type { SyncIntent } from './conversations/lib/lifecycle';
 import { computeLegacyCounts } from './legacy-counts';
@@ -515,6 +520,7 @@ const errMsg = (err: unknown): string =>
   err instanceof Error ? err.message : String(err);
 
 const CANNOT_REACT = "You can't react to that message.";
+const UNUSABLE_EMOJI = "That emoji can't be used as a reaction.";
 const CANNOT_EDIT = "That message can't be edited.";
 const TEXT_ONLY_EDIT = 'Only a text message can be edited.';
 
@@ -2075,6 +2081,12 @@ export class InboxService {
         await adapter.deleteDm(channel, conversationId, id);
         gone.add(id);
       } catch (err) {
+        // Already gone on the platform is what a delete wants: without this
+        // a retry would fail on that part forever.
+        if (isPlatformMessageGone(platform, err)) {
+          gone.add(id);
+          continue;
+        }
         this.logger.error(
           `Delete DM failed (channel=${row.channelId}, item=${row.platformItemId}, part=${id}): ${errMsg(err)}`,
         );
@@ -2154,9 +2166,14 @@ export class InboxService {
     userId: string,
     threadKey: string,
     itemId: string,
-    emoji: string | null,
+    rawEmoji: string | null,
   ): Promise<InboxItem> {
     await this.assertWorkspaceAccess(workspaceId, userId);
+    // Read the way storage reads it, before anything reaches the platform: a
+    // reaction the platform took but storage could not keep could never be
+    // taken away again.
+    const emoji = normalizeReactionEmoji(rawEmoji);
+    if (emoji === undefined) throw new BadRequestException(UNUSABLE_EMOJI);
     const row = await this.loadDmOfThread(workspaceId, threadKey, itemId);
     const conversationId = row.conversationId!;
 
@@ -2193,12 +2210,14 @@ export class InboxService {
     }
 
     await this.sendStep(() =>
-      adapter.reactToDm!(
-        channel,
-        conversationId,
-        row.platformItemId,
-        emoji,
-        previous,
+      this.onPlatformMessage(row.platform, () =>
+        adapter.reactToDm!(
+          channel,
+          conversationId,
+          row.platformItemId,
+          emoji,
+          previous,
+        ),
       ),
     );
     const stored = await reactions.applyReaction({
@@ -2251,7 +2270,9 @@ export class InboxService {
       this.resolveChannel(row.channelId, workspaceId, true),
     );
     await this.sendStep(() =>
-      adapter.editDm!(channel, conversationId, row.platformItemId, text),
+      this.onPlatformMessage(row.platform, () =>
+        adapter.editDm!(channel, conversationId, row.platformItemId, text),
+      ),
     );
 
     const now = new Date();
@@ -2281,6 +2302,24 @@ export class InboxService {
     // The list shows the last message's text.
     await this.syncAfterAction(workspaceId, row.threadKey, { kind: 'refresh' });
     return updated ?? this.loadItemForResponse(workspaceId, row.id);
+  }
+
+  /**
+   * Runs a platform call on one stored message. The platform saying that
+   * message is gone becomes a non-retryable 400: a retry can never succeed.
+   */
+  private async onPlatformMessage<T>(
+    platform: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await fn();
+    } catch (err) {
+      if (isPlatformMessageGone(platform, err)) {
+        throw new PlatformMessageGoneError(platformLabelOf(platform));
+      }
+      throw err;
+    }
   }
 
   /** The DM `itemId` of this thread in this workspace; 404 otherwise. */

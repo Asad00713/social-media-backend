@@ -3,8 +3,8 @@
 // non-local databases.
 //
 // The invariants (Phase D review focus 1): a removal clears that actor only,
-// an alias finds the row, a deleted row is never touched, and only a real
-// change counts as one.
+// the exact id finds the row first and an alias only when it misses, a
+// deleted row is never touched, and only a real change counts as one.
 
 import type { PoolClient } from 'pg';
 import {
@@ -114,6 +114,75 @@ describeInboxDb('InboxReactionsService x Postgres', () => {
       ).toBe(true);
       expect((await metadataOf(client, msg.id))?.reactions).toEqual({
         me: '👍',
+      });
+    }));
+
+  it('an exact id wins over another row that lists it as an alias', () =>
+    withInboxDb(async (db, client) => {
+      const { channelId, base } = await world(client);
+      const lister = await seedItem(client, {
+        ...base,
+        platformItemId: 'wamid.B',
+        metadata: { platformAliases: ['wamid.C'] },
+      });
+      const exact = await seedItem(client, {
+        ...base,
+        platformItemId: 'wamid.C',
+      });
+      const svc = new InboxReactionsService(db, rt() as never);
+      expect(
+        await svc.applyReaction({
+          channelId,
+          targetPlatformItemId: 'wamid.C',
+          actorKey: 'me',
+          emoji: '👍',
+        }),
+      ).toBe(true);
+      expect((await metadataOf(client, exact.id))?.reactions).toEqual({
+        me: '👍',
+      });
+      expect(await metadataOf(client, lister.id)).toEqual({
+        platformAliases: ['wamid.C'],
+      });
+    }));
+
+  it('a message we never stored is a miss and changes nothing', () =>
+    withInboxDb(async (db, client) => {
+      const { channelId, msg } = await world(client);
+      const svc = new InboxReactionsService(db, rt() as never);
+      expect(
+        await svc.applyReaction({
+          channelId,
+          targetPlatformItemId: 'wamid.NOPE',
+          actorKey: 'me',
+          emoji: '👍',
+        }),
+      ).toBe(false);
+      expect(await metadataOf(client, msg.id)).toEqual({
+        echo: true,
+        platformAliases: ['wamid.A2', 'wamid.A3'],
+      });
+    }));
+
+  it('an unreadable onlyIfCurrent never clears the stored reaction', () =>
+    withInboxDb(async (db, client) => {
+      const { channelId, msg } = await world(client);
+      const svc = new InboxReactionsService(db, rt() as never);
+      const input = {
+        channelId,
+        targetPlatformItemId: 'wamid.A',
+        actorKey: 'u1',
+      };
+      await svc.applyReaction({ ...input, emoji: '❤️' });
+      expect(
+        await svc.applyReaction({
+          ...input,
+          emoji: null,
+          onlyIfCurrent: '<:party:1>',
+        }),
+      ).toBe(false);
+      expect((await metadataOf(client, msg.id))?.reactions).toEqual({
+        u1: '❤️',
       });
     }));
 

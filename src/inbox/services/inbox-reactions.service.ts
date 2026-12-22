@@ -8,35 +8,30 @@
 // handling.
 
 import { Inject, Injectable, Logger } from '@nestjs/common';
-import { and, eq, or, sql, type SQL } from 'drizzle-orm';
+import { and, eq, inArray, or, sql, type SQL } from 'drizzle-orm';
 import type { DbType } from '../../drizzle/db';
 import { DRIZZLE } from '../../drizzle/drizzle.module';
 import { inboxItems } from '../../drizzle/schema/inbox.schema';
 import { InboxRealtimeService } from '../conversations/services/inbox-realtime.service';
 import { conversationIdOf } from '../repositories/delivery-status.repository';
+import { isReactionEmoji } from '../conversations/lib/reaction-emoji';
 
 /** The actor key of the business's own reaction. */
 export const OUR_REACTION_KEY = 'me';
 
-/** Longest emoji we keep, in UTF-16 units: a tagged flag is 14, a ZWJ family 11. */
-const MAX_EMOJI_LENGTH = 32;
-
 /** WhatsApp's text form: "U+1F44D", or several code points "U+2764 U+FE0F". */
 const CODE_POINT_TEXT = /^U\+[0-9A-F]{1,6}(?:[\s,]*U\+[0-9A-F]{1,6})*$/i;
 const CODE_POINT = /U\+([0-9A-F]{1,6})/gi;
-
-/** Something an emoji is made of: a pictograph, a flag letter or a keycap. */
-const EMOJI_PART = /\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20E3/u;
 
 /**
  * A reaction emoji as we store it.
  *
  * - `null` / `undefined` / blank text → `null`: the reaction is removed.
  * - `"U+1F44D"` or `"U+2764 U+FE0F"` (WhatsApp) → the character(s).
- * - an emoji character → itself.
- * - anything else (words, numbers, a custom emoji, an invalid code point,
- *   something too long) → `undefined`: unreadable, change nothing. Junk must
- *   never remove a reaction.
+ * - one emoji (`isReactionEmoji`, the rule the request DTO uses too) → itself.
+ * - anything else (words, numbers, a custom emoji, two emoji, an invalid
+ *   code point, something too long) → `undefined`: unreadable, change
+ *   nothing. Junk must never remove a reaction.
  */
 export function normalizeReactionEmoji(
   raw: unknown,
@@ -57,12 +52,7 @@ export function normalizeReactionEmoji(
     if (!valid) return undefined;
     emoji = String.fromCodePoint(...points);
   }
-  if (emoji.length > MAX_EMOJI_LENGTH) return undefined;
-  if (!EMOJI_PART.test(emoji)) return undefined;
-  // Letters or digits outside a keycap mean text, not an emoji.
-  if (/\p{L}/u.test(emoji)) return undefined;
-  if (/\p{Nd}/u.test(emoji) && !emoji.includes('\u20E3')) return undefined;
-  return emoji;
+  return isReactionEmoji(emoji) ? emoji : undefined;
 }
 
 export interface ApplyReactionInput {
@@ -113,6 +103,62 @@ function messageScope(
   )!;
 }
 
+export interface ReactionTarget {
+  channelId: number;
+  platformItemId: string;
+  conversationId?: string;
+}
+
+/**
+ * The ids of the DM rows a reaction target names (exported for the SQL
+ * spec). `by: 'id'` is the exact `(channel_id, platform_item_id)` key, which
+ * the unique index answers; `by: 'alias'` looks in `metadata.platformAliases`
+ * (one send split into several platform messages: a Telegram album, a long
+ * text) and scans the channel's DMs, so it runs only when the id missed.
+ */
+export function reactionTargetQuery(
+  dbx: DbType,
+  t: ReactionTarget,
+  by: 'id' | 'alias',
+) {
+  return dbx
+    .select({ id: inboxItems.id })
+    .from(inboxItems)
+    .where(
+      and(
+        eq(inboxItems.channelId, t.channelId),
+        eq(inboxItems.type, 'dm'),
+        by === 'id'
+          ? eq(inboxItems.platformItemId, t.platformItemId)
+          : sql`${inboxItems.metadata}->'platformAliases' @> jsonb_build_array(${t.platformItemId}::text)`,
+        t.conversationId === undefined
+          ? undefined
+          : eq(inboxItems.conversationId, t.conversationId),
+      ),
+    );
+}
+
+/** The rows a reaction lands on: the exact id first, an alias only on a miss. */
+async function resolveReactionTarget(
+  dbx: DbType,
+  t: ReactionTarget,
+): Promise<string[]> {
+  const exact = await reactionTargetQuery(dbx, t, 'id');
+  if (exact.length > 0) return exact.map((r) => r.id);
+  const aliased = await reactionTargetQuery(dbx, t, 'alias');
+  return aliased.map((r) => r.id);
+}
+
+export interface ReactionUpdateInput {
+  /** The rows, as `resolveReactionTarget` found them. */
+  rowIds: string[];
+  actorKey: string;
+  /** Already normalised; null removes. */
+  emoji: string | null;
+  /** Already normalised: a removal only while the stored emoji is this. */
+  onlyIfCurrent?: string;
+}
+
 /**
  * The ONE UPDATE that writes a reaction (exported for the SQL spec). Atomic:
  * the new map is computed from the stored one inside the statement, so two
@@ -120,10 +166,7 @@ function messageScope(
  * message is never touched, and the WHERE clause also requires a real change,
  * so RETURNING lists only the rows that changed.
  */
-export function reactionUpdate(
-  dbx: DbType,
-  i: Omit<ApplyReactionInput, 'emoji'> & { emoji: string | null },
-) {
+export function reactionUpdate(dbx: DbType, i: ReactionUpdateInput) {
   const base = sql`coalesce(${inboxItems.metadata}, '{}'::jsonb)`;
   const stored = sql`(CASE WHEN jsonb_typeof(${inboxItems.metadata}->'reactions') = 'object' THEN ${inboxItems.metadata}->'reactions' ELSE '{}'::jsonb END)`;
   const current = sql`(${inboxItems.metadata}->'reactions'->>${i.actorKey}::text)`;
@@ -148,7 +191,7 @@ export function reactionUpdate(
     .set({ metadata, updatedAt: sql`now()` })
     .where(
       and(
-        messageScope(i.channelId, i.targetPlatformItemId, i.conversationId),
+        inArray(inboxItems.id, i.rowIds),
         // A late reaction must not touch a deleted message.
         sql`(${inboxItems.metadata}->>'deletedAt') IS NULL`,
         changes,
@@ -190,13 +233,25 @@ export class InboxReactionsService {
       return false;
     }
     if (!input.targetPlatformItemId || !input.actorKey) return false;
-    const onlyIfCurrent =
-      input.onlyIfCurrent === undefined
-        ? undefined
-        : (normalizeReactionEmoji(input.onlyIfCurrent) ?? undefined);
+    let onlyIfCurrent: string | undefined;
+    if (input.onlyIfCurrent !== undefined) {
+      // A condition we cannot read must never degrade into "no condition":
+      // that would clear whatever the actor has now.
+      const current = normalizeReactionEmoji(input.onlyIfCurrent);
+      if (current === null || current === undefined) return false;
+      onlyIfCurrent = current;
+    }
+
+    const rowIds = await resolveReactionTarget(this.db, {
+      channelId: input.channelId,
+      platformItemId: input.targetPlatformItemId,
+      conversationId: input.conversationId,
+    });
+    if (rowIds.length === 0) return false;
 
     const rows: ChangedRow[] = await reactionUpdate(this.db, {
-      ...input,
+      rowIds,
+      actorKey: input.actorKey,
       emoji,
       onlyIfCurrent,
     });

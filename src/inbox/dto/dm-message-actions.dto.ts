@@ -7,23 +7,17 @@ import {
   ValidatorConstraint,
   ValidatorConstraintInterface,
 } from 'class-validator';
+import { isReactionEmoji } from '../conversations/lib/reaction-emoji';
 
-/** Longest emoji we take: a ZWJ family with skin tones fits, a sentence does not. */
-export const REACTION_EMOJI_MAX = 16;
+export { REACTION_EMOJI_MAX } from '../conversations/lib/reaction-emoji';
 export const EDIT_TEXT_MAX = 10_000;
 
-const SEGMENTER = new Intl.Segmenter('en', { granularity: 'grapheme' });
-/** A pictograph, a flag letter or a keycap: what every emoji has. */
-const EMOJI_PART = /\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20E3/u;
-
-/** One grapheme that is an emoji (skin tones, ZWJ sequences, flags, keycaps). */
+/**
+ * One emoji, by the same rule storage keeps a reaction with
+ * (`isReactionEmoji`): what this accepts is always stored.
+ */
 export function isSingleEmoji(value: unknown): value is string {
-  if (typeof value !== 'string' || value === '') return false;
-  if (value.length > REACTION_EMOJI_MAX) return false;
-  const graphemes = SEGMENTER.segment(value)[Symbol.iterator]();
-  graphemes.next();
-  if (!graphemes.next().done) return false;
-  return EMOJI_PART.test(value);
+  return isReactionEmoji(value);
 }
 
 @ValidatorConstraint({ name: 'singleEmoji', async: false })

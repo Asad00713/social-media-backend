@@ -5,6 +5,7 @@ import { conversationIdOf } from '../repositories/delivery-status.repository';
 import {
   InboxReactionsService,
   normalizeReactionEmoji,
+  reactionTargetQuery,
   reactionUpdate,
 } from './inbox-reactions.service';
 
@@ -28,7 +29,18 @@ describe('normalizeReactionEmoji', () => {
   });
 
   it('passes real emoji characters through', () => {
-    for (const e of ['👍', '❤', '❤️', '🤣', '🏳️‍🌈', '👨‍👩‍👧‍👦', '1️⃣', '🇵🇰']) {
+    for (const e of [
+      '👍',
+      '❤',
+      '❤️',
+      '🤣',
+      '🏳️‍🌈',
+      '👨‍👩‍👧‍👦',
+      '1️⃣',
+      '🇵🇰',
+      'ℹ️', // U+2139 is a letter by Unicode category, still an emoji
+      '👨🏽‍👩🏽‍👧🏽‍👦🏽', // 19 UTF-16 units
+    ]) {
       expect(normalizeReactionEmoji(e)).toBe(e);
     }
     expect(normalizeReactionEmoji('  🙏 ')).toBe('🙏');
@@ -50,6 +62,8 @@ describe('normalizeReactionEmoji', () => {
       'U+110000', // past the last code point
       'U+0041', // the letter A
       '<:party:123456789>',
+      '\uD83D', // a lone surrogate, as a character
+      '👍👍', // two emoji: one reaction is one emoji
       '👍'.repeat(20),
       12,
       {},
@@ -61,29 +75,67 @@ describe('normalizeReactionEmoji', () => {
   });
 });
 
+describe('reactionTargetQuery SQL', () => {
+  const build = (by: 'id' | 'alias', conversationId?: string) =>
+    reactionTargetQuery(
+      mockDb,
+      { channelId: 7, platformItemId: 'wamid.T', conversationId },
+      by,
+    ).toSQL();
+
+  it('looks the row up by the exact unique key first, with no alias OR', () => {
+    const { sql, params } = build('id');
+    expect(sql.startsWith('select "id" from "inbox_items"')).toBe(true);
+    expect(sql).toContain('"inbox_items"."channel_id" = $');
+    expect(sql).toContain('"inbox_items"."type" = $');
+    expect(sql).toContain('"inbox_items"."platform_item_id" = $');
+    // An OR with the jsonb alias test cannot use (channel_id, platform_item_id).
+    expect(sql).not.toContain('platformAliases');
+    expect(sql).not.toMatch(/\bor\b/i);
+    expect(params).toEqual(expect.arrayContaining([7, 'dm', 'wamid.T']));
+  });
+
+  it('the alias lookup is its own query, for when the id missed', () => {
+    const { sql, params } = build('alias');
+    expect(sql).toContain('"inbox_items"."channel_id" = $');
+    expect(sql).toContain('"inbox_items"."type" = $');
+    expect(sql).toContain(
+      `"inbox_items"."metadata"->'platformAliases' @> jsonb_build_array(`,
+    );
+    expect(sql).not.toContain('"inbox_items"."platform_item_id"');
+    expect(params).toContain('wamid.T');
+  });
+
+  it('scopes to the conversation only when one is given', () => {
+    for (const by of ['id', 'alias'] as const) {
+      expect(build(by).sql).not.toContain('"inbox_items"."conversation_id"');
+      const scoped = build(by, '555');
+      expect(scoped.sql).toContain('"inbox_items"."conversation_id" = $');
+      expect(scoped.params).toContain('555');
+    }
+  });
+});
+
 describe('reactionUpdate SQL', () => {
   const build = (over: Partial<Parameters<typeof reactionUpdate>[1]> = {}) =>
     reactionUpdate(mockDb, {
-      channelId: 7,
-      targetPlatformItemId: 'wamid.T',
+      rowIds: ['row-1'],
       actorKey: '923001234567',
       emoji: '👍',
       ...over,
     }).toSQL();
 
-  it('is one UPDATE scoped to the channel, DMs, the id or an alias, and live rows', () => {
+  it('is one UPDATE of the resolved row ids, live rows only', () => {
     const { sql, params } = build();
     expect(sql.startsWith('update "inbox_items"')).toBe(true);
-    expect(sql).toContain('"inbox_items"."channel_id" = $');
-    expect(sql).toContain('"inbox_items"."type" = $');
-    expect(sql).toContain('"inbox_items"."platform_item_id" = $');
-    expect(sql).toContain(
-      `"inbox_items"."metadata"->'platformAliases' @> jsonb_build_array(`,
-    );
+    expect(sql).toContain('"inbox_items"."id" in ($');
+    // The row was found already: no platform id or alias test here.
+    expect(sql).not.toContain('"inbox_items"."platform_item_id"');
+    expect(sql).not.toContain('platformAliases');
     expect(sql).toContain(`("inbox_items"."metadata"->>'deletedAt') IS NULL`);
     expect(sql).toContain('returning');
     expect(params).toEqual(
-      expect.arrayContaining([7, 'dm', 'wamid.T', '923001234567', '👍']),
+      expect.arrayContaining(['row-1', '923001234567', '👍']),
     );
   });
 
@@ -112,19 +164,14 @@ describe('reactionUpdate SQL', () => {
     expect(sql).not.toContain('IS NOT NULL');
     expect(params).toContain('❤️');
   });
-
-  it('scopes to the conversation only when one is given', () => {
-    expect(build().sql).not.toContain('"inbox_items"."conversation_id"');
-    const scoped = build({ conversationId: '555' });
-    expect(scoped.sql).toContain('"inbox_items"."conversation_id" = $');
-    expect(scoped.params).toContain('555');
-  });
 });
 
 describe('InboxReactionsService', () => {
   const realtime = { timelineAppended: jest.fn() };
   let returned: unknown[];
   let selected: unknown[];
+  // What the next select calls return, in order, before `selected`.
+  let selectQueue: unknown[][];
   let setArg: unknown;
   const db = {
     update: jest.fn(() => ({
@@ -136,7 +183,12 @@ describe('InboxReactionsService', () => {
       },
     })),
     select: jest.fn(() => ({
-      from: () => ({ where: () => Promise.resolve(selected) }),
+      from: () => ({
+        where: () =>
+          Promise.resolve(
+            selectQueue.length > 0 ? selectQueue.shift() : selected,
+          ),
+      }),
     })),
   };
   const svc = new InboxReactionsService(db as never, realtime as never);
@@ -144,7 +196,9 @@ describe('InboxReactionsService', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     returned = [];
-    selected = [];
+    // The target lookup finds the row by its id.
+    selected = [{ id: 'r1' }];
+    selectQueue = [];
     setArg = undefined;
     convOf.mockResolvedValue('conv-1');
   });
@@ -192,6 +246,49 @@ describe('InboxReactionsService', () => {
     expect(params).not.toContain('U+1F44D');
   });
 
+  it('an exact id hit updates that row and never runs the alias lookup', async () => {
+    returned = [{ id: 'r1', workspaceId: 'ws', threadKey: 't' }];
+    await expect(
+      svc.applyReaction({
+        channelId: 7,
+        targetPlatformItemId: 'wamid.T',
+        actorKey: 'u1',
+        emoji: '👍',
+      }),
+    ).resolves.toBe(true);
+    expect(db.select).toHaveBeenCalledTimes(1);
+    expect(db.update).toHaveBeenCalledTimes(1);
+  });
+
+  it('a miss on the id tries the aliases, then updates that row', async () => {
+    selectQueue = [[], [{ id: 'r2' }]];
+    returned = [{ id: 'r2', workspaceId: 'ws', threadKey: 't' }];
+    await expect(
+      svc.applyReaction({
+        channelId: 7,
+        targetPlatformItemId: 'wamid.T2',
+        actorKey: 'u1',
+        emoji: '👍',
+      }),
+    ).resolves.toBe(true);
+    expect(db.select).toHaveBeenCalledTimes(2);
+    expect(db.update).toHaveBeenCalledTimes(1);
+  });
+
+  it('a message we never stored (both lookups miss) runs no UPDATE', async () => {
+    selected = [];
+    await expect(
+      svc.applyReaction({
+        channelId: 7,
+        targetPlatformItemId: 'nope',
+        actorKey: 'u1',
+        emoji: '👍',
+      }),
+    ).resolves.toBe(false);
+    expect(db.select).toHaveBeenCalledTimes(2);
+    expect(db.update).not.toHaveBeenCalled();
+  });
+
   it('nothing changed (unknown, deleted or same reaction) → false, no emit', async () => {
     returned = [];
     await expect(
@@ -216,6 +313,24 @@ describe('InboxReactionsService', () => {
     ).resolves.toBe(false);
     expect(db.update).not.toHaveBeenCalled();
   });
+
+  it.each([['hello'], ['<:party:1>'], [''], ['   ']])(
+    'an unreadable onlyIfCurrent (%j) never clears: false, no query',
+    async (onlyIfCurrent) => {
+      returned = [{ id: 'r1', workspaceId: 'ws', threadKey: 't' }];
+      await expect(
+        svc.applyReaction({
+          channelId: 7,
+          targetPlatformItemId: 'wamid.T',
+          actorKey: 'u1',
+          emoji: null,
+          onlyIfCurrent,
+        }),
+      ).resolves.toBe(false);
+      expect(db.update).not.toHaveBeenCalled();
+      expect(realtime.timelineAppended).not.toHaveBeenCalled();
+    },
+  );
 
   it('no target id or actor → false, no query', async () => {
     for (const over of [{ targetPlatformItemId: '' }, { actorKey: '' }]) {
@@ -258,6 +373,7 @@ describe('InboxReactionsService', () => {
   });
 
   it('notifyChanged for an unknown message emits nothing', async () => {
+    selected = [];
     await svc.notifyChanged(7, 'nope');
     expect(realtime.timelineAppended).not.toHaveBeenCalled();
   });

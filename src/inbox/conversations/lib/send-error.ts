@@ -48,13 +48,52 @@ export class ChannelNotConnectedError extends Error {
   }
 }
 
+const messageOf = (err: unknown): string =>
+  err instanceof Error ? err.message : String(err);
+
+/**
+ * The platform no longer has the message an action named: deleted there, or
+ * never there under that id. Narrow on purpose, per platform:
+ * - Telegram: the Bot API's own description, which TelegramClient puts in
+ *   its BadRequest ("tg.<method> failed: Bad Request: message to delete not
+ *   found", "… message to edit not found", "… message to react not found",
+ *   "… MESSAGE_ID_INVALID").
+ * - Discord: discord.js's DiscordAPIError, code 10008 Unknown Message or an
+ *   HTTP 404. Our own NotFoundException is never one.
+ */
+const TELEGRAM_MESSAGE_GONE =
+  /message to (?:delete|edit|react) not found|MESSAGE_ID_INVALID/i;
+const DISCORD_UNKNOWN_MESSAGE = 10008;
+
+export function isPlatformMessageGone(platform: string, err: unknown): boolean {
+  if (platform === 'telegram') {
+    return TELEGRAM_MESSAGE_GONE.test(messageOf(err));
+  }
+  if (platform === 'discord') {
+    if (err instanceof HttpException || typeof err !== 'object' || !err) {
+      return false;
+    }
+    const { code, status } = err as { code?: unknown; status?: unknown };
+    return code === DISCORD_UNKNOWN_MESSAGE || status === 404;
+  }
+  return false;
+}
+
+/** A react or edit named a message the platform no longer has: retrying cannot help. */
+export class PlatformMessageGoneError extends InboxSendError {
+  constructor(platformLabel: string) {
+    super(HttpStatus.BAD_REQUEST, {
+      code: 'PLATFORM_ERROR',
+      message: `That message is no longer on ${platformLabel}.`,
+      retryable: false,
+    });
+  }
+}
+
 const AUTH_FAILURE = /token|expired|revoked|unauthori[sz]ed|401|reconnect/i;
 // Whole words / known phrases only: a bare /rate/ also matches "generate"
 // and "moderate".
 const RATE_LIMIT = /\brate[- ]limit|too many requests|\b429\b/i;
-
-const messageOf = (err: unknown): string =>
-  err instanceof Error ? err.message : String(err);
 
 export interface ToSendErrorOptions {
   /**
