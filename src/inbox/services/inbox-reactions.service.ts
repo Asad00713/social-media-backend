@@ -204,10 +204,81 @@ export function reactionUpdate(dbx: DbType, i: ReactionUpdateInput) {
     });
 }
 
+export interface ConversationReactionInput {
+  workspaceId: string;
+  threadKey: string;
+  /** The changed rows of this thread (one, unless aliases matched several). */
+  itemIds: string[];
+  actorKey: string;
+  /** Already normalised; null removes. */
+  emoji: string | null;
+}
+
+/**
+ * The ONE UPDATE that records a reaction on the conversation row, for the
+ * list (0118; exported for the SQL spec). `last_activity_at` is a generated
+ * column, so it follows by itself; the unread count is never touched (a
+ * reaction never makes a chat unread). RETURNING lists the row only when it
+ * changed: a removal changes it only while the stored reaction is that
+ * actor's, on that message.
+ *
+ * The reactor's name: ours is none (the client says "You"); anyone else's is
+ * the name on their latest message in the thread, else null (a 1:1 DM then
+ * shows the row's title). `last_reaction_at` is cut to milliseconds, like
+ * the sync's `last_message_at`, so the two compare cleanly everywhere.
+ */
+export function conversationReactionWrite(i: ConversationReactionInput): SQL {
+  const scope = sql`c.workspace_id = ${i.workspaceId}::uuid AND c.thread_key = ${i.threadKey}`;
+  if (i.emoji === null) {
+    const ids = sql.join(
+      i.itemIds.map((id) => sql`${id}::uuid`),
+      sql`, `,
+    );
+    return sql`
+      UPDATE inbox_conversations c
+         SET last_reaction_at = NULL,
+             last_reaction_emoji = NULL,
+             last_reaction_from_me = NULL,
+             last_reaction_actor_label = NULL,
+             last_reaction_item_id = NULL,
+             last_reaction_actor_key = NULL,
+             updated_at = now()
+       WHERE ${scope}
+         AND c.last_reaction_item_id IN (${ids})
+         AND c.last_reaction_actor_key = ${i.actorKey}::text
+      RETURNING c.id
+    `;
+  }
+  const isOurs = i.actorKey === OUR_REACTION_KEY;
+  const label = isOurs
+    ? sql`NULL`
+    : sql`(SELECT COALESCE(NULLIF(btrim(i.author_display_name), ''),
+                           NULLIF(btrim(i.author_handle), ''))
+             FROM inbox_items i
+            WHERE i.workspace_id = c.workspace_id
+              AND i.thread_key = c.thread_key
+              AND NOT i.from_me
+              AND i.author_platform_id = ${i.actorKey}::text
+            ORDER BY i.platform_created_at DESC, i.id DESC
+            LIMIT 1)`;
+  return sql`
+    UPDATE inbox_conversations c
+       SET last_reaction_at = date_trunc('milliseconds', now()),
+           last_reaction_emoji = ${i.emoji}::text,
+           last_reaction_from_me = ${isOurs ? sql`true` : sql`false`},
+           last_reaction_actor_label = ${label},
+           last_reaction_item_id = ${i.itemIds[0]}::uuid,
+           last_reaction_actor_key = ${i.actorKey}::text,
+           updated_at = now()
+     WHERE ${scope}
+    RETURNING c.id
+  `;
+}
+
 /**
  * Inbound and outbound reactions on DM messages. Every change tells an open
- * chat to refetch (`inbox.timeline.appended` without an entry); the list row
- * does not show reactions, so it is left alone.
+ * chat to refetch (`inbox.timeline.appended` without an entry), and records
+ * the latest reaction on the list row (WhatsApp: "You reacted 😂 to: …").
  */
 @Injectable()
 export class InboxReactionsService {
@@ -256,8 +327,46 @@ export class InboxReactionsService {
       onlyIfCurrent,
     });
     if (rows.length === 0) return false;
+    await this.updateList(rows, input.actorKey, emoji);
     await this.refresh(rows);
     return true;
+  }
+
+  /**
+   * Records the change on each thread's list row, then tells the list, as a
+   * sync does (`conversationChanged` + `countsChanged`). A thread with no
+   * conversation row yet, or a removal of a reaction the row does not show,
+   * changes nothing and emits nothing.
+   */
+  private async updateList(
+    rows: ChangedRow[],
+    actorKey: string,
+    emoji: string | null,
+  ): Promise<void> {
+    const byThread = new Map<
+      string,
+      { workspaceId: string; threadKey: string; itemIds: string[] }
+    >();
+    for (const row of rows) {
+      if (!row.threadKey) continue;
+      const key = `${row.workspaceId}\u0000${row.threadKey}`;
+      const entry = byThread.get(key) ?? {
+        workspaceId: row.workspaceId,
+        threadKey: row.threadKey,
+        itemIds: [],
+      };
+      entry.itemIds.push(row.id);
+      byThread.set(key, entry);
+    }
+    for (const t of byThread.values()) {
+      const res = await this.db.execute<{ id: string }>(
+        conversationReactionWrite({ ...t, actorKey, emoji }),
+      );
+      const changed = res.rows[0];
+      if (!changed) continue;
+      this.realtime.conversationChanged(t.workspaceId, changed.id);
+      this.realtime.countsChanged(t.workspaceId);
+    }
   }
 
   /**

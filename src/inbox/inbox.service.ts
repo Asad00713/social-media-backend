@@ -2797,6 +2797,9 @@ export class InboxService {
     // without needing a manual cleanup. Status / text are NOT overwritten —
     // those are user-mutable, first writer wins.
     //
+    // The avatar is the exception: a non-null EXCLUDED wins, so a re-poll
+    // replaces an expired CDN URL; null still keeps the stored one.
+    //
     // RETENTION HAZARD: COALESCE(existing, EXCLUDED) means that once
     // YoutubeRetentionService (src/inbox/services/youtube-retention.service.ts)
     // nulls a YouTube row's author_platform_id / author_handle /
@@ -2838,7 +2841,9 @@ export class InboxService {
           authorPlatformId: sql`COALESCE(${inboxItems.authorPlatformId}, EXCLUDED.author_platform_id)`,
           authorHandle: sql`COALESCE(${inboxItems.authorHandle}, EXCLUDED.author_handle)`,
           authorDisplayName: sql`COALESCE(${inboxItems.authorDisplayName}, EXCLUDED.author_display_name)`,
-          authorAvatarUrl: sql`COALESCE(${inboxItems.authorAvatarUrl}, EXCLUDED.author_avatar_url)`,
+          // A fresh avatar wins (Meta's URLs expire, a Discord hash changes);
+          // null keeps the stored one.
+          authorAvatarUrl: sql`COALESCE(EXCLUDED.author_avatar_url, ${inboxItems.authorAvatarUrl})`,
           // fromMe can only upgrade false→true (never downgrade): if a later
           // poll discovers it's actually our reply, mark it as such.
           fromMe: sql`${inboxItems.fromMe} OR EXCLUDED.from_me`,
@@ -4545,7 +4550,9 @@ export class InboxService {
           authorPlatformId: sql`COALESCE(${inboxItems.authorPlatformId}, EXCLUDED.author_platform_id)`,
           authorHandle: sql`COALESCE(${inboxItems.authorHandle}, EXCLUDED.author_handle)`,
           authorDisplayName: sql`COALESCE(${inboxItems.authorDisplayName}, EXCLUDED.author_display_name)`,
-          authorAvatarUrl: sql`COALESCE(${inboxItems.authorAvatarUrl}, EXCLUDED.author_avatar_url)`,
+          // A fresh avatar wins (Meta's URLs expire, a Discord hash changes);
+          // null keeps the stored one.
+          authorAvatarUrl: sql`COALESCE(EXCLUDED.author_avatar_url, ${inboxItems.authorAvatarUrl})`,
           fromMe: sql`${inboxItems.fromMe} OR EXCLUDED.from_me`,
           authoredByUserId: sql`COALESCE(${inboxItems.authoredByUserId}, EXCLUDED.authored_by_user_id)`,
           // A webhook echo of our own reply may land first, without the

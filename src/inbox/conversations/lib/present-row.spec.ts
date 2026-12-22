@@ -174,4 +174,74 @@ describe('presentRow', () => {
       attachment: null,
     });
   });
+
+  describe('a reaction newer than the latest message (WhatsApp)', () => {
+    const reaction = {
+      emoji: '😂',
+      fromMe: true,
+      actorLabel: null,
+      targetText: 'see you at 5',
+      targetAttachmentKind: null,
+    };
+
+    it('the snippet names the reaction, the reactor and the target', () => {
+      const row = presentRow(
+        rec({
+          lastActivityAt: new Date('2026-10-26T11:31:00.000Z'),
+          reaction,
+        }),
+        NOW,
+      );
+      expect(row.snippet).toEqual({
+        authorLabel: null,
+        text: 'see you at 5',
+        fromMe: true,
+        attachment: null,
+        reaction: {
+          emoji: '😂',
+          targetText: 'see you at 5',
+          targetAttachment: null,
+        },
+      });
+      // The time label and the sort follow the reaction.
+      expect(row.lastMessageAt).toBe('2026-10-26T11:31:00.000Z');
+    });
+
+    it('their reaction on a photo: their name, the photo kind', () => {
+      const row = presentRow(
+        rec({
+          reaction: {
+            emoji: '❤️',
+            fromMe: false,
+            actorLabel: 'Maya',
+            targetText: '',
+            targetAttachmentKind: 'image',
+          },
+        }),
+        NOW,
+      );
+      expect(row.snippet).toEqual({
+        authorLabel: 'Maya',
+        text: '',
+        fromMe: false,
+        attachment: 'image',
+        reaction: { emoji: '❤️', targetText: '', targetAttachment: 'image' },
+      });
+    });
+
+    it('an unknown target attachment kind never reaches the client', () => {
+      const row = presentRow(
+        rec({ reaction: { ...reaction, targetAttachmentKind: 'sticker' } }),
+        NOW,
+      );
+      expect(row.snippet.reaction?.targetAttachment).toBeNull();
+      expect(row.snippet.attachment).toBeNull();
+    });
+
+    it('no reaction: the latest message snippet, no reaction key', () => {
+      const row = presentRow(rec({ reaction: null }), NOW);
+      expect(row.snippet).not.toHaveProperty('reaction');
+      expect(row.snippet.text).toBe('hi');
+    });
+  });
 });

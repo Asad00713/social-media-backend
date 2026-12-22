@@ -472,3 +472,65 @@ describe('TelegramIngestProcessor edits and reactions', () => {
     expect(targets).toEqual(['100:5', '200:5']);
   });
 });
+
+describe('TelegramIngestProcessor author avatars', () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  function avatarSetup(fileId: string | null) {
+    const { proc, r2 } = setup();
+    const tg = {
+      getUserProfilePhotoFileId: jest.fn(() => Promise.resolve(fileId)),
+      getFile: jest.fn(() => Promise.resolve({ file_path: 'photos/a.jpg' })),
+      downloadFile: jest.fn(() =>
+        Promise.resolve({ buffer: Buffer.alloc(4), contentType: 'image/jpeg' }),
+      ),
+    };
+    const resolve = () =>
+      (
+        proc as unknown as {
+          resolveAuthorAvatar: (
+            tg: unknown,
+            authorId: string,
+            workspaceId: string,
+            channelId: number,
+          ) => Promise<string | null>;
+        }
+      ).resolveAuthorAvatar(tg, '42', 'ws', 7);
+    return { tg, r2, resolve };
+  }
+
+  it('a user with no photo is asked again after an hour, not before', async () => {
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    const { tg, resolve } = avatarSetup(null);
+
+    await expect(resolve()).resolves.toBeNull();
+    now.mockReturnValue(1_000_000 + 59 * 60 * 1000);
+    await expect(resolve()).resolves.toBeNull();
+    expect(tg.getUserProfilePhotoFileId).toHaveBeenCalledTimes(1);
+
+    now.mockReturnValue(1_000_000 + 61 * 60 * 1000);
+    await resolve();
+    expect(tg.getUserProfilePhotoFileId).toHaveBeenCalledTimes(2);
+  });
+
+  it('a failed fetch is retried after an hour too', async () => {
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    const { tg, resolve } = avatarSetup('f1');
+    tg.getFile.mockRejectedValueOnce(new Error('Telegram 502'));
+
+    await expect(resolve()).resolves.toBeNull();
+    now.mockReturnValue(1_000_000 + 61 * 60 * 1000);
+    await expect(resolve()).resolves.toBe('https://r2.example/f');
+    expect(tg.getFile).toHaveBeenCalledTimes(2);
+  });
+
+  it('a rehosted avatar stays cached', async () => {
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    const { tg, resolve } = avatarSetup('f1');
+
+    await expect(resolve()).resolves.toBe('https://r2.example/f');
+    now.mockReturnValue(1_000_000 + 48 * 60 * 60 * 1000);
+    await expect(resolve()).resolves.toBe('https://r2.example/f');
+    expect(tg.getUserProfilePhotoFileId).toHaveBeenCalledTimes(1);
+  });
+});

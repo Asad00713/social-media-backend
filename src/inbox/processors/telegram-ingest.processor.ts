@@ -136,14 +136,22 @@ export function telegramCardOf(message: TgCardFields): TgCard | null {
   return null;
 }
 
+/** How long a missing avatar is remembered before Telegram is asked again. */
+const AVATAR_MISS_TTL_MS = 60 * 60 * 1000;
+
 @Processor(QUEUES.TELEGRAM_INGEST)
 export class TelegramIngestProcessor extends WorkerHost {
   private readonly logger = new Logger(TelegramIngestProcessor.name);
   /** Per-author avatar cache (telegram user id → R2 url | null). Avoids
-   *  re-fetching + re-uploading a profile photo for every message. null is
-   *  cached too, so photo-less / privacy-restricted users aren't re-queried
-   *  for the process lifetime. Survives restarts via the DB-reuse path. */
-  private readonly avatarCache = new Map<string, string | null>();
+   *  re-fetching + re-uploading a profile photo for every message. A url is
+   *  kept for the process lifetime (survives restarts via the DB-reuse path);
+   *  null (no photo, privacy-restricted, or a failed fetch) only for
+   *  AVATAR_MISS_TTL_MS, so one failure does not cost the avatar until a
+   *  restart. */
+  private readonly avatarCache = new Map<
+    string,
+    { url: string | null; at: number }
+  >();
 
   constructor(
     private readonly inbox: InboxService,
@@ -482,8 +490,12 @@ export class TelegramIngestProcessor extends WorkerHost {
     workspaceId: string,
     channelId: number,
   ): Promise<string | null> {
-    if (this.avatarCache.has(authorId)) {
-      return this.avatarCache.get(authorId) ?? null;
+    const cached = this.avatarCache.get(authorId);
+    if (
+      cached &&
+      (cached.url !== null || Date.now() - cached.at < AVATAR_MISS_TTL_MS)
+    ) {
+      return cached.url;
     }
 
     // Step 2 — reuse a previously rehosted avatar for this author.
@@ -501,7 +513,7 @@ export class TelegramIngestProcessor extends WorkerHost {
         .orderBy(desc(inboxItems.createdAt))
         .limit(1);
       if (prior?.url) {
-        this.avatarCache.set(authorId, prior.url);
+        this.cacheAvatar(authorId, prior.url);
         return prior.url;
       }
     } catch (err) {
@@ -514,12 +526,12 @@ export class TelegramIngestProcessor extends WorkerHost {
     try {
       const fileId = await tg.getUserProfilePhotoFileId(authorId);
       if (!fileId) {
-        this.avatarCache.set(authorId, null);
+        this.cacheAvatar(authorId, null);
         return null;
       }
       const file = await tg.getFile(fileId);
       if (!file.file_path) {
-        this.avatarCache.set(authorId, null);
+        this.cacheAvatar(authorId, null);
         return null;
       }
       const downloaded = await tg.downloadFile(file.file_path);
@@ -530,15 +542,19 @@ export class TelegramIngestProcessor extends WorkerHost {
         contentType: downloaded.contentType,
         filename: `tg-avatar-${authorId}.jpg`,
       });
-      this.avatarCache.set(authorId, publicUrl);
+      this.cacheAvatar(authorId, publicUrl);
       return publicUrl;
     } catch (err) {
       this.logger.warn(
         `Avatar fetch/rehost failed for author ${authorId}: ${(err as Error).message}`,
       );
-      this.avatarCache.set(authorId, null);
+      this.cacheAvatar(authorId, null);
       return null;
     }
+  }
+
+  private cacheAvatar(authorId: string, url: string | null): void {
+    this.avatarCache.set(authorId, { url, at: Date.now() });
   }
 
   /** Map a Telegram message media field to our R2 storage kind + the DM

@@ -6,6 +6,8 @@ import { WhatsAppContactConsentsRepository } from './repositories/whatsapp-conta
 import { WhatsAppNewMessageController } from './whatsapp-new-message/whatsapp-new-message.controller';
 import { WhatsAppNewMessageService } from './whatsapp-new-message/whatsapp-new-message.service';
 import { ConversationSyncService } from './conversations/services/conversation-sync.service';
+import { AvatarRehostService } from './services/avatar-rehost.service';
+import { AvatarBackfillService } from './services/avatar-backfill.service';
 import {
   CONVERSATION_API_CONTROLLERS,
   CONVERSATION_API_EXPORTS,
@@ -66,6 +68,12 @@ describe('InboxModule lane seams', () => {
         WhatsAppContactConsentsRepository,
         WhatsAppService,
       ]),
+    );
+  });
+
+  it('provides the customer avatar rehost and its one-off backfill', () => {
+    expect(meta(MODULE_METADATA.PROVIDERS)).toEqual(
+      expect.arrayContaining([AvatarRehostService, AvatarBackfillService]),
     );
   });
 });

@@ -1778,3 +1778,192 @@ describeInboxDb(
       }));
   },
 );
+
+describeInboxDb(
+  'ConversationSyncService: avatar and the list reaction (0118)',
+  () => {
+    it('the avatar is the newest inbound one that has an avatar: a failed fetch never blanks it', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId } = await seedWorkspace(client);
+        const ch = await seedChannel(client, workspaceId, 'whatsapp');
+        const base = {
+          workspaceId,
+          channelId: ch,
+          platform: 'whatsapp',
+          type: 'dm' as const,
+          conversationId: '1010:15550177',
+          authorPlatformId: '15550177',
+        };
+        const older = await seedItem(client, {
+          ...base,
+          text: 'a',
+          platformCreatedAt: T0,
+        });
+        const middle = await seedItem(client, {
+          ...base,
+          text: 'b',
+          platformCreatedAt: at(1),
+        });
+        await seedItem(client, {
+          ...base,
+          text: 'c',
+          platformCreatedAt: at(2),
+        });
+        await client.query(
+          `UPDATE inbox_items SET author_avatar_url = $2 WHERE id = $1`,
+          [older.id, 'https://a/old.png'],
+        );
+        // The newest row's profile fetch failed: no avatar; the middle one is blank.
+        await client.query(
+          `UPDATE inbox_items SET author_avatar_url = '  ' WHERE id = $1`,
+          [middle.id],
+        );
+        const key = older.threadKey!;
+        const { service } = build(db);
+        await service.syncThread(workspaceId, key);
+        expect(
+          (await conv(client, workspaceId, key))!.participant_avatar_url,
+        ).toBe('https://a/old.png');
+
+        await client.query(
+          `UPDATE inbox_items SET author_avatar_url = $2 WHERE id = $1`,
+          [middle.id, 'https://a/new.png'],
+        );
+        await service.syncThread(workspaceId, key);
+        expect(
+          (await conv(client, workspaceId, key))!.participant_avatar_url,
+        ).toBe('https://a/new.png');
+      }));
+
+    it('a resync keeps the recorded reaction; an emptied thread kept for its notes drops it', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId, ownerId } = await seedWorkspace(client);
+        const ch = await seedChannel(client, workspaceId, 'whatsapp');
+        const item = await seedItem(client, {
+          workspaceId,
+          channelId: ch,
+          platform: 'whatsapp',
+          type: 'dm',
+          conversationId: '1010:15550177',
+          authorPlatformId: '15550177',
+          authorDisplayName: 'Maya',
+          text: 'hi',
+          platformCreatedAt: T0,
+        });
+        // Inserted before the reaction, as in real life: a resync of it must
+        // not read as a newer message.
+        await client.query(
+          `UPDATE inbox_items SET created_at = $2 WHERE id = $1`,
+          [item.id, T0],
+        );
+        const key = item.threadKey!;
+        const { service } = build(db);
+        await service.syncThread(workspaceId, key);
+        await client.query(
+          `UPDATE inbox_conversations
+            SET last_reaction_at = $3, last_reaction_emoji = '😂',
+                last_reaction_from_me = false, last_reaction_actor_label = 'Maya',
+                last_reaction_item_id = $4, last_reaction_actor_key = '15550177',
+                assignee_user_id = $5
+          WHERE workspace_id = $1 AND thread_key = $2`,
+          [workspaceId, key, at(5), item.id, ownerId],
+        );
+
+        await service.syncThread(workspaceId, key);
+        const kept = (await conv(client, workspaceId, key))!;
+        expect(kept).toMatchObject({
+          last_reaction_emoji: '😂',
+          last_reaction_actor_label: 'Maya',
+          last_reaction_item_id: item.id,
+          last_reaction_actor_key: '15550177',
+        });
+        expect((kept.last_activity_at as Date).toISOString()).toBe(
+          at(5).toISOString(),
+        );
+
+        await client.query(`DELETE FROM inbox_items WHERE id = $1`, [item.id]);
+        await service.syncThread(workspaceId, key);
+        const emptied = (await conv(client, workspaceId, key))!;
+        expect(emptied).toMatchObject({
+          last_reaction_at: null,
+          last_reaction_emoji: null,
+          last_reaction_from_me: null,
+          last_reaction_actor_label: null,
+          last_reaction_item_id: null,
+          last_reaction_actor_key: null,
+        });
+        expect((emptied.last_activity_at as Date).toISOString()).toBe(
+          T0.toISOString(),
+        );
+      }));
+
+    it('a message stored after the reaction ends it, even when its platform clock reads earlier', () =>
+      withInboxDb(async (db, client) => {
+        const { workspaceId } = await seedWorkspace(client);
+        const ch = await seedChannel(client, workspaceId, 'whatsapp');
+        const base = {
+          workspaceId,
+          channelId: ch,
+          platform: 'whatsapp',
+          type: 'dm' as const,
+          conversationId: '1010:15550177',
+          authorPlatformId: '15550177',
+          authorDisplayName: 'Maya',
+        };
+        const first = await seedItem(client, {
+          ...base,
+          text: 'hi',
+          platformCreatedAt: T0,
+        });
+        await client.query(
+          `UPDATE inbox_items SET created_at = $2 WHERE id = $1`,
+          [first.id, at(1)],
+        );
+        const key = first.threadKey!;
+        const { service } = build(db);
+        await service.syncThread(workspaceId, key);
+        await client.query(
+          `UPDATE inbox_conversations
+            SET last_reaction_at = $3, last_reaction_emoji = '😂',
+                last_reaction_from_me = true, last_reaction_actor_label = NULL,
+                last_reaction_item_id = $4, last_reaction_actor_key = 'me'
+          WHERE workspace_id = $1 AND thread_key = $2`,
+          [workspaceId, key, at(5), first.id],
+        );
+
+        // A resync with no new message keeps the reaction and its ordering.
+        await service.syncThread(workspaceId, key);
+        const kept = (await conv(client, workspaceId, key))!;
+        expect(kept.last_reaction_emoji).toBe('😂');
+        expect((kept.last_activity_at as Date).toISOString()).toBe(
+          at(5).toISOString(),
+        );
+
+        // A late message: the platform says 10:03 (whole seconds, or a
+        // retried webhook), but we stored it at 10:06, after the reaction.
+        const late = await seedItem(client, {
+          ...base,
+          text: 'are you there?',
+          platformCreatedAt: at(3),
+        });
+        await client.query(
+          `UPDATE inbox_items SET created_at = $2 WHERE id = $1`,
+          [late.id, at(6)],
+        );
+        await service.syncThread(workspaceId, key);
+        const ended = (await conv(client, workspaceId, key))!;
+        expect(ended).toMatchObject({
+          last_snippet: 'are you there?',
+          last_reaction_at: null,
+          last_reaction_emoji: null,
+          last_reaction_from_me: null,
+          last_reaction_actor_label: null,
+          last_reaction_item_id: null,
+          last_reaction_actor_key: null,
+        });
+        expect((ended.last_activity_at as Date).toISOString()).toBe(
+          at(3).toISOString(),
+        );
+      }));
+  },
+);

@@ -103,6 +103,23 @@ export const inboxConversations = pgTable(
     >(),
     /** Several people in one conversation: a Discord server channel (0115). */
     isGroup: boolean('is_group').notNull().default(false),
+    /**
+     * The latest reaction on a message of the thread (0118). Written only by
+     * the reaction path (InboxReactionsService); the sync never touches it.
+     */
+    lastReactionAt: tz('last_reaction_at'),
+    lastReactionEmoji: text('last_reaction_emoji'),
+    lastReactionFromMe: boolean('last_reaction_from_me'),
+    /** The reactor's name when known; null → the row's title, or "You". */
+    lastReactionActorLabel: text('last_reaction_actor_label'),
+    /** The inbox_items row reacted to (no FK: a gone item shows nothing). */
+    lastReactionItemId: uuid('last_reaction_item_id'),
+    /** 'me' or the reactor's platform id: a removal clears only its own. */
+    lastReactionActorKey: text('last_reaction_actor_key'),
+    /** GREATEST(last message, last reaction): the list order and time (0118). */
+    lastActivityAt: tz('last_activity_at')
+      .notNull()
+      .generatedAlwaysAs(sql`GREATEST(last_message_at, last_reaction_at)`),
     replyWindowClosesAt: tz('reply_window_closes_at'),
     postId: uuid('post_id').references(() => posts.id, {
       onDelete: 'set null',
@@ -129,6 +146,13 @@ export const inboxConversations = pgTable(
     // All: every non-Later row, newest first (0111).
     allIdx: index('inbox_conversations_all_idx')
       .on(t.workspaceId, t.lastMessageAt.desc(), t.id.desc())
+      .where(sql`${t.archivedAt} IS NULL`),
+    // The list's order since 0118: last message or a newer reaction.
+    allActivityIdx: index('inbox_conversations_all_activity_idx')
+      .on(t.workspaceId, t.lastActivityAt.desc(), t.id.desc())
+      .where(sql`${t.archivedAt} IS NULL`),
+    viewActivityIdx: index('inbox_conversations_view_activity_idx')
+      .on(t.workspaceId, t.status, t.lastActivityAt.desc(), t.id.desc())
       .where(sql`${t.archivedAt} IS NULL`),
     assigneeIdx: index('inbox_conversations_assignee_idx').on(
       t.workspaceId,

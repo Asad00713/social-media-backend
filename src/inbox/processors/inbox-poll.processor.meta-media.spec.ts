@@ -32,6 +32,8 @@ describe('InboxPollProcessor — Meta DM media', () => {
       {} as any,
       {} as any,
       new MetaDmMediaService(mediaQueue as any, r2 as any),
+      // AvatarRehostService: these DMs carry no author picture.
+      { rehost: jest.fn() } as any,
     );
   });
 

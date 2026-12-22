@@ -55,6 +55,7 @@ import {
   InboxReactionsService,
   OUR_REACTION_KEY,
 } from '../inbox/services/inbox-reactions.service';
+import { AvatarRehostService } from '../inbox/services/avatar-rehost.service';
 import { metaReactionOf } from './utils/meta-reaction.util';
 import {
   MetaDmMediaService,
@@ -113,6 +114,7 @@ export class WebhooksController {
     private readonly deliveryStatuses: WhatsAppDeliveryStatusService,
     private readonly metaDmMedia: MetaDmMediaService,
     private readonly reactions: InboxReactionsService,
+    private readonly avatars: AvatarRehostService,
   ) {}
 
   // ==========================================================================
@@ -676,6 +678,7 @@ export class WebhooksController {
     let authorHandle: string | null = null;
     let authorDisplayName: string | null = null;
     let authorAvatarUrl: string | null = null;
+    let metaAvatarUrl: string | null = null;
 
     if (!fromMe) {
       try {
@@ -691,7 +694,7 @@ export class WebhooksController {
           if (profile) {
             authorHandle = profile.firstName ?? profile.name;
             authorDisplayName = profile.name;
-            authorAvatarUrl = profile.profilePictureUrl;
+            metaAvatarUrl = profile.profilePictureUrl;
           }
         } else {
           const profile = await this.instagramService.getInstagramUserProfile(
@@ -701,7 +704,7 @@ export class WebhooksController {
           if (profile) {
             authorHandle = profile.username;
             authorDisplayName = profile.name ?? profile.username;
-            authorAvatarUrl = profile.profilePictureUrl;
+            metaAvatarUrl = profile.profilePictureUrl;
           }
         }
       } catch (err) {
@@ -709,6 +712,14 @@ export class WebhooksController {
           `${source} DM author enrichment failed for ${otherPartyId}: ${(err as Error).message}`,
         );
       }
+      // Meta's profile_pic URL expires within days: store our R2 copy, once
+      // for every workspace. A failed copy stores null, which keeps the
+      // avatar already on the row.
+      authorAvatarUrl = await this.avatars.rehost({
+        platform: source,
+        platformUserId: otherPartyId,
+        sourceUrl: metaAvatarUrl,
+      });
     }
 
     // Stored with Meta's CDN URLs so the webhook answers fast; the rehost job

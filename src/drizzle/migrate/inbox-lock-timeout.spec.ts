@@ -67,6 +67,9 @@ import { readMigrations } from './runner';
  * (catalog-only ADD COLUMNs and a CHECK).
  * 0117 creates contact_suppressions; its FK takes SHARE ROW EXCLUSIVE on
  * workspace.
+ * 0118 adds the last_reaction_* columns and the generated last_activity_at
+ * to inbox_conversations (ACCESS EXCLUSIVE; the STORED column rewrites the
+ * table), then two list indexes on it.
  */
 const FILES = [
   '0046_inbox_items_thread_key.sql',
@@ -104,6 +107,7 @@ const FILES = [
   '0115_inbox_conversations_is_group.sql',
   '0116_contacts.sql',
   '0117_contact_suppressions.sql',
+  '0118_inbox_conversations_last_reaction.sql',
 ];
 
 const firstStatement = (sql: string): string =>
