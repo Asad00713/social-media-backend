@@ -255,6 +255,7 @@ jest.mock('../drizzle/db', () => ({
 }));
 
 // eslint-disable-next-line import/first
+import { CampaignsLaunchGuard } from './campaigns-launch';
 import { CampaignsController } from './campaigns.controller';
 // eslint-disable-next-line import/first
 import { CampaignsService } from './campaigns.service';
@@ -471,6 +472,9 @@ describe('CampaignsController spans over HTTP', () => {
           return true;
         },
       })
+      // The launch gate has its own spec (campaigns-launch.spec.ts).
+      .overrideGuard(CampaignsLaunchGuard)
+      .useValue({ canActivate: () => true })
       .compile();
     app = moduleRef.createNestApplication();
     app.useGlobalPipes(

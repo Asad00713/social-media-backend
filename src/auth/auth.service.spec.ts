@@ -862,3 +862,58 @@ describe('AuthService.whoAmI discordEnabled', () => {
     expect(JSON.stringify(me)).not.toContain('secret-discord');
   });
 });
+
+describe('AuthService.whoAmI campaignsEnabled', () => {
+  const saved = {
+    enabled: process.env.CAMPAIGNS_ENABLED,
+    testers: process.env.CAMPAIGNS_TESTER_EMAILS,
+  };
+  beforeEach(() => {
+    delete process.env.CAMPAIGNS_ENABLED;
+    delete process.env.CAMPAIGNS_TESTER_EMAILS;
+  });
+  afterEach(() => {
+    if (saved.enabled === undefined) delete process.env.CAMPAIGNS_ENABLED;
+    else process.env.CAMPAIGNS_ENABLED = saved.enabled;
+    if (saved.testers === undefined) delete process.env.CAMPAIGNS_TESTER_EMAILS;
+    else process.env.CAMPAIGNS_TESTER_EMAILS = saved.testers;
+  });
+
+  function meFor(email: string) {
+    const db = {
+      query: {
+        workspace: {
+          findMany: jest.fn().mockResolvedValue([]),
+          findFirst: jest.fn(),
+        },
+        workspaceInvitation: { findMany: jest.fn().mockResolvedValue([]) },
+      },
+    };
+    const usersService = {
+      findOne: jest.fn().mockResolvedValue({ id: 'u-1', email, role: 'USER' }),
+    };
+    return makeAuthService({ db, usersService }).service.whoAmI('u-1');
+  }
+
+  it('is false by default', async () => {
+    expect((await meFor('a@b.test')).campaignsEnabled).toBe(false);
+  });
+
+  it('is true for everyone when CAMPAIGNS_ENABLED is "true"', async () => {
+    process.env.CAMPAIGNS_ENABLED = 'true';
+    expect((await meFor('a@b.test')).campaignsEnabled).toBe(true);
+  });
+
+  it('is true only for a listed tester (case/whitespace ignored)', async () => {
+    process.env.CAMPAIGNS_TESTER_EMAILS = ' other@b.test , A@B.Test ';
+    expect((await meFor('a@b.test')).campaignsEnabled).toBe(true);
+    expect((await meFor('nope@b.test')).campaignsEnabled).toBe(false);
+  });
+
+  it('never sends the tester list', async () => {
+    process.env.CAMPAIGNS_TESTER_EMAILS = 'secret-tester@b.test,a@b.test';
+    const me = await meFor('a@b.test');
+    expect(JSON.stringify(me)).not.toContain('secret-tester');
+    expect(JSON.stringify(me)).not.toContain('CAMPAIGNS_TESTER');
+  });
+});

@@ -19,6 +19,7 @@ import { PlanFeatureGuard } from '../billing/plan/plan-feature.guard';
 import { RequiresFeature } from '../billing/plan/requires-feature.decorator';
 import { RequireCapability } from '../workspace-members/require-capability.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
+import { CampaignsLaunchGuard } from './campaigns-launch';
 import { CampaignsService } from './campaigns.service';
 import {
   CreateSimpleCampaignDto,
@@ -35,7 +36,12 @@ import {
 import { MAX_SPAN_RANGE_DAYS, SpansQueryDto } from './dto/spans-query.dto';
 
 @Controller('campaigns')
-@UseGuards(JwtAuthGuard, WorkspaceRoleGuard, PlanFeatureGuard)
+@UseGuards(
+  JwtAuthGuard,
+  CampaignsLaunchGuard,
+  WorkspaceRoleGuard,
+  PlanFeatureGuard,
+)
 export class CampaignsController {
   constructor(private readonly campaignsService: CampaignsService) {}
 
