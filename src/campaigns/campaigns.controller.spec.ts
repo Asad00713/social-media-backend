@@ -245,14 +245,16 @@ function makeDeleteBuilder(tableRef: unknown) {
   };
 }
 
-jest.mock('../drizzle/db', () => ({
-  db: {
+jest.mock('../drizzle/db', () => {
+  const db = {
     select: (fields?: unknown) => makeSelectBuilder(fields),
     insert: (tableRef: unknown) => makeInsertBuilder(tableRef),
     update: (tableRef: unknown) => makeUpdateBuilder(tableRef),
     delete: (tableRef: unknown) => makeDeleteBuilder(tableRef),
-  },
-}));
+    transaction: (fn: (tx: unknown) => unknown): unknown => fn(db),
+  };
+  return { db };
+});
 
 // eslint-disable-next-line import/first
 import { CampaignsLaunchGuard } from './campaigns-launch';

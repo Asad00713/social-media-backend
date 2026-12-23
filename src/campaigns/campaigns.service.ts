@@ -155,6 +155,8 @@ export interface CreateSimpleCampaignDto {
   timezone: string;
   defaultTime: string; // HH:mm
   skipWeekends: boolean;
+  /** Each gets an empty post on every posting day. */
+  channelIds?: string[];
 }
 
 /** Fields the builder can patch on the campaign itself (not slot content). */
@@ -858,8 +860,9 @@ export class CampaignsService {
   // belong to the workspace) before touching any row.
   // ==========================================================================
 
-  /** Creates a Simple (type `'bulk'`) campaign as a draft with no content
-   *  yet. Port of the mock store's `createSimpleCampaign`. */
+  /** Creates a Simple (type `'bulk'`) campaign as a draft. Each channel in
+   *  `channelIds` gets an empty post on every posting day, ready to write;
+   *  the campaign and its posts are saved together or not at all. */
   async createSimple(
     workspaceId: string,
     userId: string,
@@ -874,26 +877,84 @@ export class CampaignsService {
       blackoutDates: [],
       skipWeekends: dto.skipWeekends,
     };
+    const channelIds = [...new Set(dto.channelIds ?? [])];
+    if (channelIds.length > 0) this.assertAtMostAYear(schedule);
+    const platforms = await this.platformsInWorkspace(workspaceId, channelIds);
+    const dates = channelIds.length > 0 ? postingDates(schedule) : [];
 
-    const [row] = await db
-      .insert(campaigns)
-      .values({
-        workspaceId,
-        createdById: userId,
-        name: dto.name,
-        description: dto.description?.trim() ? dto.description.trim() : null,
-        type: 'bulk',
-        status: 'draft',
-        schedule,
-        contentSource: 'manual',
-        aiConfig: null,
-        libraryTemplateIds: [],
-        channelIds: [],
-        platforms: [],
+    const id = await db.transaction(async (tx) => {
+      const [row] = await tx
+        .insert(campaigns)
+        .values({
+          workspaceId,
+          createdById: userId,
+          name: dto.name,
+          description: dto.description?.trim() ? dto.description.trim() : null,
+          type: 'bulk',
+          status: 'draft',
+          schedule,
+          contentSource: 'manual',
+          aiConfig: null,
+          libraryTemplateIds: [],
+          // The channels in use are read from the posts: none on a campaign
+          // whose days are all weekends off.
+          channelIds: dates.length > 0 ? channelIds : [],
+          platforms: dates.length > 0 ? platforms : [],
+        })
+        .returning();
+      await this.insertSlots(
+        row,
+        dates.flatMap((date) =>
+          channelIds.map((channelId) => ({
+            date,
+            channelId,
+            content: this.emptyChannelDayContent('text', 'manual'),
+          })),
+        ),
+        tx,
+      );
+      return row.id;
+    });
+
+    return this.assembleCampaign(id);
+  }
+
+  /** The create dialog offers up to 365 days; more would only be a mistake. */
+  private assertAtMostAYear(schedule: { startDate: string; endDate: string }) {
+    const days =
+      (Date.parse(schedule.endDate) - Date.parse(schedule.startDate)) /
+      86_400_000;
+    if (days >= 366) {
+      throw new BadRequestException('A campaign can run for up to a year.');
+    }
+  }
+
+  /** The platforms of `channelIds`; 400 if one is not this workspace's. */
+  private async platformsInWorkspace(
+    workspaceId: string,
+    channelIds: string[],
+  ): Promise<string[]> {
+    if (channelIds.length === 0) return [];
+    const rows = await db
+      .select({
+        id: socialMediaChannels.id,
+        platform: socialMediaChannels.platform,
       })
-      .returning();
-
-    return this.assembleCampaign(row.id);
+      .from(socialMediaChannels)
+      .where(
+        and(
+          inArray(socialMediaChannels.id, channelIds.map(Number)),
+          eq(socialMediaChannels.workspaceId, workspaceId),
+          ne(socialMediaChannels.connectionStatus, 'disconnected'),
+        ),
+      );
+    const platformById = new Map(rows.map((r) => [String(r.id), r.platform]));
+    if (channelIds.some((id) => !platformById.has(id))) {
+      throw new BadRequestException(
+        'One of the channels is no longer connected to this workspace.',
+      );
+    }
+    return [...new Set(channelIds.map((id) => platformById.get(id)!))];
   }
 
   /** Every yyyy-MM-dd in [start,end] whose weekday ∈ weekdays, minus blackout,
@@ -1954,10 +2015,17 @@ export class CampaignsService {
       .insert(campaignDays)
       .values(dates.map((date) => ({ campaignId: campaign.id, date })))
       .onConflictDoNothing();
-    await writer
-      .insert(campaignSlotContent)
-      .values(slots.map((s) => ({ ...s, campaignId: campaign.id, time })))
-      .onConflictDoNothing();
+    // A year on many channels is more values than one statement may carry.
+    for (let i = 0; i < slots.length; i += 1000) {
+      await writer
+        .insert(campaignSlotContent)
+        .values(
+          slots
+            .slice(i, i + 1000)
+            .map((s) => ({ ...s, campaignId: campaign.id, time })),
+        )
+        .onConflictDoNothing();
+    }
   }
 
   /** Gives `dates` the synced posts they do not have yet. Not once launched:

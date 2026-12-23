@@ -32,6 +32,9 @@ import type { ChannelDayContentJson } from '../../drizzle/schema/campaigns.schem
  */
 export const MAX_LIBRARY_TEMPLATES = 20;
 
+/** Bounds how many posts one create call can add, not a product limit. */
+export const MAX_CAMPAIGN_CHANNELS = 50;
+
 export class CreateSimpleCampaignDto {
   @IsString()
   name: string;
@@ -56,6 +59,16 @@ export class CreateSimpleCampaignDto {
 
   @IsBoolean()
   skipWeekends: boolean;
+
+  /** Channels to post to: each gets an empty post on every posting day. */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(MAX_CAMPAIGN_CHANNELS)
+  @Matches(/^\d{1,15}$/, {
+    each: true,
+    message: 'each channelId must be a channel id',
+  })
+  channelIds?: string[];
 }
 
 export class CreateDripCampaignDto {

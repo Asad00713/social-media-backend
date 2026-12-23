@@ -903,7 +903,7 @@ describe('CampaignsService write methods (mocked db)', () => {
         campaignSlotContent: unknown[];
       } = { campaigns: [], campaignDays: [], campaignSlotContent: [] };
 
-      const db = {
+      const db: Record<string, unknown> = {
         insert: (table: unknown) => ({
           values: (vals: unknown) => {
             const name = getTableName(table as never);
@@ -925,6 +925,7 @@ describe('CampaignsService write methods (mocked db)', () => {
             },
           }),
         }),
+        transaction: (fn: (tx: unknown) => unknown) => fn(db),
       };
 
       return { db, inserts };
