@@ -136,6 +136,17 @@ export interface ChannelDayContentJson {
   };
 }
 
+/**
+ * Which channels repeat one post across the campaign's days.
+ * - `channels`: each channel in `channelIds` has the same post on every day.
+ * - `all`: every channel shares one caption and media; each keeps its own
+ *   format and settings. `channelIds` is empty.
+ */
+export interface CampaignSyncJson {
+  mode: 'off' | 'channels' | 'all';
+  channelIds: string[];
+}
+
 // =============================================================================
 // 1. Campaigns — main table for campaign configurations
 // =============================================================================
@@ -170,6 +181,11 @@ export const campaigns = pgTable('campaigns', {
   // Cache of target channel ids / platforms (avoids joins for list views)
   channelIds: jsonb('channel_ids').$type<string[]>().default([]).notNull(),
   platforms: jsonb('platforms').$type<string[]>().default([]).notNull(),
+
+  sync: jsonb('sync')
+    .$type<CampaignSyncJson>()
+    .default({ mode: 'off', channelIds: [] })
+    .notNull(),
 
   launchedAt: timestamp('launched_at', { withTimezone: true }),
 
@@ -217,6 +233,9 @@ export const campaignSlotContent = pgTable(
     time: varchar('time', { length: 5 }).notNull(), // HH:mm — slot's fire time
 
     content: jsonb('content').$type<ChannelDayContentJson>().notNull(),
+
+    // Taken out of the campaign's sync: this day has its own post.
+    syncOwn: boolean('sync_own').default(false).notNull(),
 
     scheduledAt: timestamp('scheduled_at', { withTimezone: true }),
     slotStatus: varchar('slot_status', { length: 20 })

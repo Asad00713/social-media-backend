@@ -5,9 +5,11 @@ import {
   IsBoolean,
   IsDateString,
   IsEnum,
+  IsIn,
   IsObject,
   Matches,
   ValidateIf,
+  ValidateNested,
   ArrayNotEmpty,
   ArrayMaxSize,
   IsUUID,
@@ -15,6 +17,7 @@ import {
   Min,
   Max,
 } from 'class-validator';
+import { Type } from 'class-transformer';
 import { CAMPAIGN_STATUSES } from '../../drizzle/schema/campaigns.schema';
 import type { ChannelDayContentJson } from '../../drizzle/schema/campaigns.schema';
 
@@ -248,4 +251,51 @@ export class AiEventDto {
 
   @IsString()
   channelId: string;
+}
+
+// =============================================================================
+// Sync DTOs
+// =============================================================================
+
+export class SyncSourceDto {
+  @IsDateString()
+  date: string;
+
+  @IsString()
+  channelId: string;
+}
+
+export class SetSyncDto {
+  @IsIn(['off', 'channels', 'all'])
+  mode: 'off' | 'channels' | 'all';
+
+  /** Mode `channels` only: the channels whose post repeats. */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(100)
+  @IsString({ each: true })
+  channelIds?: string[];
+
+  /** The written post to use, when the days already have different ones. */
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => SyncSourceDto)
+  source?: SyncSourceDto;
+
+  /** Days that already have a different post keep it. */
+  @IsOptional()
+  @IsBoolean()
+  keepWritten?: boolean;
+}
+
+export class SetEventOwnDto {
+  @IsDateString()
+  date: string;
+
+  @IsString()
+  channelId: string;
+
+  /** true: this day has its own post; false: it follows the others again. */
+  @IsBoolean()
+  own: boolean;
 }
