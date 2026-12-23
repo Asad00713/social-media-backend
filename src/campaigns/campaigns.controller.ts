@@ -3,6 +3,7 @@ import {
   Get,
   Post,
   Patch,
+  Put,
   Delete,
   Body,
   Param,
@@ -32,6 +33,8 @@ import {
   UpdateEventDto,
   RemoveEventDto,
   AiEventDto,
+  SetSyncDto,
+  SetEventOwnDto,
 } from './dto/campaigns.dto';
 import { MAX_SPAN_RANGE_DAYS, SpansQueryDto } from './dto/spans-query.dto';
 
@@ -269,6 +272,31 @@ export class CampaignsController {
     @Body() dto: RemoveEventDto,
   ) {
     return this.campaignsService.removeEvent(workspaceId, id, dto);
+  }
+
+  // ==========================================================================
+  // Sync: one post on more days
+  // ==========================================================================
+
+  @RequireCapability('posts:publish')
+  @Put('workspaces/:workspaceId/:id/sync')
+  async setSync(
+    @Param('workspaceId') workspaceId: string,
+    @Param('id') id: string,
+    @Body() dto: SetSyncDto,
+  ) {
+    return this.campaignsService.setSync(workspaceId, id, dto);
+  }
+
+  @RequireCapability('posts:publish')
+  @Patch('workspaces/:workspaceId/:id/events/sync')
+  async setEventOwn(
+    @Param('workspaceId') workspaceId: string,
+    @Param('id') id: string,
+    @Body() dto: SetEventOwnDto,
+    @CurrentUser() user: { userId: string; email: string },
+  ) {
+    return this.campaignsService.setEventOwn(workspaceId, id, dto, user.userId);
   }
 
   // ==========================================================================

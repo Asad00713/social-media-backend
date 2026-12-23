@@ -16,6 +16,7 @@ import {
   type CampaignDay,
   type CampaignSlotContent,
   type CampaignScheduleJson,
+  type CampaignSyncJson,
   type ChannelDayContentJson,
 } from '../drizzle/schema/campaigns.schema';
 import { socialMediaChannels } from '../drizzle/schema/channels.schema';
@@ -29,6 +30,20 @@ import {
 import { computeSlotSchedule } from './campaign-schedule.util';
 import { checkTemplateValues } from './template-values.util';
 import { cadenceOf, computeSpan, type Cadence } from './lib/campaign-span';
+import {
+  isChannelSynced,
+  missingSlots,
+  planSync,
+  postingDates,
+  readSync,
+  siblingEdits,
+  slotSyncState,
+  syncedContent,
+  SYNC_OFF,
+  withCampaignPost,
+  type NewSlot,
+  type SyncChoice,
+} from './lib/campaign-sync';
 import {
   CampaignPublishingService,
   QueueLimitReachedError,
@@ -56,7 +71,12 @@ export interface CampaignDaySlotDto {
   // the first. Each entry carries its own `time` so consumers can read it back.
   channelContent: Record<
     string,
-    ChannelDayContentJson & { runtime?: SlotRuntimeStatusDto; time: string }
+    ChannelDayContentJson & {
+      runtime?: SlotRuntimeStatusDto;
+      time: string;
+      /** Set while the channel is synced: does this day follow the others? */
+      sync?: 'shared' | 'own';
+    }
   >;
   skip?: boolean;
 }
@@ -105,6 +125,7 @@ export interface CampaignDto {
   libraryTemplateIds: string[];
   slotContent: CampaignSlotContentDto;
   metrics: CampaignMetricsDto;
+  sync: CampaignSyncJson;
   createdAt: string;
   updatedAt: string;
   launchedAt: string | null;
@@ -185,6 +206,23 @@ export interface RemoveEventDto {
   channelId: string;
   time?: string; // HH:mm — disambiguates a multi-time slot when provided
 }
+
+export interface SetSyncDto extends SyncChoice {
+  mode: CampaignSyncJson['mode'];
+  channelIds?: string[];
+}
+
+export interface SetEventOwnDto {
+  date: string;
+  channelId: string;
+  own: boolean;
+}
+
+/** Fields of a slot DTO that are not its content: a client that sends a whole
+ *  slot back as its patch must not write them into the stored content. */
+const NOT_CONTENT = ['time', 'runtime', 'sync'];
+
+export const SYNC_CONFLICT_CODE = 'CAMPAIGN_SYNC_CONFLICT';
 
 /** Loose shape of the frontend `AiAutopilotConfig` — enough to reproduce
  *  `mockAiCaption` server-side. Kept loose (matches `campaigns.aiConfig`
@@ -536,6 +574,7 @@ export class CampaignsService {
     slots: CampaignSlotContent[],
   ): CampaignDto {
     const slotContent: CampaignSlotContentDto = {};
+    const sync = readSync(row.sync);
 
     // Seed every known day (even with zero slots) so `skip` is represented.
     for (const day of days) {
@@ -550,6 +589,7 @@ export class CampaignsService {
       existing.channelContent[`${slot.channelId}@${slot.time}`] = {
         ...slot.content,
         time: slot.time,
+        sync: slotSyncState(sync, slot),
         runtime: {
           slotStatus: slot.slotStatus,
           scheduledAt: slot.scheduledAt ? slot.scheduledAt.toISOString() : null,
@@ -578,6 +618,7 @@ export class CampaignsService {
       libraryTemplateIds: (row.libraryTemplateIds as string[] | null) ?? [],
       slotContent,
       metrics,
+      sync,
       createdAt: row.createdAt.toISOString(),
       updatedAt: row.updatedAt.toISOString(),
       launchedAt: row.launchedAt ? row.launchedAt.toISOString() : null,
@@ -1001,6 +1042,15 @@ export class CampaignsService {
 
     await db.update(campaigns).set(updates).where(eq(campaigns.id, id));
 
+    // A weekend or skipped date that is back on gets the synced posts too.
+    if (updates.schedule) {
+      const before = new Set(postingDates(existing.schedule));
+      const added = postingDates(updates.schedule).filter(
+        (d) => !before.has(d),
+      );
+      await this.fillSyncedDays(id, added);
+    }
+
     return this.assembleCampaign(id);
   }
 
@@ -1406,6 +1456,7 @@ export class CampaignsService {
         libraryTemplateIds: source.libraryTemplateIds,
         channelIds: source.channelIds,
         platforms: source.platforms,
+        sync: source.sync,
       })
       .returning();
 
@@ -1435,6 +1486,7 @@ export class CampaignsService {
           channelId: s.channelId,
           time: s.time,
           content: s.content,
+          syncOwn: s.syncOwn,
         })),
       );
     }
@@ -1460,6 +1512,7 @@ export class CampaignsService {
   async addDay(workspaceId: string, id: string, date: string): Promise<CampaignDto> {
     await this.getOne(workspaceId, id);
     await this.ensureDayRow(id, date);
+    await this.fillSyncedDays(id, [date]);
     await db
       .update(campaigns)
       .set({ updatedAt: new Date() })
@@ -1532,10 +1585,20 @@ export class CampaignsService {
 
     await this.ensureDayRow(id, dto.date);
 
-    const content = this.emptyChannelDayContent(
-      dto.postType ?? 'text',
-      campaign.contentSource,
-    );
+    // A synced channel joins with the post its other days already have.
+    const sync = readSync(campaign.sync);
+    const isSynced = isChannelSynced(sync, dto.channelId);
+    const syncedSlots = isSynced ? await this.loadSlots(id) : [];
+    const content =
+      syncedContent(sync, syncedSlots, dto.channelId) ??
+      withCampaignPost(
+        sync,
+        syncedSlots,
+        this.emptyChannelDayContent(
+          dto.postType ?? 'text',
+          campaign.contentSource,
+        ),
+      );
 
     const slotTime = dto.time ?? this.resolveDefaultTime(campaign.schedule);
 
@@ -1562,7 +1625,11 @@ export class CampaignsService {
     if (existingSlot) {
       await db
         .update(campaignSlotContent)
-        .set({ content, updatedAt: new Date() })
+        .set({
+          content,
+          ...(isSynced ? { syncOwn: false } : {}),
+          updatedAt: new Date(),
+        })
         .where(eq(campaignSlotContent.id, existingSlot.id));
     } else {
       await db.insert(campaignSlotContent).values({
@@ -1572,6 +1639,18 @@ export class CampaignsService {
         time: slotTime,
         content,
       });
+    }
+
+    // New to a whole-campaign sync: the channel posts on every day.
+    if (
+      sync.mode === 'all' &&
+      !syncedSlots.some((s) => s.channelId === dto.channelId)
+    ) {
+      await this.fillSyncedDays(
+        id,
+        postingDates(campaign.schedule),
+        dto.channelId,
+      );
     }
 
     await db
@@ -1619,12 +1698,24 @@ export class CampaignsService {
 
     this.assertLaunchedSlotEditable(campaignStatus, slot.slotStatus);
 
+    const patch = Object.fromEntries(
+      Object.entries(dto.patch ?? {}).filter(([k]) => !NOT_CONTENT.includes(k)),
+    ) as Partial<ChannelDayContentJson>;
+    const mergedContent: ChannelDayContentJson = { ...slot.content, ...patch };
+    const siblings = await this.findSyncedSiblings(
+      campaign,
+      slot,
+      mergedContent,
+      campaignStatus === 'active' ? ['pending', 'scheduled'] : ['pending'],
+    );
+
     // A content edit of a launched, still-scheduled slot re-enqueues new
     // content below: gated by the approval policy. A pure time move (empty
     // patch) is not, as with a post's own re-time.
     if (
       campaignStatus === 'active' &&
-      slot.slotStatus === 'scheduled' &&
+      (slot.slotStatus === 'scheduled' ||
+        siblings.some((s) => s.slot.slotStatus === 'scheduled')) &&
       Object.keys(dto.patch ?? {}).length > 0
     ) {
       await this.assertMayActivate(workspaceId, actorId);
@@ -1675,8 +1766,6 @@ export class CampaignsService {
       throw new BadRequestException(valuesProblem.reason);
     }
 
-    const mergedContent: ChannelDayContentJson = { ...slot.content, ...dto.patch };
-
     // The effective fire time after this update: the new time when moving,
     // otherwise the slot's existing time. Capture it BEFORE the write — the
     // re-materialize block below must re-enqueue at the NEW time, not the old
@@ -1701,73 +1790,322 @@ export class CampaignsService {
           'This post just started publishing and can no longer be edited. Reload to see its status.',
         );
       }
-      const createdById = await this.loadCreatedById(id);
-      const channelMap = await this.resolveSlotChannels([slot.channelId]);
-      const platform = channelMap.get(slot.channelId);
-      const { due, pastDue } = computeSlotSchedule(
-        campaign.schedule,
-        [{ date: slot.date, time: effectiveTime }],
-        new Date(),
+      await this.scheduleSlotAgain(
+        campaign,
+        slot,
+        effectiveTime,
+        mergedContent,
       );
-      const scheduledAt = due[0]?.scheduledAt;
-      const isPastDue = pastDue.length > 0 || !scheduledAt;
-      if (!platform || isPastDue) {
-        await db
-          .update(campaignSlotContent)
-          .set({
-            slotStatus: 'skipped',
-            postId: null,
-            jobId: null,
-            scheduledAt: null,
-            updatedAt: new Date(),
-          })
-          .where(eq(campaignSlotContent.id, slot.id));
-      } else {
-        let materialized: { postId: string; jobId: string } | null = null;
-        try {
-          materialized = await this.publishing.materializeAndEnqueue({
-            workspaceId,
-            createdById,
-            campaignId: id,
-            date: slot.date,
-            channelId: slot.channelId,
-            time: effectiveTime,
-            content: mergedContent,
-            platform,
-            scheduledAt,
-            destination: mergedContent.destination,
-          });
-        } catch (err) {
-          // At the plan's scheduling cap. `updateEvent` edits ONE slot and is
-          // not a loop, so there is nothing to continue to: record why the
-          // slot did not schedule and let the function finish normally, which
-          // returns the reassembled campaign showing the skipped slot.
-          if (!(err instanceof QueueLimitReachedError)) throw err;
-          await db
-            .update(campaignSlotContent)
-            .set({
-              slotStatus: 'skipped',
-              lastError: err.message,
-              updatedAt: new Date(),
-            })
-            .where(eq(campaignSlotContent.id, slot.id));
-        }
-
-        if (materialized) {
-          const { postId, jobId } = materialized;
-          await db
-            .update(campaignSlotContent)
-            .set({ postId, jobId, scheduledAt, slotStatus: 'scheduled', updatedAt: new Date() })
-            .where(eq(campaignSlotContent.id, slot.id));
-        }
-      }
     }
+
+    await this.writeSiblings(campaign, siblings);
 
     await db
       .update(campaigns)
       .set({ updatedAt: new Date() })
       .where(eq(campaigns.id, id));
 
+    return this.assembleCampaign(id);
+  }
+
+  /**
+   * Puts a slot whose post was just cancelled back on the queue with `content`
+   * at `time`, or marks it skipped when it can no longer go out.
+   */
+  private async scheduleSlotAgain(
+    campaign: Pick<CampaignDto, 'id' | 'workspaceId' | 'schedule'>,
+    slot: Pick<CampaignSlotContent, 'id' | 'date' | 'channelId'>,
+    time: string,
+    content: ChannelDayContentJson,
+  ): Promise<void> {
+    const createdById = await this.loadCreatedById(campaign.id);
+    const channelMap = await this.resolveSlotChannels([slot.channelId]);
+    const platform = channelMap.get(slot.channelId);
+    const { due, pastDue } = computeSlotSchedule(
+      campaign.schedule,
+      [{ date: slot.date, time }],
+      new Date(),
+    );
+    const scheduledAt = due[0]?.scheduledAt;
+    const isPastDue = pastDue.length > 0 || !scheduledAt;
+    if (!platform || isPastDue) {
+      await db
+        .update(campaignSlotContent)
+        .set({
+          slotStatus: 'skipped',
+          postId: null,
+          jobId: null,
+          scheduledAt: null,
+          updatedAt: new Date(),
+        })
+        .where(eq(campaignSlotContent.id, slot.id));
+    } else {
+      let materialized: { postId: string; jobId: string } | null = null;
+      try {
+        materialized = await this.publishing.materializeAndEnqueue({
+          workspaceId: campaign.workspaceId,
+          createdById,
+          campaignId: campaign.id,
+          date: slot.date,
+          channelId: slot.channelId,
+          time,
+          content,
+          platform,
+          scheduledAt,
+          destination: content.destination,
+        });
+      } catch (err) {
+        // At the plan's scheduling cap: record why the slot did not schedule
+        // and carry on, so the reassembled campaign shows it as skipped.
+        if (!(err instanceof QueueLimitReachedError)) throw err;
+        await db
+          .update(campaignSlotContent)
+          .set({
+            slotStatus: 'skipped',
+            lastError: err.message,
+            updatedAt: new Date(),
+          })
+          .where(eq(campaignSlotContent.id, slot.id));
+      }
+
+      if (materialized) {
+        const { postId, jobId } = materialized;
+        await db
+          .update(campaignSlotContent)
+          .set({ postId, jobId, scheduledAt, slotStatus: 'scheduled', updatedAt: new Date() })
+          .where(eq(campaignSlotContent.id, slot.id));
+      }
+    }
+  }
+
+  // ── Sync ─────────────────────────────────────────────────────────────────
+
+  private loadSlots(campaignId: string): Promise<CampaignSlotContent[]> {
+    return db
+      .select()
+      .from(campaignSlotContent)
+      .where(eq(campaignSlotContent.campaignId, campaignId));
+  }
+
+  /** The other days an edit of `slot` also lands on. */
+  private async findSyncedSiblings(
+    campaign: CampaignDto,
+    slot: CampaignSlotContent,
+    next: ChannelDayContentJson,
+    openStatuses: string[],
+  ) {
+    const sync = readSync(campaign.sync);
+    if (slotSyncState(sync, slot) !== 'shared') return [];
+    return siblingEdits({
+      sync,
+      slot,
+      next,
+      slots: await this.loadSlots(campaign.id),
+      openStatuses,
+    });
+  }
+
+  private async writeSiblings(
+    campaign: CampaignDto,
+    siblings: { slot: CampaignSlotContent; content: ChannelDayContentJson }[],
+  ): Promise<void> {
+    const isQueued = (s: CampaignSlotContent) => s.slotStatus === 'scheduled';
+    await this.writeContents(
+      siblings
+        .filter((s) => !isQueued(s.slot))
+        .map((s) => ({ id: s.slot.id, content: s.content })),
+    );
+    for (const { slot, content } of siblings.filter((s) => isQueued(s.slot))) {
+      // Cancel first: a post that just started going out keeps the text it has.
+      if (!(await this.cancelAndClearSlotPost(slot))) continue;
+      await this.writeSlotContent(slot.id, content);
+      await this.scheduleSlotAgain(campaign, slot, slot.time, content);
+    }
+  }
+
+  /** One UPDATE per distinct content: a sync writes the same post many times. */
+  private async writeContents(
+    edits: { id: string; content: ChannelDayContentJson }[],
+    writer: Pick<DbType, 'update'> = db,
+  ): Promise<void> {
+    const groups = this.groupBy(edits, (e) => JSON.stringify(e.content));
+    for (const group of groups.values()) {
+      await writer
+        .update(campaignSlotContent)
+        .set({ content: group[0].content, updatedAt: new Date() })
+        .where(
+          inArray(
+            campaignSlotContent.id,
+            group.map((e) => e.id),
+          ),
+        );
+    }
+  }
+
+  private async insertSlots(
+    campaign: Pick<CampaignDto, 'id' | 'schedule'>,
+    slots: NewSlot[],
+    writer: Pick<DbType, 'insert'> = db,
+  ): Promise<void> {
+    if (slots.length === 0) return;
+    const time = this.resolveDefaultTime(campaign.schedule);
+    const dates = [...new Set(slots.map((s) => s.date))];
+    await writer
+      .insert(campaignDays)
+      .values(dates.map((date) => ({ campaignId: campaign.id, date })))
+      .onConflictDoNothing();
+    await writer
+      .insert(campaignSlotContent)
+      .values(slots.map((s) => ({ ...s, campaignId: campaign.id, time })))
+      .onConflictDoNothing();
+  }
+
+  /** Gives `dates` the synced posts they do not have yet. Not once launched:
+   *  a launched campaign takes no new posts. */
+  private async fillSyncedDays(
+    id: string,
+    dates: string[],
+    channelId?: string,
+  ): Promise<void> {
+    if (dates.length === 0) return;
+    const [row] = await db.select().from(campaigns).where(eq(campaigns.id, id));
+    if (!row || row.status === 'active') return;
+    const sync = readSync(row.sync);
+    if (sync.mode === 'off') return;
+    const slots = await this.loadSlots(id);
+    await this.insertSlots(
+      row,
+      missingSlots({
+        sync,
+        schedule: row.schedule,
+        slots,
+        dates,
+        now: new Date(),
+        channelId,
+      }),
+    );
+  }
+
+  /**
+   * Turns a sync on, changes it or turns it off. Refuses with 409
+   * `CAMPAIGN_SYNC_CONFLICT` and the written days when they already say
+   * different things and the caller has not chosen which post to use.
+   */
+  async setSync(
+    workspaceId: string,
+    id: string,
+    dto: SetSyncDto,
+  ): Promise<CampaignDto> {
+    const campaign = await this.getOne(workspaceId, id);
+    if (campaign.type !== 'bulk') {
+      throw new BadRequestException('Only simple campaigns can be synced.');
+    }
+
+    await db.transaction(async (tx) => {
+      // One change at a time: two would each add the days the other added.
+      const [row] = await tx
+        .select()
+        .from(campaigns)
+        .where(eq(campaigns.id, id))
+        .for('update');
+      if (!row) throw new NotFoundException('Campaign not found');
+      if (row.status === 'active' && dto.mode !== 'off') {
+        throw new ConflictException(
+          'Pause the campaign to change which posts repeat.',
+        );
+      }
+
+      const slots = await tx
+        .select()
+        .from(campaignSlotContent)
+        .where(eq(campaignSlotContent.campaignId, id));
+      const inCampaign = new Set(slots.map((s) => s.channelId));
+      const channelIds = [...new Set(dto.channelIds ?? [])].filter((c) =>
+        inCampaign.has(c),
+      );
+      const next: CampaignSyncJson =
+        dto.mode === 'all'
+          ? { mode: 'all', channelIds: [] }
+          : dto.mode === 'channels' && channelIds.length > 0
+            ? { mode: 'channels', channelIds }
+            : SYNC_OFF;
+
+      const plan = planSync({
+        schedule: row.schedule,
+        slots,
+        current: readSync(row.sync),
+        next,
+        choice: dto,
+        isFilled: (c) => this.isSlotFilled(c),
+        now: new Date(),
+      });
+      if (plan.conflict) {
+        throw new ConflictException({
+          code: SYNC_CONFLICT_CODE,
+          message: 'These days already have different posts.',
+          conflict: plan.conflict,
+        });
+      }
+
+      await this.writeContents(plan.edits, tx);
+      await this.insertSlots(campaign, plan.inserts, tx);
+      for (const [ids, syncOwn] of [
+        [plan.own, true],
+        [plan.shared, false],
+      ] as const) {
+        if (ids.length === 0) continue;
+        await tx
+          .update(campaignSlotContent)
+          .set({ syncOwn, updatedAt: new Date() })
+          .where(inArray(campaignSlotContent.id, ids));
+      }
+      await tx
+        .update(campaigns)
+        .set({ sync: next, updatedAt: new Date() })
+        .where(eq(campaigns.id, id));
+    });
+
+    return this.assembleCampaign(id);
+  }
+
+  /**
+   * Takes one day out of the sync, keeping its post as a starting point, or
+   * puts it back, which gives it the post the other days have.
+   */
+  async setEventOwn(
+    workspaceId: string,
+    id: string,
+    dto: SetEventOwnDto,
+    actorId: string,
+  ): Promise<CampaignDto> {
+    const campaign = await this.getOne(workspaceId, id);
+    const sync = readSync(campaign.sync);
+    const slot = await this.loadSlotOrThrow(id, dto.date, dto.channelId);
+    if (!isChannelSynced(sync, dto.channelId)) {
+      throw new BadRequestException('This channel is not synced.');
+    }
+    this.assertLaunchedSlotEditable(campaign.status, slot.slotStatus);
+
+    if (!dto.own && slot.syncOwn) {
+      const slots = await this.loadSlots(id);
+      const content = withCampaignPost(
+        sync,
+        slots,
+        syncedContent(sync, slots, dto.channelId) ?? slot.content,
+      );
+      // Still its own day here, so this edit reaches no other day.
+      await this.updateEvent(
+        workspaceId,
+        id,
+        { date: dto.date, channelId: dto.channelId, patch: content },
+        actorId,
+      );
+    }
+
+    await db
+      .update(campaignSlotContent)
+      .set({ syncOwn: dto.own, updatedAt: new Date() })
+      .where(eq(campaignSlotContent.id, slot.id));
     return this.assembleCampaign(id);
   }
 
@@ -1861,6 +2199,19 @@ export class CampaignsService {
       .where(eq(campaignSlotContent.id, slotId));
   }
 
+  /** A synced AI draft moves with its other days, as a written one does. */
+  private async writeAiContent(
+    campaign: CampaignDto,
+    slot: CampaignSlotContent,
+    content: ChannelDayContentJson,
+  ): Promise<void> {
+    const siblings = await this.findSyncedSiblings(campaign, slot, content, [
+      'pending',
+    ]);
+    await this.writeSlotContent(slot.id, content);
+    await this.writeSiblings(campaign, siblings);
+  }
+
   /**
    * Mock AI generation for one slot: fills a placeholder caption (only if
    * blank — a hand-edited caption is preserved) and sets `mode: 'ai'`.
@@ -1888,7 +2239,7 @@ export class CampaignsService {
       aiSubState: aiConfig?.approvalMode === 'preview' ? 'pending_review' : 'approved',
     };
 
-    await this.writeSlotContent(slot.id, nextContent);
+    await this.writeAiContent(campaign, slot, nextContent);
     await db
       .update(campaigns)
       .set({ updatedAt: new Date() })
@@ -1905,10 +2256,10 @@ export class CampaignsService {
     date: string,
     channelId: string,
   ): Promise<CampaignDto> {
-    await this.getOne(workspaceId, id);
+    const campaign = await this.getOne(workspaceId, id);
     const slot = await this.loadSlotOrThrow(id, date, channelId);
 
-    await this.writeSlotContent(slot.id, { ...slot.content, aiSubState: 'approved' });
+    await this.writeAiContent(campaign, slot, { ...slot.content, aiSubState: 'approved' });
     await db
       .update(campaigns)
       .set({ updatedAt: new Date() })
@@ -1924,10 +2275,10 @@ export class CampaignsService {
     date: string,
     channelId: string,
   ): Promise<CampaignDto> {
-    await this.getOne(workspaceId, id);
+    const campaign = await this.getOne(workspaceId, id);
     const slot = await this.loadSlotOrThrow(id, date, channelId);
 
-    await this.writeSlotContent(slot.id, { ...slot.content, aiSubState: 'skipped' });
+    await this.writeAiContent(campaign, slot, { ...slot.content, aiSubState: 'skipped' });
     await db
       .update(campaigns)
       .set({ updatedAt: new Date() })
@@ -2015,6 +2366,30 @@ export class CampaignsService {
     await db
       .update(campaigns)
       .set({ channelIds, platforms })
+      .where(eq(campaigns.id, campaignId));
+    await this.dropGoneChannelsFromSync(campaignId, channelIds);
+  }
+
+  /** A channel removed from every day is no longer synced: adding it again
+   *  later must not bring the repeat back unasked. */
+  private async dropGoneChannelsFromSync(
+    campaignId: string,
+    channelIds: string[],
+  ): Promise<void> {
+    const [row] = await db
+      .select()
+      .from(campaigns)
+      .where(eq(campaigns.id, campaignId));
+    const sync = readSync(row?.sync);
+    if (sync.mode !== 'channels') return;
+    const left = sync.channelIds.filter((c) => channelIds.includes(c));
+    if (left.length === sync.channelIds.length) return;
+    await db
+      .update(campaigns)
+      .set({
+        sync:
+          left.length > 0 ? { mode: 'channels', channelIds: left } : SYNC_OFF,
+      })
       .where(eq(campaigns.id, campaignId));
   }
 
