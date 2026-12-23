@@ -6,6 +6,7 @@ import {
   isCampaignsOpenFor,
   isCampaignsOpenForEnv,
 } from './campaigns-launch';
+import { CampaignAnalyticsController } from './analytics/campaign-analytics.controller';
 import { CampaignsController } from './campaigns.controller';
 import { EvergreenController } from './evergreen.controller';
 
@@ -96,6 +97,7 @@ describe('CampaignsLaunchGuard', () => {
 
 describe('the campaigns controllers sit behind the gate', () => {
   it.each([
+    ['CampaignAnalyticsController', CampaignAnalyticsController],
     ['CampaignsController', CampaignsController],
     ['EvergreenController', EvergreenController],
   ])('%s: class-level, right after JwtAuthGuard', (_name, controller) => {

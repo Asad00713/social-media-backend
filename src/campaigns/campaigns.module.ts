@@ -8,6 +8,10 @@ import { EvergreenScoringService } from './evergreen-scoring.service';
 import { CampaignPublishingService } from './campaign-publishing.service';
 import { EvergreenFireProcessor } from './processors/evergreen-fire.processor';
 import { EvergreenReconcileCron } from './evergreen-reconcile.cron';
+import { CampaignAnalyticsController } from './analytics/campaign-analytics.controller';
+import { CampaignAnalyticsService } from './analytics/campaign-analytics.service';
+import { InsightsChannelsRepository } from '../insights/insights-channels.repository';
+import { PostPerformanceModule } from '../post-performance/post-performance.module';
 import { DrizzleModule } from '../drizzle/drizzle.module';
 import { WorkspaceRoleModule } from '../workspace-members/workspace-role.module';
 import { PostsModule } from '../posts/posts.module';
@@ -33,9 +37,15 @@ import { QUEUES } from '../queue/queue.module';
     ),
     PostsModule,
     AiModule,
+    PostPerformanceModule,
     BillingModule,
   ],
-  controllers: [CampaignsController, EvergreenController],
+  // Analytics first: CampaignsController's `:id` would answer `analytics-summary`.
+  controllers: [
+    CampaignAnalyticsController,
+    CampaignsController,
+    EvergreenController,
+  ],
   providers: [
     CampaignsService,
     CampaignPublishingService,
@@ -43,6 +53,9 @@ import { QUEUES } from '../queue/queue.module';
     EvergreenScoringService,
     EvergreenFireProcessor,
     EvergreenReconcileCron,
+    CampaignAnalyticsService,
+    // Reads only the database; InsightsModule does not export it.
+    InsightsChannelsRepository,
   ],
   exports: [CampaignsService],
 })

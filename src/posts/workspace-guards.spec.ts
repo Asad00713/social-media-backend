@@ -4,6 +4,7 @@ import { REQUIRE_CAPABILITY } from '../workspace-members/require-capability.deco
 import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
 import { PostsController } from './posts.controller';
 import { ComposerController } from './composer/composer.controller';
+import { CampaignAnalyticsController } from '../campaigns/analytics/campaign-analytics.controller';
 import { CampaignsController } from '../campaigns/campaigns.controller';
 import { EvergreenController } from '../campaigns/evergreen.controller';
 import { DripController } from '../drips/drip.controller';
@@ -63,6 +64,11 @@ const EXPECTED: Array<[string, new (...a: any[]) => object, Record<string, Cap |
       publish: 'posts:publish',
       linkPreview: 'posts:draft',
     },
+  ],
+  [
+    'CampaignAnalyticsController',
+    CampaignAnalyticsController,
+    { summaries: 'analytics:view', forCampaign: 'analytics:view' },
   ],
   [
     'CampaignsController',
