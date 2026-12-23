@@ -13,6 +13,7 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
 import { RequireCapability } from '../workspace-members/require-capability.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
+import { CampaignsLaunchGuard } from './campaigns-launch';
 import { EvergreenService } from './evergreen.service';
 import { EvergreenScoringService } from './evergreen-scoring.service';
 import {
@@ -29,7 +30,12 @@ import { PlanFeatureGuard } from '../billing/plan/plan-feature.guard';
 import { RequiresFeature } from '../billing/plan/requires-feature.decorator';
 
 @Controller('campaigns')
-@UseGuards(JwtAuthGuard, WorkspaceRoleGuard, PlanFeatureGuard)
+@UseGuards(
+  JwtAuthGuard,
+  CampaignsLaunchGuard,
+  WorkspaceRoleGuard,
+  PlanFeatureGuard,
+)
 @RequiresFeature('campaigns:evergreen')
 export class EvergreenController {
   constructor(

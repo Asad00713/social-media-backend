@@ -47,6 +47,7 @@ import { isEmailAllowlisted } from './allowlist';
 import { isMaestroOpenForEnv } from '../maestro/maestro-launch';
 import { isWhatsAppOpenForEnv } from '../channels/whatsapp-launch';
 import { isDiscordOpenForEnv } from '../channels/discord-launch';
+import { isCampaignsOpenForEnv } from '../campaigns/campaigns-launch';
 import {
   MAX_CODE_ATTEMPTS,
   verificationCodeError,
@@ -106,6 +107,12 @@ export interface MeResponse {
    * listed tester (`DISCORD_TESTER_EMAILS`). The list itself is never sent.
    */
   discordEnabled: boolean;
+  /**
+   * Whether Campaigns is open for THIS user: on for everyone
+   * (`CAMPAIGNS_ENABLED`), or this user is a listed tester
+   * (`CAMPAIGNS_TESTER_EMAILS`). The list itself is never sent.
+   */
+  campaignsEnabled: boolean;
 }
 
 @Injectable()
@@ -301,6 +308,7 @@ export class AuthService {
       maestroEnabled: isMaestroOpenForEnv(user.email),
       whatsappEnabled: isWhatsAppOpenForEnv(user.email),
       discordEnabled: isDiscordOpenForEnv(user.email),
+      campaignsEnabled: isCampaignsOpenForEnv(user.email),
     };
   }
 
