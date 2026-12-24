@@ -362,4 +362,188 @@ describe('ClaudeAgentSdkRuntime', () => {
       });
     });
   });
+
+  describe('mid-turn message queue', () => {
+    /** The SDK as the queue path sees it: real handlers, a streamed prompt. */
+    interface QueryParams {
+      prompt: string | AsyncIterable<Record<string, unknown>>;
+      options: {
+        extraArgs?: Record<string, string | null>;
+        mcpServers: Record<
+          string,
+          { tools: Array<{ handler: (a: object) => Promise<unknown> }> }
+        >;
+      };
+    }
+
+    const sdkWithHandlers = () =>
+      Promise.resolve({
+        query: (...args: unknown[]) => mockQuery(...args) as unknown,
+        tool: (
+          name: string,
+          _d: string,
+          _s: unknown,
+          handler: (a: Record<string, unknown>) => Promise<unknown>,
+        ) => ({ name, handler }),
+        createSdkMcpServer: (opts: unknown) => opts,
+      } as never);
+
+    const queuedTool = (result: unknown = { ok: true }) => ({
+      name: 'list_posts',
+      description: 'd',
+      inputSchema: {},
+      handler: () => Promise.resolve(result),
+    });
+
+    const RESULT = {
+      type: 'result',
+      subtype: 'success',
+      usage: { input_tokens: 1, output_tokens: 1 },
+      total_cost_usd: 0,
+    };
+
+    /**
+     * A CLI that runs one tool, then — like the real one at the batch
+     * boundary — reads what was streamed in after the prompt and echoes it
+     * (`isReplay`) when `echo` says so.
+     */
+    function scriptQueueTurn(opts: {
+      echo: boolean;
+      seen: Array<Record<string, unknown>>;
+      after?: unknown[];
+    }) {
+      mockQuery.mockImplementation((params: QueryParams) => ({
+        async *[Symbol.asyncIterator]() {
+          const input = (
+            params.prompt as AsyncIterable<Record<string, unknown>>
+          )[Symbol.asyncIterator]();
+          opts.seen.push((await input.next()).value as Record<string, unknown>);
+          yield assistantToolUse('call-1', 'mcp__maestro__list_posts');
+          await params.options.mcpServers.maestro.tools[0].handler({});
+          yield userToolResult('call-1');
+          // What the CLI holds when the batch ends: sent before the result.
+          const pending = await Promise.race([
+            input.next(),
+            new Promise<null>((r) => setTimeout(() => r(null), 20)),
+          ]);
+          if (pending && !pending.done) {
+            const msg = pending.value;
+            opts.seen.push(msg);
+            if (opts.echo) {
+              yield {
+                type: 'user',
+                isReplay: true,
+                uuid: msg.uuid,
+                message: { role: 'user', content: msg.message },
+              };
+            }
+          }
+          for (const m of opts.after ?? []) yield m;
+          yield RESULT;
+          // Never read: the runtime closes the turn on its result.
+          yield { type: 'user', isReplay: true, uuid: 'late' };
+          throw new Error('read past the result');
+        },
+      }));
+    }
+
+    function queueOf(items: Array<{ id: string; text: string }>) {
+      let left = [...items];
+      return {
+        take: jest.fn(() => {
+          const out = left;
+          left = [];
+          return Promise.resolve(out);
+        }),
+      };
+    }
+
+    beforeEach(() => __setSdkLoaderForTests(sdkWithHandlers));
+
+    it('sends a queued message from the finished tool and reports it once the CLI takes it', async () => {
+      const seen: Array<Record<string, unknown>> = [];
+      scriptQueueTurn({ echo: true, seen });
+      const queue = queueOf([{ id: 'q-1', text: 'also make it blue' }]);
+
+      const events = await collect({
+        ...INPUT,
+        tools: [queuedTool()],
+        queue,
+      });
+
+      // The prompt went in first, then the queued text, as a 'next' message
+      // the CLI adds at the batch boundary.
+      expect(seen[0]).toMatchObject({
+        type: 'user',
+        message: { role: 'user', content: 'hi' },
+      });
+      expect(seen[1]).toMatchObject({
+        type: 'user',
+        priority: 'next',
+        message: { role: 'user', content: 'also make it blue' },
+      });
+      expect(typeof seen[1].uuid).toBe('string');
+      // The documented acknowledgment flag is what makes the echo exist.
+      const options = ((mockQuery.mock.calls[0] as unknown[])[0] as QueryParams)
+        .options;
+      expect(options.extraArgs).toEqual({ 'replay-user-messages': null });
+
+      expect(events.map((e) => e.type)).toEqual([
+        'tool_call',
+        'tool_result',
+        'queued_message_taken',
+        'done',
+      ]);
+      expect(events[2]).toEqual({
+        type: 'queued_message_taken',
+        id: 'q-1',
+        text: 'also make it blue',
+        at: 0,
+      });
+    });
+
+    it('hands back a message the CLI never took, and ends on the result', async () => {
+      const seen: Array<Record<string, unknown>> = [];
+      scriptQueueTurn({ echo: false, seen });
+      const queue = queueOf([{ id: 'q-1', text: 'too late' }]);
+
+      const events = await collect({
+        ...INPUT,
+        tools: [queuedTool()],
+        queue,
+      });
+
+      expect(events.some((e) => e.type === 'queued_message_taken')).toBe(false);
+      const types = events.map((e) => e.type);
+      expect(types.slice(-2)).toEqual(['queued_messages_unconsumed', 'done']);
+      expect(events[types.indexOf('queued_messages_unconsumed')]).toEqual({
+        type: 'queued_messages_unconsumed',
+        items: [{ id: 'q-1', text: 'too late' }],
+      });
+    });
+
+    it('takes nothing after a question card', async () => {
+      const seen: Array<Record<string, unknown>> = [];
+      scriptQueueTurn({ echo: true, seen });
+      const queue = queueOf([{ id: 'q-1', text: 'wait for me' }]);
+
+      const events = await collect({
+        ...INPUT,
+        tools: [queuedTool({ kind: 'question', questions: [] })],
+        queue,
+      });
+
+      expect(queue.take).not.toHaveBeenCalled();
+      expect(seen).toHaveLength(1);
+      expect(events.some((e) => e.type === 'queued_message_taken')).toBe(false);
+    });
+
+    it('without a queue the prompt stays a plain string', async () => {
+      scriptMessages([RESULT]);
+      await collect();
+      const params = (mockQuery.mock.calls[0] as unknown[])[0] as QueryParams;
+      expect(params.prompt).toBe('hi');
+      expect(params.options.extraArgs).toBeUndefined();
+    });
+  });
 });

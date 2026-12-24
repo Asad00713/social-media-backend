@@ -648,4 +648,122 @@ describe('MessagesApiRuntime', () => {
       }
     });
   });
+
+  describe('mid-turn message queue', () => {
+    const toolTurn = (...ids: string[]) =>
+      scriptReply({
+        content: ids.map((id) => ({
+          type: 'tool_use',
+          id,
+          name: 'list_posts',
+          input: {},
+        })),
+      });
+    const answer = () =>
+      scriptReply({ content: [{ type: 'text', text: 'Done.' }] });
+
+    function queueOf(items: Array<{ id: string; text: string }>) {
+      let left = [...items];
+      return {
+        take: jest.fn(() => {
+          const out = left;
+          left = [];
+          return Promise.resolve(out);
+        }),
+      };
+    }
+
+    it('adds queued text to the user message that carries the tool results', async () => {
+      mockStream
+        .mockReturnValueOnce(toolTurn('t-1', 't-2'))
+        .mockReturnValueOnce(answer());
+      const queue = queueOf([
+        { id: 'q-1', text: 'also make it blue' },
+        { id: 'q-2', text: 'and post at 9' },
+      ]);
+
+      const events = await collect(input({ queue }));
+
+      // The second call's last message: both results first, then the text.
+      const sent = messagesOfCall(1);
+      const last = sent[sent.length - 1] as {
+        role: string;
+        content: Array<{ type: string; text?: string }>;
+      };
+      expect(last.role).toBe('user');
+      expect(last.content.map((b) => b.type)).toEqual([
+        'tool_result',
+        'tool_result',
+        'text',
+        'text',
+      ]);
+      expect(last.content[2].text).toContain('also make it blue');
+      expect(last.content[3].text).toContain('and post at 9');
+
+      // Reported in order, placed after the second tool call (index 1).
+      const taken = events.filter((e) => e.type === 'queued_message_taken');
+      expect(taken).toEqual([
+        {
+          type: 'queued_message_taken',
+          id: 'q-1',
+          text: 'also make it blue',
+          at: 1,
+        },
+        {
+          type: 'queued_message_taken',
+          id: 'q-2',
+          text: 'and post at 9',
+          at: 1,
+        },
+      ]);
+      // After the tool results, before the answer.
+      const types = events.map((e) => e.type);
+      expect(types.indexOf('queued_message_taken')).toBeGreaterThan(
+        types.lastIndexOf('tool_result'),
+      );
+    });
+
+    it('takes nothing when the round asked a question', async () => {
+      mockStream
+        .mockReturnValueOnce(toolTurn('t-1'))
+        .mockReturnValueOnce(answer());
+      const queue = queueOf([{ id: 'q-1', text: 'wait' }]);
+
+      await collect(
+        input({
+          queue,
+          tools: [
+            tool({
+              handler: () =>
+                Promise.resolve({ kind: 'question', questions: [] }),
+            }),
+          ],
+        }),
+      );
+
+      expect(queue.take).not.toHaveBeenCalled();
+      const sent = messagesOfCall(1);
+      const last = sent[sent.length - 1] as {
+        content: Array<{ type: string }>;
+      };
+      expect(last.content.map((b) => b.type)).toEqual(['tool_result']);
+    });
+
+    it('takes nothing on the last allowed round, where no model would read it', async () => {
+      mockStream.mockReturnValueOnce(toolTurn('t-1'));
+      const queue = queueOf([{ id: 'q-1', text: 'unread' }]);
+
+      const events = await collect(input({ queue, maxTurns: 1 }));
+
+      expect(queue.take).not.toHaveBeenCalled();
+      expect(events.some((e) => e.type === 'queued_message_taken')).toBe(false);
+    });
+
+    it('a turn with no tool calls never touches the queue', async () => {
+      mockStream.mockReturnValueOnce(answer());
+      const queue = queueOf([{ id: 'q-1', text: 'x' }]);
+      await collect(input({ queue }));
+      expect(queue.take).not.toHaveBeenCalled();
+    });
+  });
 });

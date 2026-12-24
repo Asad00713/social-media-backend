@@ -1,5 +1,5 @@
 import type { AgentToolDefinition, ToolContext } from '../maestro.types';
-import { runTool } from './run-tool';
+import { runTool, type ToolOutcome } from './run-tool';
 
 type AgentSdk = typeof import('@anthropic-ai/claude-agent-sdk');
 
@@ -17,10 +17,22 @@ export const MCP_SERVER_NAME = 'maestro';
  * are in hand, so a new outward tool gets it for free — where stamping at each
  * `confirmCard(...)` call site would be eleven chances to forget.
  */
+/**
+ * Seen around every tool call, in this process, while the CLI waits on it.
+ * `after` runs BEFORE the result goes back to the CLI, which is what lets the
+ * runtime hand it a queued message ahead of the result (see
+ * ClaudeAgentSdkRuntime's queue pickup).
+ */
+export interface McpToolHooks {
+  before?: () => void;
+  after?: (outcome: ToolOutcome) => Promise<void>;
+}
+
 export function buildMcpServer(
   sdk: AgentSdk,
   tools: AgentToolDefinition[],
   ctx: ToolContext,
+  hooks?: McpToolHooks,
 ) {
   const sdkTools = tools.map((def) =>
     sdk.tool(
@@ -30,7 +42,9 @@ export function buildMcpServer(
       async (args: Record<string, unknown>) => {
         // Shared with the Messages-API runtime: both must stamp confirm cards
         // and turn a throw into a readable result the same way.
+        hooks?.before?.();
         const outcome = await runTool(def, args, ctx);
+        await hooks?.after?.(outcome);
         return {
           content: [{ type: 'text' as const, text: outcome.text }],
           ...(outcome.isError ? { isError: true } : {}),
