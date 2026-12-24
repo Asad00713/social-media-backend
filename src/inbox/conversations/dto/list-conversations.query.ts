@@ -80,6 +80,12 @@ export class ListConversationsQueryDto {
   @IsBoolean()
   campaignReplied?: boolean;
 
+  /** With `campaignId`: only replies nobody has answered, while we still can. */
+  @IsOptional()
+  @Transform(toFlag)
+  @IsBoolean()
+  campaignWaiting?: boolean;
+
   /** Leaves out chats that hold a campaign's message and no answer yet. */
   @IsOptional()
   @Transform(toFlag)
