@@ -247,6 +247,63 @@ describe('MaestroBridgeProcessor confirm-card approvals', () => {
     });
   });
 
+  describe('answering a web-only card', () => {
+    const WEB_ONLY: PendingChoice = {
+      ...APPROVAL_PENDING,
+      approval: 'web-only',
+    };
+
+    it.each(['no', 'Cancel', 'nahi', NO, '2'])(
+      'a typed "%s" DECLINES it through the server (nothing runs on decline)',
+      async (typed) => {
+        const h = build({ pending: WEB_ONLY });
+
+        await h.processor.process(tgText(typed));
+
+        expect(turnArgs(h).approval).toEqual({
+          messageId: 'msg-card',
+          option: NO,
+        });
+        expect(h.links.setPending).toHaveBeenCalledWith('link-1', null);
+      },
+    );
+
+    it.each(['yes', 'Haan', 'y', YES, '1'])(
+      'a typed "%s" does NOT approve it — it re-sends the approve-in-Schedura line',
+      async (typed) => {
+        const h = build({ pending: WEB_ONLY });
+
+        await h.processor.process(tgText(typed));
+
+        expect(h.maestro.runHeadlessTurn).not.toHaveBeenCalled();
+        const sent = callsOf(h.tg.sendMessage).map((c) => String(c[1]));
+        expect(sent).toContain(BRIDGE_WEB_APPROVAL_TEXT);
+        // Still open, so a later "no" can cancel it.
+        expect(h.links.setPending).not.toHaveBeenCalled();
+      },
+    );
+
+    it('a typed "haan" on WhatsApp does not approve it either', async () => {
+      const h = build({ pending: WEB_ONLY });
+
+      await h.processor.process(waText('haan'));
+
+      expect(h.maestro.runHeadlessTurn).not.toHaveBeenCalled();
+      const bodies = callsOf(h.whatsapp.sendText).map((c) => String(c[3]));
+      expect(bodies).toContain(BRIDGE_WEB_APPROVAL_TEXT);
+    });
+
+    it('a card with no recorded mode is treated as web-only', async () => {
+      const legacy: PendingChoice = { ...APPROVAL_PENDING };
+      delete legacy.approval;
+      const h = build({ pending: legacy });
+
+      await h.processor.process(tgText('yes'));
+
+      expect(h.maestro.runHeadlessTurn).not.toHaveBeenCalled();
+    });
+  });
+
   describe('rendering a confirm card', () => {
     it('a typed-yes card offers its options and records a pending approval', async () => {
       const h = build({
@@ -302,12 +359,17 @@ describe('MaestroBridgeProcessor confirm-card approvals', () => {
           (c) => (c[2] as { replyMarkup?: unknown } | undefined)?.replyMarkup,
         ),
       ).toBe(false);
-      // Nothing to answer here: a typed "yes" must not release it later.
-      expect(h.links.setPending).toHaveBeenCalledWith('link-1', null);
-      expect(h.links.setPending).not.toHaveBeenCalledWith(
-        'link-1',
-        expect.objectContaining({ kind: 'approval' }),
-      );
+      // Recorded so a typed "no" can cancel it — flagged web-only, so a yes
+      // never can.
+      expect(h.links.setPending).toHaveBeenCalledWith('link-1', {
+        kind: 'approval',
+        items: [YES, NO],
+        labels: [YES, NO],
+        messageId: 'msg-new',
+        conversationId: 'conv-thread',
+        yesLabel: YES,
+        approval: 'web-only',
+      });
     });
 
     it('a web-only card on WhatsApp sends no numbered list', async () => {

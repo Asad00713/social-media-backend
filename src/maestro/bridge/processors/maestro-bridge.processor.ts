@@ -46,7 +46,7 @@ export const BRIDGE_WELCOME_TEXT =
 export const BRIDGE_WEB_APPROVAL_TEXT =
   'This needs your approval in Schedura — open the Maestro panel to approve or cancel it.';
 
-/** Typed replies that answer a typed-yes confirm card (case-insensitive). */
+/** Typed replies that answer a confirm card (case-insensitive). */
 const APPROVE_WORDS = new Set(['yes', 'y', 'haan', 'ha']);
 const DECLINE_WORDS = new Set(['no', 'cancel', 'nahi']);
 
@@ -839,7 +839,8 @@ export class MaestroBridgeProcessor extends WorkerHost {
   /**
    * A confirm card. A typed-yes card offers its options and records a pending
    * approval; any other card says it is approved in the web app and offers
-   * nothing to tap. Returns whether anything was sent.
+   * nothing to tap — but is still recorded (flagged web-only) so a typed
+   * "no" can cancel it from here. Returns whether anything was sent.
    */
   private async renderConfirm(
     replier: BridgeReplier,
@@ -869,7 +870,15 @@ export class MaestroBridgeProcessor extends WorkerHost {
       await replier.sendChoices(question.question, question.options);
       return true;
     }
-    await this.links.setPending(link.id, null);
+    await this.links.setPending(link.id, {
+      kind: 'approval',
+      items: question.options,
+      labels: question.options,
+      messageId: confirm.messageId,
+      conversationId,
+      yesLabel: confirm.yesLabel,
+      approval: 'web-only',
+    });
     await replier.sendText(
       question.question
         ? `${question.question}\n\n${BRIDGE_WEB_APPROVAL_TEXT}`
@@ -886,9 +895,19 @@ export class MaestroBridgeProcessor extends WorkerHost {
     index: number,
     channel: 'telegram' | 'whatsapp',
   ): Promise<void> {
-    await this.links.setPending(link.id, null);
     const value = pending.items[index];
     const label = pending.labels[index] ?? value;
+    if (
+      pending.kind === 'approval' &&
+      pending.approval !== 'typed-yes' &&
+      value === (pending.yesLabel ?? pending.items[0])
+    ) {
+      // A web-only card is never released from a bridge. It stays pending
+      // (a "no" may still cancel it) and the panel is where it is approved.
+      await replier.sendText(BRIDGE_WEB_APPROVAL_TEXT);
+      return;
+    }
+    await this.links.setPending(link.id, null);
 
     if (pending.kind === 'workspace') {
       await this.links.setDefaultWorkspace(link.id, value);

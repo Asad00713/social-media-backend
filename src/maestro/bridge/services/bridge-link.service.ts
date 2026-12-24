@@ -42,9 +42,10 @@ function bytesToUuid(buf: Buffer): string {
  *
  *  - 'question': an ask_user question; the pick is fed back as a text turn.
  *  - 'workspace': `/switch`; the pick becomes the link's default workspace.
- *  - 'approval': a confirm card a typed "yes" may release; the pick is sent
- *    as an approval of `messageId`, resolved by the server — never as text
- *    the model is hoped to act on.
+ *  - 'approval': an open confirm card; the pick is sent as an approval of
+ *    `messageId`, resolved by the server — never as text the model is hoped
+ *    to act on. A 'web-only' card can only be DECLINED here (nothing runs);
+ *    its yes is given in the web app.
  */
 export interface PendingChoice {
   kind: 'question' | 'workspace' | 'approval';
@@ -58,8 +59,8 @@ export interface PendingChoice {
   conversationId?: string;
   /** approval: the option that means "go ahead". */
   yesLabel?: string;
-  /** approval: only 'typed-yes' cards are ever stored. */
-  approval?: 'typed-yes';
+  /** approval: whether a yes on the bridge may release it. */
+  approval?: 'typed-yes' | 'web-only';
 }
 
 /**
