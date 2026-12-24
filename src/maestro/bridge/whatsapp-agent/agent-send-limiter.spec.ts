@@ -1,7 +1,9 @@
 import { InMemoryAgentCoordinationStore } from '../../../../test/fakes/agent-coordination.fake';
 import {
+  AGENT_MEDIA_LIMIT_PER_MIN,
   AGENT_SEND_LIMIT_PER_MIN,
   AgentSendLimiter,
+  limiterKey,
 } from './agent-send-limiter';
 
 /** A virtual clock the limiter sleeps on: sleeping advances time instantly. */
@@ -98,6 +100,51 @@ describe('AgentSendLimiter', () => {
     for (let i = 0; i < 13; i++) results.push(await limiter.tryStatus('a'));
     expect(results.filter(Boolean)).toHaveLength(12);
     expect(results[12]).toBe(false);
+    expect(clock.sleeps).toHaveLength(0);
+  });
+
+  it('media calls count in their own window per method, not in the send one', async () => {
+    const clock = virtualClock();
+    const store = new InMemoryAgentCoordinationStore(clock.now);
+    const limiter = new AgentSendLimiter(store, clock);
+    await limiter.media('a', 'get', () => Promise.resolve(1));
+    await limiter.media('a', 'post', () => Promise.resolve(1));
+    expect(store.windows.get(limiterKey('media-get', 'a'))).toHaveLength(1);
+    expect(store.windows.get(limiterKey('media-post', 'a'))).toHaveLength(1);
+    expect(store.windows.get(limiterKey('messages', 'a'))).toBeUndefined();
+  });
+
+  it('the 13th media GET in 60 s waits for its slot', async () => {
+    const clock = virtualClock();
+    const limiter = new AgentSendLimiter(
+      new InMemoryAgentCoordinationStore(clock.now),
+      clock,
+    );
+    const at: number[] = [];
+    for (let i = 0; i < AGENT_MEDIA_LIMIT_PER_MIN + 1; i++) {
+      await limiter.media('a', 'get', () => {
+        at.push(clock.now());
+        return Promise.resolve();
+      });
+    }
+    expect(clock.sleeps).toHaveLength(1);
+    expect(at[12] - at[0]).toBeGreaterThanOrEqual(60_000);
+  });
+
+  it('tryMedia never waits: over the limit it says no', async () => {
+    const clock = virtualClock();
+    const limiter = new AgentSendLimiter(
+      new InMemoryAgentCoordinationStore(clock.now),
+      clock,
+    );
+    const results: boolean[] = [];
+    for (let i = 0; i < 13; i++) {
+      results.push(await limiter.tryMedia('a', 'post'));
+    }
+    expect(results.filter(Boolean)).toHaveLength(12);
+    expect(results[12]).toBe(false);
+    // Another method still has its own room.
+    await expect(limiter.tryMedia('a', 'get')).resolves.toBe(true);
     expect(clock.sleeps).toHaveLength(0);
   });
 });

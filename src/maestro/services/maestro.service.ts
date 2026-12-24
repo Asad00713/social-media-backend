@@ -92,6 +92,7 @@ import type {
   AgentToolDefinition,
   ConversationTurn,
   MaestroAttachment,
+  MaestroVoiceNote,
   ToolContext,
 } from '../maestro.types';
 import {
@@ -516,6 +517,14 @@ export class MaestroService {
      * option). Resolved by the server exactly like a web-panel answer.
      */
     approval?: { messageId: string; option: string };
+    /**
+     * Files the bridge stored for this turn (WhatsApp agent media). Image/PDF
+     * are read by the model exactly like a web attachment; the other kinds
+     * are named to it by URL (see runtime/attachment-content.ts).
+     */
+    attachments?: MaestroAttachment[];
+    /** Set when the message text is a voice note's transcript. */
+    voiceNote?: MaestroVoiceNote;
   }): Promise<HeadlessTurnResult> {
     const controller = new AbortController();
     let streamed = '';
@@ -533,6 +542,10 @@ export class MaestroService {
         sourceChannel: params.sourceChannel,
         onUserMessagePersisted: params.onUserMessagePersisted,
         ...(params.approval ? { approval: params.approval } : {}),
+        ...(params.attachments?.length
+          ? { attachments: params.attachments }
+          : {}),
+        ...(params.voiceNote ? { voiceNote: params.voiceNote } : {}),
       },
       controller.signal,
     )) {
@@ -1005,8 +1018,10 @@ export class MaestroService {
       confirmBeforeSend?: boolean;
       /** When explicitly false, the web_search tool is withheld this turn. */
       webSearch?: boolean;
-      /** Files (images/PDF) attached to this turn. */
+      /** Files attached to this turn (web: images/PDF; bridge: any kind). */
       attachments?: MaestroAttachment[];
+      /** The message is this voice note's transcript (bridge only). */
+      voiceNote?: MaestroVoiceNote;
       /** External channel this turn came from (bridge), if any. */
       sourceChannel?: 'telegram' | 'whatsapp';
       /** Fired the instant the inbound user turn is persisted (before the model
@@ -1131,6 +1146,7 @@ export class MaestroService {
     const userMeta: Record<string, unknown> = {};
     if (attachments) userMeta.maestroAttachments = attachments;
     if (params.sourceChannel) userMeta.maestroSource = params.sourceChannel;
+    if (params.voiceNote) userMeta.maestroVoiceNote = params.voiceNote;
     await this.conversations.addMessage(
       conversationId,
       'user',
