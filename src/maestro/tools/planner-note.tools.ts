@@ -56,6 +56,9 @@ function dateArg(args: Record<string, unknown>, key: string): string {
   return v;
 }
 
+/** The server-only argument carrying the note version a card showed. */
+const NOTE_VERSION = 'noteVersion';
+
 /** Deleting is not undoable: always a card, approved in the web app. */
 function deletePolicy(d: Notes): ToolPolicy {
   return {
@@ -63,6 +66,8 @@ function deletePolicy(d: Notes): ToolPolicy {
     risk: 'R2',
     alwaysConfirm: true,
     bridge: 'web-only',
+    // The note the user saw: an edit before the click refuses the delete.
+    pinKeys: [NOTE_VERSION],
     confirm: async (args, ctx): Promise<ConfirmText> => {
       // Read from this workspace: a note id from another one throws here.
       const note = await d.notes.get(
@@ -72,6 +77,7 @@ function deletePolicy(d: Notes): ToolPolicy {
       return {
         summary: `Delete the planner note on ${note.date}? This cannot be undone.\n\n"${preview(note.body)}"`,
         yesLabel: 'Yes, delete',
+        pin: { [NOTE_VERSION]: note.updatedAt },
       };
     },
   };
@@ -99,6 +105,11 @@ export function createPlannerNoteTools(d: Notes): AgentToolDefinition[] {
           .optional()
           .describe('create / update: the note text.'),
         color: z.enum(NOTE_COLORS).optional(),
+        // In the schema so the approval path's parse keeps it.
+        [NOTE_VERSION]: z
+          .string()
+          .optional()
+          .describe('Set by the server — do not pass.'),
       },
       policy: (args) => {
         switch (args.action) {
@@ -180,6 +191,15 @@ export function createPlannerNoteTools(d: Notes): AgentToolDefinition[] {
 
         if (action === 'delete') {
           const noteId = requireId(args, 'noteId', 'note');
+          // Delete always confirms, so a release without the pin did not
+          // come from this tool's card.
+          const pinned = strArg(args, NOTE_VERSION);
+          const current = await d.notes.get(ctx.workspaceId, noteId);
+          if (!pinned || current.updatedAt !== pinned) {
+            throw new Error(
+              'This note changed after you saw the card — ask me again to see the latest version.',
+            );
+          }
           await d.notes.remove(ctx.workspaceId, noteId, ctx.userId, ctx.role);
           return {
             kind: 'planner_note' as const,

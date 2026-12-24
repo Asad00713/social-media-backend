@@ -78,6 +78,8 @@ export interface PostFacts {
   caption: string;
   author: string;
   platforms: string[];
+  /** The post's edit stamp (updated_at, ISO): what a card pins. */
+  version: string;
 }
 
 /**
@@ -111,7 +113,12 @@ export async function postFacts(
       // A missing account still lets the card name the post.
     }
   }
-  return { caption: chipLabel(post), author, platforms };
+  return {
+    caption: chipLabel(post),
+    author,
+    platforms,
+    version: new Date(post.updatedAt).toISOString(),
+  };
 }
 
 /** "Behind the scenes…" by Sara, going to instagram, linkedin */

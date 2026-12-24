@@ -16,6 +16,31 @@ import {
   type PostCollabDeps,
 } from './post-collab.shared';
 
+/** The server-only argument carrying the draft version a card showed. */
+const POST_VERSION = 'postVersion';
+
+/** Said when the draft was edited between the card and the click. */
+export const POST_CHANGED =
+  'This post changed after you saw the card — ask me again to see the latest version.';
+
+/**
+ * Refuse a released decision unless the draft is still the version its card
+ * showed. A missing pin is refused too: every card this tool raises carries
+ * one, so a release without it did not come from such a card.
+ */
+async function assertUnchanged(
+  d: Pick<Approvals, 'posts'>,
+  workspaceId: string,
+  postId: string,
+  args: Record<string, unknown>,
+): Promise<void> {
+  const pinned = strArg(args, POST_VERSION);
+  const post = await d.posts.getPost(postId, workspaceId);
+  if (!pinned || new Date(post.updatedAt).toISOString() !== pinned) {
+    throw new Error(POST_CHANGED);
+  }
+}
+
 /** The approvals board: GET .../approvals needs posts:draft. */
 const LIST: ToolPolicy = { access: 'posts:draft', risk: 'R0' };
 
@@ -54,7 +79,8 @@ export function reasonArg(args: Record<string, unknown>): string {
 /**
  * Approving and sending back answer someone else's request and notify them:
  * always a card, released in the web app only. The card names the post from
- * the database — never from the model's words.
+ * the database — never from the model's words — and pins the version the
+ * user saw (`postVersion`), so an edit before the click is not approved.
  */
 function decisionPolicy(
   d: Approvals,
@@ -65,19 +91,24 @@ function decisionPolicy(
     risk: 'R2',
     alwaysConfirm: true,
     bridge: 'web-only',
+    pinKeys: [POST_VERSION],
     confirm: async (args, ctx): Promise<ConfirmText> => {
       const postId = requireId(args, 'postId', 'post');
       // Before the lookup, so a missing reason is refused with no card.
       const reason = decision === 'reject' ? reasonArg(args) : '';
-      const post = describePost(await postFacts(d, ctx.workspaceId, postId));
+      const facts = await postFacts(d, ctx.workspaceId, postId);
+      const post = describePost(facts);
+      const pin = { [POST_VERSION]: facts.version };
       return decision === 'approve'
         ? {
             summary: `Approve the draft ${post}? Its author is told, and if it has a time it is scheduled.`,
             yesLabel: 'Yes, approve',
+            pin,
           }
         : {
             summary: `Send the draft ${post} back to its author with this reason?\n\n"${reason}"`,
             yesLabel: 'Yes, send back',
+            pin,
           };
     },
   };
@@ -155,6 +186,11 @@ export function createPostApprovalTools(d: Approvals): AgentToolDefinition[] {
           .max(REJECTION_REASON_MAX)
           .optional()
           .describe('reject only: what the author should change.'),
+        // In the schema so the approval path's parse keeps it.
+        [POST_VERSION]: z
+          .string()
+          .optional()
+          .describe('Set by the server — do not pass.'),
       },
       policy: (args) => {
         switch (args.action) {
@@ -214,17 +250,21 @@ export function createPostApprovalTools(d: Approvals): AgentToolDefinition[] {
             );
             break;
           case 'approve':
+            await assertUnchanged(d, workspaceId, postId, args);
             view = await d.approvals.approve(workspaceId, postId, userId, role);
             break;
-          case 'reject':
+          case 'reject': {
+            const reason = reasonArg(args);
+            await assertUnchanged(d, workspaceId, postId, args);
             view = await d.approvals.reject(
               workspaceId,
               postId,
               userId,
               role,
-              reasonArg(args),
+              reason,
             );
             break;
+          }
           default:
             throw new Error(`Unknown action "${action}".`);
         }

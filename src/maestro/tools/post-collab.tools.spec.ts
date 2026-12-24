@@ -7,7 +7,7 @@ import type { PostCollabDeps } from './post-collab.shared';
 import { createPostVersionTools } from './post-versions.tools';
 import { createPostCommentTools } from './post-comments.tools';
 import { createPlannerNoteTools } from './planner-note.tools';
-import { createPostApprovalTools } from './post-approval.tools';
+import { POST_CHANGED, createPostApprovalTools } from './post-approval.tools';
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -25,8 +25,11 @@ function ctx(over: Partial<ToolContext> = {}): ToolContext {
   };
 }
 
+const SEEN_AT = '2026-12-20T09:00:00.000Z';
+
 const POST = {
   id: 'p1',
+  updatedAt: new Date(SEEN_AT),
   content: 'Launch day is here — come see what we built this quarter',
   targets: [
     { platform: 'instagram' },
@@ -364,7 +367,7 @@ describe('post_approval: approve', () => {
   it('approves through the REST service once the server released it', async () => {
     const d = makeDeps();
     const result = (await gated(d)('post_approval')(
-      { action: 'approve', postId: 'p1' },
+      { action: 'approve', postId: 'p1', postVersion: SEEN_AT },
       ctx({ approved: true }),
     )) as { ok: boolean; scheduled: boolean };
     expect(d.approvals.approve).toHaveBeenCalledWith(WS, 'p1', 'u1', 'ADMIN');
@@ -437,7 +440,12 @@ describe('post_approval: reject', () => {
   it('sends back with the trimmed reason once released', async () => {
     const d = makeDeps();
     await gated(d)('post_approval')(
-      { action: 'reject', postId: 'p1', reason: '  Use the new logo ' },
+      {
+        action: 'reject',
+        postId: 'p1',
+        reason: '  Use the new logo ',
+        postVersion: SEEN_AT,
+      },
       ctx({ approved: true }),
     );
     expect(d.approvals.reject).toHaveBeenCalledWith(
@@ -683,8 +691,41 @@ describe('planner_note', () => {
     expect(text).toContain('Holiday');
     expect(d.notes.remove).not.toHaveBeenCalled();
 
-    await run({ action: 'delete', noteId: 'n1' }, ctx({ approved: true }));
+    await run(
+      {
+        action: 'delete',
+        noteId: 'n1',
+        noteVersion: '2026-12-20T10:00:00.000Z',
+      },
+      ctx({ approved: true }),
+    );
     expect(d.notes.remove).toHaveBeenCalledWith(WS, 'n1', 'u1', 'ADMIN');
+  });
+
+  it('a note edited after its card was shown is not deleted', async () => {
+    const d = makeDeps();
+    await expect(
+      gated(d)('planner_note')(
+        {
+          action: 'delete',
+          noteId: 'n1',
+          noteVersion: '2026-12-19T00:00:00.000Z',
+        },
+        ctx({ approved: true }),
+      ),
+    ).rejects.toThrow(/changed after you saw the card/);
+    expect(d.notes.remove).not.toHaveBeenCalled();
+  });
+
+  it('the delete card pins the note version it showed', async () => {
+    const d = makeDeps();
+    const card = (await gated(d)('planner_note')(
+      { action: 'delete', noteId: 'n1', noteVersion: 'forged' },
+      ctx(),
+    )) as ConfirmCard;
+    expect(card.pendingAction?.args.noteVersion).toBe(
+      '2026-12-20T10:00:00.000Z',
+    );
   });
 
   it('a note id from another workspace is refused before any card', async () => {
@@ -751,5 +792,115 @@ describe('post_versions', () => {
         ctx(),
       ),
     ).rejects.toThrow('Not found');
+  });
+});
+
+describe('pinned versions (approve / reject)', () => {
+  /** The card, then its stored pending action released as the server does. */
+  async function cardThenRelease(d: Deps, args: Record<string, unknown>) {
+    const run = gated(d)('post_approval');
+    const card = (await run(args, ctx())) as ConfirmCard;
+    expect(card.pendingAction?.tool).toBe('post_approval');
+    return () => run(card.pendingAction!.args, ctx({ approved: true }));
+  }
+
+  it('the card stores the draft version it showed', async () => {
+    const d = makeDeps();
+    const card = (await gated(d)('post_approval')(
+      { action: 'approve', postId: 'p1' },
+      ctx(),
+    )) as ConfirmCard;
+    expect(card.pendingAction).toEqual({
+      tool: 'post_approval',
+      args: { action: 'approve', postId: 'p1', postVersion: SEEN_AT },
+      yesLabel: 'Yes, approve',
+    });
+  });
+
+  it('unchanged since the card: the release approves', async () => {
+    const d = makeDeps();
+    const release = await cardThenRelease(d, {
+      action: 'approve',
+      postId: 'p1',
+    });
+    await release();
+    expect(d.approvals.approve).toHaveBeenCalledTimes(1);
+  });
+
+  it('edited after the card: the release is refused and approves nothing', async () => {
+    const d = makeDeps();
+    const release = await cardThenRelease(d, {
+      action: 'approve',
+      postId: 'p1',
+    });
+    d.posts.getPost.mockResolvedValueOnce({
+      ...POST,
+      updatedAt: new Date('2026-12-20T09:05:00.000Z'),
+    } as never);
+    await expect(release()).rejects.toThrow(POST_CHANGED);
+    expect(d.approvals.approve).not.toHaveBeenCalled();
+  });
+
+  it('edited after the card: a send-back is refused too', async () => {
+    const d = makeDeps();
+    const release = await cardThenRelease(d, {
+      action: 'reject',
+      postId: 'p1',
+      reason: 'Fix the date',
+    });
+    d.posts.getPost.mockResolvedValueOnce({
+      ...POST,
+      updatedAt: new Date('2026-12-20T09:05:00.000Z'),
+    } as never);
+    await expect(release()).rejects.toThrow(POST_CHANGED);
+    expect(d.approvals.reject).not.toHaveBeenCalled();
+  });
+
+  it('a model-supplied version is ignored: the card pins the real one', async () => {
+    const d = makeDeps();
+    const card = (await gated(d)('post_approval')(
+      { action: 'approve', postId: 'p1', postVersion: 'forged' },
+      ctx(),
+    )) as ConfirmCard;
+    expect(card.pendingAction?.args.postVersion).toBe(SEEN_AT);
+  });
+
+  it('a release with no pinned version is refused', async () => {
+    const d = makeDeps();
+    await expect(
+      gated(d)('post_approval')(
+        { action: 'approve', postId: 'p1' },
+        ctx({ approved: true }),
+      ),
+    ).rejects.toThrow(POST_CHANGED);
+    expect(d.approvals.approve).not.toHaveBeenCalled();
+  });
+
+  it('the pinned key is in the schema, so the approval path keeps it', () => {
+    const d = makeDeps();
+    const tool = allTools(d).find((t) => t.name === 'post_approval')!;
+    expect(tool.inputSchema).toHaveProperty('postVersion');
+    const notes = allTools(d).find((t) => t.name === 'planner_note')!;
+    expect(notes.inputSchema).toHaveProperty('noteVersion');
+  });
+
+  it('the gate refuses a pin its policy does not declare', async () => {
+    const tool: AgentToolDefinition = {
+      name: 'stray_pin',
+      description: 'x',
+      inputSchema: {},
+      handler: jest.fn(async () => ({ ok: true })),
+      policy: {
+        access: 'read',
+        risk: 'R2',
+        alwaysConfirm: true,
+        confirm: () => ({ summary: 's', yesLabel: 'Yes', pin: { sneaky: 1 } }),
+      },
+    };
+    const [gatedTool] = gateTools([tool], {
+      access: fakeAccess([]),
+      confirmBeforeSend: true,
+    });
+    await expect(gatedTool.handler({}, ctx())).rejects.toThrow(/sneaky/);
   });
 });
