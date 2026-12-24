@@ -1,4 +1,6 @@
 import { Inject, Module, OnApplicationShutdown } from '@nestjs/common';
+import { FaviconController } from './favicon/favicon.controller';
+import { FaviconService } from './favicon/favicon.service';
 import type { Provider } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import Redis from 'ioredis';
@@ -236,8 +238,9 @@ const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
     // whatsapp_template_send.
     WhatsAppTemplatesModule,
   ],
-  controllers: [MaestroController, MaestroQueueController],
+  controllers: [MaestroController, MaestroQueueController, FaviconController],
   providers: [
+    FaviconService,
     // The launch switch (MAESTRO_ENABLED + MAESTRO_TESTER_EMAILS) -- read by
     // the controller guard and the bridge processor. See maestro-launch.ts.
     MaestroLaunch,
