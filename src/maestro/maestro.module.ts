@@ -109,6 +109,7 @@ import { AgentSendLimiter } from './bridge/whatsapp-agent/agent-send-limiter';
 import { AgentPollerSupervisor } from './bridge/whatsapp-agent/agent-poller.supervisor';
 import { WhatsAppAgentRepository } from './bridge/whatsapp-agent/whatsapp-agent.repository';
 import { WhatsAppAgentService } from './bridge/whatsapp-agent/whatsapp-agent.service';
+import { WhatsAppAgentMediaService } from './bridge/whatsapp-agent/agent-media.service';
 import {
   WA_AGENT_LIMITER,
   WhatsAppAgentTransport,
@@ -180,6 +181,8 @@ const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
   WhatsAppAgentRepository,
   WhatsAppAgentTransport,
   WhatsAppAgentService,
+  // Inbound files: fetch, store in R2, transcribe voice notes.
+  WhatsAppAgentMediaService,
   // Polls only where queues run (ROLE all / worker); checks the role itself.
   AgentPollerSupervisor,
 ];

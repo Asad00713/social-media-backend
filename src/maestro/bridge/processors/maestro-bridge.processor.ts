@@ -25,10 +25,12 @@ import {
   MaestroLaunch,
 } from '../../maestro-launch';
 import {
-  WA_AGENT_TEXT_ONLY_REPLY,
+  WA_AGENT_UNSUPPORTED_REPLY,
   WhatsAppAgentTransport,
 } from '../whatsapp-agent/whatsapp-agent.transport';
 import type { WhatsAppAgentJobData } from '../whatsapp-agent/agent-poller.supervisor';
+import { parseInboundMedia } from '../whatsapp-agent/agent-media.service';
+import type { MaestroAttachment, MaestroVoiceNote } from '../../maestro.types';
 
 /** Idle gap after which the next bridge message starts a fresh session/thread. */
 const SESSION_GAP_MS = 12 * 60 * 60 * 1000;
@@ -82,6 +84,17 @@ interface BridgeReplier {
   sendText(text: string): Promise<void>;
   /** Render a list of options (inline buttons on Telegram, numbered on WhatsApp). */
   sendChoices(prompt: string, labels: string[]): Promise<void>;
+  /**
+   * The turn's media as real media messages (WhatsApp agent). Absent = each
+   * url goes as its own text message (Telegram / Cloud API previews).
+   */
+  sendMedia?(items: Array<{ url: string; title?: string }>): Promise<void>;
+}
+
+/** What a bridge turn carries besides its text (WhatsApp agent media). */
+interface BridgeTurnExtras {
+  attachments?: MaestroAttachment[];
+  voiceNote?: MaestroVoiceNote;
 }
 
 /**
@@ -536,9 +549,12 @@ export class MaestroBridgeProcessor extends WorkerHost {
    *
    * Order: resolve the connection (drop if gone) -> launch gate for THIS
    * user (coming-soon line, nothing written) -> remember the creator's latest
-   * id -> welcome on the first hello -> text only (v1) -> the same commands,
-   * choices and turn as the other transports, reported as `'whatsapp'` so the
-   * web chat shows the WhatsApp source.
+   * id -> welcome on the first hello -> read receipt + typing -> text: the
+   * same commands, choices and turn as the other transports; media: fetched
+   * and stored first (an image/PDF is read by the model like a web
+   * attachment, a voice note becomes the text, anything else is named to it
+   * by URL), then one turn per message. Reported as `'whatsapp'` so the web
+   * chat shows the WhatsApp source.
    *
    * Errors before any send propagate (BullMQ retries the job); after that,
    * the transport's sends never throw and the rest is caught here, so a retry
@@ -552,7 +568,11 @@ export class MaestroBridgeProcessor extends WorkerHost {
       return;
     }
     const msg = data.message;
-    if (msg.type === 'reaction') return; // receive-only, nothing to answer
+    if (msg.type === 'reaction') {
+      // Receive-only, nothing to answer (§2).
+      this.logger.debug(`whatsapp agent ${data.agentRowId}: reaction ignored`);
+      return;
+    }
     const ctx = await this.waAgent.open(data);
     if (!ctx) return;
     if (!this.launch.isEnabledFor(ctx.email)) {
@@ -563,19 +583,45 @@ export class MaestroBridgeProcessor extends WorkerHost {
     try {
       if (firstHello)
         await this.waAgent.replier(ctx).sendText(BRIDGE_WELCOME_TEXT);
-      if (msg.type !== 'text') {
-        // v1 is text only; see the TODO on WA_AGENT_TEXT_ONLY_REPLY.
+      const media = parseInboundMedia(msg);
+      if (msg.type !== 'text' && !media) {
         await this.waAgent.markRead(ctx, msg.id);
-        await this.waAgent.replier(ctx).sendText(WA_AGENT_TEXT_ONLY_REPLY);
+        await this.waAgent.replier(ctx).sendText(WA_AGENT_UNSUPPORTED_REPLY);
         return;
       }
-      const text = String(msg.text?.body ?? '').trim();
-      if (!text) return;
+      const text = media ? '' : String(msg.text?.body ?? '').trim();
+      if (!media && !text) return;
 
+      // Typing from now: a file is fetched (and a voice note transcribed)
+      // before the turn even starts. Stopped by the first send, or below.
       const typing = this.waAgent.startTyping(ctx, msg.id);
       const replier = this.waAgent.replier(ctx, typing);
       try {
-        await this.handleBridgeText(replier, ctx.link, text, 'whatsapp');
+        if (!media) {
+          await this.handleBridgeText(replier, ctx.link, text, 'whatsapp');
+          return;
+        }
+        const ingested = await this.waAgent.ingestMedia(ctx, media);
+        if (ingested.status === 'refused') {
+          await replier.sendText(ingested.reply);
+          return;
+        }
+        // A file or a voice note is always a fresh message: it never answers
+        // a pending numbered choice or confirm card (a mis-heard "yes" must
+        // not approve anything), so an open one goes stale here.
+        const pending = (ctx.link.metadata as { pending?: PendingChoice })
+          .pending;
+        if (pending) await this.links.setPending(ctx.link.id, null);
+        await this.safeRun(
+          replier,
+          ctx.link,
+          ingested.text,
+          'whatsapp',
+          undefined,
+          ingested.status === 'voice'
+            ? { voiceNote: ingested.voiceNote }
+            : { attachments: [ingested.attachment] },
+        );
       } finally {
         typing.stop();
       }
@@ -705,9 +751,10 @@ export class MaestroBridgeProcessor extends WorkerHost {
     message: string,
     channel: 'telegram' | 'whatsapp',
     answer?: BridgeApproval,
+    extras?: BridgeTurnExtras,
   ): Promise<void> {
     try {
-      await this.runAndReply(replier, link, message, channel, answer);
+      await this.runAndReply(replier, link, message, channel, answer, extras);
     } catch (err) {
       this.logger.error(
         `bridge run failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -725,6 +772,7 @@ export class MaestroBridgeProcessor extends WorkerHost {
     message: string,
     channel: 'telegram' | 'whatsapp',
     answer?: BridgeApproval,
+    extras?: BridgeTurnExtras,
   ): Promise<void> {
     // One shared thread per (user, workspace) — every linked number/channel for
     // this workspace continues the same conversation, until it goes idle past
@@ -780,6 +828,10 @@ export class MaestroBridgeProcessor extends WorkerHost {
       sourceChannel: channel,
       onUserMessagePersisted: () => nudge('inbound', message),
       ...(answer ? { approval: answer.approval } : {}),
+      ...(extras?.attachments?.length
+        ? { attachments: extras.attachments }
+        : {}),
+      ...(extras?.voiceNote ? { voiceNote: extras.voiceNote } : {}),
     });
     await this.renderResult(replier, link, result, conversationId);
     nudge('reply');
@@ -798,8 +850,12 @@ export class MaestroBridgeProcessor extends WorkerHost {
       sent = true;
     }
     if (result.media?.length) {
-      for (const m of result.media) {
-        await replier.sendText(m.url);
+      if (replier.sendMedia) {
+        await replier.sendMedia(result.media);
+      } else {
+        for (const m of result.media) {
+          await replier.sendText(m.url);
+        }
       }
       sent = true;
     }

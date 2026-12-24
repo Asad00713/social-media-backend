@@ -20,6 +20,7 @@ describe('WhatsApp agent wiring', () => {
     'AgentPollerSupervisor,',
     'WhatsAppAgentTransport,',
     'WhatsAppAgentService,',
+    'WhatsAppAgentMediaService,',
     'WhatsAppAgentRepository,',
     'provide: WA_AGENT_LIMITER',
     'provide: WA_AGENT_STORE_TOKEN',
@@ -42,6 +43,15 @@ describe('WhatsApp agent wiring', () => {
     );
     expect(sup).toMatch(
       /onApplicationBootstrap\(\): void \{\s*if \(!runsQueues\(processRole\(\)\)\) return;/,
+    );
+  });
+
+  it('the transport takes the media service (without it no file reaches Maestro)', () => {
+    const t = stripComments(
+      read('maestro/bridge/whatsapp-agent/whatsapp-agent.transport.ts'),
+    );
+    expect(t).toMatch(
+      /@Optional\(\) private readonly media\?: WhatsAppAgentMediaService/,
     );
   });
 
