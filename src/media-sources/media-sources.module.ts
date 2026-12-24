@@ -9,5 +9,7 @@ import { WorkspaceRoleModule } from '../workspace-members/workspace-role.module'
   imports: [WorkspaceRoleModule, ChannelsModule, MediaLibraryModule],
   controllers: [MediaSourcesController],
   providers: [MediaSourcesService],
+  // Maestro's cloud_import tool browses and imports through it.
+  exports: [MediaSourcesService],
 })
 export class MediaSourcesModule {}
