@@ -254,12 +254,21 @@ export function gateTools(
             (policy.alwaysConfirm === true || deps.confirmBeforeSend);
           if (needsCard) {
             if (policy.confirm) {
-              const text = policy.confirm(args, ctx);
-              return decorateCard(
-                confirmCard(text.summary, text.yesLabel),
-                policy,
-                ctx,
+              const text = await policy.confirm(args, ctx);
+              const card: ConfirmCard = confirmCard(
+                text.summary,
+                text.yesLabel,
               );
+              // Pinned here, so stampPendingAction keeps it: the approval
+              // re-runs with the instant the card named, not "tomorrow".
+              if (text.args) {
+                card.pendingAction = {
+                  tool: tool.name,
+                  args: withoutConfirmed(text.args),
+                  yesLabel: text.yesLabel,
+                };
+              }
+              return decorateCard(card, policy, ctx);
             }
             // Only a legacy (TOOL_POLICY) handler may build its own card:
             // they all do when `confirmed` is unset, and assemble always

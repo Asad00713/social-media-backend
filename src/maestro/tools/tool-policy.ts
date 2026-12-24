@@ -44,6 +44,13 @@ export interface ConfirmText {
   summary: string;
   /** The affirmative button, e.g. "Yes, publish". */
   yesLabel: string;
+  /**
+   * The arguments the approval re-runs with, when they must differ from the
+   * call's: a relative time ("tomorrow 09:00", "the next queue slot")
+   * resolved to the instant the card names, so approving later cannot move
+   * it. Built by the server, never by the model. Absent: the call's own.
+   */
+  args?: Record<string, unknown>;
 }
 
 /**
@@ -72,9 +79,14 @@ export interface ToolPolicy {
   bridge?: 'typed-yes' | 'web-only';
   /**
    * Server-built card text for an R2 action. When absent, the handler builds
-   * its own card (legacy tools) via `confirmCard(...)`.
+   * its own card (legacy tools) via `confirmCard(...)`. May read the
+   * workspace (channel names, its timezone) — it is awaited; a throw is a
+   * refusal the model reads, and no card is shown.
    */
-  confirm?: (args: Record<string, unknown>, ctx: ToolContext) => ConfirmText;
+  confirm?: (
+    args: Record<string, unknown>,
+    ctx: ToolContext,
+  ) => ConfirmText | Promise<ConfirmText>;
   /**
    * The result carries content written by someone outside the workspace
    * (inbox messages, comments, web pages). Running it marks the turn tainted:
