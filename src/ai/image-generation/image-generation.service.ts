@@ -17,11 +17,15 @@ import {
   type ImageModelKey,
   type ImageModelName,
   type ImageQuality,
+  type ImageStyle,
+  OVERLAY_LIMITS,
+  type OverlayText,
 } from './image-generation.constants';
 import {
   ImagePromptEnhancer,
   type BrandKitHint,
   type EnhancedPrompt,
+  withOverlayText,
 } from './image-prompt-enhancer';
 import {
   ImageProviderError,
@@ -42,6 +46,12 @@ export interface GenerateImageInput {
   referenceImageUrls?: string[];
   /** Send the words exactly as given: no enhancement, no brand colours. */
   exactPrompt?: boolean;
+  /** 'branded': a finished post graphic (always dev). Default 'simple'. */
+  style?: ImageStyle;
+  /** Branded only: the exact text to show (see OVERLAY_LIMITS). */
+  overlayText?: OverlayText;
+  /** Branded only: put the brand kit's logo on it (as reference image 0). */
+  includeLogo?: boolean;
 }
 
 export interface GeneratedImage {
@@ -64,7 +74,12 @@ export type ImageGenerationFailure =
 
 /** Never carries the enhanced prompt: it is the pipeline's, not the user's. */
 export type ImageGenerationResult =
-  | { ok: true; image: GeneratedImage }
+  | {
+      ok: true;
+      image: GeneratedImage;
+      /** The logo was asked for but the brand kit has none (or it would not load). */
+      logoMissing?: true;
+    }
   | { ok: false; code: ImageGenerationFailure; message: string };
 
 export const NOT_CONFIGURED_MESSAGE =
@@ -78,6 +93,12 @@ const REFERENCE_MAX_BYTES = 20 * 1024 * 1024;
 const REFERENCE_TIMEOUT_MS = 20_000;
 /** The Library name column is varchar(255). */
 const NAME_MAX_CHARS = 200;
+
+/** What the pipeline reads from the brand kit. */
+interface BrandKitRead {
+  colors: string[];
+  logoUrl: string | null;
+}
 
 /** A failure with the words to show; thrown inside the pipeline only. */
 class GenerationRefusal extends Error {
@@ -112,15 +133,52 @@ export function libraryNameFor(prompt: string): string {
 export function chooseModel(
   quality: ImageQuality | undefined,
   enhancerPick: ImageModelKey,
+  style: ImageStyle = 'simple',
 ): ImageModelKey {
+  // A branded graphic carries text: only dev renders it reliably.
+  if (style === 'branded') return 'dev';
   if (quality === 'high') return 'dev';
   if (quality === 'standard') return 'klein';
   return enhancerPick;
 }
 
-/** The model a request can at cheapest run on: 'high' is dev, else klein. */
-function floorModel(quality: ImageQuality | undefined): ImageModelKey {
-  return quality === 'high' ? 'dev' : 'klein';
+/** True when the request can only run on dev: 'high', or a branded graphic. */
+function devOnly(
+  input: Pick<GenerateImageInput, 'quality' | 'style'>,
+): boolean {
+  return input.quality === 'high' || input.style === 'branded';
+}
+
+/** The model a request can at cheapest run on. */
+function floorModel(
+  input: Pick<GenerateImageInput, 'quality' | 'style'>,
+): ImageModelKey {
+  return devOnly(input) ? 'dev' : 'klein';
+}
+
+/**
+ * The overlay, trimmed, or null when there is no headline. Refuses a line
+ * over its cap rather than cutting it: the text must appear as written.
+ */
+export function normaliseOverlay(
+  raw: OverlayText | undefined,
+): OverlayText | null {
+  if (!raw) return null;
+  const out: OverlayText = { headline: (raw.headline ?? '').trim() };
+  const subline = raw.subline?.trim();
+  const cta = raw.cta?.trim();
+  if (subline) out.subline = subline;
+  if (cta) out.cta = cta;
+  for (const key of ['headline', 'subline', 'cta'] as const) {
+    const value = out[key];
+    if (value && [...value].length > OVERLAY_LIMITS[key]) {
+      throw new GenerationRefusal(
+        'invalid',
+        `The ${key === 'cta' ? 'call to action' : key} is too long for a post graphic. Keep it under ${OVERLAY_LIMITS[key]} characters.`,
+      );
+    }
+  }
+  return out.headline ? out : null;
 }
 
 /**
@@ -128,11 +186,11 @@ function floorModel(quality: ImageQuality | undefined): ImageModelKey {
  * forced dev with no aspect yet, square: the cheapest dev size.
  */
 export function floorCost(
-  input: Pick<GenerateImageInput, 'quality' | 'aspect'>,
+  input: Pick<GenerateImageInput, 'quality' | 'aspect' | 'style'>,
   referenceCount: number,
 ): number {
   return imageGenerationCost(
-    floorModel(input.quality),
+    floorModel(input),
     input.aspect ?? 'square',
     referenceCount,
   );
@@ -181,7 +239,7 @@ export class ImageGenerationService {
 
   async generate(input: GenerateImageInput): Promise<ImageGenerationResult> {
     try {
-      return { ok: true, image: await this.run(input) };
+      return { ok: true, ...(await this.run(input)) };
     } catch (err) {
       if (err instanceof GenerationRefusal) {
         return { ok: false, code: err.code, message: err.message };
@@ -210,7 +268,9 @@ export class ImageGenerationService {
     }
   }
 
-  private async run(input: GenerateImageInput): Promise<GeneratedImage> {
+  private async run(
+    input: GenerateImageInput,
+  ): Promise<{ image: GeneratedImage; logoMissing?: true }> {
     if (!this.client.isConfigured()) {
       throw new GenerationRefusal('not_configured', NOT_CONFIGURED_MESSAGE);
     }
@@ -224,11 +284,23 @@ export class ImageGenerationService {
         `That description is too long. Keep it under ${MAX_PROMPT_CHARS} characters.`,
       );
     }
+    const branded = input.style === 'branded';
+    const overlay = branded ? normaliseOverlay(input.overlayText) : null;
     const urls = [...new Set(input.referenceImageUrls ?? [])].filter(Boolean);
-    if (urls.length > MAX_REFERENCE_IMAGES) {
+    // The kit: its colours for the enhancer, its logo for a branded graphic.
+    const wantsLogo = branded && input.includeLogo === true;
+    const kit =
+      !input.exactPrompt || wantsLogo
+        ? await this.readBrandKit(input.workspaceId)
+        : null;
+    const logoUrl = wantsLogo ? (kit?.logoUrl ?? null) : null;
+    const slots = MAX_REFERENCE_IMAGES - (logoUrl ? 1 : 0);
+    if (urls.length > slots) {
       throw new GenerationRefusal(
         'invalid',
-        `At most ${MAX_REFERENCE_IMAGES} reference images can be used at once.`,
+        logoUrl
+          ? `With the logo, at most ${slots} other reference images can be used.`
+          : `At most ${MAX_REFERENCE_IMAGES} reference images can be used at once.`,
       );
     }
 
@@ -236,8 +308,8 @@ export class ImageGenerationService {
     // become must be affordable, and the Library must have room for it.
     const floor = await this.tokens.checkTokens(
       input.workspaceId,
-      IMAGE_OPERATIONS[floorModel(input.quality)],
-      floorCost(input, urls.length),
+      IMAGE_OPERATIONS[floorModel(input)],
+      floorCost(input, urls.length + (logoUrl ? 1 : 0)),
     );
     if (!floor.hasAccess) {
       throw new GenerationRefusal(
@@ -247,16 +319,32 @@ export class ImageGenerationService {
     }
     await this.quota.assertCanStore(input.workspaceId, 1);
 
-    const references = await this.loadReferences(urls);
-    const plan = await this.plan(input, prompt, references.length);
+    // The logo goes first, as input_image_0. One that will not load is
+    // skipped and reported, never a failure: the graphic is still wanted.
+    const logo = logoUrl ? await this.loadLogo(logoUrl) : null;
+    const logoMissing = wantsLogo && !logo;
+    const references = [
+      ...(logo ? [logo] : []),
+      ...(await this.loadReferences(urls)),
+    ];
+    const plan = await this.plan(input, prompt, references.length, {
+      kit,
+      overlay,
+      logo: Boolean(logo),
+    });
     const aspect = plan.aspect;
     const size = IMAGE_SIZES[aspect];
     const model = await this.affordableModel(
       input,
-      chooseModel(input.quality, plan.model),
+      chooseModel(input.quality, plan.model, input.style),
       aspect,
       references.length,
     );
+    // Every line of the overlay is in the prompt verbatim, whatever the
+    // enhancer wrote (or when it did not run).
+    const modelPrompt = branded
+      ? withOverlayText(plan.prompt, overlay ?? undefined)
+      : plan.prompt;
     // The price of exactly what is sent below (model, size, references), so
     // the charge can never be less than what was generated.
     const cost = imageGenerationCost(model, aspect, references.length);
@@ -274,7 +362,7 @@ export class ImageGenerationService {
       async () => {
         const bytes = await this.client.generate({
           model,
-          prompt: plan.prompt,
+          prompt: modelPrompt,
           width: size.width,
           height: size.height,
           references,
@@ -312,7 +400,7 @@ export class ImageGenerationService {
       },
       { tokensRequired: cost },
     );
-    return result;
+    return { image: result, ...(logoMissing ? { logoMissing: true } : {}) };
   }
 
   /**
@@ -336,7 +424,9 @@ export class ImageGenerationService {
       );
     const first = await check(picked);
     if (first.hasAccess) return picked;
-    if (picked === 'dev' && input.quality !== 'high') {
+    // Only when dev was the enhancer's guess: 'high' and a branded graphic
+    // (text) are worse on klein than not made at all.
+    if (picked === 'dev' && !devOnly(input)) {
       const klein = await check('klein');
       if (klein.hasAccess) return 'klein';
     }
@@ -351,6 +441,11 @@ export class ImageGenerationService {
     input: GenerateImageInput,
     prompt: string,
     referenceCount: number,
+    extra: {
+      kit: BrandKitRead | null;
+      overlay: OverlayText | null;
+      logo: boolean;
+    },
   ): Promise<EnhancedPrompt> {
     if (input.exactPrompt) {
       return {
@@ -363,22 +458,41 @@ export class ImageGenerationService {
         outputTokens: 0,
       };
     }
+    const colors = extra.kit?.colors ?? [];
+    const brandKit: BrandKitHint | null = colors.length ? { colors } : null;
     return this.enhancer.enhance({
       prompt,
       purpose: input.purpose,
       aspect: input.aspect,
       referenceCount,
-      brandKit: await this.brandKitHint(input.workspaceId),
+      brandKit,
+      ...(input.style === 'branded'
+        ? {
+            style: 'branded' as const,
+            ...(extra.overlay ? { overlayText: extra.overlay } : {}),
+            logoReference: extra.logo,
+          }
+        : {}),
     });
   }
 
-  /** The workspace's brand colours, or null; a read failure is no kit. */
-  private async brandKitHint(
+  /** The workspace's brand colours and logo URL; a read failure is no kit. */
+  private async readBrandKit(
     workspaceId: string,
-  ): Promise<BrandKitHint | null> {
+  ): Promise<BrandKitRead | null> {
     try {
       const kit = await this.brandKit.get(workspaceId, undefined);
-      return kit.colors.length ? { colors: kit.colors } : null;
+      return { colors: kit.colors, logoUrl: kit.logo?.url || null };
+    } catch {
+      return null;
+    }
+  }
+
+  /** The logo as a reference PNG, or null when it cannot be read. */
+  private async loadLogo(url: string): Promise<Buffer | null> {
+    try {
+      const [png] = await this.loadReferences([url]);
+      return png ?? null;
     } catch {
       return null;
     }
