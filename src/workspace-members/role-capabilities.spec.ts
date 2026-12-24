@@ -38,13 +38,14 @@ describe('roleCan', () => {
   });
 
   /** Mirrored by the frontend's `capabilities.ts`; this list pins the shared keys. */
-  it('the map has exactly these 21 keys', () => {
+  it('the map has exactly these 22 keys', () => {
     expect(Object.keys(CAPABILITY_MIN_ROLE).sort()).toEqual(
       [
         'analytics:view',
         'approvals:manage',
         'billing:manage',
         'brand:manage',
+        'campaigns:broadcast',
         'channels:connect',
         'channels:manage',
         'contacts:manage',
@@ -64,6 +65,12 @@ describe('roleCan', () => {
         'workspace:manage',
       ].sort(),
     );
+  });
+
+  it('campaigns:broadcast is ADMIN: a member prepares, but cannot send to many', () => {
+    expect(roleCan('MEMBER', 'campaigns:broadcast')).toBe(false);
+    expect(roleCan('ADMIN', 'campaigns:broadcast')).toBe(true);
+    expect(roleCan('OWNER', 'campaigns:broadcast')).toBe(true);
   });
 
   it('contacts:manage is ADMIN: a member cannot delete or export contacts', () => {

@@ -42,7 +42,12 @@ export type Capability =
   /** Create, rename, recolour, merge and delete workspace labels (Settings spec §4.2). */
   | 'labels:manage'
   /** Delete workspace contacts (one or many) and export them as CSV. Owner and Admin only. */
-  | 'contacts:manage';
+  | 'contacts:manage'
+  /**
+   * Send a WhatsApp campaign to many people, and approve or send back a
+   * member's. Messages cost the business money and can't be taken back.
+   */
+  | 'campaigns:broadcast';
 
 export const ROLE_RANK: Record<WorkspaceRole, number> = {
   OWNER: 4,
@@ -73,6 +78,7 @@ export const CAPABILITY_MIN_ROLE: Record<Capability, WorkspaceRole> = {
   'workspace:manage': 'ADMIN',
   'labels:manage': 'MEMBER',
   'contacts:manage': 'ADMIN',
+  'campaigns:broadcast': 'ADMIN',
 };
 
 export function roleCan(role: WorkspaceRole, capability: Capability): boolean {

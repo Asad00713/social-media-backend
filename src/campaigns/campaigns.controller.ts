@@ -28,6 +28,7 @@ import {
   UpdateCampaignDto,
   ListCampaignsQueryDto,
   AddDayDto,
+  DuplicateDayDto,
   SetDaySkipDto,
   AddEventDto,
   UpdateEventDto,
@@ -224,6 +225,19 @@ export class CampaignsController {
     @Param('date') date: string,
   ) {
     return this.campaignsService.removeDay(workspaceId, id, date);
+  }
+
+  /** Copies a day's posts onto another day. */
+  @RequireCapability('posts:publish')
+  @Post('workspaces/:workspaceId/:id/days/:date/duplicate')
+  @HttpCode(HttpStatus.OK)
+  async duplicateDay(
+    @Param('workspaceId') workspaceId: string,
+    @Param('id') id: string,
+    @Param('date') date: string,
+    @Body() dto: DuplicateDayDto,
+  ) {
+    return this.campaignsService.duplicateDay(workspaceId, id, date, dto.date);
   }
 
   @RequireCapability('posts:publish')

@@ -17,6 +17,7 @@ import { ChannelsController } from '../channels/channels.controller';
 import { ConnectLinksController } from '../channels/connect-links/connect-links.controller';
 import { WhatsAppTemplatesInboxController } from '../whatsapp-templates/whatsapp-templates-inbox.controller';
 import { InboxContactsController } from '../inbox/contacts/inbox-contacts.controller';
+import { WhatsAppCampaignsController } from '../whatsapp-campaigns/whatsapp-campaigns.controller';
 
 type Cap =
   | 'posts:view'
@@ -505,6 +506,26 @@ const EXPECTED: Array<
       importRows: 'inbox:reply',
       finishImport: 'inbox:reply',
       match: 'inbox:reply',
+    },
+  ],
+  [
+    'WhatsAppCampaignsController',
+    WhatsAppCampaignsController,
+    {
+      create: 'posts:draft',
+      files: 'posts:view',
+      earlier: 'posts:view',
+      get: 'posts:view',
+      update: 'posts:draft',
+      remove: 'posts:draft',
+      duplicate: 'posts:draft',
+      setMessage: 'posts:draft',
+      changeLists: 'posts:draft',
+      countLists: 'posts:draft',
+      summary: 'posts:view',
+      people: 'posts:view',
+      leftOutCsv: 'contacts:manage',
+      confirmOptIn: 'posts:draft',
     },
   ],
 ];

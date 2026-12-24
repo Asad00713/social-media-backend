@@ -214,6 +214,7 @@ import { BillingModule } from '../billing/billing.module';
     InboxDispatcher,
     ScheduledMessagesService,
     SlackBackfillService,
+    WhatsAppNewMessageService,
     ...CONVERSATION_API_EXPORTS,
     // Maestro's inbox action tools call the same services as these routes.
     InboxSettingsService,

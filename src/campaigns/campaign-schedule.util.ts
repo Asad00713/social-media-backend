@@ -1,4 +1,4 @@
-import type { CampaignScheduleJson } from '../drizzle/schema/campaigns.schema';
+import type { PostsScheduleJson } from '../drizzle/schema/campaigns.schema';
 import { wallClockToUtc } from '../common/utils/wall-clock';
 
 export interface SlotSchedule {
@@ -19,7 +19,7 @@ function isWeekend(date: string): boolean {
 }
 
 export function computeSlotSchedule(
-  schedule: CampaignScheduleJson,
+  schedule: PostsScheduleJson,
   slots: SlotKey[],
   now: Date,
 ): { due: SlotSchedule[]; pastDue: SlotKey[] } {

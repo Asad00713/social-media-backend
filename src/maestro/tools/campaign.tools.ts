@@ -41,6 +41,7 @@ const CAMPAIGN_TYPE_LABEL: Record<string, string> = {
   bulk: 'Simple',
   drip: 'Drip',
   evergreen: 'Evergreen',
+  whatsapp: 'WhatsApp',
 };
 
 function typeLabel(type: string): string {
@@ -62,7 +63,8 @@ const MAX_LIMIT = 25;
  */
 function scheduleSummary(c: CampaignDto): string | null {
   const schedule = c.schedule;
-  if (!schedule) return null;
+  // A WhatsApp campaign has no posting days to put in words.
+  if (!schedule || schedule.type === 'whatsapp') return null;
 
   if (schedule.type === 'evergreen') {
     return schedule.startDate

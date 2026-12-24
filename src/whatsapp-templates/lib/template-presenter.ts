@@ -87,7 +87,7 @@ function metaIdOf(row: WhatsAppMessageTemplate, ui: UiStatus): string | null {
   return row.metaTemplateId || null;
 }
 
-function previewOf(
+export function previewOf(
   row: WhatsAppMessageTemplate,
   places: Map<string, SavedPlaceRef>,
 ): PreviewModel {

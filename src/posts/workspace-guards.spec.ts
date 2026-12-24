@@ -86,6 +86,7 @@ const EXPECTED: Array<[string, new (...a: any[]) => object, Record<string, Cap |
       pause: 'posts:publish',
       resume: 'posts:publish',
       duplicate: 'posts:publish',
+      duplicateDay: 'posts:publish',
       addDay: 'posts:publish',
       removeDay: 'posts:publish',
       setDaySkip: 'posts:publish',

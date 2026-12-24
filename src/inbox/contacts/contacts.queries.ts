@@ -209,6 +209,35 @@ export async function applyMerges(
   `);
 }
 
+/**
+ * Remembers which contacts a file brought in or matched, so a WhatsApp campaign
+ * can go to "the people of this file". Runs after the rows are saved, and reads
+ * a row the way planBatch does: by phone first, by email only when no contact
+ * has that phone.
+ */
+export async function recordImportMembers(
+  tx: Tx,
+  workspaceId: string,
+  importId: string,
+  rows: CleanContact[],
+): Promise<void> {
+  if (rows.length === 0) return;
+  const payload = JSON.stringify(
+    rows.map((r) => ({ phone: r.phoneE164, email: r.email })),
+  );
+  await tx.execute(sql`
+    INSERT INTO contact_import_members (import_id, contact_id)
+    SELECT DISTINCT ${importId}::uuid, COALESCE(p.id, e.id)
+      FROM jsonb_to_recordset(${payload}::jsonb) AS r(phone text, email text)
+      LEFT JOIN contacts p
+        ON p.workspace_id = ${workspaceId}::uuid AND p.phone_e164 = r.phone
+      LEFT JOIN contacts e
+        ON e.workspace_id = ${workspaceId}::uuid AND lower(e.email) = lower(r.email)
+     WHERE COALESCE(p.id, e.id) IS NOT NULL
+    ON CONFLICT DO NOTHING
+  `);
+}
+
 export async function countContacts(
   tx: Tx | DbType,
   workspaceId: string,

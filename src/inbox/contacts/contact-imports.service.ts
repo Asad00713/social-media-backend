@@ -33,6 +33,7 @@ import {
   knownTags,
   liftSuppressions,
   lockContacts,
+  recordImportMembers,
   type Tx,
 } from './contacts.queries';
 import type {
@@ -181,6 +182,8 @@ export class ContactImportsService {
           workspaceId,
           rows.map((r) => r.phoneE164),
         );
+
+        await recordImportMembers(tx, workspaceId, importId, rows);
 
         const optInRecorded = await this.recordConsents(
           tx,

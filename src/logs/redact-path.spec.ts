@@ -132,6 +132,16 @@ describe('redactSensitivePath', () => {
   describe('Contacts search and export', () => {
     const W = '0b6f7c1e-3a52-4f6e-9d1a-5c2e8f4a7b90';
 
+    it("redacts the search of a campaign's people", () => {
+      expect(
+        redactSensitivePath(
+          `/whatsapp-campaigns/workspaces/${W}/${W}/people?view=getting&q=0300`,
+        ),
+      ).toBe(
+        `/whatsapp-campaigns/workspaces/${W}/${W}/people?view=getting&q=[redacted]`,
+      );
+    });
+
     it('redacts the search term of the contacts list', () => {
       expect(
         redactSensitivePath(`/inbox/workspaces/${W}/contacts?q=0300123`),
