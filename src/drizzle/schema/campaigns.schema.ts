@@ -88,6 +88,27 @@ export interface ChannelDayContentMediaJson {
   filename: string;
   kind: 'image' | 'video';
   url?: string;
+  /**
+   * Everything the composer keeps on a file (its `DraftMediaItem`), so a
+   * campaign post publishes with the same alt text, tags and crop as any
+   * other. Absent on slots written by the older campaign composer.
+   */
+  type?: 'image' | 'video' | 'gif' | 'document';
+  width?: number;
+  height?: number;
+  durationSec?: number;
+  sizeBytes?: number;
+  altText?: string;
+  tags?: Array<{ username: string; name?: string; x: number; y: number }>;
+  focalPoint?: { x: number; y: number };
+  libraryItemId?: string;
+  /** What the editor made this file from. Never sent to a publisher. */
+  editedFrom?: Record<string, unknown>;
+  /** A platform's own copy of the file, keyed by platform. */
+  channelVariants?: Record<
+    string,
+    { url: string; width?: number; height?: number }
+  >;
 }
 
 export interface ChannelDayContentPollJson {
@@ -123,6 +144,8 @@ export interface ChannelDayContentJson {
     | 'approved'
     | 'skipped';
   platformSpecific?: Record<string, unknown>;
+  /** Which `{a|b}` wording this channel publishes, 0-based. Absent = the first. */
+  variationPick?: number;
   /**
    * Sub-destination for chat/messaging platforms (Slack/Discord): which
    * Slack channel / Discord text channel this slot's message goes to.

@@ -7,6 +7,7 @@ import { posts, type PostTarget } from '../drizzle/schema/posts.schema';
 import type { ChannelDayContentJson } from '../drizzle/schema/campaigns.schema';
 import { QUEUES } from '../queue/queue.module';
 import { PostQueueService } from '../billing/services/post-queue.service';
+import { slotPost } from './lib/slot-post';
 
 /**
  * The workspace is at its plan's scheduling queue cap for this channel, so the
@@ -118,21 +119,18 @@ export class CampaignPublishingService {
       throw err;
     }
 
-    const c = input.content;
-    const platformContent: Record<string, { text?: string }> = {
-      [input.platform]: { text: c.caption },
-    };
+    const { content, mediaItems, platformContent } = slotPost(
+      input.content,
+      input.platform,
+    );
 
     const [post] = await db
       .insert(posts)
       .values({
         workspaceId: input.workspaceId,
         createdById: input.createdById,
-        content: c.caption,
-        mediaItems: (c.media ?? []).map((m) => ({
-          url: m.url ?? '',
-          type: m.kind === 'video' ? ('video' as const) : ('image' as const),
-        })),
+        content,
+        mediaItems,
         targets: this.buildTargets(
           input.channelId,
           input.platform,
