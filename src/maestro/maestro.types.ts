@@ -73,21 +73,58 @@ export interface ConversationTurn {
 }
 
 /**
- * A file the user attached to a turn (image or PDF). Stored in Cloudflare R2;
- * the runtime fetches `url` and base64-encodes it into a content block at send
- * time (the SDK's documented image/PDF path). Persisted in the user message's
- * metadata so the chat bubble can re-render it on reload.
+ * What an attachment is, for the model and for the chat bubble.
+ *
+ * - `image` / `pdf`: the model SEES it -- the runtime fetches `url` and sends
+ *   it as an image/document content block. The web app only ever sends these
+ *   two (`MAESTRO_ATTACHMENT_KINDS`).
+ * - `video` / `audio` / `file`: stored, never sent as a content block (Claude
+ *   cannot watch a video or play audio, and a docx is not a document block).
+ *   The runtime adds a line naming the file and its URL instead, so Maestro
+ *   can still import it to the Library or put it in a post. Arrive from the
+ *   WhatsApp agent bridge (a video, an audio file, a docx/xlsx/txt, a
+ *   sticker, or an image/PDF over the image/PDF cap).
+ */
+export type MaestroStoredAttachmentKind =
+  | 'image'
+  | 'pdf'
+  | 'video'
+  | 'audio'
+  | 'file';
+
+/**
+ * A file the user attached to a turn. Stored in Cloudflare R2; for `image` /
+ * `pdf` the runtime fetches `url` and base64-encodes it into a content block
+ * at send time (the SDK's documented image/PDF path). Persisted in the user
+ * message's metadata (`maestroAttachments`) so the chat bubble can re-render
+ * it on reload.
  */
 export interface MaestroAttachment {
   /** Public R2 URL of the uploaded file. */
   url: string;
   /** MIME type, e.g. "image/png" or "application/pdf". */
   mediaType: string;
-  kind: 'image' | 'pdf';
+  kind: MaestroStoredAttachmentKind;
   /** Original filename (shown in the chip). */
   name: string;
   /** Size in bytes. */
   size: number;
+}
+
+/**
+ * A voice note that became the turn's text (WhatsApp agent bridge). Stored in
+ * the user message's metadata as `maestroVoiceNote`, next to `maestroSource`;
+ * the message content is the transcript. Not an attachment: the model gets
+ * the words, never the audio.
+ */
+export interface MaestroVoiceNote {
+  /** Public R2 URL of the recording, or null when storing it failed. */
+  url: string | null;
+  mediaType: string;
+  size: number;
+  /** What the speech service measured, when it said. */
+  durationSeconds: number | null;
+  language: string | null;
 }
 
 /** Normalized event stream the orchestrator consumes — independent of the SDK. */
