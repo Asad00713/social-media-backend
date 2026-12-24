@@ -61,6 +61,8 @@ export const NOTIFICATION_TYPES = [
   'inbox_new_message',
   // WhatsApp template approved/rejected/paused/disabled/recategorised (0110).
   'whatsapp_template_update',
+  // WhatsApp campaign: approval, paused, allowed again, finished (0122).
+  'whatsapp_campaign_update',
   // General
   'system_announcement',
 ] as const;

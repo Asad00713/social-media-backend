@@ -1,5 +1,6 @@
 import {
   bigserial,
+  boolean,
   date,
   index,
   integer,
@@ -15,15 +16,19 @@ import {
 import { campaigns } from './campaigns.schema';
 import { socialMediaChannels } from './channels.schema';
 import { contactImports, contacts } from './contacts.schema';
+import { users } from './users.schema';
 import { whatsappMessageTemplates } from './whatsapp-templates.schema';
 import { workspace } from './workspace.schema';
 // Type-only: erased at build, so no runtime cycle.
 import type { MessageRules } from '../../whatsapp-campaigns/types/message-rules';
 
-// WhatsApp campaigns (migration 0120). The campaign's name, status and type
+// WhatsApp campaigns (migrations 0120 and 0121). The campaign's name, status and type
 // live in `campaigns`; the partial unique indexes and CHECKs are in the SQL.
 
 const at = (name: string) => timestamp(name, { withTimezone: true });
+
+const userRef = (name: string) =>
+  uuid(name).references(() => users.id, { onDelete: 'set null' });
 
 export type WaSendMode = 'now' | 'later' | 'repeat';
 
@@ -33,6 +38,23 @@ export interface QuietHours {
   from: string;
   to: string;
 }
+
+/** Why a campaign is paused. All but `user` and `early_stop` come from Meta or a check. */
+export type PauseReason =
+  | 'user'
+  | 'early_stop'
+  | 'not_ready'
+  | 'more_people'
+  | 'offer_ended'
+  | 'template_paused'
+  | 'template_disabled'
+  | 'template_missing'
+  | 'payment'
+  | 'account_restricted'
+  | 'limited'
+  | 'number'
+  | 'media'
+  | 'refused';
 
 export const whatsappCampaigns = pgTable('whatsapp_campaigns', {
   campaignId: uuid('campaign_id')
@@ -49,6 +71,35 @@ export const whatsappCampaigns = pgTable('whatsapp_campaigns', {
     .notNull()
     .default({ enabled: true, from: '21:00', to: '09:00' }),
   skipRecentDays: integer('skip_recent_days').default(2),
+  launchedByUserId: userRef('launched_by_user_id'),
+  /** People confirmed at launch; other campaigns plan around them. */
+  plannedPeople: integer('planned_people').notNull().default(0),
+  /** "Start now anyway": quiet hours don't count until then. */
+  quietOffUntil: at('quiet_off_until'),
+  goFirstAt: at('go_first_at'),
+  /** When the offer ends, whoever is left is left out instead of a pause. */
+  leaveOutLate: boolean('leave_out_late').notNull().default(false),
+  /** The list was made, just before the first message. */
+  lockedAt: at('locked_at'),
+  stoppedAt: at('stopped_at'),
+  pausedAt: at('paused_at'),
+  pauseReason: varchar('pause_reason', { length: 32 }).$type<PauseReason>(),
+  pauseUntil: at('pause_until'),
+  /** Meta's error code behind the pause. */
+  pauseCode: integer('pause_code'),
+  allowedAgainAt: at('allowed_again_at'),
+  approval: text('approval').$type<'asked' | 'approved' | 'sent_back'>(),
+  askedByUserId: userRef('asked_by_user_id'),
+  askedAt: at('asked_at'),
+  askNote: varchar('ask_note', { length: 500 }),
+  /** Null = any Owner or Admin. */
+  approverUserId: userRef('approver_user_id'),
+  remindedAt: at('reminded_at'),
+  decidedByUserId: userRef('decided_by_user_id'),
+  decidedAt: at('decided_at'),
+  decisionNote: varchar('decision_note', { length: 500 }),
+  clicks: integer('clicks'),
+  clicksAt: at('clicks_at'),
   createdAt: at('created_at').notNull().defaultNow(),
   updatedAt: at('updated_at').notNull().defaultNow(),
 });
@@ -69,6 +120,11 @@ export const whatsappCampaignMessages = pgTable(
       .$type<MessageRules>()
       .notNull()
       .default({ blanks: [] }),
+    /** What people got before the message was changed for the rest. */
+    earlier: jsonb('earlier')
+      .$type<{ rules: MessageRules; until: string }[]>()
+      .notNull()
+      .default([]),
     createdAt: at('created_at').notNull().defaultNow(),
     updatedAt: at('updated_at').notNull().defaultNow(),
   },
@@ -164,6 +220,19 @@ export const whatsappCampaignRecipients = pgTable(
     readAt: at('read_at'),
     repliedAt: at('replied_at'),
     failedAt: at('failed_at'),
+    /** Meta's id for the person; it can differ from the phone. */
+    waId: varchar('wa_id', { length: 32 }),
+    sendOrder: integer('send_order').notNull().default(0),
+    nextTryAt: at('next_try_at'),
+    errorCode: integer('error_code'),
+    stoppedAt: at('stopped_at'),
+    /** The Inbox chat the message is in; null until it is written there. */
+    threadKey: text('thread_key'),
+    /** The template this person got: it can change for the rest. */
+    templateId: uuid('template_id').references(
+      () => whatsappMessageTemplates.id,
+      { onDelete: 'set null' },
+    ),
     createdAt: at('created_at').notNull().defaultNow(),
   },
   (t) => ({
@@ -210,9 +279,57 @@ export const whatsappMarketingStops = pgTable(
     phoneE164: varchar('phone_e164', { length: 32 }).notNull(),
     how: text('how').$type<'meta' | 'typed' | 'manual'>().notNull(),
     stoppedAt: at('stopped_at').notNull().defaultNow(),
+    /** The reply that said stop. */
+    messageId: varchar('message_id', { length: 255 }),
   },
   (t) => ({ pk: primaryKey({ columns: [t.wabaId, t.phoneE164] }) }),
 );
+
+/** One WhatsApp account: its limit, and what it shares that limit with. */
+export const whatsappAccounts = pgTable('whatsapp_accounts', {
+  wabaId: varchar('waba_id', { length: 64 }).primaryKey(),
+  /** The business portfolio; null while Meta hasn't told. */
+  limitKey: varchar('limit_key', { length: 80 }),
+  /** Null with `isUnlimited` false = Meta hasn't told. */
+  perDay: integer('per_day'),
+  isUnlimited: boolean('is_unlimited').notNull().default(false),
+  /** Meta's receipts reach us: silence about one message then means something. */
+  lastReceiptAt: at('last_receipt_at'),
+  updatedAt: at('updated_at').notNull().defaultNow(),
+});
+
+/** What happened to a campaign, for its report. */
+export const whatsappCampaignEvents = pgTable('whatsapp_campaign_events', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  campaignId: uuid('campaign_id')
+    .notNull()
+    .references(() => whatsappCampaigns.campaignId, { onDelete: 'cascade' }),
+  type: varchar('type', { length: 32 }).notNull(),
+  data: jsonb('data').$type<Record<string, unknown>>().notNull().default({}),
+  /** Null = Meta or Schedura did it. */
+  actorUserId: userRef('actor_user_id'),
+  createdAt: at('created_at').notNull().defaultNow(),
+});
+
+/** A reply that may mean "stop": a person decides. */
+export const whatsappStopQuestions = pgTable('whatsapp_stop_questions', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  workspaceId: uuid('workspace_id')
+    .notNull()
+    .references(() => workspace.id, { onDelete: 'cascade' }),
+  channelId: integer('channel_id')
+    .notNull()
+    .references(() => socialMediaChannels.id, { onDelete: 'cascade' }),
+  campaignId: uuid('campaign_id')
+    .notNull()
+    .references(() => whatsappCampaigns.campaignId, { onDelete: 'cascade' }),
+  phoneE164: varchar('phone_e164', { length: 32 }).notNull(),
+  messageId: varchar('message_id', { length: 255 }).notNull(),
+  askedAt: at('asked_at').notNull().defaultNow(),
+  answer: text('answer').$type<'stop' | 'keep'>(),
+  answeredByUserId: userRef('answered_by_user_id'),
+  answeredAt: at('answered_at'),
+});
 
 /** Which contacts a file brought in or matched. */
 export const contactImportMembers = pgTable(
