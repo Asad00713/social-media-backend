@@ -5,7 +5,7 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { and, desc, eq, inArray, ne, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, inArray, lt, ne, or, sql } from 'drizzle-orm';
 import { db, type DbType } from '../drizzle/db';
 import {
   campaigns,
@@ -44,6 +44,7 @@ import {
   type NewSlot,
   type SyncChoice,
 } from './lib/campaign-sync';
+import { withoutPostingDay, withPostingDay } from './lib/schedule-window';
 import {
   CampaignPublishingService,
   QueueLimitReachedError,
@@ -113,6 +114,8 @@ export interface CampaignSpanDto {
 export interface CampaignDto {
   id: string;
   workspaceId: string;
+  /** Who made it; the client names them from the workspace's members. */
+  createdById: string;
   name: string;
   description: string | null;
   type: string;
@@ -170,6 +173,9 @@ export interface UpdateCampaignDto {
   scheduleDefaultTime?: string;
   skipWeekends?: boolean;
   blackoutDates?: string[];
+  /** Simple campaigns: the first and last day. */
+  startDate?: string;
+  endDate?: string;
   /** Library templates the campaign's days are written from. Real input, not
    *  a derived cache — validated against the workspace before it is saved. */
   libraryTemplateIds?: string[];
@@ -243,6 +249,8 @@ const ACTIVE_NEXT_RUN_STATUSES = new Set(['active', 'scheduled']);
 // Hard stop for the day-by-day scan in computeNextRun so a malformed
 // schedule (e.g. end < start) can never loop indefinitely.
 const MAX_NEXT_RUN_SCAN_DAYS = 3660; // ~10 years
+
+type BulkSchedule = Extract<CampaignScheduleJson, { type: 'bulk' }>;
 
 @Injectable()
 export class CampaignsService {
@@ -608,6 +616,7 @@ export class CampaignsService {
     return {
       id: row.id,
       workspaceId: row.workspaceId,
+      createdById: row.createdById,
       name: row.name,
       description: row.description,
       type: row.type,
@@ -1060,7 +1069,7 @@ export class CampaignsService {
 
   /**
    * Patches name/description/contentSource/aiConfig/libraryTemplateIds +
-   * bulk-schedule fields (defaultTime/skipWeekends/blackoutDates).
+   * bulk-schedule fields (defaultTime/skipWeekends/blackoutDates/dates).
    * `channelIds`/`platforms` in the DTO are accepted but ignored — they're always recomputed by
    * `refreshChannelCache` on the next slot change, same as the mock store
    * (which only writes them from `addEvent`, never from `updateCampaign`
@@ -1087,32 +1096,161 @@ export class CampaignsService {
       updates.libraryTemplateIds = patch.libraryTemplateIds;
     }
 
-    if (existing.schedule.type === 'bulk') {
-      const schedule: CampaignScheduleJson = { ...existing.schedule };
-      if (patch.scheduleDefaultTime !== undefined) {
-        schedule.defaultTime = patch.scheduleDefaultTime;
-      }
-      if (patch.skipWeekends !== undefined) {
-        schedule.skipWeekends = patch.skipWeekends;
-      }
-      if (patch.blackoutDates !== undefined) {
-        schedule.blackoutDates = patch.blackoutDates;
-      }
+    const schedule = this.patchedSchedule(existing, patch);
+    if (schedule) {
       updates.schedule = schedule;
+      await this.clearDaysOutside(existing, schedule);
     }
 
     await db.update(campaigns).set(updates).where(eq(campaigns.id, id));
 
-    // A weekend or skipped date that is back on gets the synced posts too.
-    if (updates.schedule) {
+    if (schedule && existing.schedule.type === 'bulk') {
+      await this.moveToNewTime(id, existing.schedule, schedule);
+      // A day that is back on, or new, gets the posts the others have.
       const before = new Set(postingDates(existing.schedule));
-      const added = postingDates(updates.schedule).filter(
-        (d) => !before.has(d),
+      await this.fillNewDays(
+        id,
+        postingDates(schedule).filter((d) => !before.has(d)),
       );
-      await this.fillSyncedDays(id, added);
     }
 
     return this.assembleCampaign(id);
+  }
+
+  /** The bulk schedule with the patch on it; null when nothing changes. */
+  private patchedSchedule(
+    existing: CampaignDto,
+    patch: UpdateCampaignDto,
+  ): BulkSchedule | null {
+    if (existing.schedule.type !== 'bulk') return null;
+    const current = existing.schedule;
+    const next: BulkSchedule = {
+      ...current,
+      defaultTime: patch.scheduleDefaultTime ?? current.defaultTime,
+      skipWeekends: patch.skipWeekends ?? current.skipWeekends,
+      blackoutDates: patch.blackoutDates ?? current.blackoutDates,
+      startDate: patch.startDate ?? current.startDate,
+      endDate: patch.endDate ?? current.endDate,
+    };
+    const isSame = (Object.keys(next) as (keyof BulkSchedule)[]).every(
+      (k) => JSON.stringify(next[k]) === JSON.stringify(current[k]),
+    );
+    if (isSame) return null;
+    if (existing.status === 'active') {
+      throw new ConflictException(
+        'Pause the campaign to change its dates or time.',
+      );
+    }
+    if (next.endDate < next.startDate) {
+      throw new BadRequestException(
+        'The end date must not be before the start date.',
+      );
+    }
+    this.assertAtMostAYear(next);
+    return next;
+  }
+
+  /** Days the new dates leave out lose their empty posts. A written post there
+   *  stops the change: it would vanish from the builder unseen. */
+  private async clearDaysOutside(
+    existing: CampaignDto,
+    schedule: BulkSchedule,
+  ): Promise<void> {
+    const { startDate, endDate } = schedule;
+    const { schedule: before } = existing;
+    if (
+      before.type === 'bulk' &&
+      startDate <= before.startDate &&
+      endDate >= before.endDate
+    ) {
+      return;
+    }
+    const outside = (await this.loadSlots(existing.id)).filter(
+      (s) => s.date < startDate || s.date > endDate,
+    );
+    const kept = outside.filter(
+      (s) => s.slotStatus !== 'pending' || this.isSlotFilled(s.content),
+    );
+    if (kept.length > 0) {
+      const dates = [...new Set(kept.map((s) => s.date))].sort();
+      throw new ConflictException({
+        code: 'CAMPAIGN_DAYS_WRITTEN',
+        dates,
+        message:
+          dates.length === 1
+            ? 'A day outside the new dates has a post. Remove that day first.'
+            : `${dates.length} days outside the new dates have posts. Remove those days first.`,
+      });
+    }
+    await db
+      .delete(campaignDays)
+      .where(
+        and(
+          eq(campaignDays.campaignId, existing.id),
+          or(lt(campaignDays.date, startDate), gt(campaignDays.date, endDate)),
+        ),
+      );
+    if (outside.length === 0) return;
+    await db.delete(campaignSlotContent).where(
+      inArray(
+        campaignSlotContent.id,
+        outside.map((s) => s.id),
+      ),
+    );
+    await this.refreshChannelCache(existing.id);
+  }
+
+  /** Posts at the campaign's old time follow it to the new one; a post with
+   *  its own time, or one that already went out, keeps it. */
+  private async moveToNewTime(
+    id: string,
+    before: BulkSchedule,
+    after: BulkSchedule,
+  ): Promise<void> {
+    if (before.defaultTime === after.defaultTime) return;
+    const slots = await this.loadSlots(id);
+    const atNewTime = new Set(
+      slots
+        .filter((s) => s.time === after.defaultTime)
+        .map((s) => `${s.date}|${s.channelId}`),
+    );
+    const ids = slots
+      .filter(
+        (s) =>
+          s.time === before.defaultTime &&
+          s.slotStatus === 'pending' &&
+          !atNewTime.has(`${s.date}|${s.channelId}`),
+      )
+      .map((s) => s.id);
+    if (ids.length === 0) return;
+    await db
+      .update(campaignSlotContent)
+      .set({ time: after.defaultTime, updatedAt: new Date() })
+      .where(inArray(campaignSlotContent.id, ids));
+  }
+
+  /** Days that just became posting days: the synced posts, and an empty post
+   *  for every other channel, as a new campaign's days have. */
+  private async fillNewDays(id: string, dates: string[]): Promise<void> {
+    if (dates.length === 0) return;
+    await this.fillSyncedDays(id, dates);
+    const [row] = await db.select().from(campaigns).where(eq(campaigns.id, id));
+    if (!row || row.type !== 'bulk' || row.status === 'active') return;
+    const taken = new Set(
+      (await this.loadSlots(id)).map((s) => `${s.date}|${s.channelId}`),
+    );
+    await this.insertSlots(
+      row,
+      dates.flatMap((date) =>
+        (row.channelIds ?? [])
+          .filter((channelId) => !taken.has(`${date}|${channelId}`))
+          .map((channelId) => ({
+            date,
+            channelId,
+            content: this.emptyChannelDayContent('text', row.contentSource),
+          })),
+      ),
+    );
   }
 
   async remove(workspaceId: string, id: string): Promise<void> {
@@ -1571,18 +1709,110 @@ export class CampaignsService {
   }
 
   async addDay(workspaceId: string, id: string, date: string): Promise<CampaignDto> {
-    await this.getOne(workspaceId, id);
+    const campaign = await this.getOne(workspaceId, id);
+    const isNew = await this.openDay(campaign, date);
     await this.ensureDayRow(id, date);
-    await this.fillSyncedDays(id, [date]);
+    if (isNew) await this.fillNewDays(id, [date]);
+    else await this.fillSyncedDays(id, [date]);
+    await this.touch(id);
+    return this.assembleCampaign(id);
+  }
+
+  /** Copies the posts of `date` onto `target`, at their own times. */
+  async duplicateDay(
+    workspaceId: string,
+    id: string,
+    date: string,
+    target: string,
+  ): Promise<CampaignDto> {
+    const campaign = await this.getOne(workspaceId, id);
+    if (campaign.status === 'active') {
+      throw new ConflictException('Pause the campaign to add a day.');
+    }
+    const slots = await this.loadSlots(id);
+    const source = slots.filter((s) => s.date === date);
+    if (source.length === 0) {
+      throw new NotFoundException('This day has no posts to copy.');
+    }
+    if (slots.some((s) => s.date === target)) {
+      throw new ConflictException('That day already has posts.');
+    }
+    await this.openDay(campaign, target);
+    await this.ensureDayRow(id, target);
+    await db
+      .insert(campaignSlotContent)
+      .values(
+        source.map((s) => ({
+          campaignId: id,
+          date: target,
+          channelId: s.channelId,
+          time: s.time,
+          content: s.content,
+          syncOwn: s.syncOwn,
+        })),
+      )
+      .onConflictDoNothing();
+    await this.touch(id);
+    return this.assembleCampaign(id);
+  }
+
+  /** Makes `date` a day the campaign posts on. True when it was not one. */
+  private async openDay(campaign: CampaignDto, date: string): Promise<boolean> {
+    const { schedule } = campaign;
+    if (schedule.type !== 'bulk') return false;
+    if (postingDates(schedule).includes(date)) return false;
+    if (campaign.status === 'active') {
+      throw new ConflictException('Pause the campaign to add a day.');
+    }
+    const next = withPostingDay(schedule, date);
+    if (!next) {
+      throw new BadRequestException(
+        'This campaign skips weekends. Pick a weekday.',
+      );
+    }
+    this.assertAtMostAYear(next);
+    await db
+      .update(campaigns)
+      .set({ schedule: next })
+      .where(eq(campaigns.id, campaign.id));
+    return true;
+  }
+
+  private async touch(id: string): Promise<void> {
     await db
       .update(campaigns)
       .set({ updatedAt: new Date() })
       .where(eq(campaigns.id, id));
-    return this.assembleCampaign(id);
   }
 
   async removeDay(workspaceId: string, id: string, date: string): Promise<CampaignDto> {
-    await this.getOne(workspaceId, id);
+    const campaign = await this.getOne(workspaceId, id);
+    // Its queued posts would go out with nothing left here to stop them.
+    if (campaign.status === 'active') {
+      throw new ConflictException('Pause the campaign to remove a day.');
+    }
+    const hasGoneOut = (await this.loadSlots(id)).some(
+      (s) =>
+        s.date === date && ['publishing', 'published'].includes(s.slotStatus),
+    );
+    if (hasGoneOut) {
+      throw new ConflictException(
+        'Posts on this day have already gone out, so it stays.',
+      );
+    }
+    if (
+      campaign.schedule.type === 'bulk' &&
+      postingDates(campaign.schedule).includes(date)
+    ) {
+      const next = withoutPostingDay(campaign.schedule, date);
+      if (!next) {
+        throw new ConflictException('A campaign needs at least one day.');
+      }
+      await db
+        .update(campaigns)
+        .set({ schedule: next })
+        .where(eq(campaigns.id, id));
+    }
     await db
       .delete(campaignDays)
       .where(and(eq(campaignDays.campaignId, id), eq(campaignDays.date, date)));
@@ -1591,10 +1821,7 @@ export class CampaignsService {
       .where(
         and(eq(campaignSlotContent.campaignId, id), eq(campaignSlotContent.date, date)),
       );
-    await db
-      .update(campaigns)
-      .set({ updatedAt: new Date() })
-      .where(eq(campaigns.id, id));
+    await this.touch(id);
     await this.refreshChannelCache(id);
     return this.assembleCampaign(id);
   }

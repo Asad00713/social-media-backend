@@ -154,6 +154,15 @@ export class UpdateCampaignDto {
   @IsString({ each: true })
   blackoutDates?: string[];
 
+  /** Simple campaigns: the first and last day. */
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'startDate must be yyyy-MM-dd' })
+  startDate?: string;
+
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'endDate must be yyyy-MM-dd' })
+  endDate?: string;
+
   /**
    * The Library templates this campaign's days are written from.
    *
@@ -193,6 +202,12 @@ export class ListCampaignsQueryDto {
 
 export class AddDayDto {
   @IsDateString()
+  date: string;
+}
+
+export class DuplicateDayDto {
+  /** The day the copy goes on: one with no posts yet. */
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'date must be yyyy-MM-dd' })
   date: string;
 }
 

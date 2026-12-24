@@ -22,6 +22,7 @@ const CHANNEL_KEYS = [
   'threadParts',
   'poll',
   'platformSpecific',
+  'variationPick',
   'destination',
 ] as const satisfies readonly (keyof ChannelDayContentJson)[];
 
