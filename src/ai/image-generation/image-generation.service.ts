@@ -249,9 +249,16 @@ export class ImageGenerationService {
 
     const references = await this.loadReferences(urls);
     const plan = await this.plan(input, prompt, references.length);
-    const model = chooseModel(input.quality, plan.model);
     const aspect = plan.aspect;
     const size = IMAGE_SIZES[aspect];
+    const model = await this.affordableModel(
+      input,
+      chooseModel(input.quality, plan.model),
+      aspect,
+      references.length,
+    );
+    // The price of exactly what is sent below (model, size, references), so
+    // the charge can never be less than what was generated.
     const cost = imageGenerationCost(model, aspect, references.length);
 
     // BYOK workspaces are billed too: a Maestro BYOK key pays for the agent's
@@ -306,6 +313,37 @@ export class ImageGenerationService {
       { tokensRequired: cost },
     );
     return result;
+  }
+
+  /**
+   * The model to run, re-checked against the allowance now that the model,
+   * size and references are known (and before any Cloudflare call). An
+   * unaffordable dev falls back to klein unless the person asked for
+   * 'high'; then, and whenever even the pick is unaffordable, it refuses
+   * with the credits message.
+   */
+  private async affordableModel(
+    input: GenerateImageInput,
+    picked: ImageModelKey,
+    aspect: ImageAspect,
+    referenceCount: number,
+  ): Promise<ImageModelKey> {
+    const check = (model: ImageModelKey) =>
+      this.tokens.checkTokens(
+        input.workspaceId,
+        IMAGE_OPERATIONS[model],
+        imageGenerationCost(model, aspect, referenceCount),
+      );
+    const first = await check(picked);
+    if (first.hasAccess) return picked;
+    if (picked === 'dev' && input.quality !== 'high') {
+      const klein = await check('klein');
+      if (klein.hasAccess) return 'klein';
+    }
+    throw new GenerationRefusal(
+      'credits',
+      first.message ?? 'Not enough AI credits to make this image.',
+    );
   }
 
   /** The model prompt, model pick and aspect: enhanced, or exact. */

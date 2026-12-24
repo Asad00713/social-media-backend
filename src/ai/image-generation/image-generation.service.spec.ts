@@ -18,6 +18,8 @@ interface HarnessOpts {
   configured?: boolean;
   enhanced?: Partial<EnhancedPrompt>;
   hasCredits?: boolean;
+  /** A credit balance every check is measured against. */
+  balance?: number;
   kitColors?: string[];
   providerError?: ImageProviderError;
   meterError?: Error;
@@ -54,11 +56,20 @@ function harness(o: HarnessOpts = {}) {
     tokensRequired?: number;
   }> = [];
   const tokens = {
-    checkTokens: jest.fn().mockResolvedValue({
-      hasAccess: o.hasCredits ?? true,
-      message:
-        'Insufficient tokens. You need 300 tokens but only have 12 available.',
-    }),
+    checkTokens: jest.fn((_ws: string, _op: string, required: number) =>
+      Promise.resolve(
+        o.balance !== undefined
+          ? {
+              hasAccess: o.balance >= required,
+              message: `Insufficient tokens. You need ${required} tokens but only have ${o.balance} available.`,
+            }
+          : {
+              hasAccess: o.hasCredits ?? true,
+              message:
+                'Insufficient tokens. You need 300 tokens but only have 12 available.',
+            },
+      ),
+    ),
     executeWithTokens: jest.fn(
       async (
         _ws: string,
@@ -366,6 +377,51 @@ describe('ImageGenerationService: credits', () => {
       'image_generation_dev',
       870,
     );
+  });
+
+  it('auto: a dev pick the balance cannot cover falls back to klein', async () => {
+    const h = harness({ balance: 500, enhanced: { model: 'dev' } });
+    const out = await h.service.generate(base);
+    expect(out).toMatchObject({
+      ok: true,
+      image: { model: 'flux-2-klein-9b' },
+    });
+    expect(h.client.generate).toHaveBeenCalledWith(
+      expect.objectContaining({ model: 'klein' }),
+    );
+    // Charged what was generated: klein, not the dev price and not nothing.
+    expect(h.charges).toEqual([
+      expect.objectContaining({
+        operation: 'image_generation_klein',
+        tokensUsed: 300,
+        tokensRequired: 300,
+      }),
+    ]);
+  });
+
+  it("'high' with dev unaffordable refuses with the credits message, no Cloudflare call", async () => {
+    const h = harness({ balance: 500, enhanced: { model: 'dev' } });
+    const out = await h.service.generate({ ...base, quality: 'high' });
+    expect(out).toEqual({
+      ok: false,
+      code: 'credits',
+      message:
+        'Insufficient tokens. You need 870 tokens but only have 500 available.',
+    });
+    expect(h.client.generate).not.toHaveBeenCalled();
+    expect(h.charges).toHaveLength(0);
+  });
+
+  it('a 6-tile dev the balance covers is kept, and charged its 6 tiles', async () => {
+    const h = harness({
+      balance: 1296,
+      enhanced: { model: 'dev', aspect: 'landscape' },
+    });
+    await h.service.generate(base);
+    expect(h.charges[0]).toMatchObject({
+      operation: 'image_generation_dev',
+      tokensUsed: 1296,
+    });
   });
 
   it('out of credits: refused before the enhancer runs, naming the limit', async () => {
