@@ -45,7 +45,6 @@ import { InsightsModule } from '../insights/insights.module';
 // (ComposerModule / PlannerModule are imported below with the team-work tools).
 import { MaestroComposeDeps } from './tools/compose.deps';
 import { MaestroInboxActionServices } from './tools/inbox-actions.deps';
-import { WhatsAppTemplatesModule } from '../whatsapp-templates/whatsapp-templates.module';
 // Workspace, team, notifications, account, billing, integrations and help
 // tools (parity phase 5). None of these modules imports Maestro's chain.
 import { NotificationsModule } from '../notifications/notifications.module';
@@ -120,6 +119,11 @@ import { ComposerModule } from '../posts/composer/composer.module';
 import { PostCommentsModule } from '../post-comments/post-comments.module';
 import { PlannerModule } from '../planner/planner.module';
 import { MaestroCollabServices } from './tools/post-collab.shared';
+// Channel management, connect links, Discord inbox channels and WhatsApp
+// templates (parity phase 6). Neither module imports Maestro, so no cycle.
+import { AnalyticsModule } from '../channels/analytics/analytics.module';
+import { WhatsAppTemplatesModule } from '../whatsapp-templates/whatsapp-templates.module';
+import { MaestroChannelAdminServices } from './tools/channel-admin.shared';
 
 /**
  * Its own Redis client for the poll leases and the send limiter, like
@@ -207,8 +211,6 @@ const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
     HomeModule,
     FirstWeekModule,
     InsightsModule,
-    // The template picker behind whatsapp_template_send.
-    WhatsAppTemplatesModule,
     // Parity phase 5.
     NotificationsModule,
     NotificationPreferencesModule,
@@ -220,6 +222,10 @@ const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
     ComposerModule,
     PostCommentsModule,
     PlannerModule,
+    AnalyticsModule,
+    // whatsapp_templates, and the template picker behind
+    // whatsapp_template_send.
+    WhatsAppTemplatesModule,
   ],
   controllers: [MaestroController],
   providers: [
@@ -237,6 +243,7 @@ const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
     MaestroInboxActionServices,
     // The parity phase 5 tools' services, as one MaestroService dependency.
     MaestroAccountToolServices,
+    MaestroChannelAdminServices,
     MentionSearchService,
     MaestroKeyService,
     StrandedTurnSweeperService,

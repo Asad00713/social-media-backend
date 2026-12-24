@@ -60,6 +60,7 @@ function stubDeps() {
     // The inbox action tools are classified too.
     inboxActions: s,
     account: s,
+    channelAdmin: s,
   };
 }
 

@@ -225,6 +225,12 @@ import { YoutubeAuthorizationCheckScheduler } from './schedulers/youtube-authori
     LeadFormService,
     LeadCampaignService,
     LeadIntakeService,
+    // Maestro's channel tools call the services the REST routes call.
+    ChannelPauseService,
+    ChannelSettingsService,
+    ChannelDisconnectService,
+    ConnectLinksService,
+    YoutubeDataDeletionService,
   ],
 })
 export class ChannelsModule {}

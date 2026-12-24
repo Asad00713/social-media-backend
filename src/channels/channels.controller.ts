@@ -85,6 +85,7 @@ import {
   CreateDiscordChannelBodyDto,
 } from './dto/discord-browse.dto';
 import { UpdateDiscordInboxChannelsDto } from './dto/discord-inbox-channels.dto';
+import { purgeYoutubeData } from './lib/youtube-data-purge';
 import {
   InitiateOAuthDto,
   CreateChannelDto,
@@ -1395,45 +1396,16 @@ export class ChannelsController {
     @Param('workspaceId') workspaceId: string,
     @Param('channelId') channelId: string,
   ) {
-    const id = parseInt(channelId, 10);
-    const channel = await this.channelService.getChannelById(id, workspaceId);
-
-    if (channel.platform !== 'youtube') {
-      throw new BadRequestException('This channel is not a YouTube channel');
-    }
-
-    const summary = await this.youtubeDataDeletion.deleteAllYoutubeData(
-      id,
+    // One sequence with Maestro's purge: delete, revoke, deactivate LAST.
+    return purgeYoutubeData(
+      {
+        channels: this.channelService,
+        youtubeData: this.youtubeDataDeletion,
+        googleRevoke: this.googleRevoke,
+      },
       workspaceId,
+      parseInt(channelId, 10),
     );
-
-    try {
-      const accessToken = await this.channelService.getAccessToken(
-        id,
-        workspaceId,
-      );
-      await this.googleRevoke.revokeIfLastGoogleChannel(
-        id,
-        workspaceId,
-        'youtube',
-        accessToken,
-      );
-    } catch {
-      // Best effort — the data is already gone, which is what was requested.
-    }
-
-    // Deactivate LAST, after the revoke attempt has had a chance to read a
-    // still-valid access token. Stops InboxPollScheduler from re-ingesting
-    // the data just deleted and stops publishing from silently failing
-    // against a now-dead grant.
-    await this.youtubeDataDeletion.deactivateChannel(id, workspaceId);
-
-    return {
-      success: true,
-      message:
-        'Your YouTube inbox comments, metrics, and channel snapshots for this channel have been deleted. The channel has been deactivated to prevent re-ingestion — reconnect it if you want to resume using it.',
-      deleted: summary,
-    };
   }
 
   // ==========================================================================

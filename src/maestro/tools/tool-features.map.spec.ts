@@ -39,6 +39,7 @@ function stubDeps() {
     compose: s,
     inboxActions: s,
     account: s,
+    channelAdmin: s,
   };
 }
 
@@ -82,6 +83,15 @@ function featureSets(tool: AgentToolDefinition): ToolFeature[][] {
   ]);
 }
 
+/**
+ * Tools whose name says "inbox" but that read and send no inbox content, so
+ * they are not behind inbox:use — each for the reason given.
+ */
+const NOT_INBOX_READS: Record<string, string> = {
+  discord_inbox_channels:
+    'chooses which Discord channels feed the inbox; reads no messages, and its REST routes carry no inbox:use gate',
+};
+
 describe('TOOL_FEATURES', () => {
   it('every key is a real Maestro tool', () => {
     const names = allToolNames();
@@ -101,10 +111,11 @@ describe('TOOL_FEATURES', () => {
   it('every inbox and channel-message tool needs inbox:use, on every branch', () => {
     const messaging = allTools().filter(
       (t) =>
-        /conversation|inbox/.test(t.name) ||
-        /^(list|read|send|delete)_(discord|slack|telegram|whatsapp)_/.test(
-          t.name,
-        ),
+        !(t.name in NOT_INBOX_READS) &&
+        (/conversation|inbox/.test(t.name) ||
+          /^(list|read|send|delete)_(discord|slack|telegram|whatsapp)_/.test(
+            t.name,
+          )),
     );
     expect(messaging.length).toBeGreaterThan(10);
     // The inbox action tools (inline policies) are in the set too.

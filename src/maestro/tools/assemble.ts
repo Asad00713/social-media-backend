@@ -89,6 +89,11 @@ export interface AccountToolDeps {
   maestroSettings: MaestroSettingsDeps;
   help: HelpDeps;
 }
+import type { MaestroChannelAdminServices } from './channel-admin.shared';
+import { createChannelManageTools } from './channel-manage.tools';
+import { createConnectLinkTools } from './connect-link.tools';
+import { createDiscordInboxTools } from './discord-inbox.tools';
+import { createWhatsAppTemplateTools } from './whatsapp-templates.tools';
 
 /** Every service the Maestro tool factories close over. */
 export interface MaestroToolDeps {
@@ -130,6 +135,8 @@ export interface MaestroToolDeps {
   inboxActions?: InboxActionDeps;
   // Parity phase 5. The factories only close over these, so a stub works.
   account: AccountToolDeps;
+  /** Channel management, connect links, Discord inbox, WhatsApp templates. */
+  channelAdmin: MaestroChannelAdminServices;
 }
 
 export interface MaestroToolOptions {
@@ -231,5 +238,10 @@ export function assembleMaestroTools(
     ...createIntegrationsTools(d.account.integrations),
     ...createMaestroSettingsTools(d.account.maestroSettings),
     ...createHelpTools(d.account.help),
+    // Parity phase 6.
+    ...createChannelManageTools({ ...d.channelAdmin, channels: d.channels }),
+    ...createConnectLinkTools(d.channelAdmin),
+    ...createDiscordInboxTools({ channels: d.channels, discord: d.discord }),
+    ...createWhatsAppTemplateTools(d.channelAdmin),
   ];
 }
