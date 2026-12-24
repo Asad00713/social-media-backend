@@ -1,0 +1,141 @@
+// The bodies of launching, running and reading back a campaign.
+
+import { Type } from 'class-transformer';
+import {
+  IsBoolean,
+  IsIn,
+  IsInt,
+  IsISO8601,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  IsUUID,
+  Matches,
+  Max,
+  MaxLength,
+  Min,
+} from 'class-validator';
+import { RESULT_TABS, type ResultTab } from '../report.queries';
+import { MessageRulesDto } from './message.dto';
+import { IsNested, Tidy } from './validators';
+
+export class LaunchDto {
+  /** The number the user read and confirmed. */
+  @IsInt()
+  @Min(1)
+  people!: number;
+
+  /** `updatedAt` of the campaign they read: a later change is asked again. */
+  @IsISO8601()
+  updatedAt!: string;
+
+  /** "Start now anyway", in quiet hours. */
+  @IsOptional()
+  @IsBoolean()
+  startNow?: boolean;
+
+  /** Leave out whoever would get it after the offer ends. */
+  @IsOptional()
+  @IsBoolean()
+  leaveOutLate?: boolean;
+}
+
+export class ResumeDto {
+  /** Needed while nobody has got it yet: the number the user confirmed. */
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  people?: number;
+
+  @IsOptional()
+  @IsBoolean()
+  leaveOutLate?: boolean;
+}
+
+export class ChangeRestDto {
+  @IsUUID()
+  templateId!: string;
+
+  @IsNested()
+  @Type(() => MessageRulesDto)
+  rules!: MessageRulesDto;
+}
+
+export class AskApprovalDto {
+  @IsOptional()
+  @Tidy()
+  @IsString()
+  @MaxLength(500)
+  note?: string;
+
+  /** Left out: any Owner or Admin. */
+  @IsOptional()
+  @IsUUID()
+  approverId?: string;
+}
+
+export class SendBackDto {
+  @Tidy()
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(500)
+  note!: string;
+}
+
+export class TestMessageDto {
+  @Matches(/^\+[\d\s().-]{6,24}$/)
+  to!: string;
+
+  /** The person whose name fills the blanks. */
+  @IsOptional()
+  @IsUUID()
+  contactId?: string;
+}
+
+export class ResultsQueryDto {
+  @IsIn(RESULT_TABS)
+  tab: ResultTab = 'all';
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  q?: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(10_000)
+  offset: number = 0;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  limit: number = 50;
+}
+
+export class ResultsCsvQueryDto {
+  @IsIn(RESULT_TABS)
+  tab: ResultTab = 'all';
+}
+
+export class TagResultsDto {
+  @IsIn(RESULT_TABS)
+  tab!: ResultTab;
+
+  @Tidy()
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(40)
+  tag!: string;
+}
+
+export class SetOffersDto {
+  @IsBoolean()
+  isOn!: boolean;
+}
+
+export class AnswerStopDto {
+  @IsIn(['stop', 'keep'])
+  answer!: 'stop' | 'keep';
+}

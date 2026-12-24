@@ -22,9 +22,15 @@ import { RequiresFeature } from '../billing/plan/requires-feature.decorator';
 import { CampaignsLaunchGuard } from '../campaigns/campaigns-launch';
 import { WhatsAppLaunchGuard } from '../channels/whatsapp-launch';
 import { TemplateValidationFilter } from '../whatsapp-templates/whatsapp-template-errors';
+import { CurrentWorkspaceRole } from '../workspace-members/current-workspace-role.decorator';
 import { RequireCapability } from '../workspace-members/require-capability.decorator';
+import {
+  roleCan,
+  type WorkspaceRole,
+} from '../workspace-members/role-capabilities';
 import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
 import { CampaignAudienceService } from './campaign-audience.service';
+import type { Editor } from './campaign.repository';
 import {
   CreateWhatsAppCampaignDto,
   UpdateWhatsAppCampaignDto,
@@ -48,6 +54,14 @@ import { WhatsAppCampaignsService } from './whatsapp-campaigns.service';
 interface AuthUser {
   userId: string;
 }
+
+type CallerRole = WorkspaceRole | 'SUPER_ADMIN' | undefined;
+
+const editorOf = (role: CallerRole): Editor => ({
+  canBroadcast:
+    role === 'SUPER_ADMIN' ||
+    (role !== undefined && roleCan(role, 'campaigns:broadcast')),
+});
 
 /**
  * WhatsApp campaigns: preparing one. Both tester gates must be open for the
@@ -109,12 +123,21 @@ export class WhatsAppCampaignsController {
 
   @Patch(':id')
   @RequireCapability('posts:draft')
-  update(
+  async update(
     @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
     @Param('id', ParseUUIDPipe) id: string,
+    @CurrentWorkspaceRole() role: CallerRole,
     @Body() dto: UpdateWhatsAppCampaignDto,
   ): Promise<WhatsAppCampaignDto> {
-    return this.campaigns.update(workspaceId, id, dto);
+    const saved = await this.campaigns.update(
+      workspaceId,
+      id,
+      dto,
+      editorOf(role),
+    );
+    return dto.channelId !== undefined || dto.skipRecentDays !== undefined
+      ? this.recounted(workspaceId, saved)
+      : saved;
   }
 
   @Delete(':id')
@@ -139,15 +162,29 @@ export class WhatsAppCampaignsController {
 
   @Put(':id/message')
   @RequireCapability('posts:draft')
-  setMessage(
+  async setMessage(
     @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
     @Param('id', ParseUUIDPipe) id: string,
+    @CurrentWorkspaceRole() role: CallerRole,
     @Body() dto: SetMessageDto,
   ): Promise<WhatsAppCampaignDto> {
-    return this.campaigns.setMessage(workspaceId, id, {
-      templateId: dto.templateId,
-      rules: toMessageRules(dto.rules),
-    });
+    const saved = await this.campaigns.setMessage(
+      workspaceId,
+      id,
+      { templateId: dto.templateId, rules: toMessageRules(dto.rules) },
+      editorOf(role),
+    );
+    return this.recounted(workspaceId, saved);
+  }
+
+  /** The number, the days and the kind of message decide who gets it. */
+  private async recounted(
+    workspaceId: string,
+    saved: WhatsAppCampaignDto,
+  ): Promise<WhatsAppCampaignDto> {
+    if (saved.status !== 'scheduled') return saved;
+    await this.audience.changed(workspaceId, saved.id);
+    return this.campaigns.get(workspaceId, saved.id);
   }
 
   @Patch(':id/lists')
@@ -155,9 +192,10 @@ export class WhatsAppCampaignsController {
   changeLists(
     @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
     @Param('id', ParseUUIDPipe) id: string,
+    @CurrentWorkspaceRole() role: CallerRole,
     @Body() dto: ChangeListsDto,
   ): Promise<CampaignSummaryDto> {
-    return this.audience.changeLists(workspaceId, id, dto);
+    return this.audience.changeLists(workspaceId, id, dto, editorOf(role));
   }
 
   /** How many people a choice holds, before it is added. */
@@ -214,8 +252,15 @@ export class WhatsAppCampaignsController {
     @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentUser() user: AuthUser,
+    @CurrentWorkspaceRole() role: CallerRole,
     @Body() dto: ConfirmOptInDto,
   ): Promise<CampaignSummaryDto> {
-    return this.audience.confirmOptIn(workspaceId, user.userId, id, dto.token);
+    return this.audience.confirmOptIn(
+      workspaceId,
+      user.userId,
+      id,
+      dto.token,
+      editorOf(role),
+    );
   }
 }

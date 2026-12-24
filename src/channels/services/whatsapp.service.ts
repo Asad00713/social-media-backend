@@ -33,6 +33,21 @@ export const TEMPLATE_LIST_FIELDS_PHASE1 =
 const TEMPLATE_LIST_SUMMARY =
   'summary=total_count,message_template_count,message_template_limit';
 
+/** A campaign send with no answer by then may still arrive: it is checked. */
+const CAMPAIGN_CALL_TIMEOUT_MS = 30_000;
+
+export interface CampaignTemplateSend {
+  /** Digits only. */
+  to: string;
+  name: string;
+  language: string;
+  components: Record<string, unknown>[];
+  /** Marketing goes through Meta's Marketing Messages API. */
+  isMarketing: boolean;
+  /** Comes back on every receipt of this message. */
+  tag?: string;
+}
+
 /** Hard cap on one `smb_app_data` call; under the 5-min sync claim stale window. */
 const SMB_APP_DATA_TIMEOUT_MS = 60_000;
 
@@ -826,5 +841,155 @@ export class WhatsAppService {
     const waId =
       typeof rawWaId === 'string' && /^\d+$/.test(rawWaId) ? rawWaId : null;
     return { messageId: data?.messages?.[0]?.id ?? '', waId };
+  }
+
+  /**
+   * One message of a campaign. `messageId` is null when Meta said yes without
+   * an id (or its answer was cut off): the caller waits for the receipt.
+   */
+  async sendCampaignTemplate(
+    accessToken: string,
+    phoneNumberId: string,
+    i: CampaignTemplateSend,
+  ): Promise<{
+    messageId: string | null;
+    waId: string | null;
+    isHeld: boolean;
+  }> {
+    const edge = i.isMarketing ? 'marketing_messages' : 'messages';
+    const res = await this.graphFetch(
+      `${whatsappGraphBase()}/${phoneNumberId}/${edge}`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          recipient_type: 'individual',
+          to: i.to,
+          type: 'template',
+          template: {
+            name: i.name,
+            language: { code: i.language },
+            ...(i.components.length ? { components: i.components } : {}),
+          },
+          ...(i.tag ? { biz_opaque_callback_data: i.tag } : {}),
+        }),
+        signal: AbortSignal.timeout(CAMPAIGN_CALL_TIMEOUT_MS),
+      },
+    );
+    const data = (await this.graphJson(res)) as {
+      contacts?: { wa_id?: unknown }[];
+      messages?: { id?: unknown; message_status?: unknown }[];
+    } | null;
+    if (!res.ok) {
+      throw metaGraphErrorFrom(
+        res.status,
+        data,
+        `WhatsApp campaign send failed (${res.status})`,
+      );
+    }
+    const waId = data?.contacts?.[0]?.wa_id;
+    const message = data?.messages?.[0];
+    return {
+      messageId:
+        typeof message?.id === 'string' && message.id ? message.id : null,
+      waId: typeof waId === 'string' && /^\d+$/.test(waId) ? waId : null,
+      isHeld: message?.message_status === 'held_for_quality_assessment',
+    };
+  }
+
+  /**
+   * The business portfolio that owns the account (accounts of one portfolio
+   * share its daily limit), and whether a payment method is on it. Each is
+   * null when Meta doesn't tell this app.
+   */
+  async getWabaOwner(
+    accessToken: string,
+    wabaId: string,
+  ): Promise<{ businessId: string | null; hasFunding: boolean | null }> {
+    // Apart: one field this app may not read fails the whole call.
+    const read = async (field: string): Promise<unknown> => {
+      try {
+        const res = await this.graphFetch(
+          `${whatsappGraphBase()}/${wabaId}?fields=${field}`,
+          {
+            headers: { Authorization: `Bearer ${accessToken}` },
+            signal: AbortSignal.timeout(CAMPAIGN_CALL_TIMEOUT_MS),
+          },
+        );
+        const data = (await this.graphJson(res)) as Record<string, unknown>;
+        return res.ok ? data?.[field] : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    const [owner, funding] = await Promise.all([
+      read('owner_business_info'),
+      read('primary_funding_id'),
+    ]);
+    const id = (owner as { id?: unknown } | undefined)?.id;
+    return {
+      businessId: typeof id === 'string' && id ? id : null,
+      // A missing field reads the same as "none", so only a yes is trusted.
+      hasFunding:
+        typeof funding === 'string' && funding !== '' && funding !== '0'
+          ? true
+          : null,
+    };
+  }
+
+  /**
+   * Link clicks of one template between two moments, or null when Meta has
+   * none to tell (insights are off, or the region has no click data).
+   */
+  async getTemplateClicks(
+    accessToken: string,
+    wabaId: string,
+    i: { metaTemplateId: string; from: Date; to: Date },
+  ): Promise<number | null> {
+    const seconds = (d: Date) => Math.floor(d.getTime() / 1000);
+    const query = new URLSearchParams({
+      start: String(seconds(i.from)),
+      end: String(seconds(i.to)),
+      granularity: 'DAILY',
+      metric_types: '["CLICKED"]',
+      template_ids: `[${i.metaTemplateId}]`,
+    });
+    const read = async (product: string): Promise<number | null> => {
+      const res = await this.graphFetch(
+        `${whatsappGraphBase()}/${wabaId}/template_analytics?${query.toString()}&product_type=${product}`,
+        {
+          headers: { Authorization: `Bearer ${accessToken}` },
+          signal: AbortSignal.timeout(CAMPAIGN_CALL_TIMEOUT_MS),
+        },
+      );
+      const data = (await this.graphJson(res)) as {
+        data?: {
+          data_points?: { clicked?: { type?: string; count?: number }[] }[];
+        }[];
+      };
+      if (!res.ok) return null;
+      const clicked = (data.data ?? [])
+        .flatMap((d) => d.data_points ?? [])
+        .flatMap((p) => p.clicked ?? [])
+        // Quick replies are answers, not link clicks.
+        .filter((c) => c.type?.startsWith('url_button'));
+      return clicked.length === 0
+        ? null
+        : clicked
+            .filter((c) => c.type === 'url_button')
+            .reduce((n, c) => n + (c.count ?? 0), 0);
+    };
+    const found = await Promise.all(
+      ['CLOUD_API', 'MARKETING_MESSAGES_LITE_API'].map((p) =>
+        read(p).catch(() => null),
+      ),
+    );
+    return found.every((n) => n === null)
+      ? null
+      : found.reduce<number>((sum, n) => sum + (n ?? 0), 0);
   }
 }

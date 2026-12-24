@@ -14,6 +14,7 @@ import type {
   AudienceMode,
   EarlierGroup,
 } from '../drizzle/schema/whatsapp-campaigns.schema';
+import type { WhatsAppMessageTemplate } from '../drizzle/schema/whatsapp-templates.schema';
 import { guardedDb } from '../inbox/contacts/contact-errors';
 import { toCsv } from '../inbox/contacts/lib/contacts-csv';
 import type { MessagingHealthDto } from '../inbox/whatsapp-new-message/new-message.types';
@@ -38,8 +39,9 @@ import { campaignError } from './campaign-errors';
 import {
   loadCampaign,
   loadMessages,
-  lockDraft,
+  lockEditable,
   touch,
+  type Editor,
   type LoadedCampaign,
 } from './campaign.repository';
 import {
@@ -150,8 +152,10 @@ const optInTokenOf = (
         .update(`${channelId}:${keys.join(',')}`)
         .digest('hex');
 
-interface Loaded extends LoadedCampaign {
+export interface LoadedAudience extends LoadedCampaign {
   category: 'MARKETING' | 'UTILITY';
+  template: WhatsAppMessageTemplate | null;
+  messageId: string | null;
   rules: MessageRules;
   audience: SortedAudience;
 }
@@ -196,6 +200,7 @@ export class CampaignAudienceService {
     workspaceId: string,
     id: string,
     i: { add: ListChoice[]; remove: ListChoice[] },
+    by?: Editor,
   ): Promise<CampaignSummaryDto> {
     const added = toRows(i.add);
     if (i.add.some((c) => c.kind === 'contact' && !c.contactIds?.length)) {
@@ -203,7 +208,7 @@ export class CampaignAudienceService {
     }
     await this.guarded('lists', workspaceId, () =>
       this.db.transaction(async (tx) => {
-        await lockDraft(tx, workspaceId, id);
+        await lockEditable(tx, workspaceId, id, by);
         await this.assertLists(tx, workspaceId, id, added);
         for (const c of i.remove) {
           if (c.kind === 'contact' && c.contactIds === undefined) {
@@ -237,7 +242,7 @@ export class CampaignAudienceService {
         await touch(tx, id);
       }),
     );
-    return this.summary(workspaceId, id);
+    return this.changed(workspaceId, id);
   }
 
   async summary(
@@ -263,15 +268,20 @@ export class CampaignAudienceService {
     const asked = isLater && wa.startAt! > now ? wa.startAt! : now;
     const startAt = openStart(asked, zone, wa.quietHours);
 
-    const [health, use] = await Promise.all([
-      this.health(workspaceId, wa.channelId),
-      this.guarded('limit', workspaceId, () =>
-        loadLimitUse(this.db, { wabaId: wa.wabaId, campaignId: id, startAt }),
-      ),
-    ]);
+    const health = await this.health(workspaceId, wa.channelId);
     const limit = health?.limit ?? null;
     const isKnown =
       limit !== null && (limit.isUnlimited || limit.perDay !== null);
+    const { sharing, ...use } = await this.guarded('limit', workspaceId, () =>
+      loadLimitUse(this.db, {
+        workspaceId,
+        wabaId: wa.wabaId,
+        campaignId: id,
+        startAt,
+        perDay: limit?.perDay ?? null,
+        timeZone: zone,
+      }),
+    );
 
     return {
       lists,
@@ -287,6 +297,7 @@ export class CampaignAudienceService {
             ),
       quality: health?.quality.level ?? 'unknown',
       limit: { isKnown, perDay: limit?.perDay ?? null },
+      sharesLimitWith: sharing,
       plan:
         isKnown && people > 0
           ? planDays({
@@ -368,10 +379,11 @@ export class CampaignAudienceService {
     userId: string,
     id: string,
     token: string,
+    by?: Editor,
   ): Promise<CampaignSummaryDto> {
     await this.guarded('optIn', workspaceId, () =>
       this.db.transaction(async (tx) => {
-        await lockDraft(tx, workspaceId, id);
+        await lockEditable(tx, workspaceId, id, by);
         const { wa, audience } = await this.load(tx, workspaceId, id);
         if (wa.channelId === null) throw campaignError('NUMBER_NOT_FOUND');
         const keys = noOptInKeys(audience);
@@ -386,14 +398,29 @@ export class CampaignAudienceService {
           ON CONFLICT (channel_id, contact_key) DO NOTHING`);
       }),
     );
-    return this.summary(workspaceId, id);
+    return this.changed(workspaceId, id);
   }
 
-  private async load(
+  /** Other campaigns plan around how many a scheduled one goes to. */
+  /** After any edit: a scheduled campaign plans for the people it has now. */
+  async changed(workspaceId: string, id: string): Promise<CampaignSummaryDto> {
+    const summary = await this.summary(workspaceId, id);
+    await this.guarded('planned', workspaceId, () =>
+      this.db.execute(sql`
+        UPDATE whatsapp_campaigns w SET planned_people = ${summary.audience.people}::int
+          FROM campaigns c
+         WHERE w.campaign_id = ${id}::uuid AND c.id = w.campaign_id
+           AND c.status = 'scheduled'`),
+    );
+    return summary;
+  }
+
+  /** The campaign with its people as they are now, sorted into who gets it. */
+  async load(
     db: DbType | Tx,
     workspaceId: string,
     id: string,
-  ): Promise<Loaded> {
+  ): Promise<LoadedAudience> {
     const row = await loadCampaign(db, workspaceId, id);
     const [first] = await loadMessages(db, id);
     // Without a template yet, the stricter and dearer kind is assumed.
@@ -409,6 +436,8 @@ export class CampaignAudienceService {
     return {
       ...row,
       category,
+      template: first?.template ?? null,
+      messageId: first?.message.id ?? null,
       rules: first?.message.rules ?? { blanks: [] },
       audience: sortAudience(people, { isMarketing: category === 'MARKETING' }),
     };

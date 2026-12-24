@@ -133,10 +133,13 @@ export class ConversationSyncService {
     threadKey: string,
     intent: SyncIntent = { kind: 'refresh' },
     now: Date = new Date(),
+    /** Many chats at once: the caller tells open screens itself, one time. */
+    opts: { isQuiet?: boolean } = {},
   ): Promise<SyncResult> {
     const outcome = await this.db.transaction((tx) =>
       this.syncInTx(tx, workspaceId, threadKey, intent, now),
     );
+    if (opts.isQuiet) return outcome.result;
     if (outcome.removedId !== null) {
       this.realtime.conversationRemoved(workspaceId, outcome.removedId);
       this.realtime.countsChanged(workspaceId);

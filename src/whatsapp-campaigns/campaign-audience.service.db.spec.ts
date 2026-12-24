@@ -356,6 +356,10 @@ describeInboxDb('CampaignAudienceService (real Postgres)', () => {
       await seedSent(w, other, [
         { phone: '+923009999993', state: 'waiting', plannedOn: day(1) },
       ]);
+      await w.client.query(
+        `UPDATE campaigns SET status = 'active' WHERE id = $1`,
+        [other],
+      );
       await change(w, id, [tag('VIP')]);
       await w.campaigns.update(w.workspaceId, id, { sendMode: 'now' });
 

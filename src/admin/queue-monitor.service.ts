@@ -69,6 +69,9 @@ export const QUEUE_PURPOSE: Record<string, string> = {
   [QUEUES.MAESTRO_BRIDGE]: 'Relays Maestro assistant messages across channels',
   [QUEUES.WHATSAPP_COEXISTENCE]:
     'Starts the one-time WhatsApp Business app contacts and history sync',
+  [QUEUES.WHATSAPP_CAMPAIGN]: 'Sends WhatsApp campaigns, one job per number',
+  [QUEUES.WHATSAPP_CAMPAIGN_SIGNALS]:
+    'Reads receipts and replies for WhatsApp campaigns',
 };
 
 @Injectable()
@@ -101,6 +104,9 @@ export class QueueMonitorService {
     @InjectQueue(QUEUES.WHATSAPP_HISTORY) whatsappHistory: Queue,
     @InjectQueue(QUEUES.MAESTRO_BRIDGE) maestroBridge: Queue,
     @InjectQueue(QUEUES.WHATSAPP_COEXISTENCE) whatsappCoexistence: Queue,
+    @InjectQueue(QUEUES.WHATSAPP_CAMPAIGN) whatsappCampaign: Queue,
+    @InjectQueue(QUEUES.WHATSAPP_CAMPAIGN_SIGNALS)
+    whatsappCampaignSignals: Queue,
   ) {
     this.queues = {
       [QUEUES.POST_PUBLISHING]: postPublishing,
@@ -119,6 +125,8 @@ export class QueueMonitorService {
       [QUEUES.WHATSAPP_HISTORY]: whatsappHistory,
       [QUEUES.MAESTRO_BRIDGE]: maestroBridge,
       [QUEUES.WHATSAPP_COEXISTENCE]: whatsappCoexistence,
+      [QUEUES.WHATSAPP_CAMPAIGN]: whatsappCampaign,
+      [QUEUES.WHATSAPP_CAMPAIGN_SIGNALS]: whatsappCampaignSignals,
     };
   }
 

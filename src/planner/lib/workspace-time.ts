@@ -55,7 +55,7 @@ export function zonedClock(at: Date, timeZone: string): ZonedClock {
 
 /** The workspace's IANA zone, UTC when the stored text is not a valid zone. */
 export async function loadWorkspaceTimezone(
-  db: DbType,
+  db: Pick<DbType, 'select'>,
   workspaceId: string,
 ): Promise<string> {
   const rows = await db

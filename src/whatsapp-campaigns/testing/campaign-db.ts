@@ -16,16 +16,6 @@ import { WabaResolver } from '../../whatsapp-templates/waba-resolver.service';
 import { CampaignAudienceService } from '../campaign-audience.service';
 import { WhatsAppCampaignsService } from '../whatsapp-campaigns.service';
 
-const MIGRATIONS = [
-  '0109_whatsapp_templates_lifecycle.sql',
-  '0113_whatsapp_contacts.sql',
-  '0114_whatsapp_contact_consents.sql',
-  '0116_contacts.sql',
-  '0117_contact_suppressions.sql',
-  '0119_campaign_sync.sql',
-  '0120_whatsapp_campaigns.sql',
-];
-
 export const WABA = 'waba-1';
 
 const asType = <T>(impl: object): T => impl as unknown as T;
@@ -68,7 +58,7 @@ export function withCampaignDb(fn: (w: World) => Promise<void>): Promise<void> {
     };
     w.audience = new CampaignAudienceService(db, healthOf(w));
     await fn(w);
-  }, MIGRATIONS);
+  });
 }
 
 function healthOf(w: World): WhatsAppNewMessageService {
@@ -84,7 +74,7 @@ function healthOf(w: World): WhatsAppNewMessageService {
 }
 
 /** The live channels of a workspace, read from the real table. */
-function channelsOf(client: PoolClient): ChannelService {
+export function channelsOf(client: PoolClient): ChannelService {
   return asType<ChannelService>({
     getWorkspaceChannels: async (
       workspaceId: string,
@@ -93,19 +83,22 @@ function channelsOf(client: PoolClient): ChannelService {
       const r = await client.query<{
         id: string;
         account_name: string;
+        platform_account_id: string;
         metadata: Record<string, unknown>;
       }>(
-        `SELECT id, account_name, metadata FROM social_media_channels
+        `SELECT id, account_name, platform_account_id, metadata FROM social_media_channels
           WHERE workspace_id = $1 AND platform = $2 AND is_active ORDER BY id`,
         [workspaceId, q.platform],
       );
       return r.rows.map((c) => ({
         id: Number(c.id),
         accountName: c.account_name,
+        platformAccountId: c.platform_account_id,
         nickname: null,
         metadata: c.metadata,
       }));
     },
+    getAccessToken: () => Promise.resolve('token'),
   });
 }
 

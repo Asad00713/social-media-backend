@@ -55,6 +55,7 @@ import { CommentActionsService } from './conversations/services/comment-actions.
 import { ContactsReadService } from './contacts/contacts-read.service';
 import { ContactImportsService } from './contacts/contact-imports.service';
 import { KnownPeopleSyncService } from './contacts/known-people-sync.service';
+import { WhatsAppCampaignMessagesService } from './services/whatsapp-campaign-messages.service';
 import { WhatsAppDeliveryStatusService } from './services/whatsapp-delivery-status.service';
 import { InboxReactionsService } from './services/inbox-reactions.service';
 import { InboxPollProcessor } from './processors/inbox-poll.processor';
@@ -130,6 +131,7 @@ import { BillingModule } from '../billing/billing.module';
       { name: QUEUES.INBOX_LATER },
       { name: QUEUES.INBOX_RESYNC },
       { name: QUEUES.META_DM_MEDIA },
+      { name: QUEUES.WHATSAPP_CAMPAIGN_SIGNALS },
     ),
   ],
   controllers: [
@@ -188,6 +190,7 @@ import { BillingModule } from '../billing/billing.module';
     ContactImportsService,
     KnownPeopleSyncService,
     WhatsAppDeliveryStatusService,
+    WhatsAppCampaignMessagesService,
     InboxReactionsService,
     WhatsAppIngestProcessor,
     WhatsAppHistoryProcessor,
@@ -219,8 +222,8 @@ import { BillingModule } from '../billing/billing.module';
     // Maestro's inbox action tools call the same services as these routes.
     InboxSettingsService,
     CommentActionsService,
-    WhatsAppNewMessageService,
     ContactsService,
+    WhatsAppCampaignMessagesService,
     ContactsReadService,
   ],
 })

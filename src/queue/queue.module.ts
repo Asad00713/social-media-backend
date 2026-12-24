@@ -40,6 +40,10 @@ export const QUEUES = {
   WHATSAPP_COEXISTENCE: 'whatsapp-coexistence',
   // Messenger / Instagram DM files copied off Meta's expiring CDN to R2.
   META_DM_MEDIA: 'meta-dm-media',
+  // WhatsApp campaigns: one sending job per number.
+  WHATSAPP_CAMPAIGN: 'whatsapp-campaign',
+  // What Meta tells us about them, apart so a long send never holds it up.
+  WHATSAPP_CAMPAIGN_SIGNALS: 'whatsapp-campaign-signals',
 } as const;
 
 @Module({
@@ -108,6 +112,8 @@ export const QUEUES = {
       { name: QUEUES.MARKETING_SYNC },
       { name: QUEUES.WHATSAPP_COEXISTENCE },
       { name: QUEUES.META_DM_MEDIA },
+      { name: QUEUES.WHATSAPP_CAMPAIGN },
+      { name: QUEUES.WHATSAPP_CAMPAIGN_SIGNALS },
     ),
   ],
   providers: [RateLimiterService, WorkerDrainService],

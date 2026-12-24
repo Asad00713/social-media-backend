@@ -49,6 +49,10 @@ import {
   type WhatsAppChange,
 } from './services/whatsapp-coexistence-webhook.util';
 import { InboxService } from '../inbox/inbox.service';
+import {
+  campaignSignalKeys,
+  hasCampaignSignals,
+} from '../whatsapp-campaigns/lib/campaign-signals';
 import { TemplateWebhooksService } from '../whatsapp-templates/template-webhooks.service';
 import { WhatsAppDeliveryStatusService } from '../inbox/services/whatsapp-delivery-status.service';
 import {
@@ -105,6 +109,8 @@ export class WebhooksController {
     private readonly whatsappIngestQueue: Queue,
     @InjectQueue(QUEUES.WHATSAPP_HISTORY)
     private readonly whatsappHistoryQueue: Queue,
+    @InjectQueue(QUEUES.WHATSAPP_CAMPAIGN_SIGNALS)
+    private readonly campaignSignalsQueue: Queue,
     @InjectQueue(QUEUES.MAESTRO_BRIDGE)
     private readonly maestroBridgeQueue: Queue,
     // WhatsAppTemplatesModule -> ChannelsModule -> (forwardRef) InboxModule,
@@ -291,6 +297,7 @@ export class WebhooksController {
     // Ingest first: once the ACK is out, Meta will not resend, so the
     // enqueue must not wait behind template DB work that may stall.
     await this.enqueueWhatsAppChanges(req.body);
+    await this.enqueueCampaignSignals(req.body);
     // Then the template fields; one payload can carry several fields, so this
     // never throws (spec 5.12).
     await this.applyWhatsAppTemplateUpdates(req.body);
@@ -299,6 +306,32 @@ export class WebhooksController {
     // updates, and no branch above returns for them, so a statuses-only
     // payload always gets here. Never throws.
     await this.applyWhatsAppDeliveryStatuses(req.body);
+  }
+
+  /**
+   * Receipts, replies and limits, for WhatsApp campaigns. Only through the
+   * queue: that module imports this one. Never throws.
+   */
+  private async enqueueCampaignSignals(payload: unknown): Promise<void> {
+    try {
+      if (!hasCampaignSignals(payload)) return;
+      await this.campaignSignalsQueue.add(
+        'webhook',
+        { payload },
+        {
+          // About ten minutes: Meta sends a receipt only once.
+          attempts: 8,
+          backoff: { type: 'exponential', delay: 5000 },
+          removeOnComplete: true,
+          removeOnFail: 100,
+          ...whatsappChangeDedup('campaigns', campaignSignalKeys(payload)),
+        },
+      );
+    } catch (err) {
+      this.logger.error(
+        `WhatsApp campaign signals enqueue failed: ${err instanceof Error ? err.name : typeof err}`,
+      );
+    }
   }
 
   /**

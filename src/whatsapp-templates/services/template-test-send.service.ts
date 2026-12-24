@@ -20,6 +20,7 @@ import type { WhatsAppMessageTemplate } from '../../drizzle/schema/whatsapp-temp
 import { workspace } from '../../drizzle/schema/workspace.schema';
 import { TemplateImageService } from '../../media/template-image.service';
 import { usableZone } from '../../email/links/format-when';
+import { noteTemplateSent } from '../../whatsapp-campaigns/send-ledger';
 import type { TestSendDto } from '../dto/test-send.dto';
 import { sendErrorMetaOf, sendErrorOf } from '../lib/send-errors';
 import { formatTemplateDate } from '../lib/template-dates';
@@ -196,6 +197,7 @@ export class TemplateTestSendService {
         row.language,
         compiled.components,
       ));
+      await noteTemplateSent(this.db, row.wabaId, toWaId);
     } catch (err) {
       failure = await this.sendFailure(err, workspaceId, row, to, toWaId);
     }

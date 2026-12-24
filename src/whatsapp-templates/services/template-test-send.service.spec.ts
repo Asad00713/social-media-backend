@@ -1,3 +1,4 @@
+import { whatsappSendLedger } from '../../drizzle/schema/whatsapp-campaigns.schema';
 import { HttpException } from '@nestjs/common';
 import {
   MetaGraphError,
@@ -176,7 +177,8 @@ describe('TemplateTestSendService', () => {
     expect(JSON.stringify(events.record.mock.calls)).not.toContain(
       '2133734253',
     );
-    expect(db.insert).not.toHaveBeenCalled();
+    // Only the count for Meta's daily limit.
+    expect(db.insert.mock.calls).toEqual([[whatsappSendLedger]]);
     expect(mockFetchCalls.n + mockUndiciCalls.n).toBe(0);
   });
 

@@ -50,6 +50,7 @@ describe('WebhooksController — Meta DM attachments', () => {
       QUEUES.TELEGRAM_INGEST,
       QUEUES.WHATSAPP_INGEST,
       QUEUES.WHATSAPP_HISTORY,
+      QUEUES.WHATSAPP_CAMPAIGN_SIGNALS,
       QUEUES.MAESTRO_BRIDGE,
     ];
     const moduleRef = await Test.createTestingModule({

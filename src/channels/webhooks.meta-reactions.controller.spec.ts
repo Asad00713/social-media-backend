@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-return, @typescript-eslint/unbound-method -- test doubles are loosely typed */
+/* eslint-disable @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-return -- test doubles are loosely typed */
 
 import { Test } from '@nestjs/testing';
 import { getQueueToken } from '@nestjs/bullmq';
@@ -80,6 +80,7 @@ describe('WebhooksController — Meta reactions', () => {
       QUEUES.TELEGRAM_INGEST,
       QUEUES.WHATSAPP_INGEST,
       QUEUES.WHATSAPP_HISTORY,
+      QUEUES.WHATSAPP_CAMPAIGN_SIGNALS,
       QUEUES.MAESTRO_BRIDGE,
     ];
     const moduleRef = await Test.createTestingModule({

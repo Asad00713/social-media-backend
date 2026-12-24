@@ -52,6 +52,8 @@ type RawRow = {
   assigner_id: string | null;
   assigner_name: string | null;
   assigner_avatar: string | null;
+  campaign_id: string | null;
+  campaign_name: string | null;
   sched_id: string | null;
   sched_at: Date | string | null;
   sched_status: 'pending' | 'failed' | null;
@@ -111,6 +113,10 @@ function toRecord(r: RawRow): ConversationRecord {
     channelAccountName: r.channel_account_name,
     assignee: userRef(r.assignee_id, r.assignee_name, r.assignee_avatar),
     assignedBy: userRef(r.assigner_id, r.assigner_name, r.assigner_avatar),
+    campaign:
+      r.campaign_id !== null
+        ? { id: r.campaign_id, name: r.campaign_name ?? '' }
+        : null,
     scheduled:
       r.sched_id !== null && r.sched_at !== null && r.sched_status !== null
         ? {
@@ -216,6 +222,8 @@ export class ConversationPresenter {
          WHERE i.workspace_id = ${workspaceId}::uuid
            AND i.from_me
            AND i.authored_by_user_id IS NOT NULL
+           -- A campaign's messages are not answers.
+           AND NOT coalesce(i.metadata ? 'campaign', false)
            AND i.platform_created_at >= ${startOfToday}
       )
       SELECT (SELECT count(DISTINCT thread_key) FROM r)::int AS total,
@@ -262,6 +270,7 @@ export class ConversationPresenter {
              ua.avatar_url AS assignee_avatar,
              ub.id AS assigner_id, ub.name AS assigner_name,
              ub.avatar_url AS assigner_avatar,
+             wc.id AS campaign_id, wc.name AS campaign_name,
              s.id AS sched_id, s.scheduled_at AS sched_at,
              s.status AS sched_status,
              us.id AS sched_by_id, us.name AS sched_by_name,
@@ -279,6 +288,16 @@ export class ConversationPresenter {
            LIMIT 1
         ) s ON true
         LEFT JOIN users us ON us.id = s.created_by_user_id
+        LEFT JOIN LATERAL (
+          SELECT k.id, k.name
+            FROM whatsapp_campaign_recipients wr
+            JOIN campaigns k ON k.id = wr.campaign_id
+           WHERE c.platform = 'whatsapp'
+             AND wr.workspace_id = c.workspace_id
+             AND wr.thread_key = c.thread_key
+           ORDER BY wr.sent_at DESC NULLS LAST
+           LIMIT 1
+        ) wc ON true
         -- The reacted-to message (0118), only while the reaction is newer
         -- than the latest message and that message is still there, live.
         LEFT JOIN LATERAL (
