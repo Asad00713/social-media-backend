@@ -15,6 +15,10 @@ import type { ChannelService } from '../../channels/services/channel.service';
 import type { CampaignsService } from '../../campaigns/campaigns.service';
 import { createUserTools } from './user.tools';
 import { createMediaTools } from './media.tools';
+import {
+  createImageGenerationTools,
+  type ImageGenerationToolDeps,
+} from './image-generation.tools';
 import { createInteractionTools } from './interaction.tools';
 import { createNavigateTools } from './navigate.tools';
 import { createWebTools } from './web.tools';
@@ -101,6 +105,12 @@ export interface MaestroToolDeps {
   workspaces: WorkspaceService;
   unsplash: UnsplashService;
   pexels: PexelsService;
+  /**
+   * AI image generation (generate_image). Always assembled: on a server
+   * without Cloudflare Workers AI configured, the tool answers ok:false
+   * saying so, rather than vanishing.
+   */
+  imageGeneration: ImageGenerationToolDeps;
   tavily: TavilyService;
   discord: DiscordService;
   slack: SlackService;
@@ -183,6 +193,7 @@ export function assembleMaestroTools(
   return [
     ...createUserTools(d.users, d.workspaces),
     ...createMediaTools(d.unsplash, d.pexels),
+    ...createImageGenerationTools(d.imageGeneration),
     ...(opts.webSearchEnabled ? createWebTools(d.tavily) : []),
     ...createDiscordTools(d.discord, d.inbox, LEGACY_CARDS),
     // Slack is not offered at launch: its tools are not even assembled.

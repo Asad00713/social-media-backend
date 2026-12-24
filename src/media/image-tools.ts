@@ -200,3 +200,27 @@ export function toVisionJpeg(
       .toBuffer(),
   );
 }
+
+/**
+ * A reference picture for an image model: a PNG whose long edge is at most
+ * `maxEdge`, never enlarged, EXIF orientation applied. FLUX.2 on Workers AI
+ * takes reference images only "smaller than 512x512".
+ */
+export function toReferencePng(
+  buffer: Buffer,
+  maxEdge: number,
+  { pixelLimit = SHARP_PIXEL_LIMIT }: PixelOptions = {},
+): Promise<Buffer> {
+  return imageWork.run(() =>
+    sharp()(buffer, { limitInputPixels: pixelLimit })
+      .rotate()
+      .resize({
+        width: maxEdge,
+        height: maxEdge,
+        fit: 'inside',
+        withoutEnlargement: true,
+      })
+      .png()
+      .toBuffer(),
+  );
+}
