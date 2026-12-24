@@ -297,7 +297,11 @@ export class CampaignAudienceService {
             ),
       quality: health?.quality.level ?? 'unknown',
       limit: { isKnown, perDay: limit?.perDay ?? null },
-      sharesLimitWith: sharing,
+      sharesLimitWith: sharing.map(({ campaignId, name, people }) => ({
+        campaignId,
+        name,
+        people,
+      })),
       startsAt: startAt.toISOString(),
       isMovedByQuietHours: startAt > asked,
       plan:

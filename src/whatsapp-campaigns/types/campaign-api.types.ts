@@ -197,11 +197,20 @@ export interface CampaignReportDto {
     /** Meta's error code, when there is one. */
     code: number | null;
     allowedAgainAt: string | null;
+    /** Meta's first or second pause of this message; null when it didn't say. */
+    nth: 1 | 2 | null;
+    /** The first person who asked for no more offers. */
+    firstStopAt: string | null;
+    /** People who got another campaign in the two weeks before, and how many days before. */
+    earlierMessage: { people: number; days: number } | null;
   } | null;
   people: PeopleCounts;
   /** People who wrote back and wait for an answer. */
   replies: { waiting: number; firstClosesAt: string | null };
-  days: ReportDay[];
+  /** `others`: people other campaigns on the same daily limit reach that day. */
+  days: (ReportDay & { others: number })[];
+  /** This workspace's campaigns among those others, with their people on these days. */
+  sharing: { campaignId: string; name: string; people: number }[];
   /** Today in the workspace's zone (yyyy-MM-dd). */
   today: string;
   /** When the next messages go; null while they are going, or none are left. */
