@@ -32,6 +32,12 @@ import { DripModule } from '../drips/drip.module';
 // plainly (nothing in billing imports Maestro's chain), so no cycle.
 import { BillingModule } from '../billing/billing.module';
 import { MaestroToolFeatures } from './tools/tool-features.service';
+// The composer's draft/schedule/publish/approval services and the Planner's
+// queue + best times, for compose_post / manage_post / get_posting_slots.
+// Neither module imports Maestro, so no forwardRef.
+import { ComposerModule } from '../posts/composer/composer.module';
+import { PlannerModule } from '../planner/planner.module';
+import { MaestroComposeDeps } from './tools/compose.deps';
 import { MaestroController } from './maestro.controller';
 import { MaestroLaunch, MaestroLaunchGuard } from './maestro-launch';
 import { MaestroService } from './services/maestro.service';
@@ -172,6 +178,8 @@ const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
     WorkspaceMembersModule,
     DripModule,
     BillingModule,
+    ComposerModule,
+    PlannerModule,
     BullModule.registerQueue({ name: QUEUES.MAESTRO_BRIDGE }),
   ],
   controllers: [MaestroController],
@@ -184,6 +192,7 @@ const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
     // Plan + launch gates for tools (SubscriptionLookupService from
     // BillingModule, WhatsAppLaunch from ChannelsModule).
     MaestroToolFeatures,
+    MaestroComposeDeps,
     MentionSearchService,
     MaestroKeyService,
     StrandedTurnSweeperService,

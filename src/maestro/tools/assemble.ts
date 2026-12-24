@@ -28,6 +28,7 @@ import { createCampaignTools } from './campaign.tools';
 import { createLibraryTools, type LibraryDeps } from './library.tools';
 import { createInboxTools } from './inbox.tools';
 import { createPlannerTools } from './planner.tools';
+import { createComposeTools, type ComposeToolDeps } from './compose.tools';
 
 /** Every service the Maestro tool factories close over. */
 export interface MaestroToolDeps {
@@ -47,6 +48,12 @@ export interface MaestroToolDeps {
   scheduledMessages: ScheduledMessagesService;
   drips: DripService;
   library: LibraryDeps;
+  /**
+   * The composer / Planner services behind compose_post, manage_post and
+   * get_posting_slots. Absent (a spec that builds the service by hand): those
+   * tools are not assembled.
+   */
+  compose?: ComposeToolDeps;
 }
 
 export interface MaestroToolOptions {
@@ -100,6 +107,7 @@ export function assembleMaestroTools(
     ...createTelegramTools(d.inbox, LEGACY_CARDS),
     ...createWhatsAppTools(d.inbox, LEGACY_CARDS),
     ...createPostTools(d.posts, LEGACY_CARDS),
+    ...(d.compose ? createComposeTools(d.compose) : []),
     ...createChannelTools(d.channels),
     ...createCampaignTools(d.campaigns),
     ...createLibraryTools(d.library),
