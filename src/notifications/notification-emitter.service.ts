@@ -193,6 +193,28 @@ export class NotificationEmitterService {
     );
   }
 
+  // ==================== WhatsApp campaigns ====================
+
+  /** Approval asked or given, or a campaign paused, allowed again, finished. */
+  async whatsappCampaignUpdate(
+    userId: string,
+    title: string,
+    message: string,
+    options: {
+      priority: NotificationPriority;
+      actionUrl: string;
+      metadata: Record<string, unknown>;
+    },
+  ) {
+    return this.emitNotification(
+      userId,
+      'whatsapp_campaign_update',
+      title,
+      message,
+      options,
+    );
+  }
+
   // ==================== Billing ====================
 
   /**

@@ -11,6 +11,7 @@ import type {
 import type {
   ConversationCountsChangedEvent,
   ConversationRemovedEvent,
+  ConversationsChangedEvent,
   ConversationUpsertedEvent,
   TimelineAppendedEvent,
   TypingEvent,
@@ -31,6 +32,7 @@ export type AnalyticsEventName =
   | 'inbox.conversation.upserted'
   | 'inbox.conversation.removed'
   | 'inbox.conversation.counts.changed'
+  | 'inbox.conversations.changed'
   | 'inbox.timeline.appended'
   | 'inbox.typing'
   | 'scheduled.message.created'
@@ -350,6 +352,7 @@ export type AnalyticsEventPayloadMap = {
   'inbox.conversation.upserted': ConversationUpsertedEvent;
   'inbox.conversation.removed': ConversationRemovedEvent;
   'inbox.conversation.counts.changed': ConversationCountsChangedEvent;
+  'inbox.conversations.changed': ConversationsChangedEvent;
   'inbox.timeline.appended': TimelineAppendedEvent;
   'inbox.typing': TypingEvent;
   'scheduled.message.created': ScheduledInboxCreatedPayload;

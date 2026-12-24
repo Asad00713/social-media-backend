@@ -160,6 +160,19 @@ export function mediaOf(type: string, node: any): ParsedWhatsAppMedia | null {
   };
 }
 
+/**
+ * The words of a button the customer pressed: a template's quick reply
+ * (`button`), or a reply button or list row (`interactive`). They are the
+ * customer's answer, so the Inbox shows them as a message.
+ */
+function pressedButtonOf(msg: unknown): string | null {
+  const m = recordOf(msg);
+  if (m.type === 'button') return textOrNull(recordOf(m.button).text);
+  if (m.type !== 'interactive') return null;
+  const i = recordOf(m.interactive);
+  return textOrNull(recordOf(i.button_reply ?? i.list_reply).title);
+}
+
 /** Flatten a WhatsApp Cloud API webhook into inbound message rows. Ignores
  *  status callbacks (delivery/read) and keeps non-text as isText=false. */
 export function parseWhatsAppMessages(payload: any): ParsedWhatsAppMessage[] {
@@ -205,8 +218,11 @@ export function parseWhatsAppMessages(payload: any): ParsedWhatsAppMessage[] {
           });
         } else if (card) {
           out.push({ ...base, text: '', isText: false, ...card });
+        } else {
+          const pressed = pressedButtonOf(msg);
+          if (pressed) out.push({ ...base, text: pressed, isText: true });
         }
-        // else: unsupported (button/system/...) — skip. A reaction is not a
+        // else: unsupported (system/...) — skip. A reaction is not a
         // message either: `parseWhatsAppReactions` reads it.
       }
     }
@@ -317,6 +333,8 @@ export interface ParsedWhatsAppStatus {
   timestamp: Date;
   recipientId: string;
   errors: ParsedWhatsAppStatusError[];
+  /** Our own tag (`biz_opaque_callback_data`), when the send carried one. */
+  tag?: string;
 }
 
 const STATUS_VALUES = new Set(['sent', 'delivered', 'read', 'failed']);
@@ -382,6 +400,10 @@ export function parseWhatsAppStatuses(payload: any): ParsedWhatsAppStatus[] {
             details: textOrNull(e?.error_data?.details),
           });
         }
+        const tag = textOrNull(
+          (s as { biz_opaque_callback_data?: unknown })
+            .biz_opaque_callback_data,
+        );
         out.push({
           phoneNumberId: String(phoneNumberId),
           messageId,
@@ -389,6 +411,7 @@ export function parseWhatsAppStatuses(payload: any): ParsedWhatsAppStatus[] {
           timestamp,
           recipientId: String(s?.recipient_id ?? ''),
           errors,
+          ...(tag ? { tag } : {}),
         });
       }
     }

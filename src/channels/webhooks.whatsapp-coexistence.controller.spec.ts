@@ -174,6 +174,7 @@ describe('WebhooksController — WhatsApp coexistence routing', () => {
   let ingestQueue: { add: jest.Mock };
   let historyQueue: { add: jest.Mock };
   let maestroQueue: { add: jest.Mock };
+  const signalsQueue = { add: jest.fn() };
   let templates: Record<string, jest.Mock>;
 
   beforeEach(async () => {
@@ -198,6 +199,7 @@ describe('WebhooksController — WhatsApp coexistence routing', () => {
       [QUEUES.TELEGRAM_INGEST]: { add: jest.fn() },
       [QUEUES.WHATSAPP_INGEST]: ingestQueue,
       [QUEUES.WHATSAPP_HISTORY]: historyQueue,
+      [QUEUES.WHATSAPP_CAMPAIGN_SIGNALS]: signalsQueue,
       [QUEUES.MAESTRO_BRIDGE]: maestroQueue,
     };
     const moduleRef = await Test.createTestingModule({

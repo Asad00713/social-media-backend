@@ -26,7 +26,7 @@ const TOKEN_IN_PATH: Array<[RegExp, string]> = [
  * A contacts search URL, up to its query: the inbox contacts list and export
  * (/inbox/workspaces/:id/contacts[/export]), the WhatsApp New message search
  * (/inbox/workspaces/:id/whatsapp/channels/:id/contacts) and a campaign's
- * people (/whatsapp-campaigns/workspaces/:id/:id/people). Their `q`
+ * people and results (/whatsapp-campaigns/workspaces/:id/:id/people). Their `q`
  * carries a name, email or phone number, and the list's `cursor` is base64url
  * JSON of the last contact's lower-cased name, so both are redacted.
  *
@@ -40,7 +40,7 @@ const TOKEN_IN_PATH: Array<[RegExp, string]> = [
  * Linear: one literal anchor, and the query `[^#\s]*` never has to give back.
  */
 const CONTACTS_SEARCH_URL =
-  /(\/(?:contacts(?:\/export)?|people)\/*\?)([^#\s]*)/gi;
+  /(\/(?:contacts(?:\/export)?|people|results)\/*\?)([^#\s]*)/gi;
 
 /** Replaces a whole query whose keys cannot be read. */
 const UNREADABLE_QUERY = '[redacted]';

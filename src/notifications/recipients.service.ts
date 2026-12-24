@@ -1,5 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import { isIanaTimeZone } from '../common/validators/is-iana-time-zone';
 import type { DbType } from '../drizzle/db';
 import { DRIZZLE } from '../drizzle/drizzle.module';
@@ -66,6 +66,30 @@ export class RecipientsService {
     if (owner) byId.set(owner.id, owner);
     for (const r of accepted) if (!byId.has(r.id)) byId.set(r.id, r);
     return [...byId.values()];
+  }
+
+  /** Those of `userIds` who are the owner or an accepted member now. */
+  async stillIn(
+    workspaceId: string,
+    userIds: (string | null)[],
+  ): Promise<string[]> {
+    const ids = [...new Set(userIds.filter((id): id is string => !!id))];
+    if (ids.length === 0) return [];
+    const [owner, accepted] = await Promise.all([
+      this.owner(workspaceId),
+      this.db
+        .select({ id: workspaceInvitation.userId })
+        .from(workspaceInvitation)
+        .where(
+          and(
+            eq(workspaceInvitation.workspaceId, workspaceId),
+            eq(workspaceInvitation.status, 'ACCEPTED'),
+            inArray(workspaceInvitation.userId, ids),
+          ),
+        ),
+    ]);
+    const here = new Set([owner?.id, ...accepted.map((r) => r.id)]);
+    return ids.filter((id) => here.has(id));
   }
 
   async workspace(workspaceId: string): Promise<WorkspaceInfo | null> {

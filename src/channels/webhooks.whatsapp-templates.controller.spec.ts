@@ -101,6 +101,7 @@ describe('WebhooksController — WhatsApp template fields', () => {
   let saved: Record<string, string | undefined>;
   let controller: WebhooksController;
   let ingestQueue: { add: jest.Mock };
+  let signalsQueue: { add: jest.Mock };
   let maestroQueue: { add: jest.Mock };
   let templates: Record<
     'applyStatus' | 'applyQuality' | 'applyCategory' | 'applyComponents',
@@ -141,12 +142,14 @@ describe('WebhooksController — WhatsApp template fields', () => {
       }),
     };
     maestroQueue = { add: jest.fn().mockResolvedValue(undefined) };
+    signalsQueue = { add: jest.fn().mockResolvedValue(undefined) };
     const queues: Record<string, unknown> = {
       [QUEUES.LEAD_INTAKE]: { add: jest.fn() },
       [QUEUES.SLACK_INGEST]: { add: jest.fn() },
       [QUEUES.TELEGRAM_INGEST]: { add: jest.fn() },
       [QUEUES.WHATSAPP_INGEST]: ingestQueue,
       [QUEUES.WHATSAPP_HISTORY]: { add: jest.fn() },
+      [QUEUES.WHATSAPP_CAMPAIGN_SIGNALS]: signalsQueue,
       [QUEUES.MAESTRO_BRIDGE]: maestroQueue,
     };
     const moduleRef = await Test.createTestingModule({
@@ -223,6 +226,21 @@ describe('WebhooksController — WhatsApp template fields', () => {
     // ACK first, then the messages enqueue, then the template work: a
     // stalled template write can never hold a message back after the ACK.
     expect(order).toEqual(['ack', 'ingest', 'status']);
+  });
+
+  it('campaigns hear about messages, not about templates, and never break the rest', async () => {
+    await deliver(payload(STATUS_CHANGE));
+    expect(signalsQueue.add).not.toHaveBeenCalled();
+    signalsQueue.add.mockRejectedValueOnce(new Error('redis down'));
+    const both = payload(STATUS_CHANGE, MESSAGE_CHANGE);
+    await deliver(both);
+    await deliver(both);
+    expect(signalsQueue.add).toHaveBeenLastCalledWith(
+      'webhook',
+      { payload: both },
+      expect.objectContaining({ attempts: 8 }),
+    );
+    expect(ingestQueue.add).toHaveBeenCalledTimes(2);
   });
 
   it('enqueues the ingest before calling the template service', async () => {

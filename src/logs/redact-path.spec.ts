@@ -140,6 +140,13 @@ describe('redactSensitivePath', () => {
       ).toBe(
         `/whatsapp-campaigns/workspaces/${W}/${W}/people?view=getting&q=[redacted]`,
       );
+      expect(
+        redactSensitivePath(
+          `/whatsapp-campaigns/workspaces/${W}/${W}/results?q=0300&tab=read`,
+        ),
+      ).toBe(
+        `/whatsapp-campaigns/workspaces/${W}/${W}/results?q=[redacted]&tab=read`,
+      );
     });
 
     it('redacts the search term of the contacts list', () => {
