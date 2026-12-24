@@ -50,6 +50,20 @@ import { TemplateService } from '../../media-library/services/template.service';
 import { TextSnippetService } from '../../media-library/services/text-snippet.service';
 import { SavedLinkService } from '../../media-library/services/saved-link.service';
 import { CategoryService } from '../../media-library/services/category.service';
+import { LibraryIngestService } from '../../media-library/services/library-ingest.service';
+import { MediaUsageService } from '../../media-library/services/media-usage.service';
+import { RecycleBinService } from '../../media-library/services/recycle-bin.service';
+import { MediaSourcesService } from '../../media-sources/media-sources.service';
+import { BrandVoiceService } from '../../brand-voice/brand-voice.service';
+import { BrandKitService } from '../../brand-kit/brand-kit.service';
+import { HomeService } from '../../home/home.service';
+import { FirstWeekService } from '../../first-week/first-week.service';
+import { AiTokenService } from '../../ai/services/ai-token.service';
+import { InsightsService } from '../../insights/insights.service';
+import { AudienceService } from '../../insights/audience/audience.service';
+import { ReportsService } from '../../insights/reports/reports.service';
+import { InsightsChannelsRepository } from '../../insights/insights-channels.repository';
+import { SubscriptionLookupService } from '../../billing/services/subscription-lookup.service';
 import {
   resolveAgentAuth,
   MaestroAuthUnavailableError,
@@ -261,6 +275,21 @@ export class MaestroService {
     private readonly drips: DripService,
     private readonly roles: WorkspaceRoleService,
     private readonly access: WorkspaceAccessService,
+    // Parity phase 3: library writes, cloud import, brand, home, insights, reports.
+    private readonly libraryIngest: LibraryIngestService,
+    private readonly libraryUsage: MediaUsageService,
+    private readonly libraryBin: RecycleBinService,
+    private readonly mediaSources: MediaSourcesService,
+    private readonly brandVoice: BrandVoiceService,
+    private readonly brandKit: BrandKitService,
+    private readonly home: HomeService,
+    private readonly firstWeek: FirstWeekService,
+    private readonly aiTokens: AiTokenService,
+    private readonly insights: InsightsService,
+    private readonly audience: AudienceService,
+    private readonly reports: ReportsService,
+    private readonly insightsChannels: InsightsChannelsRepository,
+    private readonly subscriptions: SubscriptionLookupService,
   ) {}
 
   /**
@@ -577,7 +606,34 @@ export class MaestroService {
             snippets: this.librarySnippets,
             links: this.libraryLinks,
             categories: this.libraryCategories,
+            usage: this.libraryUsage,
           },
+          libraryManage: {
+            ingest: this.libraryIngest,
+            trackStockDownload: (location) =>
+              this.unsplash.trackDownload(location),
+            items: this.libraryItems,
+            templates: this.libraryTemplates,
+            snippets: this.librarySnippets,
+            links: this.libraryLinks,
+            usage: this.libraryUsage,
+            categories: this.libraryCategories,
+            bin: this.libraryBin,
+          },
+          cloudImport: { sources: this.mediaSources, channels: this.channels },
+          brand: { voice: this.brandVoice, kit: this.brandKit },
+          home: {
+            home: this.home,
+            firstWeek: this.firstWeek,
+            aiUsage: this.aiTokens,
+          },
+          insights: {
+            insights: this.insights,
+            audience: this.audience,
+            channels: this.insightsChannels,
+            plan: this.subscriptions,
+          },
+          reports: { reports: this.reports },
         },
         opts,
       ),
