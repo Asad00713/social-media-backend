@@ -42,6 +42,12 @@ export interface ToolContext {
      * `typingStartedAt`).
      */
     startedAt?: string;
+    /**
+     * The citation number of every web source this turn's web_search calls
+     * returned, by URL: 1-based, continued across calls, and stable (a URL
+     * found twice keeps its first number). See web.tools.ts.
+     */
+    webCitations?: Map<string, number>;
   };
   /**
    * Streams a running tool's progress to the client as a `tool_progress`
@@ -184,7 +190,38 @@ export type AgentEvent =
     }
   | { type: 'error'; message: string }
   /** A running tool's progress (ToolContext.emitProgress), merged in by the service. */
-  | { type: 'tool_progress'; data: ToolProgressData };
+  | { type: 'tool_progress'; data: ToolProgressData }
+  /**
+   * A message the user queued while the turn ran has reached the model,
+   * mid-turn (see `AgentRunInput.queue`). `at` is the 0-based index of the
+   * last tool call before it, counted over this turn's `tool_call` events.
+   */
+  | { type: 'queued_message_taken'; id: string; text: string; at: number }
+  /**
+   * Queued messages the runtime took off the queue but the model never saw
+   * (the Agent SDK held them and the turn ended first). Emitted at most once,
+   * before the runtime's last event, so the service can hand them back.
+   */
+  | { type: 'queued_messages_unconsumed'; items: QueuedUserMessage[] };
+
+/** A message the user typed while a turn was running (the mid-turn queue). */
+export interface QueuedUserMessage {
+  /** Client-made id, so the client can match it to its own queue. */
+  id: string;
+  text: string;
+}
+
+/**
+ * The turn's view of its message queue. Present only on a web turn whose
+ * queue is open; the runtimes pick up from it at a tool boundary.
+ */
+export interface TurnMessageQueue {
+  /**
+   * Takes everything queued so far, in order, off the queue. Never throws:
+   * an unreachable store reads as an empty queue.
+   */
+  take(): Promise<QueuedUserMessage[]>;
+}
 
 /** A tool result as Anthropic models it: a list of content blocks. */
 export type ToolResultContent = { type: 'text'; text: string }[];
@@ -208,6 +245,13 @@ export interface AgentRunInput {
   /** Subprocess env (carries the resolved auth: API key vs Max subscription). */
   env?: Record<string, string | undefined>;
   abortController?: AbortController;
+  /**
+   * Messages the user queues while this turn runs, picked up after a round
+   * of tool results and before the next model call. Absent on the bridges
+   * and whenever the queue could not be opened: the turn then runs exactly as
+   * it did before the queue existed.
+   */
+  queue?: TurnMessageQueue;
 }
 
 /** The runtime port. Agent SDK is one adapter; others can implement this. */

@@ -32,6 +32,8 @@ function stubDeps() {
     unsplash: s,
     pexels: s,
     imageGeneration: s,
+    exportFile: s,
+    viewMedia: s,
     tavily: s,
     discord: s,
     slack: s,
@@ -230,6 +232,22 @@ describe('every Maestro tool has a policy', () => {
     'ask_user',
   ])('%s is a read (R0, any member)', (name) => {
     expect(resolved(name)).toMatchObject({ access: 'read', risk: 'R0' });
+  });
+
+  // Declared inline, so the table above does not hold them: read from the
+  // assembled definitions, exactly as the gate does.
+  it.each([
+    ['show_chart', 'read', 'R0'],
+    ['platform_requirements', 'read', 'R0'],
+    ['view_media', 'read', 'R0'],
+    ['export_file', 'read', 'R1'],
+  ])('%s is %s / %s, declared inline, never tainting', (name, access, risk) => {
+    const t = allTools().find((x) => x.name === name);
+    expect(t).toBeDefined();
+    expect(t!.policy).toBeDefined();
+    expect(TOOL_POLICY[name]).toBeUndefined();
+    const p = policyFor(t!.policy!, {});
+    expect(p).toEqual({ access, risk });
   });
 
   it('get_user_profile acts on the caller only', () => {

@@ -5,7 +5,17 @@ import {
   MAX_IMAGE_BYTES,
 } from '../../common/net/public-fetch';
 import { attachmentRefusal } from '../../common/net/attachment-refusal';
-import type { AgentEvent, AgentRunInput, AgentRuntime } from '../maestro.types';
+import { randomUUID } from 'node:crypto';
+import type {
+  AgentEvent,
+  AgentRunInput,
+  AgentRuntime,
+  QueuedUserMessage,
+  ToolResultContent,
+  TurnMessageQueue,
+} from '../maestro.types';
+import { isQuestionOutput } from './queued-messages';
+import type { ToolOutcome } from '../tools/run-tool';
 import {
   buildMcpServer,
   MCP_SERVER_NAME,
@@ -14,6 +24,24 @@ import {
 } from '../tools/build-mcp-server';
 
 type AgentSdk = typeof import('@anthropic-ai/claude-agent-sdk');
+
+/**
+ * The text blocks of a tool_result's content, as the event carries them.
+ * A bare string (the SDK may flatten a one-block result) becomes one block.
+ */
+export function textBlocksOf(content: unknown): ToolResultContent {
+  if (typeof content === 'string') return [{ type: 'text', text: content }];
+  if (!Array.isArray(content)) return [];
+  return content
+    .filter(
+      (b): b is { type: 'text'; text: string } =>
+        Boolean(b) &&
+        typeof b === 'object' &&
+        (b as { type?: unknown }).type === 'text' &&
+        typeof (b as { text?: unknown }).text === 'string',
+    )
+    .map((b) => ({ type: 'text' as const, text: b.text }));
+}
 
 let sdkPromise: Promise<AgentSdk> | null = null;
 
@@ -52,6 +80,132 @@ export function __setSdkLoaderForTests(
   loadSdkImpl = loader ?? (() => import('@anthropic-ai/claude-agent-sdk'));
 }
 
+/** A user message as the SDK's streaming input takes it. */
+interface SdkInputMessage {
+  type: 'user';
+  message: { role: 'user'; content: string | Array<Record<string, unknown>> };
+  parent_tool_use_id: null;
+  priority?: 'now' | 'next' | 'later';
+  uuid?: `${string}-${string}-${string}-${string}-${string}`;
+}
+
+/**
+ * An input stream that stays open: the first message is the turn's prompt,
+ * later ones are queued messages, and it ends when the turn does.
+ */
+class InputChannel {
+  private readonly buffer: SdkInputMessage[] = [];
+  private wake: (() => void) | null = null;
+  private closed = false;
+
+  push(message: SdkInputMessage): boolean {
+    if (this.closed) return false;
+    this.buffer.push(message);
+    this.wake?.();
+    this.wake = null;
+    return true;
+  }
+
+  close(): void {
+    this.closed = true;
+    this.wake?.();
+    this.wake = null;
+  }
+
+  async *messages(): AsyncGenerator<SdkInputMessage> {
+    while (true) {
+      while (this.buffer.length) yield this.buffer.shift()!;
+      if (this.closed) return;
+      await new Promise<void>((resolve) => {
+        this.wake = resolve;
+      });
+    }
+  }
+}
+
+/**
+ * Mid-turn pickup on the Agent SDK.
+ *
+ * The SDK's streaming input takes a user message while a turn runs. Sent with
+ * `priority: 'next'`, the CLI holds it and, after the current batch of tool
+ * results and before the next model call, adds it to the conversation as a
+ * message the user typed while it worked — the same thing Claude Code does
+ * with a message typed mid-turn. Read from the bundled CLI (2.1.191): its
+ * query loop drains `getCommandsByMaxPriority("next")` between the tool
+ * results and the recursive model call.
+ *
+ * WHEN it is sent decides which boundary it lands on, so it is sent from
+ * inside the last running tool handler, before that tool's result goes back:
+ * the CLI then holds it when the batch ends. Taken off the Redis queue at that
+ * moment (a later edit must not race the copy the CLI already has).
+ *
+ * WHETHER the model saw it is only known from the CLI: with
+ * `--replay-user-messages` it echoes the message (same uuid, `isReplay`) at
+ * the moment it adds it to the conversation. That echo is what counts as
+ * taken. A message sent but never echoed — the turn ended first — is handed
+ * back as unconsumed, and the turn is closed on its `result` so the CLI never
+ * starts a new turn with it.
+ */
+class SdkQueuePickup {
+  readonly channel = new InputChannel();
+  private running = 0;
+  private asked = false;
+  /** Sent to the CLI, not yet echoed: uuid -> the queued message. */
+  private readonly sent = new Map<string, QueuedUserMessage>();
+
+  constructor(
+    private readonly queue: TurnMessageQueue,
+    private readonly logger: Logger,
+  ) {}
+
+  readonly hooks = {
+    before: (): void => {
+      this.running++;
+    },
+    after: (outcome: ToolOutcome): Promise<void> => this.afterTool(outcome),
+  };
+
+  private async afterTool(outcome: ToolOutcome): Promise<void> {
+    this.running = Math.max(0, this.running - 1);
+    // A question card ends the turn; nothing is picked up after one.
+    if (!outcome.isError && isQuestionOutput(outcome.text)) this.asked = true;
+    // Parallel calls: only the last one to finish sends, so the message
+    // lands after the whole batch rather than mid-way through it.
+    if (this.asked || this.running > 0) return;
+    try {
+      for (const item of await this.queue.take()) {
+        const uuid = randomUUID();
+        this.sent.set(uuid, item);
+        this.channel.push({
+          type: 'user',
+          message: { role: 'user', content: item.text },
+          parent_tool_use_id: null,
+          priority: 'next',
+          uuid,
+        });
+      }
+    } catch (err) {
+      // A queue hiccup must never fail the tool it rode in on.
+      this.logger.warn(`queue pickup failed: ${String(err)}`);
+    }
+  }
+
+  /** The CLI echoed `uuid`: the model has it. */
+  acknowledge(uuid: unknown): QueuedUserMessage | undefined {
+    if (typeof uuid !== 'string') return undefined;
+    const item = this.sent.get(uuid);
+    if (item) this.sent.delete(uuid);
+    return item;
+  }
+
+  /** Sent but never echoed, in the order they were sent. */
+  unconsumed(): QueuedUserMessage[] {
+    const items = [...this.sent.values()];
+    this.sent.clear();
+    return items;
+  }
+}
+
 /**
  * Claude Agent SDK adapter for the `AgentRuntime` port. Translates SDK messages
  * into the normalized `AgentEvent` stream. Built-in FS/Bash/Web tools are
@@ -72,7 +226,18 @@ export class ClaudeAgentSdkRuntime implements AgentRuntime {
       return;
     }
 
-    const mcpServer = buildMcpServer(sdk, input.tools, input.ctx);
+    // Only a turn with a queue runs in streaming-input mode for it; the
+    // bridges and a turn whose queue could not open keep the old path.
+    const pickup = input.queue
+      ? new SdkQueuePickup(input.queue, this.logger)
+      : null;
+
+    const mcpServer = buildMcpServer(
+      sdk,
+      input.tools,
+      input.ctx,
+      pickup?.hooks,
+    );
     const allowedTools = input.tools.map((t) => toQualifiedToolName(t.name));
 
     // With attachments we must use the SDK's streaming-input mode (an async
@@ -81,7 +246,30 @@ export class ClaudeAgentSdkRuntime implements AgentRuntime {
     // plain string form so the common text path is unchanged.
     type QueryPrompt = Parameters<typeof sdk.query>[0]['prompt'];
     let prompt: QueryPrompt = input.userMessage;
-    if (input.attachments && input.attachments.length > 0) {
+    if (pickup) {
+      // The queue needs the input to stay open after the prompt, so the
+      // prompt goes in as the channel's first message.
+      try {
+        pickup.channel.push(
+          input.attachments && input.attachments.length > 0
+            ? await this.buildMultimodalMessage(input)
+            : {
+                type: 'user',
+                message: { role: 'user', content: input.userMessage },
+                parent_tool_use_id: null,
+              },
+        );
+      } catch (err) {
+        this.logger.error(`Failed to load attachments: ${err}`);
+        yield {
+          type: 'error',
+          message:
+            "I couldn't read one of your attached files. Please re-upload and try again.",
+        };
+        return;
+      }
+      prompt = pickup.channel.messages() as unknown as QueryPrompt;
+    } else if (input.attachments && input.attachments.length > 0) {
       try {
         prompt = (await this.buildMultimodalPrompt(input)) as QueryPrompt;
       } catch (err) {
@@ -118,6 +306,10 @@ export class ClaudeAgentSdkRuntime implements AgentRuntime {
         permissionMode: 'default',
         abortController: input.abortController,
         env: input.env,
+        // The CLI's documented acknowledgment flag: it echoes a streamed user
+        // message when it takes it, which is how a pickup is known to have
+        // reached the model (SdkQueuePickup).
+        ...(pickup ? { extraArgs: { 'replay-user-messages': null } } : {}),
       },
     });
 
@@ -154,6 +346,8 @@ export class ClaudeAgentSdkRuntime implements AgentRuntime {
     let runningInput = 0;
     let runningOutput = 0;
     const meteredMessageIds = new Set<string>();
+    // Tool calls so far this turn, to place a queued message after the last.
+    let toolCalls = 0;
 
     try {
       for await (const message of conversation) {
@@ -205,6 +399,7 @@ export class ClaudeAgentSdkRuntime implements AgentRuntime {
               if (block.type === 'tool_use') {
                 const name = stripQualifiedToolName(block.name);
                 toolNameById.set(block.id, name);
+                toolCalls++;
                 yield {
                   type: 'tool_call',
                   id: block.id,
@@ -216,6 +411,21 @@ export class ClaudeAgentSdkRuntime implements AgentRuntime {
             break;
           }
           case 'user': {
+            // The CLI's echo of a streamed message: the queued message it
+            // names is now in the conversation, ahead of the next model call.
+            // The prompt's own echo names no queued message and is skipped.
+            if ('isReplay' in message && message.isReplay) {
+              const taken = pickup?.acknowledge(message.uuid);
+              if (taken) {
+                yield {
+                  type: 'queued_message_taken',
+                  id: taken.id,
+                  text: taken.text,
+                  at: Math.max(0, toolCalls - 1),
+                };
+              }
+              break;
+            }
             const content = message.message.content;
             if (Array.isArray(content)) {
               for (const block of content) {
@@ -231,7 +441,10 @@ export class ClaudeAgentSdkRuntime implements AgentRuntime {
                     // used once, and a turn with many tool calls would
                     // otherwise grow a map it never releases.
                     name: toolNameById.get(id) ?? '',
-                    output: b.content,
+                    // Text blocks only: a view_media result also carries
+                    // the pictures (base64) for the model, which must never
+                    // reach the client stream, the metadata or a log.
+                    output: textBlocksOf((b as { content?: unknown }).content),
                     isError: Boolean(b.is_error),
                   };
                   toolNameById.delete(id);
@@ -241,6 +454,12 @@ export class ClaudeAgentSdkRuntime implements AgentRuntime {
             break;
           }
           case 'result': {
+            if (pickup) {
+              const unconsumed = pickup.unconsumed();
+              if (unconsumed.length > 0) {
+                yield { type: 'queued_messages_unconsumed', items: unconsumed };
+              }
+            }
             if (message.subtype === 'success') {
               yield {
                 type: 'done',
@@ -256,6 +475,10 @@ export class ClaudeAgentSdkRuntime implements AgentRuntime {
                 message: `Agent ended: ${message.subtype}`,
               };
             }
+            // With the input held open the CLI would wait for more, or start
+            // a new turn with a message it still holds. The turn is over:
+            // leaving the loop closes the query and the CLI with it.
+            if (pickup) return;
             break;
           }
           default:
@@ -265,10 +488,16 @@ export class ClaudeAgentSdkRuntime implements AgentRuntime {
     } catch (err) {
       if (input.abortController?.signal.aborted) return;
       this.logger.error(`Agent run error: ${err}`);
+      const unconsumed = pickup?.unconsumed() ?? [];
+      if (unconsumed.length > 0) {
+        yield { type: 'queued_messages_unconsumed', items: unconsumed };
+      }
       yield {
         type: 'error',
         message: err instanceof Error ? err.message : 'Agent run failed',
       };
+    } finally {
+      pickup?.channel.close();
     }
   }
 
@@ -280,6 +509,17 @@ export class ClaudeAgentSdkRuntime implements AgentRuntime {
    * image/document block per attachment.
    */
   private async buildMultimodalPrompt(input: AgentRunInput) {
+    const message = await this.buildMultimodalMessage(input);
+    async function* once() {
+      yield message;
+    }
+    return once();
+  }
+
+  /** The turn's prompt as one user message: text plus a block per file. */
+  private async buildMultimodalMessage(
+    input: AgentRunInput,
+  ): Promise<SdkInputMessage> {
     const content: Array<Record<string, unknown>> = [];
     if (input.userMessage && input.userMessage.trim()) {
       content.push({ type: 'text', text: input.userMessage });
@@ -311,13 +551,11 @@ export class ClaudeAgentSdkRuntime implements AgentRuntime {
     if (content.length === 0) {
       content.push({ type: 'text', text: input.userMessage || '' });
     }
-    async function* once() {
-      yield {
-        type: 'user' as const,
-        message: { role: 'user' as const, content },
-      };
-    }
-    return once();
+    return {
+      type: 'user',
+      message: { role: 'user', content },
+      parent_tool_use_id: null,
+    };
   }
 
   /**

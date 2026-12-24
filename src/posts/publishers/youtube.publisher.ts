@@ -12,7 +12,7 @@ const MAX_TITLE_LENGTH = 100;
 /** "a maximum length of 5000 bytes" - bytes, not characters. */
 const MAX_DESCRIPTION_BYTES = 5000;
 /** All tags together, counted YouTube's way. */
-const MAX_TAGS_LENGTH = 500;
+export const MAX_TAGS_LENGTH = 500;
 const MIN_VIDEO_DURATION_SEC = 1; // YT rejects sub-second clips
 const MAX_VIDEO_DURATION_SEC = 12 * 60 * 60; // 12 hours — standard cap (verified channels can go higher)
 /**
@@ -20,7 +20,7 @@ const MAX_VIDEO_DURATION_SEC = 12 * 60 * 60; // 12 hours — standard cap (verif
  * length will be categorized as Shorts" (support.google.com/youtube/answer/
  * 15424877). The composer's `SHORT_MAX_DURATION_SEC` is the same 180.
  */
-const MAX_SHORT_DURATION_SEC = 180;
+export const MAX_SHORT_DURATION_SEC = 180;
 const MAX_VIDEO_SIZE_BYTES = 256 * 1024 * 1024 * 1024; // 256 GB standard
 
 @Injectable()

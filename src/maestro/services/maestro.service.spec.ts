@@ -5,7 +5,11 @@ import {
   type WorkspaceRole,
 } from '../../workspace-members/role-capabilities';
 import { MaestroService } from './maestro.service';
-import type { AgentEvent, ToolContext } from '../maestro.types';
+import type {
+  AgentEvent,
+  ToolContext,
+  TurnMessageQueue,
+} from '../maestro.types';
 
 /**
  * The whole frontend activity row is built on the order and shape of the
@@ -70,6 +74,8 @@ interface RunInputSeen {
     turn?: { tainted: boolean };
   };
   tools?: { name: string }[];
+  history?: { role: string; content: string }[];
+  queue?: TurnMessageQueue;
 }
 
 interface Harness {
@@ -115,7 +121,12 @@ function makeHarness(
      */
     role?: 'viewer' | 'removed' | 'admin' | 'owner';
     /** A runtime of the test's own, given the run input (tools emit on its ctx). */
-    script?: (input: { ctx: ToolContext }) => AsyncIterable<AgentEvent>;
+    script?: (input: {
+      ctx: ToolContext;
+      queue?: TurnMessageQueue;
+    }) => AsyncIterable<AgentEvent>;
+    /** Stands in for the Redis-backed message queue (MaestroQueueService). */
+    messageQueue?: unknown;
   } = {},
 ): Harness {
   const runInputs: RunInputSeen[] = [];
@@ -123,7 +134,9 @@ function makeHarness(
     run: (input: RunInputSeen) => (
       runInputs.push(input),
       opts.script
-        ? opts.script(input as unknown as { ctx: ToolContext })
+        ? opts.script(
+            input as unknown as { ctx: ToolContext; queue?: TurnMessageQueue },
+          )
         : // eslint-disable-next-line @typescript-eslint/require-await -- scripted events, nothing to await
           (async function* () {
             for (const ev of events) yield ev;
@@ -290,6 +303,10 @@ function makeHarness(
     stub, // accountTools (parity phase 5)
     stub, // channelAdmin
     stub, // imageGeneration
+    undefined, // toolFeatures
+    undefined, // compose
+    undefined, // inboxActions
+    opts.messageQueue as never,
   );
 
   jest
@@ -748,6 +765,115 @@ describe('MaestroService.streamMessage', () => {
         { prompt: 'another one', ok: false, message: 'Not enough credits.' },
       ]);
       expect(JSON.stringify(meta)).not.toContain('SECRET PIPELINE PROMPT');
+    });
+
+    it('keeps every export_file and show_chart result, so the card and the chart survive a reload', async () => {
+      const file = {
+        name: 'december.xlsx',
+        format: 'xlsx',
+        mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        size: 6400,
+        url: 'https://cdn.example.com/maestro-exports/ws/id/december.xlsx',
+        rows: 31,
+      };
+      const chart = {
+        type: 'kpi',
+        title: 'This week',
+        kpis: [{ label: 'Followers', value: 1200 }],
+      };
+      const h = makeHarness([
+        postResult('export_file', { kind: 'file', ok: true, file }),
+        postResult('export_file', {
+          kind: 'file',
+          ok: false,
+          message: 'Too many rows',
+        }),
+        postResult('show_chart', { kind: 'chart', ok: true, chart }),
+        postResult('show_chart', {
+          kind: 'chart',
+          ok: false,
+          message: 'needs kpis',
+        }),
+        // A lookalike from another tool is not stored.
+        postResult('search_media', { kind: 'file', ok: true, file }),
+        DONE_EVENT,
+      ]);
+
+      await run(h);
+
+      const meta = savedMeta<{
+        maestroFiles: unknown[];
+        maestroCharts: unknown[];
+      }>(h);
+      expect(meta?.maestroFiles).toEqual([file]);
+      expect(meta?.maestroCharts).toEqual([chart]);
+    });
+
+    it('keeps every web source of the turn with its citation, each URL once', async () => {
+      const src = (url: string, citation: number) => ({
+        title: url,
+        url,
+        content: 'c',
+        citation,
+      });
+      const h = makeHarness([
+        postResult('web_search', {
+          kind: 'web',
+          query: 'a',
+          results: [src('https://a', 1), src('https://b', 2)],
+          images: [],
+        }),
+        postResult('web_search', {
+          kind: 'web',
+          query: 'b',
+          results: [src('https://c', 3), src('https://a', 1)],
+          images: [],
+        }),
+        ...textDeltas('Fact [1], other [3].'),
+        DONE_EVENT,
+      ]);
+
+      await run(h);
+
+      const meta = savedMeta<{
+        maestroWeb: { url: string; citation: number }[];
+      }>(h);
+      expect(meta?.maestroWeb.map((w) => [w.url, w.citation])).toEqual([
+        ['https://a', 1],
+        ['https://b', 2],
+        ['https://c', 3],
+      ]);
+    });
+
+    it("restates a past reply's files to the model, so it can send one later", async () => {
+      const h = makeHarness([DONE_EVENT], {
+        messages: [
+          {
+            role: 'assistant',
+            content: 'Here is your file.',
+            metadata: {
+              maestroFiles: [
+                {
+                  name: 'dec.pdf',
+                  format: 'pdf',
+                  mime: 'application/pdf',
+                  size: 1,
+                  url: 'https://cdn.example.com/maestro-exports/ws/id/dec.pdf',
+                  rows: 3,
+                },
+              ],
+            },
+          },
+          { role: 'user', content: 'current', metadata: null },
+        ],
+      });
+
+      await run(h);
+
+      const past = h.runInputs[0].history?.find((t) => t.role === 'assistant');
+      expect(past?.content).toContain(
+        'dec.pdf — https://cdn.example.com/maestro-exports/ws/id/dec.pdf',
+      );
     });
 
     it('a running tool streams tool_progress over SSE, in order, and nothing after the turn', async () => {
@@ -2025,6 +2151,64 @@ describe('MaestroService.runHeadlessTurn (bridge)', () => {
     ]);
   });
 
+  it('a made file goes out as media (a document on WhatsApp), a chart as a text summary', async () => {
+    const h = makeHarness([DONE_EVENT]);
+    const result = (tool: string, payload: unknown) => ({
+      event: 'tool_result',
+      data: {
+        tool,
+        output: [{ type: 'text', text: JSON.stringify(payload) }],
+        isError: false,
+      },
+    });
+    scripted(h, [
+      result('export_file', {
+        kind: 'file',
+        ok: true,
+        file: {
+          name: 'dec.pdf',
+          format: 'pdf',
+          mime: 'application/pdf',
+          size: 10,
+          url: 'https://cdn.example.com/maestro-exports/ws/id/dec.pdf',
+          rows: 2,
+        },
+      }),
+      result('show_chart', {
+        kind: 'chart',
+        ok: true,
+        chart: {
+          type: 'bar',
+          title: 'Reach by channel',
+          xKey: 'c',
+          series: [{ key: 'r', label: 'Reach' }],
+          data: [
+            { c: 'IG', r: 10 },
+            { c: 'LI', r: 30 },
+          ],
+        },
+      }),
+      {
+        event: 'message_complete',
+        data: { content: 'Done.', messageId: 'm-1' },
+      },
+    ]);
+
+    const out = await h.service.runHeadlessTurn({
+      conversationId: CONVERSATION_ID,
+      userId: USER_ID,
+      message: 'export it',
+    });
+
+    expect(out.media).toEqual([
+      {
+        url: 'https://cdn.example.com/maestro-exports/ws/id/dec.pdf',
+        title: 'dec.pdf',
+      },
+    ]);
+    expect(out.text).toBe('Done.\n\nReach by channel\nLI: 30\nIG: 10');
+  });
+
   it('a batch sends every made image as media, and ignores progress', async () => {
     const h = makeHarness([DONE_EVENT]);
     const img = (url: string) => ({
@@ -2134,5 +2318,257 @@ describe('MaestroService.runHeadlessTurn (bridge)', () => {
 
     expect(result.confirm).toBeDefined();
     expect(result.confirm?.messageId).toBeUndefined();
+  });
+});
+
+describe('MaestroService.streamMessage — mid-turn message queue', () => {
+  const ORIGINAL_ENV = process.env;
+
+  beforeEach(() => {
+    process.env = { ...ORIGINAL_ENV };
+    process.env.ANTHROPIC_API_KEY = 'sk-ant-platform-key';
+    delete process.env.MAESTRO_AUTH_MODE;
+  });
+
+  afterAll(() => {
+    process.env = ORIGINAL_ENV;
+  });
+
+  /** A queue that holds what the test puts in it, like the Redis one. */
+  function fakeQueue(opts: { opens?: boolean } = {}) {
+    let waiting: Array<{ id: string; text: string }> = [];
+    const queue = {
+      add: (id: string, text: string) => waiting.push({ id, text }),
+      open: jest.fn().mockResolvedValue(opts.opens ?? true),
+      take: jest.fn(() => {
+        const out = waiting;
+        waiting = [];
+        return Promise.resolve(out);
+      }),
+      finish: jest.fn(() => {
+        const out = waiting;
+        waiting = [];
+        return Promise.resolve(out);
+      }),
+    };
+    return queue;
+  }
+
+  /** A runtime that runs one tool, then picks up the way both runtimes do. */
+  function pickupScript(after: AgentEvent[] = [DONE_EVENT]) {
+    return (input: { queue?: TurnMessageQueue }) =>
+      (async function* (): AsyncGenerator<AgentEvent> {
+        yield { type: 'tool_call', id: 't-1', name: 'list_posts', input: {} };
+        yield {
+          type: 'tool_result',
+          id: 't-1',
+          name: 'list_posts',
+          output: [{ type: 'text', text: '{"posts":[]}' }],
+          isError: false,
+        };
+        for (const item of (await input.queue?.take()) ?? []) {
+          yield { type: 'queued_message_taken', ...item, at: 0 };
+        }
+        yield { type: 'text_delta', text: 'Done, and blue.' };
+        for (const ev of after) yield ev;
+      })();
+  }
+
+  function runWeb(h: Harness, signal?: AbortSignal) {
+    return run(h, signal);
+  }
+
+  it('opens the queue under the turn id, and streams and stores what was taken', async () => {
+    const queue = fakeQueue();
+    queue.add('q-1', 'also make it blue');
+    const h = makeHarness([], { messageQueue: queue, script: pickupScript() });
+
+    const events = await runWeb(h);
+
+    expect(queue.open).toHaveBeenCalledWith(CONVERSATION_ID, TURN_ID);
+    const taken = events.find((e) => e.event === 'queued_message_taken');
+    expect(taken?.data).toEqual({
+      id: 'q-1',
+      text: 'also make it blue',
+      at: 0,
+    });
+    // Before the reply that answered it.
+    expect(names(events).indexOf('queued_message_taken')).toBeLessThan(
+      names(events).indexOf('message_complete'),
+    );
+
+    const saved = h.updateMessage.mock.calls.find((c) => c[0] === TURN_ID);
+    expect(
+      (saved?.[1] as { metadata: Record<string, unknown> }).metadata
+        .maestroInjectedMessages,
+    ).toEqual([{ id: 'q-1', text: 'also make it blue', at: 0 }]);
+  });
+
+  it('hands back what is still queued on done, runtime leftovers first', async () => {
+    const queue = fakeQueue();
+    const h = makeHarness([], {
+      messageQueue: queue,
+      script: () =>
+        // eslint-disable-next-line @typescript-eslint/require-await -- scripted events
+        (async function* (): AsyncGenerator<AgentEvent> {
+          yield { type: 'text_delta', text: 'Hi' };
+          // Typed after the last tool, so the model never reached it.
+          queue.add('q-2', 'still waiting');
+          yield {
+            type: 'queued_messages_unconsumed',
+            items: [{ id: 'q-1', text: 'sent, never read' }],
+          };
+          yield DONE_EVENT;
+        })(),
+    });
+
+    const events = await runWeb(h);
+
+    const done = events.find((e) => e.event === 'done');
+    expect(done?.data.queue).toEqual([
+      { id: 'q-1', text: 'sent, never read' },
+      { id: 'q-2', text: 'still waiting' },
+    ]);
+    expect(queue.finish).toHaveBeenCalledWith(CONVERSATION_ID, TURN_ID);
+  });
+
+  it('done always carries a queue, empty when nothing waited', async () => {
+    const h = makeHarness([...textDeltas('Hi'), DONE_EVENT], {
+      messageQueue: fakeQueue(),
+    });
+    const done = (await runWeb(h)).find((e) => e.event === 'done');
+    expect(done?.data.queue).toEqual([]);
+  });
+
+  it('an error ends the queue and hands it back on the error event', async () => {
+    const queue = fakeQueue();
+    const h = makeHarness([], {
+      messageQueue: queue,
+      script: () =>
+        // eslint-disable-next-line @typescript-eslint/require-await -- scripted events
+        (async function* (): AsyncGenerator<AgentEvent> {
+          queue.add('q-1', 'never reached');
+          yield { type: 'error', message: 'boom' };
+        })(),
+    });
+
+    const events = await runWeb(h);
+
+    const error = events.find((e) => e.event === 'error');
+    expect(error?.data).toEqual({
+      message: 'boom',
+      queue: [{ id: 'q-1', text: 'never reached' }],
+    });
+  });
+
+  it('a stopped turn still clears its queue', async () => {
+    const queue = fakeQueue();
+    const h = makeHarness([...textDeltas('Hi', ' there'), DONE_EVENT], {
+      messageQueue: queue,
+    });
+    const controller = new AbortController();
+    const gen = h.service.streamMessage(
+      { conversationId: CONVERSATION_ID, userId: USER_ID, message: 'hi' },
+      controller.signal,
+    ) as AsyncGenerator<unknown, void, unknown>;
+    for await (const ev of gen) {
+      if ((ev as Emitted).event === 'message_start') {
+        controller.abort();
+        break;
+      }
+    }
+    expect(queue.finish).toHaveBeenCalledWith(CONVERSATION_ID, TURN_ID);
+  });
+
+  it('nothing is taken once the turn has shown a question card', async () => {
+    const queue = fakeQueue();
+    queue.add('q-1', 'wait');
+    const h = makeHarness([], {
+      messageQueue: queue,
+      script: (input) =>
+        (async function* (): AsyncGenerator<AgentEvent> {
+          yield { type: 'tool_call', id: 't-1', name: 'ask_user', input: {} };
+          yield {
+            type: 'tool_result',
+            id: 't-1',
+            name: 'ask_user',
+            output: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  kind: 'question',
+                  questions: [{ question: 'Which one?', options: ['A'] }],
+                }),
+              },
+            ],
+            isError: false,
+          };
+          expect(await input.queue?.take()).toEqual([]);
+          yield DONE_EVENT;
+        })(),
+    });
+
+    const events = await runWeb(h);
+
+    expect(queue.take).not.toHaveBeenCalled();
+    expect(events.find((e) => e.event === 'done')?.data.queue).toEqual([
+      { id: 'q-1', text: 'wait' },
+    ]);
+  });
+
+  it('a bridge turn never opens a queue', async () => {
+    const queue = fakeQueue();
+    const h = makeHarness([...textDeltas('Hi'), DONE_EVENT], {
+      messageQueue: queue,
+    });
+    const events = await collect(
+      h.service.streamMessage(
+        {
+          conversationId: CONVERSATION_ID,
+          userId: USER_ID,
+          message: 'hi',
+          sourceChannel: 'telegram',
+        },
+        new AbortController().signal,
+      ) as AsyncGenerator<unknown, void, unknown>,
+    );
+    expect(queue.open).not.toHaveBeenCalled();
+    expect(h.runInputs[0].queue).toBeUndefined();
+    expect(events.find((e) => e.event === 'done')?.data.queue).toEqual([]);
+  });
+
+  it('runs without a queue when it cannot be opened', async () => {
+    const queue = fakeQueue({ opens: false });
+    const h = makeHarness([...textDeltas('Hi'), DONE_EVENT], {
+      messageQueue: queue,
+    });
+    await runWeb(h);
+    expect(h.runInputs[0].queue).toBeUndefined();
+    expect(queue.finish).not.toHaveBeenCalled();
+  });
+
+  it('a later turn replays what the user added mid-turn', async () => {
+    const h = makeHarness([...textDeltas('Hi'), DONE_EVENT], {
+      messages: [
+        { role: 'user', content: 'make a post', metadata: null },
+        {
+          role: 'assistant',
+          content: 'Here it is, in blue.',
+          metadata: {
+            maestroInjectedMessages: [
+              { id: 'q-1', text: 'make it blue', at: 0 },
+              { bogus: true },
+            ],
+          },
+        },
+        { role: 'user', content: 'current', metadata: null },
+      ],
+    });
+
+    await runWeb(h);
+
+    const reply = h.runInputs[0].history?.find((t) => t.role === 'assistant');
+    expect(reply?.content).toContain('"make it blue"');
+    expect(reply?.content).toContain('Here it is, in blue.');
   });
 });
