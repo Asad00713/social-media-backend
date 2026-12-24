@@ -51,6 +51,44 @@ import { createInboxManageTools } from './inbox-manage.tools';
 import { createInboxReplyTools } from './inbox-reply.tools';
 import { createContactsTools } from './contacts.tools';
 import { createWhatsAppOutreachTools } from './whatsapp-outreach.tools';
+import {
+  createWorkspaceManageTools,
+  type WorkspaceManageDeps,
+} from './workspace-manage.tools';
+import {
+  createTeamManageTools,
+  type TeamManageDeps,
+} from './team-manage.tools';
+import {
+  createNotificationTools,
+  type NotificationToolDeps,
+} from './notifications.tools';
+import {
+  createAccountSettingsTools,
+  type AccountSettingsDeps,
+} from './account-settings.tools';
+import { createBillingTools, type BillingToolDeps } from './billing.tools';
+import {
+  createIntegrationsTools,
+  type IntegrationsDeps,
+} from './integrations.tools';
+import {
+  createMaestroSettingsTools,
+  type MaestroSettingsDeps,
+} from './maestro-settings.tools';
+import { createHelpTools, type HelpDeps } from './help.tools';
+
+/** Parity phase 5: workspace, team, notifications, account, billing, help. */
+export interface AccountToolDeps {
+  workspace: WorkspaceManageDeps;
+  team: TeamManageDeps;
+  notifications: NotificationToolDeps;
+  account: AccountSettingsDeps;
+  billing: BillingToolDeps;
+  integrations: IntegrationsDeps;
+  maestroSettings: MaestroSettingsDeps;
+  help: HelpDeps;
+}
 
 /** Every service the Maestro tool factories close over. */
 export interface MaestroToolDeps {
@@ -90,6 +128,8 @@ export interface MaestroToolDeps {
    * that build MaestroService by hand keep compiling; the app always has it.
    */
   inboxActions?: InboxActionDeps;
+  // Parity phase 5. The factories only close over these, so a stub works.
+  account: AccountToolDeps;
 }
 
 export interface MaestroToolOptions {
@@ -182,5 +222,14 @@ export function assembleMaestroTools(
     ...createHomeTools(d.home),
     ...createInsightsTools(d.insights),
     ...createReportsTools(d.reports),
+    // Parity phase 5.
+    ...createWorkspaceManageTools(d.account.workspace),
+    ...createTeamManageTools(d.account.team),
+    ...createNotificationTools(d.account.notifications),
+    ...createAccountSettingsTools(d.account.account),
+    ...createBillingTools(d.account.billing),
+    ...createIntegrationsTools(d.account.integrations),
+    ...createMaestroSettingsTools(d.account.maestroSettings),
+    ...createHelpTools(d.account.help),
   ];
 }

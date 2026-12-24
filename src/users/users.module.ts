@@ -40,6 +40,9 @@ import { SecurityCoreModule } from '../auth/security-core.module';
   controllers: [AccountSettingsController, UsersController],
   exports: [
     UsersService,
+    // Maestro's account and workspace tools.
+    MyWorkspacesService,
+    UserPreferencesService,
     AccountSecurityService,
     EmailChangeService,
     AccountDeletionService,

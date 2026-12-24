@@ -92,6 +92,16 @@ export interface ToolPolicy {
     ctx: ToolContext,
   ) => ConfirmText | Promise<ConfirmText>;
   /**
+   * The same, read from the service first: a card that states a price, a
+   * date or a person's name reads it from the server (a plan-change preview,
+   * the member being removed) rather than from the model's args. A throw
+   * refuses the action with no card. Takes precedence over `confirm`.
+   */
+  confirmAsync?: (
+    args: Record<string, unknown>,
+    ctx: ToolContext,
+  ) => Promise<ConfirmText>;
+  /**
    * The result carries content written by someone outside the workspace
    * (inbox messages, comments, web pages). Running it marks the turn tainted:
    * later R2 cards in the same turn carry a warning.

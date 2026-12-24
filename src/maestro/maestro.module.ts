@@ -46,6 +46,15 @@ import { InsightsModule } from '../insights/insights.module';
 import { MaestroComposeDeps } from './tools/compose.deps';
 import { MaestroInboxActionServices } from './tools/inbox-actions.deps';
 import { WhatsAppTemplatesModule } from '../whatsapp-templates/whatsapp-templates.module';
+// Workspace, team, notifications, account, billing, integrations and help
+// tools (parity phase 5). None of these modules imports Maestro's chain.
+import { NotificationsModule } from '../notifications/notifications.module';
+import { NotificationPreferencesModule } from '../notification-preferences/notification-preferences.module';
+import { MarketingModule } from '../marketing/marketing.module';
+import { CalendarSyncModule } from '../calendar-sync/calendar-sync.module';
+import { FeedbackModule } from '../feedback/feedback.module';
+import { EmailModule } from '../email/email.module';
+import { MaestroAccountToolServices } from './tools/account-tool-services';
 import { MaestroController } from './maestro.controller';
 import { MaestroLaunch, MaestroLaunchGuard } from './maestro-launch';
 import { MaestroService } from './services/maestro.service';
@@ -200,6 +209,13 @@ const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
     InsightsModule,
     // The template picker behind whatsapp_template_send.
     WhatsAppTemplatesModule,
+    // Parity phase 5.
+    NotificationsModule,
+    NotificationPreferencesModule,
+    MarketingModule,
+    CalendarSyncModule,
+    FeedbackModule,
+    EmailModule,
     BullModule.registerQueue({ name: QUEUES.MAESTRO_BRIDGE }),
     ComposerModule,
     PostCommentsModule,
@@ -219,6 +235,8 @@ const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
     MaestroComposeDeps,
     // The inbox / contacts / WhatsApp action tools' services, in one provider.
     MaestroInboxActionServices,
+    // The parity phase 5 tools' services, as one MaestroService dependency.
+    MaestroAccountToolServices,
     MentionSearchService,
     MaestroKeyService,
     StrandedTurnSweeperService,

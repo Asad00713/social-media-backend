@@ -59,6 +59,7 @@ function stubDeps() {
     compose: s,
     // The inbox action tools are classified too.
     inboxActions: s,
+    account: s,
   };
 }
 

@@ -283,6 +283,7 @@ function makeHarness(
     stub, // insightsChannels
     stub, // subscriptions
     stub, // collab
+    stub, // accountTools (parity phase 5)
   );
 
   jest
