@@ -100,6 +100,38 @@ describe('messageIssues', () => {
   it('finds the blanks nobody filled in', () => {
     expect(messageIssues(row, { blanks: [] })).toHaveLength(3);
   });
+
+  describe('the code of a copy button', () => {
+    const withCode: SendableRow = {
+      ...row,
+      components: [
+        { type: 'BODY', text: 'Take it.' },
+        {
+          type: 'BUTTONS',
+          buttons: [{ type: 'COPY_CODE', text: 'Copy', example: ['OLD10'] }],
+        },
+      ],
+    };
+    const issuesOf = (copyCode?: string) =>
+      messageIssues(withCode, { blanks: [], copyCode }).map((i) => [
+        i.path,
+        i.rule,
+      ]);
+
+    it("is the template's own when none was chosen", () => {
+      expect(issuesOf()).toEqual([]);
+      expect(issuesOf('SAVE20')).toEqual([]);
+    });
+
+    it("is asked for once it is cleared, never the template's own", () => {
+      expect(issuesOf('')).toEqual([['copyCode', 'value.required']]);
+      expect(issuesOf('  ')).toEqual([['copyCode', 'value.required']]);
+    });
+
+    it('has only letters and numbers', () => {
+      expect(issuesOf('20% OFF')).toEqual([['copyCode', 'value.format']]);
+    });
+  });
 });
 
 describe('offerEndOf', () => {

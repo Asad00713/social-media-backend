@@ -13,6 +13,7 @@ import { PostsModule } from './posts/posts.module';
 import { PostCommentsModule } from './post-comments/post-comments.module';
 import { PlannerModule } from './planner/planner.module';
 import { AiModule } from './ai/ai.module';
+import { AutocompleteModule } from './ai/autocomplete/autocomplete.module';
 import { ConfigModule } from '@nestjs/config';
 import { DrizzleModule } from './drizzle/drizzle.module';
 import { UsersModule } from './users/users.module';
@@ -114,6 +115,7 @@ import { QUEUES } from './queue/queue.module';
     MediaModule,
     MediaLibraryModule,
     AiModule,
+    AutocompleteModule,
     DripModule,
     FeedbackModule,
     ContactModule,
