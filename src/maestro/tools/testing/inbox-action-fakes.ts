@@ -66,6 +66,7 @@ export function row(over: Partial<ConversationRow> = {}): ConversationRow {
       state: 'open',
     },
     scheduled: null,
+    campaign: null,
     contentRedacted: false,
     ...over,
   };

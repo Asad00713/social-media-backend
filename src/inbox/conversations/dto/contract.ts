@@ -67,6 +67,11 @@ export interface SnippetReaction {
   targetAttachment: Attachment['kind'] | null;
 }
 
+export interface CampaignRef {
+  id: string;
+  name: string;
+}
+
 export interface ConversationRow {
   id: string;
   kind: ConversationKind;
@@ -92,6 +97,8 @@ export interface ConversationRow {
      */
     reaction?: SnippetReaction;
   };
+  /** The latest WhatsApp campaign that messaged this person; null for none. */
+  campaign: CampaignRef | null;
   /** Several people in one conversation (today: a Discord server channel). */
   isGroup: boolean;
   unreadCount: number;
@@ -229,6 +236,8 @@ export type TimelineEntry =
       canDelete: boolean;
       /** WhatsApp template messages: what was sent (spec 5.10). */
       template?: TimelineTemplate;
+      /** The WhatsApp campaign that sent this message. */
+      campaign?: CampaignRef;
       /** WhatsApp outbound messages: what WhatsApp said about it (spec 5.10). */
       delivery?: DeliveryInfo;
       /** Imported history whose media has not arrived (or never will). */
@@ -471,6 +480,10 @@ export interface ConversationUpsertedEvent {
 export interface ConversationRemovedEvent {
   workspaceId: string;
   id: string;
+}
+/** Many chats changed at once; event name: 'inbox.conversations.changed'. */
+export interface ConversationsChangedEvent {
+  workspaceId: string;
 }
 /** Event name: 'inbox.conversation.counts.changed'. */
 export interface ConversationCountsChangedEvent {

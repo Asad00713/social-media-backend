@@ -136,6 +136,7 @@ import { pollDedupId } from './schedulers/poll-dedup';
 import { Queue } from 'bullmq';
 import { QUEUES } from '../queue/queue.module';
 import { liveWorkspaces } from '../posts/soft-delete/soft-delete';
+import { noteTemplateSent } from '../whatsapp-campaigns/send-ledger';
 
 /**
  * Per-send options. `typingStartedAt` (set, with no `force`) turns on the
@@ -4223,6 +4224,7 @@ export class InboxService {
         });
         // From here on the template is delivered (I1): no step below may fail
         // the call.
+        await noteTemplateSent(db, wabaId, lastSegmentOf(conversationId));
         const myIdentity =
           (await this.afterDelivery('DM identity read', () =>
             this.loadMyDmIdentity(channelId),

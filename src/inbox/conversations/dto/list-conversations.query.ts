@@ -6,6 +6,7 @@ import {
   IsInt,
   IsOptional,
   IsString,
+  IsUUID,
   Max,
   MaxLength,
   Min,
@@ -22,6 +23,11 @@ const VIEWS = ['all', 'later', 'scheduled'] as const;
 /** A pre-Part-3 view ('to_reply' / 'done') lists All. */
 const toView = ({ value }: { value: unknown }): unknown =>
   (LEGACY_VIEWS as readonly unknown[]).includes(value) ? 'all' : value;
+const toFlag = ({ value }: { value: unknown }): unknown => {
+  if (value === '1' || value === 'true') return true;
+  if (value === '0' || value === 'false') return false;
+  return value;
+};
 const TYPES = ['all', 'message', 'comment', 'mention'] as const;
 const SORTS = ['newest', 'oldest', 'window'] as const;
 
@@ -59,13 +65,26 @@ export class ListConversationsQueryDto {
   assigned?: 'me' | 'unassigned';
 
   @IsOptional()
-  @Transform(({ value }: { value: unknown }) => {
-    if (value === '1' || value === 'true') return true;
-    if (value === '0' || value === 'false') return false;
-    return value;
-  })
+  @Transform(toFlag)
   @IsBoolean()
   unread?: boolean;
+
+  /** Chats this WhatsApp campaign messaged. */
+  @IsOptional()
+  @IsUUID()
+  campaignId?: string;
+
+  /** With `campaignId`: only people who wrote back to it. */
+  @IsOptional()
+  @Transform(toFlag)
+  @IsBoolean()
+  campaignReplied?: boolean;
+
+  /** Leaves out chats that hold a campaign's message and no answer yet. */
+  @IsOptional()
+  @Transform(toFlag)
+  @IsBoolean()
+  hideCampaigns?: boolean;
 
   @IsOptional()
   @IsIn(SORTS)

@@ -27,6 +27,15 @@ export const INBOX_MIGRATIONS: string[] = [
   '0115_inbox_conversations_is_group.sql',
   // last_reaction_* + the generated last_activity_at (list order).
   '0118_inbox_conversations_last_reaction.sql',
+  // The campaign a chat belongs to, and what its tables stand on.
+  '0109_whatsapp_templates_lifecycle.sql',
+  '0113_whatsapp_contacts.sql',
+  '0114_whatsapp_contact_consents.sql',
+  '0116_contacts.sql',
+  '0117_contact_suppressions.sql',
+  '0119_campaign_sync.sql',
+  '0120_whatsapp_campaigns.sql',
+  '0121_whatsapp_campaign_sending.sql',
 ];
 
 export const describeInboxDb = describeDb;

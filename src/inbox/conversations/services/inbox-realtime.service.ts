@@ -10,6 +10,7 @@ import { ConversationPresenter } from './conversation-presenter.service';
 export const CONVERSATION_DEBOUNCE_MS = 300;
 export const COUNTS_DEBOUNCE_MS = 500;
 export const COUNTS_MAX_WAIT_MS = 2000;
+export const BULK_WAIT_MS = 5000;
 
 interface PendingConversation {
   workspaceId: string;
@@ -47,6 +48,7 @@ export class InboxRealtimeService implements OnModuleDestroy {
   private readonly conversations = new Map<string, PendingConversation>();
   private readonly counts = new Map<string, PendingCounts>();
   private readonly timelines = new Map<string, PendingTimeline>();
+  private readonly bulk = new Map<string, NodeJS.Timeout>();
   private readonly conversationFlights = new Map<string, InFlight>();
   private readonly countsFlights = new Map<string, InFlight>();
   private generation = 0;
@@ -61,6 +63,8 @@ export class InboxRealtimeService implements OnModuleDestroy {
     for (const p of this.conversations.values()) clearTimeout(p.timer);
     for (const p of this.counts.values()) clearTimeout(p.timer);
     for (const p of this.timelines.values()) clearTimeout(p.timer);
+    for (const t of this.bulk.values()) clearTimeout(t);
+    this.bulk.clear();
     this.conversations.clear();
     this.counts.clear();
     this.timelines.clear();
@@ -98,6 +102,22 @@ export class InboxRealtimeService implements OnModuleDestroy {
       void this.flushConversation(workspaceId, conversationId);
     }, CONVERSATION_DEBOUNCE_MS);
     this.conversations.set(conversationId, { workspaceId, timer });
+  }
+
+  /**
+   * Many chats changed at once (a campaign is sending): open lists read
+   * themselves again. At most once in five seconds per workspace.
+   */
+  conversationsChanged(workspaceId: string): void {
+    if (this.bulk.has(workspaceId)) return;
+    const timer = setTimeout(() => {
+      this.bulk.delete(workspaceId);
+      this.emitter.emit(workspaceId, 'inbox.conversations.changed', {
+        workspaceId,
+      });
+      this.countsChanged(workspaceId);
+    }, BULK_WAIT_MS);
+    this.bulk.set(workspaceId, timer);
   }
 
   conversationRemoved(workspaceId: string, conversationId: string): void {

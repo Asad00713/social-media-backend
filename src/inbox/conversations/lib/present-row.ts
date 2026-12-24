@@ -1,5 +1,6 @@
 import type {
   Attachment,
+  CampaignRef,
   ConversationRow,
   Platform,
   UserRef,
@@ -28,6 +29,8 @@ export interface ConversationRecord {
   /** Raw column (0115); anything outside the five kinds reads as none. */
   lastAttachmentKind: string | null;
   isGroup: boolean;
+  /** Absent → none. */
+  campaign?: CampaignRef | null;
   unreadCount: number;
   lastMessageAt: Date;
   /**
@@ -121,6 +124,7 @@ export function presentRow(r: ConversationRecord, now: Date): ConversationRow {
     avatarUrl: isThread ? null : r.participantAvatarUrl,
     thumbnailUrl: isThread ? r.thumbnailUrl : null,
     snippet: snippetOf(r),
+    campaign: r.campaign ?? null,
     isGroup: r.isGroup,
     unreadCount: r.unreadCount,
     lastMessageAt: (r.lastActivityAt ?? r.lastMessageAt).toISOString(),

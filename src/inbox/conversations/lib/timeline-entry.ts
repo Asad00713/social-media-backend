@@ -5,6 +5,7 @@ import { contactCardOf, sharedLocationOf } from '../../lib/dm-cards';
 import { canEditDm } from './dm-message-actions';
 import type {
   Attachment,
+  CampaignRef,
   ContactCard,
   DeliveryInfo,
   MediaPlaceholder,
@@ -15,6 +16,16 @@ import type {
   TimelineTemplate,
   UserRef,
 } from '../dto/contract';
+
+/** `metadata.campaign` of a message a WhatsApp campaign sent. */
+export function campaignOf(
+  metadata: InboxItem['metadata'],
+): CampaignRef | undefined {
+  const raw = metadataKey(metadata, 'campaign');
+  return isObj(raw) && isStr(raw.id) && isStr(raw.name)
+    ? { id: raw.id, name: raw.name }
+    : undefined;
+}
 
 type MessageEntry = Extract<TimelineEntry, { kind: 'message' }>;
 
@@ -265,6 +276,7 @@ export function messageEntryOf(
   canDelete: boolean,
 ): MessageEntry {
   const template = templateOf(item.metadata);
+  const campaign = campaignOf(item.metadata);
   const delivery = deliveryOf(item.metadata);
   const mediaPlaceholder = mediaPlaceholderOf(item.metadata);
   const editedAt = editedAtOf(item.metadata);
@@ -288,6 +300,7 @@ export function messageEntryOf(
   };
   // Keys appear only when there is something to show.
   if (template) entry.template = template;
+  if (campaign) entry.campaign = campaign;
   if (delivery) entry.delivery = delivery;
   if (mediaPlaceholder) entry.mediaPlaceholder = mediaPlaceholder;
   if (editedAt) entry.editedAt = editedAt;

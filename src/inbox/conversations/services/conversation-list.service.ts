@@ -89,6 +89,22 @@ export class ConversationListService {
     if (q.assigned === 'unassigned')
       where.push(sql`c.assignee_user_id IS NULL`);
     if (q.unread === true) where.push(sql`c.unread_count > 0`);
+    if (q.campaignId) {
+      where.push(sql`c.thread_key IN (
+        SELECT r.thread_key FROM whatsapp_campaign_recipients r
+         WHERE r.workspace_id = ${workspaceId}::uuid
+           AND r.campaign_id = ${q.campaignId}::uuid
+           AND r.thread_key IS NOT NULL
+           ${q.campaignReplied ? sql`AND r.replied_at IS NOT NULL` : sql``})`);
+    }
+    if (q.hideCampaigns === true) {
+      // Ours was the last word, a campaign said it, and nothing is unread: a
+      // question may have come just before the campaign.
+      where.push(sql`NOT (c.last_from_me AND c.unread_count = 0 AND c.platform = 'whatsapp' AND EXISTS (
+        SELECT 1 FROM whatsapp_campaign_recipients r
+         WHERE r.workspace_id = c.workspace_id AND r.thread_key = c.thread_key
+           AND date_trunc('milliseconds', r.sent_at) >= c.last_outbound_at))`);
+    }
 
     // The sort key as a timestamptz expression, and the same key as text.
     let keyExpr: SQL;
