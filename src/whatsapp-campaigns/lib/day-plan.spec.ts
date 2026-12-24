@@ -9,7 +9,7 @@ const base: DayPlanInput = {
   quietHours,
   others: {},
   usedBefore: 0,
-  offerEndsOn: null,
+  offerEnd: { on: null, at: null },
 };
 const counts = (over: Partial<DayPlanInput>) =>
   planDays({ ...base, ...over }).days.map((d) => d.people);
@@ -77,9 +77,21 @@ describe('planDays', () => {
   });
 
   it('counts the people reached after the offer ends', () => {
-    const plan = planDays({ ...base, offerEndsOn: '2026-12-25' });
+    const plan = planDays({
+      ...base,
+      offerEnd: { on: '2026-12-25', at: null },
+    });
     expect(plan.days.map((d) => d.isAfterOffer)).toEqual([false, false, true]);
     expect(plan.afterOffer).toBe(100);
+  });
+
+  it('counts a day whose messages go after the countdown ends', () => {
+    // Each day goes at 10:00; the countdown ends on the second day.
+    const until = (at: string) =>
+      planDays({ ...base, offerEnd: { on: null, at: new Date(at) } });
+    expect(until('2026-12-25T09:59:00Z').afterOffer).toBe(350);
+    expect(until('2026-12-25T10:01:00Z').afterOffer).toBe(100);
+    expect(until('2026-12-24T10:00:00Z').afterOffer).toBe(600);
   });
 
   it('has no days for nobody', () => {

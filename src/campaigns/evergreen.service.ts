@@ -7,7 +7,7 @@ import {
 import { randomUUID } from 'crypto';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, ne } from 'drizzle-orm';
 import { liveChannel } from '../channels/lib/live-channel';
 import { db } from '../drizzle/db';
 import {
@@ -367,6 +367,8 @@ export class EvergreenService {
         and(
           eq(campaigns.id, campaignId),
           eq(campaigns.workspaceId, workspaceId),
+          // A WhatsApp campaign has no posts to recycle.
+          ne(campaigns.type, 'whatsapp'),
         ),
       );
 

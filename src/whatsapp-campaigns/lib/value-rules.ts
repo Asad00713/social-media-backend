@@ -7,13 +7,13 @@ import {
   type SendableRow,
   type SendIssue,
 } from '../../whatsapp-templates/lib/template-send';
-import { localDateOf } from '../../planner/lib/workspace-time';
 import type { TemplateSendValues } from '../../whatsapp-templates/types/send-contract';
 import type {
   ContactField,
   MessageRules,
   ValueRule,
 } from '../types/message-rules';
+import type { OfferEnd } from './day-plan';
 
 export interface MessagePerson {
   name: string | null;
@@ -120,17 +120,14 @@ export function messageIssues(
   ).issues;
 }
 
-/** The last day anyone may get the offer (yyyy-MM-dd), or null. */
-export function offerEndOf(
-  rules: MessageRules,
-  timeZone: string,
-): string | null {
+/** When the offer in the message ends: its earliest day, and its countdown. */
+export function offerEndOf(rules: MessageRules): OfferEnd {
   const days = rules.blanks.flatMap(({ rule }) =>
     rule.from === 'date' ? [rule.date] : [],
   );
-  if (rules.ltoExpiresAt) {
-    const at = new Date(rules.ltoExpiresAt);
-    if (!Number.isNaN(at.getTime())) days.push(localDateOf(at, timeZone));
-  }
-  return days.sort()[0] ?? null;
+  const at = rules.ltoExpiresAt ? new Date(rules.ltoExpiresAt) : null;
+  return {
+    on: days.sort()[0] ?? null,
+    at: at === null || Number.isNaN(at.getTime()) ? null : at,
+  };
 }

@@ -178,6 +178,9 @@ export const whatsappCampaignRecipients = pgTable(
       t.phoneE164,
       t.sentAt,
     ),
+    messageIdx: index('whatsapp_campaign_recipients_message_idx').on(
+      t.messageId,
+    ),
   }),
 );
 

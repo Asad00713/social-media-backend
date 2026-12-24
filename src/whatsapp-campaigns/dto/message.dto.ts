@@ -20,14 +20,15 @@ import {
   MaxLength,
   Min,
   ValidateIf,
-  ValidateNested,
 } from 'class-validator';
+import { cleanJson } from '../lib/clean-text';
 import type {
   BlankRule,
   ContactField,
   MessageRules,
   ValueRule,
 } from '../types/message-rules';
+import { IsInstant, IsNested, IsNestedList } from './validators';
 
 const FIELDS: ContactField[] = ['first_name', 'full_name', 'email', 'phone'];
 
@@ -72,7 +73,7 @@ export class BlankRuleDto {
   @Max(9)
   buttonIndex?: number;
 
-  @ValidateNested()
+  @IsNested()
   @Type(() => ValueRuleDto)
   rule!: ValueRuleDto;
 }
@@ -109,13 +110,13 @@ export class HeaderLocationDto {
 }
 
 export class HeaderRuleDto {
-  @ValidateIf((o: HeaderRuleDto) => o.location === undefined)
-  @ValidateNested()
+  @IsOptional()
+  @IsNested()
   @Type(() => HeaderMediaDto)
   media?: HeaderMediaDto;
 
   @IsOptional()
-  @ValidateNested()
+  @IsNested()
   @Type(() => HeaderLocationDto)
   location?: HeaderLocationDto;
 }
@@ -123,12 +124,12 @@ export class HeaderRuleDto {
 export class MessageRulesDto {
   @IsArray()
   @ArrayMaxSize(100)
-  @ValidateNested({ each: true })
+  @IsNestedList()
   @Type(() => BlankRuleDto)
   blanks!: BlankRuleDto[];
 
   @IsOptional()
-  @ValidateNested()
+  @IsNested()
   @Type(() => HeaderRuleDto)
   header?: HeaderRuleDto;
 
@@ -138,7 +139,7 @@ export class MessageRulesDto {
   copyCode?: string;
 
   @IsOptional()
-  @IsISO8601({ strict: true })
+  @IsInstant()
   ltoExpiresAt?: string;
 }
 
@@ -148,7 +149,7 @@ export class SetMessageDto {
   @IsUUID()
   templateId!: string | null;
 
-  @ValidateNested()
+  @IsNested()
   @Type(() => MessageRulesDto)
   rules!: MessageRulesDto;
 }
@@ -182,5 +183,5 @@ export function toMessageRules(dto: MessageRulesDto): MessageRules {
   }
   if (dto.copyCode != null) rules.copyCode = dto.copyCode;
   if (dto.ltoExpiresAt != null) rules.ltoExpiresAt = dto.ltoExpiresAt;
-  return rules;
+  return cleanJson(rules);
 }

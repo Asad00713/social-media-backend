@@ -15,6 +15,13 @@ const MORNING = '10:00';
 /** Never reached by a real list (10,000 people at 50 a day is 200 days). */
 const MAX_DAYS = 1000;
 
+/** An offer can end with a day, at a moment, or both. */
+export interface OfferEnd {
+  /** The last day it holds (yyyy-MM-dd). */
+  on: string | null;
+  at: Date | null;
+}
+
 export interface DayPlanInput {
   people: number;
   /** Meta's limit for the business; null = unlimited. */
@@ -26,7 +33,7 @@ export interface DayPlanInput {
   others: Record<string, number>;
   /** Already messaged in the 24 hours before the start. */
   usedBefore: number;
-  offerEndsOn: string | null;
+  offerEnd: OfferEnd;
 }
 
 export interface PlannedDay {
@@ -73,14 +80,21 @@ export function openStart(
 }
 
 export function planDays(input: DayPlanInput): DayPlan {
-  const { perDay, timeZone, others, offerEndsOn } = input;
+  const { perDay, timeZone, others, offerEnd } = input;
   const start = openStart(input.startAt, timeZone, input.quietHours);
-  const first = zonedClock(start, timeZone).date;
+  const clock = zonedClock(start, timeZone);
+  const isAfterOffer = (date: string, i: number): boolean => {
+    if (offerEnd.on !== null && date > offerEnd.on) return true;
+    if (offerEnd.at === null) return false;
+    const goesAt =
+      i === 0 ? start : wallClockToUtc(date, hhmm(clock), timeZone);
+    return goesAt >= offerEnd.at;
+  };
   const days: PlannedDay[] = [];
 
   let left = input.people;
   for (let i = 0; left > 0 && i < MAX_DAYS; i += 1) {
-    const date = addDays(first, i);
+    const date = addDays(clock.date, i);
     const taken = others[date] ?? 0;
     const room =
       perDay === null
@@ -92,7 +106,7 @@ export function planDays(input: DayPlanInput): DayPlan {
       date,
       people,
       others: taken,
-      isAfterOffer: people > 0 && offerEndsOn !== null && date > offerEndsOn,
+      isAfterOffer: people > 0 && isAfterOffer(date, i),
     });
   }
 

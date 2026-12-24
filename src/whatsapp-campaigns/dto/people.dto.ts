@@ -1,4 +1,4 @@
-import { Transform, Type } from 'class-transformer';
+import { Type } from 'class-transformer';
 import {
   ArrayMaxSize,
   ArrayMinSize,
@@ -10,11 +10,11 @@ import {
   IsOptional,
   IsString,
   IsUUID,
+  Matches,
   Max,
   MaxLength,
   Min,
   ValidateIf,
-  ValidateNested,
 } from 'class-validator';
 import type {
   AudienceKind,
@@ -22,6 +22,7 @@ import type {
   EarlierGroup,
 } from '../../drizzle/schema/whatsapp-campaigns.schema';
 import { LEFT_OUT_REASONS, type LeftOutReason } from '../lib/audience';
+import { IsNestedList, Tidy } from './validators';
 
 const For = (kind: AudienceKind) =>
   ValidateIf((o: ListChoiceDto) => o.kind === kind);
@@ -34,9 +35,7 @@ export class ListChoiceDto {
   kind!: AudienceKind;
 
   @For('tag')
-  @Transform(({ value }: { value: unknown }) =>
-    typeof value === 'string' ? value.trim() : value,
-  )
+  @Tidy()
   @IsString()
   @IsNotEmpty()
   @MaxLength(40)
@@ -68,13 +67,13 @@ export class ListChoiceDto {
 export class ChangeListsDto {
   @IsArray()
   @ArrayMaxSize(50)
-  @ValidateNested({ each: true })
+  @IsNestedList()
   @Type(() => ListChoiceDto)
   add: ListChoiceDto[] = [];
 
   @IsArray()
   @ArrayMaxSize(50)
-  @ValidateNested({ each: true })
+  @IsNestedList()
   @Type(() => ListChoiceDto)
   remove: ListChoiceDto[] = [];
 }
@@ -82,7 +81,7 @@ export class ChangeListsDto {
 export class CountListsDto {
   @IsArray()
   @ArrayMaxSize(50)
-  @ValidateNested({ each: true })
+  @IsNestedList()
   @Type(() => ListChoiceDto)
   lists!: ListChoiceDto[];
 }
@@ -114,10 +113,9 @@ export class PeopleQueryDto {
 }
 
 export class ConfirmOptInDto {
-  /** The number of people in the sentence that was ticked. */
-  @IsInt()
-  @Min(1)
-  people!: number;
+  /** `optInToken` of the summary whose people were read and ticked. */
+  @Matches(/^[0-9a-f]{64}$/)
+  token!: string;
 
   @Equals(true)
   confirmed!: true;

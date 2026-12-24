@@ -216,6 +216,6 @@ export class WhatsAppCampaignsController {
     @CurrentUser() user: AuthUser,
     @Body() dto: ConfirmOptInDto,
   ): Promise<CampaignSummaryDto> {
-    return this.audience.confirmOptIn(workspaceId, user.userId, id, dto.people);
+    return this.audience.confirmOptIn(workspaceId, user.userId, id, dto.token);
   }
 }

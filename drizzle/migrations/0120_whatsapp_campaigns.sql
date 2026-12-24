@@ -102,11 +102,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS "whatsapp_campaign_sources_file_uq"
   ON "whatsapp_campaign_sources" ("campaign_id", "mode", "import_id") WHERE "kind" = 'file';
 CREATE UNIQUE INDEX IF NOT EXISTS "whatsapp_campaign_sources_campaign_uq"
   ON "whatsapp_campaign_sources" ("campaign_id", "mode", "source_campaign_id", "source_group") WHERE "kind" = 'campaign';
--- The cascades from a deleted contact or file look rows up by these.
+-- The cascades from a deleted contact, file or campaign look rows up by these.
 CREATE INDEX IF NOT EXISTS "whatsapp_campaign_sources_contact_idx"
   ON "whatsapp_campaign_sources" ("contact_id") WHERE "contact_id" IS NOT NULL;
 CREATE INDEX IF NOT EXISTS "whatsapp_campaign_sources_import_idx"
   ON "whatsapp_campaign_sources" ("import_id") WHERE "import_id" IS NOT NULL;
+CREATE INDEX IF NOT EXISTS "whatsapp_campaign_sources_source_idx"
+  ON "whatsapp_campaign_sources" ("source_campaign_id") WHERE "source_campaign_id" IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS "whatsapp_campaign_runs" (
   "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -155,6 +157,8 @@ CREATE INDEX IF NOT EXISTS "whatsapp_campaign_recipients_phone_idx"
   ON "whatsapp_campaign_recipients" ("workspace_id", "phone_e164", "sent_at");
 CREATE INDEX IF NOT EXISTS "whatsapp_campaign_recipients_contact_idx"
   ON "whatsapp_campaign_recipients" ("contact_id") WHERE "contact_id" IS NOT NULL;
+CREATE INDEX IF NOT EXISTS "whatsapp_campaign_recipients_message_idx"
+  ON "whatsapp_campaign_recipients" ("message_id");
 
 CREATE TABLE IF NOT EXISTS "whatsapp_send_ledger" (
   "id" bigserial PRIMARY KEY,

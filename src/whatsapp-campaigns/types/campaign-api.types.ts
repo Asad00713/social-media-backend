@@ -83,6 +83,11 @@ export interface CampaignListDto {
 export interface CampaignSummaryDto {
   lists: CampaignListDto[];
   audience: AudienceSummary;
+  /**
+   * Names exactly the people left out for a missing opt-in, on this number.
+   * Sent back when they are confirmed; null when there is nobody to confirm.
+   */
+  optInToken: string | null;
   /** Null while nobody gets it. */
   cost: CampaignCost | null;
   quality: QualityLevel;

@@ -1,7 +1,7 @@
 // Drafts of WhatsApp campaigns: the number, the message, when it goes.
 // Who gets it is CampaignAudienceService's. Nothing here sends anything.
 
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { and, eq, sql } from 'drizzle-orm';
 import type { ChannelResponseDto } from '../channels/dto/channel.dto';
 import { ChannelService } from '../channels/services/channel.service';
@@ -16,6 +16,7 @@ import {
   type WhatsAppCampaignMessage,
 } from '../drizzle/schema/whatsapp-campaigns.schema';
 import type { WhatsAppMessageTemplate } from '../drizzle/schema/whatsapp-templates.schema';
+import { guardedDb } from '../inbox/contacts/contact-errors';
 import { loadWorkspaceTimezone } from '../planner/lib/workspace-time';
 import {
   previewOf,
@@ -83,6 +84,8 @@ function isUsable(row: WhatsAppMessageTemplate, isKept: boolean): boolean {
 
 @Injectable()
 export class WhatsAppCampaignsService {
+  private readonly logger = new Logger(WhatsAppCampaignsService.name);
+
   constructor(
     @Inject(DRIZZLE) private readonly db: DbType,
     private readonly channels: ChannelService,
@@ -90,207 +93,236 @@ export class WhatsAppCampaignsService {
     private readonly templates: TemplateReadService,
   ) {}
 
-  async create(
+  create(
     workspaceId: string,
     userId: string,
     i: { name: string; channelId?: number },
   ): Promise<WhatsAppCampaignDto> {
-    const number = await this.pickNumber(workspaceId, i.channelId);
-    const timezone = await loadWorkspaceTimezone(this.db, workspaceId);
-    const id = await this.db.transaction(async (tx) => {
-      const [row] = await tx
-        .insert(campaigns)
-        .values({
-          workspaceId,
-          createdById: userId,
-          name: i.name,
-          type: 'whatsapp',
-          status: 'draft',
-          schedule: { type: 'whatsapp', timezone },
-          contentSource: 'manual',
-          channelIds: [String(number.channelId)],
-          platforms: ['whatsapp'],
-        })
-        .returning({ id: campaigns.id });
-      await tx
-        .insert(whatsappCampaigns)
-        .values({ campaignId: row.id, ...number });
-      await tx
-        .insert(whatsappCampaignMessages)
-        .values({ campaignId: row.id, position: 1 });
-      return row.id;
+    return this.guarded('create', workspaceId, async () => {
+      const number = await this.pickNumber(workspaceId, i.channelId);
+      const timezone = await loadWorkspaceTimezone(this.db, workspaceId);
+      const id = await this.db.transaction(async (tx) => {
+        const [row] = await tx
+          .insert(campaigns)
+          .values({
+            workspaceId,
+            createdById: userId,
+            name: i.name,
+            type: 'whatsapp',
+            status: 'draft',
+            schedule: { type: 'whatsapp', timezone },
+            contentSource: 'manual',
+            channelIds: [String(number.channelId)],
+            platforms: ['whatsapp'],
+          })
+          .returning({ id: campaigns.id });
+        await tx
+          .insert(whatsappCampaigns)
+          .values({ campaignId: row.id, ...number });
+        await tx
+          .insert(whatsappCampaignMessages)
+          .values({ campaignId: row.id, position: 1 });
+        return row.id;
+      });
+      return this.get(workspaceId, id);
     });
-    return this.get(workspaceId, id);
   }
 
-  async get(workspaceId: string, id: string): Promise<WhatsAppCampaignDto> {
-    const { campaign, wa } = await loadCampaign(this.db, workspaceId, id);
-    const messages = await loadMessages(this.db, id);
-    const templates = messages.flatMap((m) => (m.template ? [m.template] : []));
-    const [ctx, timezone, channels] = await Promise.all([
-      this.templates.presentCtx(workspaceId, templates, { canManage: false }),
-      loadWorkspaceTimezone(this.db, workspaceId),
-      this.channels.getWorkspaceChannels(workspaceId, { platform: 'whatsapp' }),
-    ]);
-    return {
-      id: campaign.id,
-      name: campaign.name,
-      status: campaign.status,
-      createdById: campaign.createdById,
-      createdAt: campaign.createdAt.toISOString(),
-      updatedAt: campaign.updatedAt.toISOString(),
-      wabaId: wa.wabaId,
-      number: toNumber(channels.find((c) => Number(c.id) === wa.channelId)),
-      timezone,
-      sendMode: wa.sendMode,
-      startAt: wa.startAt?.toISOString() ?? null,
-      quietHours: wa.quietHours,
-      skipRecentDays: wa.skipRecentDays,
-      messages: messages.map((m) => toMessage(m.message, m.template, ctx)),
-    };
+  get(workspaceId: string, id: string): Promise<WhatsAppCampaignDto> {
+    return this.guarded('get', workspaceId, async () => {
+      const { campaign, wa } = await loadCampaign(this.db, workspaceId, id);
+      const messages = await loadMessages(this.db, id);
+      const templates = messages.flatMap((m) =>
+        m.template ? [m.template] : [],
+      );
+      const [ctx, timezone, channels] = await Promise.all([
+        this.templates.presentCtx(workspaceId, templates, { canManage: false }),
+        loadWorkspaceTimezone(this.db, workspaceId),
+        this.channels.getWorkspaceChannels(workspaceId, {
+          platform: 'whatsapp',
+        }),
+      ]);
+      return {
+        id: campaign.id,
+        name: campaign.name,
+        status: campaign.status,
+        createdById: campaign.createdById,
+        createdAt: campaign.createdAt.toISOString(),
+        updatedAt: campaign.updatedAt.toISOString(),
+        wabaId: wa.wabaId,
+        number: toNumber(channels.find((c) => Number(c.id) === wa.channelId)),
+        timezone,
+        sendMode: wa.sendMode,
+        startAt: wa.startAt?.toISOString() ?? null,
+        quietHours: wa.quietHours,
+        skipRecentDays: wa.skipRecentDays,
+        messages: messages.map((m) => toMessage(m.message, m.template, ctx)),
+      };
+    });
   }
 
-  async update(
+  update(
     workspaceId: string,
     id: string,
     p: CampaignPatch,
   ): Promise<WhatsAppCampaignDto> {
-    const number =
-      p.channelId === undefined
-        ? null
-        : await this.pickNumber(workspaceId, p.channelId);
+    return this.guarded('update', workspaceId, async () => {
+      const number =
+        p.channelId === undefined
+          ? null
+          : await this.pickNumber(workspaceId, p.channelId);
 
-    await this.db.transaction(async (tx) => {
-      const { wa } = await lockDraft(tx, workspaceId, id);
-      if (number && number.wabaId !== wa.wabaId) {
-        // Templates belong to an account: the chosen one can't go with it.
-        const chosen = (await loadMessages(tx, id)).some((m) => m.template);
-        if (chosen && !p.clearMessage) throw campaignError('OTHER_ACCOUNT');
+      await this.db.transaction(async (tx) => {
+        const { wa } = await lockDraft(tx, workspaceId, id);
+        if (number && number.wabaId !== wa.wabaId) {
+          // Templates belong to an account: the chosen one can't go with it.
+          const chosen = (await loadMessages(tx, id)).some((m) => m.template);
+          if (chosen && !p.clearMessage) throw campaignError('OTHER_ACCOUNT');
+          await tx
+            .update(whatsappCampaignMessages)
+            .set({
+              templateId: null,
+              rules: EMPTY_RULES,
+              updatedAt: new Date(),
+            })
+            .where(eq(whatsappCampaignMessages.campaignId, id));
+        }
         await tx
-          .update(whatsappCampaignMessages)
-          .set({ templateId: null, rules: EMPTY_RULES, updatedAt: new Date() })
-          .where(eq(whatsappCampaignMessages.campaignId, id));
-      }
-      await tx
-        .update(whatsappCampaigns)
-        .set({
-          ...number,
-          sendMode: p.sendMode,
-          // "Now" has no time of its own.
-          startAt:
-            p.sendMode === 'now'
-              ? null
-              : p.startAt === undefined || p.startAt === null
-                ? p.startAt
-                : new Date(p.startAt),
-          quietHours: p.quietHours,
-          skipRecentDays: p.skipRecentDays,
-          updatedAt: new Date(),
-        })
-        .where(eq(whatsappCampaigns.campaignId, id));
-      await tx
-        .update(campaigns)
-        .set({
-          name: p.name,
-          channelIds: number ? [String(number.channelId)] : undefined,
-          updatedAt: new Date(),
-        })
-        .where(eq(campaigns.id, id));
+          .update(whatsappCampaigns)
+          .set({
+            ...number,
+            sendMode: p.sendMode,
+            // "Now" has no time of its own.
+            startAt:
+              p.sendMode === 'now'
+                ? null
+                : p.startAt === undefined || p.startAt === null
+                  ? p.startAt
+                  : new Date(p.startAt),
+            quietHours: p.quietHours,
+            skipRecentDays: p.skipRecentDays,
+            updatedAt: new Date(),
+          })
+          .where(eq(whatsappCampaigns.campaignId, id));
+        await tx
+          .update(campaigns)
+          .set({
+            name: p.name,
+            channelIds: number ? [String(number.channelId)] : undefined,
+            updatedAt: new Date(),
+          })
+          .where(eq(campaigns.id, id));
+      });
+      return this.get(workspaceId, id);
     });
-    return this.get(workspaceId, id);
   }
 
   /** Saves the message: the template, and how each of its blanks is filled. */
-  async setMessage(
+  setMessage(
     workspaceId: string,
     id: string,
     i: { templateId: string | null; rules: MessageRules },
   ): Promise<WhatsAppCampaignDto> {
-    await this.db.transaction(async (tx) => {
-      const { wa } = await lockDraft(tx, workspaceId, id);
-      const first = and(
-        eq(whatsappCampaignMessages.campaignId, id),
-        eq(whatsappCampaignMessages.position, 1),
-      );
-      if (i.templateId !== null) {
-        const template = await findTemplateById(
-          { workspaceId, wabaId: wa.wabaId, id: i.templateId },
-          tx,
+    return this.guarded('setMessage', workspaceId, async () => {
+      await this.db.transaction(async (tx) => {
+        const { wa } = await lockDraft(tx, workspaceId, id);
+        const first = and(
+          eq(whatsappCampaignMessages.campaignId, id),
+          eq(whatsappCampaignMessages.position, 1),
         );
-        if (!template) throw templateError('TEMPLATE_NOT_FOUND');
-        const [stored] = await tx
-          .select({ templateId: whatsappCampaignMessages.templateId })
-          .from(whatsappCampaignMessages)
-          .where(first);
-        if (!isUsable(template, stored?.templateId === template.id)) {
-          throw campaignError('TEMPLATE_NOT_USABLE');
+        if (i.templateId !== null) {
+          const template = await findTemplateById(
+            { workspaceId, wabaId: wa.wabaId, id: i.templateId },
+            tx,
+          );
+          if (!template) throw templateError('TEMPLATE_NOT_FOUND');
+          const [stored] = await tx
+            .select({ templateId: whatsappCampaignMessages.templateId })
+            .from(whatsappCampaignMessages)
+            .where(first);
+          if (!isUsable(template, stored?.templateId === template.id)) {
+            throw campaignError('TEMPLATE_NOT_USABLE');
+          }
         }
-      }
-      await tx
-        .update(whatsappCampaignMessages)
-        .set({
-          templateId: i.templateId,
-          rules: i.templateId === null ? EMPTY_RULES : i.rules,
-          updatedAt: new Date(),
-        })
-        .where(first);
-      await touch(tx, id);
+        await tx
+          .update(whatsappCampaignMessages)
+          .set({
+            templateId: i.templateId,
+            rules: i.templateId === null ? EMPTY_RULES : i.rules,
+            updatedAt: new Date(),
+          })
+          .where(first);
+        await touch(tx, id);
+      });
+      return this.get(workspaceId, id);
     });
-    return this.get(workspaceId, id);
   }
 
   /** A new draft with the same message and lists. When it goes is asked again. */
-  async duplicate(
+  duplicate(
     workspaceId: string,
     userId: string,
     id: string,
   ): Promise<WhatsAppCampaignDto> {
-    const { campaign, wa } = await loadCampaign(this.db, workspaceId, id);
-    const copyId = await this.db.transaction(async (tx) => {
-      const suffix = ' (copy)';
-      const [row] = await tx
-        .insert(campaigns)
-        .values({
-          workspaceId,
-          createdById: userId,
-          name: campaign.name.slice(0, NAME_MAX - suffix.length) + suffix,
-          description: campaign.description,
-          type: 'whatsapp',
-          status: 'draft',
-          schedule: campaign.schedule,
-          contentSource: 'manual',
-          channelIds: campaign.channelIds,
-          platforms: campaign.platforms,
-        })
-        .returning({ id: campaigns.id });
-      await tx.insert(whatsappCampaigns).values({
-        campaignId: row.id,
-        channelId: wa.channelId,
-        wabaId: wa.wabaId,
-        quietHours: wa.quietHours,
-        skipRecentDays: wa.skipRecentDays,
-      });
-      await tx.execute(sql`
+    return this.guarded('duplicate', workspaceId, async () => {
+      const { campaign, wa } = await loadCampaign(this.db, workspaceId, id);
+      const copyId = await this.db.transaction(async (tx) => {
+        const suffix = ' (copy)';
+        const [row] = await tx
+          .insert(campaigns)
+          .values({
+            workspaceId,
+            createdById: userId,
+            name: campaign.name.slice(0, NAME_MAX - suffix.length) + suffix,
+            description: campaign.description,
+            type: 'whatsapp',
+            status: 'draft',
+            schedule: campaign.schedule,
+            contentSource: 'manual',
+            channelIds: campaign.channelIds,
+            platforms: campaign.platforms,
+          })
+          .returning({ id: campaigns.id });
+        await tx.insert(whatsappCampaigns).values({
+          campaignId: row.id,
+          channelId: wa.channelId,
+          wabaId: wa.wabaId,
+          quietHours: wa.quietHours,
+          skipRecentDays: wa.skipRecentDays,
+        });
+        await tx.execute(sql`
         INSERT INTO whatsapp_campaign_messages (campaign_id, position, template_id, rules)
         SELECT ${row.id}::uuid, position, template_id, rules
           FROM whatsapp_campaign_messages WHERE campaign_id = ${id}::uuid`);
-      await tx.execute(sql`
+        await tx.execute(sql`
         INSERT INTO whatsapp_campaign_sources
           (campaign_id, mode, kind, tag, contact_id, import_id,
            source_campaign_id, source_group, created_at)
         SELECT ${row.id}::uuid, mode, kind, tag, contact_id, import_id,
                source_campaign_id, source_group, created_at
           FROM whatsapp_campaign_sources WHERE campaign_id = ${id}::uuid`);
-      return row.id;
+        return row.id;
+      });
+      return this.get(workspaceId, copyId);
     });
-    return this.get(workspaceId, copyId);
   }
 
-  async remove(workspaceId: string, id: string): Promise<void> {
-    await this.db.transaction(async (tx) => {
-      await lockDraft(tx, workspaceId, id);
-      await tx.delete(campaigns).where(eq(campaigns.id, id));
+  remove(workspaceId: string, id: string): Promise<void> {
+    return this.guarded('remove', workspaceId, async () => {
+      await this.db.transaction(async (tx) => {
+        await lockDraft(tx, workspaceId, id);
+        await tx.delete(campaigns).where(eq(campaigns.id, id));
+      });
     });
+  }
+
+  /** A name is a query parameter, and a database error's text carries those. */
+  private guarded<T>(
+    what: string,
+    workspaceId: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    return guardedDb(this.logger, `waCampaign.${what}`, workspaceId, fn);
   }
 
   /** The chosen number, or the only one there is. */

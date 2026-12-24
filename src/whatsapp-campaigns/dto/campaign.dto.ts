@@ -1,9 +1,8 @@
-import { Transform, Type } from 'class-transformer';
+import { Type } from 'class-transformer';
 import {
   IsBoolean,
   IsIn,
   IsInt,
-  IsISO8601,
   IsNotEmpty,
   IsOptional,
   IsString,
@@ -12,19 +11,16 @@ import {
   MaxLength,
   Min,
   ValidateIf,
-  ValidateNested,
 } from 'class-validator';
+import { IsInstant, IsNested, Tidy } from './validators';
 
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
-
-const trim = ({ value }: { value: unknown }) =>
-  typeof value === 'string' ? value.trim() : value;
 
 /** Absent is fine, null is not: these columns can't be cleared. */
 const IfSent = () => ValidateIf((_o, value) => value !== undefined);
 
 export class CreateWhatsAppCampaignDto {
-  @Transform(trim)
+  @Tidy()
   @IsString()
   @IsNotEmpty()
   @MaxLength(255)
@@ -49,7 +45,7 @@ export class QuietHoursDto {
 
 export class UpdateWhatsAppCampaignDto {
   @IfSent()
-  @Transform(trim)
+  @Tidy()
   @IsString()
   @IsNotEmpty()
   @MaxLength(255)
@@ -69,11 +65,11 @@ export class UpdateWhatsAppCampaignDto {
   sendMode?: 'now' | 'later' | null;
 
   @IsOptional()
-  @IsISO8601({ strict: true })
+  @IsInstant()
   startAt?: string | null;
 
   @IfSent()
-  @ValidateNested()
+  @IsNested()
   @Type(() => QuietHoursDto)
   quietHours?: QuietHoursDto;
 

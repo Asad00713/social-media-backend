@@ -35,7 +35,8 @@ const CAMPAIGN_ERRORS = {
   CHOOSE_CONTACTS: { status: 422, message: 'Choose at least one contact.' },
   PEOPLE_CHANGED: {
     status: 409,
-    message: 'The number of people changed. Check it, then confirm again.',
+    message:
+      'The people or the number changed. Check them, then confirm again.',
   },
 } as const;
 

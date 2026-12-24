@@ -3,6 +3,7 @@ import type { ListChoice } from './campaign-audience.service';
 import {
   codeOf,
   seedFile,
+  seedNumber,
   seedPerson,
   seedSent,
   seedTemplate,
@@ -274,16 +275,19 @@ describeInboxDb('CampaignAudienceService (real Postgres)', () => {
       expect(s.audience.people).toBe(3);
     }));
 
-  it('saves opt-ins only for the number of people that was confirmed', () =>
+  it('saves opt-ins only for the people and the number that were confirmed', () =>
     withCampaignDb(async (w) => {
       const id = await draft(w);
+      const people: string[] = [];
       for (const n of [1, 2]) {
-        await seedPerson(w, {
-          name: `P${n}`,
-          phone: phone(n),
-          tags: ['VIP'],
-          hasOptIn: false,
-        });
+        people.push(
+          await seedPerson(w, {
+            name: `P${n}`,
+            phone: phone(n),
+            tags: ['VIP'],
+            hasOptIn: false,
+          }),
+        );
       }
       await seedPerson(w, {
         name: 'Usa',
@@ -291,9 +295,11 @@ describeInboxDb('CampaignAudienceService (real Postgres)', () => {
         tags: ['VIP'],
         hasOptIn: false,
       });
-      await change(w, id, [tag('VIP')]);
-      const confirm = (n: number) =>
-        w.audience.confirmOptIn(w.workspaceId, w.ownerId, id, n);
+      const shown = await change(w, id, [tag('VIP')]);
+      const token = async () =>
+        (await w.audience.summary(w.workspaceId, id)).optInToken!;
+      const confirm = (t: string) =>
+        w.audience.confirmOptIn(w.workspaceId, w.ownerId, id, t);
       const stored = async () =>
         (
           await w.client.query<{ contact_key: string }>(
@@ -303,9 +309,25 @@ describeInboxDb('CampaignAudienceService (real Postgres)', () => {
           )
         ).rows.map((r) => r.contact_key);
 
-      expect(await codeOf(confirm(1))).toBe('PEOPLE_CHANGED');
+      // Still two people, but one of them has another phone now.
+      const move = (to: string) =>
+        w.client.query(`UPDATE contacts SET phone_e164 = $2 WHERE id = $1`, [
+          people[1],
+          to,
+        ]);
+      await move(phone(3));
+      expect(await codeOf(confirm(shown.optInToken!))).toBe('PEOPLE_CHANGED');
+      await move(phone(2));
+
+      // The same people on another number: they agreed for the first one.
+      const second = await seedNumber(w.client, w.workspaceId);
+      await w.campaigns.update(w.workspaceId, id, { channelId: second });
+      expect(await codeOf(confirm(shown.optInToken!))).toBe('PEOPLE_CHANGED');
+      await w.campaigns.update(w.workspaceId, id, { channelId: w.channelId });
       expect(await stored()).toEqual([]);
-      const s = await confirm(2);
+
+      const s = await confirm(await token());
+      expect(s.optInToken).toBeNull();
       expect(s.audience).toMatchObject({
         people: 2,
         leftOut: { no_opt_in: 0, us_number: 1 },

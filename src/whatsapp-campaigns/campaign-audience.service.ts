@@ -4,6 +4,7 @@
 // A phone, name or search term is a query parameter here, and a database
 // error's text carries those, so every read and write goes through guardedDb.
 
+import { createHash } from 'node:crypto';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { sql } from 'drizzle-orm';
 import type { DbType } from '../drizzle/db';
@@ -129,6 +130,25 @@ function matcherOf(q: string | undefined): (p: AudiencePerson) => boolean {
     (p.email ?? '').toLowerCase().includes(term) ||
     (digits !== '' && (p.phone ?? '').includes(digits));
 }
+
+/** The people an opt-in would let in, as the consent table names them. */
+const noOptInKeys = (audience: SortedAudience): string[] =>
+  audience.leftOut
+    .flatMap(({ person, reason }) =>
+      reason === 'no_opt_in' && person.phone ? [person.phone.slice(1)] : [],
+    )
+    .sort();
+
+/** Changes with any person or the number, not only with how many they are. */
+const optInTokenOf = (
+  channelId: number | null,
+  keys: string[],
+): string | null =>
+  channelId === null || keys.length === 0
+    ? null
+    : createHash('sha256')
+        .update(`${channelId}:${keys.join(',')}`)
+        .digest('hex');
 
 interface Loaded extends LoadedCampaign {
   category: 'MARKETING' | 'UTILITY';
@@ -256,6 +276,7 @@ export class CampaignAudienceService {
     return {
       lists,
       audience: audience.summary,
+      optInToken: optInTokenOf(wa.channelId, noOptInKeys(audience)),
       cost:
         people === 0
           ? null
@@ -275,7 +296,7 @@ export class CampaignAudienceService {
               timeZone: zone,
               quietHours: wa.quietHours,
               ...use,
-              offerEndsOn: offerEndOf(loaded.rules, zone),
+              offerEnd: offerEndOf(loaded.rules),
             })
           : null,
     };
@@ -338,25 +359,23 @@ export class CampaignAudienceService {
   }
 
   /**
-   * Records that everyone left out for a missing opt-in agreed. `people` is
-   * the number the user read and ticked: when it is not the number any more,
-   * nothing is saved and they are asked again with the new one.
+   * Records that everyone left out for a missing opt-in agreed. `token`
+   * names the people and the number the user read and ticked: when either is
+   * different now, nothing is saved and they are asked again.
    */
   async confirmOptIn(
     workspaceId: string,
     userId: string,
     id: string,
-    people: number,
+    token: string,
   ): Promise<CampaignSummaryDto> {
     await this.guarded('optIn', workspaceId, () =>
       this.db.transaction(async (tx) => {
         await lockDraft(tx, workspaceId, id);
         const { wa, audience } = await this.load(tx, workspaceId, id);
         if (wa.channelId === null) throw campaignError('NUMBER_NOT_FOUND');
-        const keys = audience.leftOut.flatMap(({ person, reason }) =>
-          reason === 'no_opt_in' && person.phone ? [person.phone.slice(1)] : [],
-        );
-        if (keys.length !== people) {
+        const keys = noOptInKeys(audience);
+        if (optInTokenOf(wa.channelId, keys) !== token) {
           throw campaignError('PEOPLE_CHANGED', { people: keys.length });
         }
         await tx.execute(sql`

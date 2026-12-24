@@ -103,14 +103,11 @@ describe('messageIssues', () => {
 });
 
 describe('offerEndOf', () => {
-  it('is the earliest day, in the zone of the workspace', () => {
-    expect(offerEndOf({ blanks: [] }, 'UTC')).toBeNull();
-    expect(offerEndOf(rules('there'), 'UTC')).toBe('2027-01-05');
+  it('is the earliest day, and the moment the countdown ends', () => {
+    expect(offerEndOf({ blanks: [] })).toEqual({ on: null, at: null });
+    expect(offerEndOf(rules('there'))).toEqual({ on: '2027-01-05', at: null });
     expect(
-      offerEndOf(
-        { ...rules('there'), ltoExpiresAt: '2027-01-03T22:00:00Z' },
-        'Asia/Karachi',
-      ),
-    ).toBe('2027-01-04');
+      offerEndOf({ ...rules('there'), ltoExpiresAt: '2027-01-03T22:00:00Z' }),
+    ).toEqual({ on: '2027-01-05', at: new Date('2027-01-03T22:00:00Z') });
   });
 });

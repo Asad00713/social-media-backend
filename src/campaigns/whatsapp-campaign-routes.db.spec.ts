@@ -1,4 +1,8 @@
-import { ConflictException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+} from '@nestjs/common';
 import { describeInboxDb } from '../inbox/testing/inbox-db';
 import {
   seedPerson,
@@ -6,7 +10,9 @@ import {
 } from '../whatsapp-campaigns/testing/campaign-db';
 import type { CampaignPublishingService } from './campaign-publishing.service';
 import { CampaignsService } from './campaigns.service';
-import type { EvergreenService } from './evergreen.service';
+import { assertCampaignInWorkspace } from '../posts/composer/lib/draft-organise';
+import { EvergreenScoringService } from './evergreen-scoring.service';
+import { EvergreenService } from './evergreen.service';
 
 // The service reads the global db: point it at the rolled-back transaction.
 const mockHolder: { db: unknown } = { db: null };
@@ -86,6 +92,20 @@ describeInboxDb('a WhatsApp campaign on the posts campaign routes', () => {
         );
         expect(err).toBeInstanceOf(ConflictException);
       }
+
+      // Evergreen and the composer look the campaign up themselves.
+      type Lookup = {
+        loadOwnedCampaign(w: string, c: string): Promise<unknown>;
+      };
+      for (const service of [EvergreenService, EvergreenScoringService]) {
+        const lookup = service.prototype as unknown as Lookup;
+        await expect(lookup.loadOwnedCampaign(ws, id)).rejects.toBeInstanceOf(
+          NotFoundException,
+        );
+      }
+      await expect(
+        assertCampaignInWorkspace(w.db, ws, id),
+      ).rejects.toBeInstanceOf(BadRequestException);
       expect((await row()).rows).toEqual(before);
     }));
 });
