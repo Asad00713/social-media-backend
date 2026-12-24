@@ -703,6 +703,49 @@ describe('MaestroService.streamMessage', () => {
       ]);
     });
 
+    it('keeps every generate_image result of the turn, so the picture survives a reload', async () => {
+      const image = {
+        url: 'https://cdn.example.com/ai.png',
+        width: 896,
+        height: 1120,
+        libraryItemId: 'lib-1',
+        model: 'flux-2-klein-9b',
+        aspect: 'portrait',
+      };
+      const h = makeHarness([
+        postResult('generate_image', {
+          kind: 'generated_image',
+          ok: true,
+          image: { ...image, enhancedPrompt: 'SECRET PIPELINE PROMPT' },
+          prompt: 'eid sale poster',
+        }),
+        postResult('generate_image', {
+          kind: 'generated_image',
+          ok: false,
+          message: 'Not enough credits.',
+          prompt: 'another one',
+        }),
+        // Another tool's lookalike payload is not a generated image.
+        postResult('search_media', {
+          kind: 'generated_image',
+          ok: true,
+          image,
+          prompt: 'x',
+        }),
+        ...textDeltas('Here it is.'),
+        DONE_EVENT,
+      ]);
+
+      await run(h);
+
+      const meta = savedMeta<{ maestroGeneratedImages: unknown[] }>(h);
+      expect(meta?.maestroGeneratedImages).toEqual([
+        { prompt: 'eid sale poster', ok: true, image },
+        { prompt: 'another one', ok: false, message: 'Not enough credits.' },
+      ]);
+      expect(JSON.stringify(meta)).not.toContain('SECRET PIPELINE PROMPT');
+    });
+
     it('stores a confirm card with its gate flags, so a reload reads the same', async () => {
       const card = {
         kind: 'question',
@@ -1838,6 +1881,101 @@ describe('MaestroService.runHeadlessTurn (bridge)', () => {
 
     expect(result.question?.questions).toHaveLength(1);
     expect(result.confirm).toBeUndefined();
+  });
+
+  it('a generated image goes out as media, before any stock grid', async () => {
+    const h = makeHarness([DONE_EVENT]);
+    const generated = (url: string) => ({
+      event: 'tool_result',
+      data: {
+        tool: 'generate_image',
+        output: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              kind: 'generated_image',
+              ok: true,
+              image: {
+                url,
+                width: 1024,
+                height: 1024,
+                libraryItemId: 'lib-1',
+                model: 'flux-2-klein-9b',
+                aspect: 'square',
+              },
+              prompt: 'a red bicycle',
+            }),
+          },
+        ],
+        isError: false,
+      },
+    });
+    scripted(h, [
+      {
+        event: 'tool_result',
+        data: {
+          tool: 'search_media',
+          output: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                kind: 'media',
+                items: [{ url: 'https://stock.example.com/s.jpg' }],
+              }),
+            },
+          ],
+          isError: false,
+        },
+      },
+      generated('https://cdn.example.com/one.png'),
+      generated('https://cdn.example.com/two.png'),
+      complete('m-1'),
+    ]);
+
+    const result = await h.service.runHeadlessTurn({
+      conversationId: CONVERSATION_ID,
+      userId: USER_ID,
+      message: 'make me a red bicycle',
+    });
+
+    expect(result.media).toEqual([
+      { url: 'https://cdn.example.com/one.png', title: 'a red bicycle' },
+      { url: 'https://cdn.example.com/two.png', title: 'a red bicycle' },
+      { url: 'https://stock.example.com/s.jpg', title: undefined },
+    ]);
+  });
+
+  it('a failed generation sends no media', async () => {
+    const h = makeHarness([DONE_EVENT]);
+    scripted(h, [
+      {
+        event: 'tool_result',
+        data: {
+          tool: 'generate_image',
+          output: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                kind: 'generated_image',
+                ok: false,
+                message: "Image generation isn't set up on this server yet.",
+                prompt: 'a cat',
+              }),
+            },
+          ],
+          isError: false,
+        },
+      },
+      complete('m-1'),
+    ]);
+
+    const result = await h.service.runHeadlessTurn({
+      conversationId: CONVERSATION_ID,
+      userId: USER_ID,
+      message: 'make a cat',
+    });
+
+    expect(result.media).toBeUndefined();
   });
 
   it('a card from a turn that errored has no message id to approve', async () => {
