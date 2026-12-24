@@ -28,6 +28,11 @@ import { createCampaignTools } from './campaign.tools';
 import { createLibraryTools, type LibraryDeps } from './library.tools';
 import { createInboxTools } from './inbox.tools';
 import { createPlannerTools } from './planner.tools';
+import type { PostCollabDeps } from './post-collab.shared';
+import { createPostVersionTools } from './post-versions.tools';
+import { createPostCommentTools } from './post-comments.tools';
+import { createPlannerNoteTools } from './planner-note.tools';
+import { createPostApprovalTools } from './post-approval.tools';
 
 /** Every service the Maestro tool factories close over. */
 export interface MaestroToolDeps {
@@ -47,6 +52,8 @@ export interface MaestroToolDeps {
   scheduledMessages: ScheduledMessagesService;
   drips: DripService;
   library: LibraryDeps;
+  /** Versions, team comments, planner notes and approvals. */
+  collab: Omit<PostCollabDeps, 'posts' | 'users'>;
 }
 
 export interface MaestroToolOptions {
@@ -110,6 +117,15 @@ export function assembleMaestroTools(
       drips: d.drips,
       workspaces: d.workspaces,
       campaigns: d.campaigns,
+    }),
+    // Team work on posts: versions, comments, day notes, approvals.
+    ...createPostVersionTools(d.collab),
+    ...createPostCommentTools(d.collab),
+    ...createPlannerNoteTools(d.collab),
+    ...createPostApprovalTools({
+      ...d.collab,
+      posts: d.posts,
+      users: d.users,
     }),
     ...createInteractionTools(),
     // Only where there is a page to navigate: the bridges are plain chat.

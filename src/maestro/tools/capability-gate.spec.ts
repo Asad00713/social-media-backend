@@ -41,6 +41,7 @@ function stubDeps() {
     campaigns: s,
     scheduledMessages: s,
     drips: s,
+    collab: s,
     library: {
       items: s,
       templates: s,

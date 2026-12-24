@@ -267,6 +267,7 @@ function makeHarness(
     stub, // drips
     roles,
     access,
+    stub, // collab
   );
 
   jest

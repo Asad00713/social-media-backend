@@ -8,5 +8,7 @@ import { PostCommentsService } from './post-comments.service';
   imports: [DrizzleModule, WorkspaceRoleModule],
   controllers: [PostCommentsController],
   providers: [PostCommentsService],
+  // For Maestro's post_comments tool.
+  exports: [PostCommentsService],
 })
 export class PostCommentsModule {}
