@@ -173,7 +173,7 @@ export function teamPolicy(
       case 'change_role':
         return {
           ...always,
-          confirm: async (a, ctx) => {
+          confirmAsync: async (a, ctx) => {
             const role = asRole(a.role);
             if (!role) throw new Error('role must be ADMIN, MEMBER or GUEST.');
             const m = await findMember(deps, ctx, str(a.memberId));
@@ -187,7 +187,7 @@ export function teamPolicy(
       case 'remove_member':
         return {
           ...always,
-          confirm: async (a, ctx) => {
+          confirmAsync: async (a, ctx) => {
             const m = await findMember(deps, ctx, str(a.memberId));
             if (m.userId === ctx.userId) {
               throw new Error(

@@ -253,8 +253,9 @@ export function gateTools(
             ctx.approved !== true &&
             (policy.alwaysConfirm === true || deps.confirmBeforeSend);
           if (needsCard) {
-            if (policy.confirm) {
-              const text = await policy.confirm(args, ctx);
+            const confirm = policy.confirmAsync ?? policy.confirm;
+            if (confirm) {
+              const text = await confirm(args, ctx);
               return decorateCard(
                 confirmCard(text.summary, text.yesLabel),
                 policy,

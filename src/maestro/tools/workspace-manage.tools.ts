@@ -68,7 +68,7 @@ export function workspaceManagePolicy(
             risk: 'R2',
             alwaysConfirm: true,
             bridge: 'web-only',
-            confirm: async (a, ctx) => {
+            confirmAsync: async (a, ctx) => {
               const ws = await deps.workspaces.findDetail(ctx.workspaceId);
               const to = str(a.timezone) || ws.timezone;
               return {
@@ -88,7 +88,7 @@ export function workspaceManagePolicy(
           risk: 'R2',
           alwaysConfirm: true,
           bridge: 'web-only',
-          confirm: async (a, ctx) => {
+          confirmAsync: async (a, ctx) => {
             const ws = await deps.workspaces.findDetail(ctx.workspaceId);
             const to = a.approvalPolicy as ApprovalPolicy;
             const from = ws.approvalPolicy as ApprovalPolicy | null;
