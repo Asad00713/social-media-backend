@@ -5,6 +5,7 @@ import type {
   AudienceKind,
   AudienceMode,
   EarlierGroup,
+  PauseReason,
   QuietHours,
   WaSendMode,
 } from '../../drizzle/schema/whatsapp-campaigns.schema';
@@ -21,6 +22,14 @@ import type {
 import type { AudienceSummary, LeftOutReason } from '../lib/audience';
 import type { DayPlan } from '../lib/day-plan';
 import type { CampaignCost } from '../lib/rate-card';
+import type { ReadyProblem } from '../lib/readiness';
+import type { NotDelivered } from '../lib/report';
+import type {
+  CampaignEventDto,
+  PeopleCounts,
+  ReportDay,
+  ResultPerson,
+} from '../report.queries';
 import type { MessageRules } from './message-rules';
 
 /** Editing and deleting a template belong to the Library. */
@@ -44,6 +53,24 @@ export interface CampaignMessageDto {
   issues: SendIssue[];
 }
 
+interface UserRef {
+  id: string;
+  name: string | null;
+}
+
+export interface CampaignApprovalDto {
+  state: 'asked' | 'approved' | 'sent_back';
+  askedBy: UserRef | null;
+  askedAt: string | null;
+  note: string | null;
+  /** Null = any Owner or Admin. */
+  approver: UserRef | null;
+  remindedAt: string | null;
+  decidedBy: UserRef | null;
+  decidedAt: string | null;
+  decisionNote: string | null;
+}
+
 export interface WhatsAppCampaignDto {
   id: string;
   name: string;
@@ -61,6 +88,11 @@ export interface WhatsAppCampaignDto {
   quietHours: QuietHours;
   /** Null = people messaged recently are not left out. */
   skipRecentDays: number | null;
+  approval: CampaignApprovalDto | null;
+  /** How many were confirmed at launch; 0 in a draft. */
+  plannedPeople: number;
+  /** The list was made and the first message went: it can't be edited now. */
+  startedAt: string | null;
   messages: CampaignMessageDto[];
 }
 
@@ -97,6 +129,8 @@ export interface CampaignSummaryDto {
     /** Null = unlimited, or not known. */
     perDay: number | null;
   };
+  /** This workspace's campaigns that go before this one and use its limit. */
+  sharesLimitWith: { campaignId: string; name: string; people: number }[];
   plan: DayPlan | null;
 }
 
@@ -129,4 +163,65 @@ export interface EarlierCampaignDto {
   firstSentAt: string;
   lastSentAt: string;
   groups: Record<EarlierGroup, number>;
+}
+
+export interface CampaignReadyDto {
+  problems: ReadyProblem[];
+  people: number;
+  /** Meta is still reading the message: the campaign waits for it. */
+  isInReview: boolean;
+  isQuietNow: boolean;
+  /** `unknown`: Meta didn't tell. Never shown as fine. */
+  payment: 'ready' | 'refused' | 'unknown';
+  /** Who can say yes. */
+  approvers: UserRef[];
+}
+
+export interface CampaignReportDto {
+  status: string;
+  startedAt: string | null;
+  /** Set when a person ended it early. */
+  stoppedAt: string | null;
+  pause: {
+    reason: PauseReason;
+    at: string | null;
+    until: string | null;
+    /** Meta's error code, when there is one. */
+    code: number | null;
+    allowedAgainAt: string | null;
+  } | null;
+  people: PeopleCounts;
+  /** People who wrote back and wait for an answer. */
+  replies: { waiting: number; firstClosesAt: string | null };
+  days: ReportDay[];
+  /** Today in the workspace's zone (yyyy-MM-dd). */
+  today: string;
+  /** When the next messages go; null while they are going, or none are left. */
+  nextAt: string | null;
+  notDelivered: NotDelivered[];
+  /** How many read it in each hour of the day, 0 to 23. */
+  readByHour: number[];
+  /** Link clicks; null when Meta didn't tell or they can't be told apart. */
+  clicks: number | null;
+  /** An estimate, for delivered messages: Meta bills only those. */
+  cost: { usd: number; perReply: number | null; perClick: number | null };
+  events: CampaignEventDto[];
+}
+
+export interface CampaignResultsDto {
+  items: ResultPerson[];
+  total: number;
+}
+
+export interface ChatOffersDto {
+  /** Null while they still get offers. */
+  stop: {
+    how: 'meta' | 'typed' | 'manual';
+    at: string;
+    /** The reply that said so. */
+    messageId: string | null;
+    canUndo: boolean;
+  } | null;
+  /** Replies that may mean "stop"; a person decides. */
+  questions: { id: string; messageId: string }[];
 }

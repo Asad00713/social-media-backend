@@ -54,7 +54,8 @@ export interface DayPlan {
   afterOffer: number;
 }
 
-const hhmm = (c: { hour: number; minute: number }) =>
+/** A zone's wall clock as HH:mm. */
+export const hhmm = (c: { hour: number; minute: number }) =>
   `${String(c.hour).padStart(2, '0')}:${String(c.minute).padStart(2, '0')}`;
 
 export function isQuiet(time: string, q: QuietHours): boolean {

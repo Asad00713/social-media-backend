@@ -14,6 +14,7 @@ import type {
   EarlierGroup,
 } from '../drizzle/schema/whatsapp-campaigns.schema';
 import type { AudiencePerson } from './lib/audience';
+import { planDays } from './lib/day-plan';
 import type {
   CampaignListDto,
   EarlierCampaignDto,
@@ -142,6 +143,7 @@ export async function loadAudience(
                     WHERE r.workspace_id = p.workspace_id
                       AND r.phone_e164 = p.phone_e164
                       AND r.campaign_id <> ${c.campaignId}::uuid
+                      AND r.state <> 'failed'
                       AND r.sent_at > now() - make_interval(days => ${c.skipRecentDays}::int)
                   ) AS is_recent,
            EXISTS (SELECT 1 FROM whatsapp_contact_consents w
@@ -312,34 +314,115 @@ export async function loadEarlier(
   });
 }
 
+/** The accounts that share this one's daily limit, itself included. */
+export const sharedAccounts = (wabaId: string): SQL => sql`
+  SELECT ${wabaId}::text
+  UNION
+  SELECT a.waba_id::text
+    FROM whatsapp_accounts me JOIN whatsapp_accounts a ON a.limit_key = me.limit_key
+   WHERE me.waba_id = ${wabaId}`;
+
+/** Different people messaged by these accounts in the 24 hours before `at`. */
+export async function countUsed(
+  db: Db,
+  wabaId: string,
+  at: Date,
+): Promise<number> {
+  const res = await db.execute<{ n: number }>(sql`
+    SELECT count(DISTINCT phone_e164)::int AS n
+      FROM whatsapp_send_ledger
+     WHERE limit_key IN (${sharedAccounts(wabaId)})
+       AND sent_at > ${at.toISOString()}::timestamptz - interval '24 hours'
+  `);
+  return Number(res.rows[0]?.n ?? 0);
+}
+
+export interface LimitUse {
+  /** People other campaigns have planned, by day. */
+  others: Record<string, number>;
+  usedBefore: number;
+  /** This workspace's campaigns among them. */
+  sharing: { campaignId: string; name: string; people: number }[];
+}
+
 /**
- * What already uses the account's daily limit: people other campaigns have
- * planned, by day, and people messaged in the 24 hours before `startAt`. The
- * limit belongs to the WhatsApp account, so other workspaces that share it
- * count too; only totals leave this function.
+ * What already uses the daily limit when this campaign starts: people of
+ * campaigns that are sending, campaigns scheduled to start before it, and
+ * people messaged in the 24 hours before. The limit belongs to the business at
+ * Meta, so other workspaces that share it count too; only totals of theirs
+ * leave this function.
  */
 export async function loadLimitUse(
   db: Db,
-  i: { wabaId: string; campaignId: string; startAt: Date },
-): Promise<{ others: Record<string, number>; usedBefore: number }> {
-  const planned = await db.execute<{ day: string; n: number }>(sql`
-    SELECT r.planned_on::text AS day, count(*)::int AS n
-      FROM whatsapp_campaign_recipients r
-      JOIN whatsapp_campaigns w ON w.campaign_id = r.campaign_id
-     WHERE w.waba_id = ${i.wabaId}
-       AND r.campaign_id <> ${i.campaignId}::uuid
+  i: {
+    workspaceId: string;
+    wabaId: string;
+    campaignId: string;
+    startAt: Date;
+    /** Null = unlimited. */
+    perDay: number | null;
+    timeZone: string;
+  },
+): Promise<LimitUse> {
+  const res = await db.execute<{
+    id: string;
+    name: string;
+    is_mine: boolean;
+    day: string | null;
+    start_at: Date | string | null;
+    people: number;
+  }>(sql`
+    SELECT c.id, c.name, c.workspace_id = ${i.workspaceId}::uuid AS is_mine,
+           r.planned_on::text AS day, NULL::timestamptz AS start_at,
+           count(*)::int AS people
+      FROM whatsapp_campaigns w
+      JOIN campaigns c ON c.id = w.campaign_id AND c.status = 'active'
+      JOIN workspace ws ON ws.id = c.workspace_id AND ws.deleted_at IS NULL
+      JOIN whatsapp_campaign_recipients r ON r.campaign_id = c.id
        AND r.state IN ('waiting', 'claimed', 'checking')
        AND r.planned_on IS NOT NULL
-     GROUP BY r.planned_on
+     WHERE w.waba_id IN (${sharedAccounts(i.wabaId)})
+       AND c.id <> ${i.campaignId}::uuid
+     GROUP BY c.id, r.planned_on
+    UNION ALL
+    SELECT c.id, c.name, c.workspace_id = ${i.workspaceId}::uuid, NULL,
+           w.start_at, w.planned_people
+      FROM whatsapp_campaigns w
+      JOIN campaigns c ON c.id = w.campaign_id AND c.status = 'scheduled'
+      JOIN workspace ws ON ws.id = c.workspace_id AND ws.deleted_at IS NULL
+     WHERE w.waba_id IN (${sharedAccounts(i.wabaId)})
+       AND c.id <> ${i.campaignId}::uuid AND w.planned_people > 0
+       AND w.start_at <= ${i.startAt.toISOString()}::timestamptz
+     ORDER BY start_at NULLS FIRST, day
   `);
-  const used = await db.execute<{ n: number }>(sql`
-    SELECT count(DISTINCT phone_e164)::int AS n
-      FROM whatsapp_send_ledger
-     WHERE limit_key = ${i.wabaId}
-       AND sent_at > ${i.startAt.toISOString()}::timestamptz - interval '24 hours'
-  `);
+  const others: Record<string, number> = {};
+  const sharing = new Map<string, LimitUse['sharing'][number]>();
+  for (const r of res.rows) {
+    const people = Number(r.people);
+    if (r.is_mine) {
+      const known = sharing.get(r.id);
+      if (known) known.people += people;
+      else sharing.set(r.id, { campaignId: r.id, name: r.name, people });
+    }
+    if (r.day !== null) {
+      others[r.day] = (others[r.day] ?? 0) + people;
+      continue;
+    }
+    const { days } = planDays({
+      people,
+      perDay: i.perDay,
+      startAt: new Date(r.start_at!),
+      timeZone: i.timeZone,
+      quietHours: { enabled: false, from: '00:00', to: '00:00' },
+      others,
+      usedBefore: 0,
+      offerEnd: { on: null, at: null },
+    });
+    for (const d of days) others[d.date] = (others[d.date] ?? 0) + d.people;
+  }
   return {
-    others: Object.fromEntries(planned.rows.map((r) => [r.day, Number(r.n)])),
-    usedBefore: Number(used.rows[0]?.n ?? 0),
+    others,
+    usedBefore: await countUsed(db, i.wabaId, i.startAt),
+    sharing: [...sharing.values()],
   };
 }

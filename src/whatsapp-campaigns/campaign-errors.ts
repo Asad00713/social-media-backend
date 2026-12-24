@@ -38,6 +38,45 @@ const CAMPAIGN_ERRORS = {
     message:
       'The people or the number changed. Check them, then confirm again.',
   },
+  CAMPAIGN_CHANGED: {
+    status: 409,
+    message: 'This campaign was changed since you opened it. Check it again.',
+  },
+  AWAITING_APPROVAL: {
+    status: 409,
+    message: 'This campaign is waiting for approval. Take it back to edit it.',
+  },
+  NOT_AWAITING_APPROVAL: {
+    status: 409,
+    message: 'This campaign isn’t waiting for approval.',
+  },
+  APPROVER_NOT_FOUND: {
+    status: 422,
+    message: 'Choose an Owner or Admin of this workspace.',
+  },
+  REMINDED_RECENTLY: {
+    status: 429,
+    message: 'A reminder was sent a moment ago.',
+  },
+  CHOOSE_TIME: { status: 422, message: 'Choose when this campaign goes out.' },
+  START_PASSED: {
+    status: 409,
+    message: 'The start time has passed. Choose a new one.',
+  },
+  NOT_READY: { status: 409, message: 'This campaign isn’t ready to send.' },
+  NOT_SCHEDULED: { status: 409, message: 'This campaign isn’t scheduled.' },
+  NOT_RUNNING: { status: 409, message: 'This campaign isn’t sending.' },
+  NOT_PAUSED: { status: 409, message: 'This campaign isn’t paused.' },
+  NOTHING_TO_RETRY: {
+    status: 409,
+    message: 'There is nobody to try again right now.',
+  },
+  CHAT_NOT_FOUND: { status: 404, message: 'This chat no longer exists.' },
+  STOPPED_IN_WHATSAPP: {
+    status: 409,
+    message:
+      'This person turned offers off in WhatsApp. Only they can turn them on again.',
+  },
 } as const;
 
 export type CampaignErrorCode = keyof typeof CAMPAIGN_ERRORS;

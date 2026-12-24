@@ -32,12 +32,16 @@ import { TemplateReadService } from '../whatsapp-templates/template-read.service
 import { WabaResolver } from '../whatsapp-templates/waba-resolver.service';
 import { templateError } from '../whatsapp-templates/whatsapp-template-errors';
 import { findTemplateById } from '../whatsapp-templates/whatsapp-template-lookup';
+import type { Tx } from './audience.queries';
+import { loadApproval } from './campaign-approval.queries';
 import { campaignError } from './campaign-errors';
 import {
   loadCampaign,
   loadMessages,
   lockDraft,
+  lockEditable,
   touch,
+  type Editor,
 } from './campaign.repository';
 import { messageIssues } from './lib/value-rules';
 import type {
@@ -80,6 +84,26 @@ function isUsable(row: WhatsAppMessageTemplate, isKept: boolean): boolean {
     row.status.toUpperCase() === 'APPROVED' ||
     toUiStatus(row.status) === 'in_review'
   );
+}
+
+/** The template, when this campaign can use it. */
+export async function usableTemplate(
+  tx: Tx,
+  workspaceId: string,
+  campaignId: string,
+  wabaId: string,
+  templateId: string,
+): Promise<WhatsAppMessageTemplate> {
+  const template = await findTemplateById(
+    { workspaceId, wabaId, id: templateId },
+    tx,
+  );
+  if (!template) throw templateError('TEMPLATE_NOT_FOUND');
+  const isKept = (await loadMessages(tx, campaignId)).some(
+    (m) => m.message.templateId === template.id,
+  );
+  if (!isUsable(template, isKept)) throw campaignError('TEMPLATE_NOT_USABLE');
+  return template;
 }
 
 @Injectable()
@@ -135,9 +159,10 @@ export class WhatsAppCampaignsService {
       const templates = messages.flatMap((m) =>
         m.template ? [m.template] : [],
       );
-      const [ctx, timezone, channels] = await Promise.all([
+      const [ctx, timezone, approval, channels] = await Promise.all([
         this.templates.presentCtx(workspaceId, templates, { canManage: false }),
         loadWorkspaceTimezone(this.db, workspaceId),
+        loadApproval(this.db, id),
         this.channels.getWorkspaceChannels(workspaceId, {
           platform: 'whatsapp',
         }),
@@ -156,6 +181,9 @@ export class WhatsAppCampaignsService {
         startAt: wa.startAt?.toISOString() ?? null,
         quietHours: wa.quietHours,
         skipRecentDays: wa.skipRecentDays,
+        approval,
+        plannedPeople: wa.plannedPeople,
+        startedAt: wa.lockedAt?.toISOString() ?? null,
         messages: messages.map((m) => toMessage(m.message, m.template, ctx)),
       };
     });
@@ -165,6 +193,7 @@ export class WhatsAppCampaignsService {
     workspaceId: string,
     id: string,
     p: CampaignPatch,
+    by?: Editor,
   ): Promise<WhatsAppCampaignDto> {
     return this.guarded('update', workspaceId, async () => {
       const number =
@@ -173,7 +202,23 @@ export class WhatsAppCampaignsService {
           : await this.pickNumber(workspaceId, p.channelId);
 
       await this.db.transaction(async (tx) => {
-        const { wa } = await lockDraft(tx, workspaceId, id);
+        const { campaign, wa } = await lockEditable(tx, workspaceId, id, by);
+        // "Now" has no time of its own.
+        const startAt =
+          p.sendMode === 'now'
+            ? null
+            : p.startAt === undefined || p.startAt === null
+              ? p.startAt
+              : new Date(p.startAt);
+        if (
+          campaign.status !== 'draft' &&
+          (p.sendMode === null || startAt === null)
+        ) {
+          throw campaignError('CHOOSE_TIME');
+        }
+        if (campaign.status !== 'draft' && startAt && startAt <= new Date()) {
+          throw campaignError('START_PASSED');
+        }
         if (number && number.wabaId !== wa.wabaId) {
           // Templates belong to an account: the chosen one can't go with it.
           const chosen = (await loadMessages(tx, id)).some((m) => m.template);
@@ -192,13 +237,7 @@ export class WhatsAppCampaignsService {
           .set({
             ...number,
             sendMode: p.sendMode,
-            // "Now" has no time of its own.
-            startAt:
-              p.sendMode === 'now'
-                ? null
-                : p.startAt === undefined || p.startAt === null
-                  ? p.startAt
-                  : new Date(p.startAt),
+            startAt,
             quietHours: p.quietHours,
             skipRecentDays: p.skipRecentDays,
             updatedAt: new Date(),
@@ -222,27 +261,17 @@ export class WhatsAppCampaignsService {
     workspaceId: string,
     id: string,
     i: { templateId: string | null; rules: MessageRules },
+    by?: Editor,
   ): Promise<WhatsAppCampaignDto> {
     return this.guarded('setMessage', workspaceId, async () => {
       await this.db.transaction(async (tx) => {
-        const { wa } = await lockDraft(tx, workspaceId, id);
+        const { wa } = await lockEditable(tx, workspaceId, id, by);
         const first = and(
           eq(whatsappCampaignMessages.campaignId, id),
           eq(whatsappCampaignMessages.position, 1),
         );
         if (i.templateId !== null) {
-          const template = await findTemplateById(
-            { workspaceId, wabaId: wa.wabaId, id: i.templateId },
-            tx,
-          );
-          if (!template) throw templateError('TEMPLATE_NOT_FOUND');
-          const [stored] = await tx
-            .select({ templateId: whatsappCampaignMessages.templateId })
-            .from(whatsappCampaignMessages)
-            .where(first);
-          if (!isUsable(template, stored?.templateId === template.id)) {
-            throw campaignError('TEMPLATE_NOT_USABLE');
-          }
+          await usableTemplate(tx, workspaceId, id, wa.wabaId, i.templateId);
         }
         await tx
           .update(whatsappCampaignMessages)

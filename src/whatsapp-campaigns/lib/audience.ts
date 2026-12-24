@@ -49,7 +49,7 @@ export interface AudienceSummary {
 }
 
 /** Parsing is slow for a long list, so only a +1 number is parsed. */
-const isUsNumber = (phone: string) =>
+export const isUsNumber = (phone: string): boolean =>
   phone.startsWith('+1') && countryOf(phone) === 'US';
 
 /** Why this person is left out, or null when they get the message. */

@@ -30,11 +30,8 @@ export async function loadCampaign(
 
 export type LoadedCampaign = Awaited<ReturnType<typeof loadCampaign>>;
 
-/**
- * The campaign for a change: locked until the transaction ends, so two tabs
- * can't interleave, and refused once it is no longer a draft.
- */
-export async function lockDraft(
+/** The campaign, locked until the transaction ends: two tabs can't interleave. */
+export async function lockCampaign(
   tx: Tx,
   workspaceId: string,
   id: string,
@@ -43,7 +40,47 @@ export async function lockDraft(
     SELECT 1 FROM campaigns
      WHERE id = ${id}::uuid AND workspace_id = ${workspaceId}::uuid
        FOR UPDATE`);
-  const row = await loadCampaign(tx, workspaceId, id);
+  return loadCampaign(tx, workspaceId, id);
+}
+
+/** Who makes a change. A Member prepares; an Owner or Admin also sends. */
+export interface Editor {
+  canBroadcast: boolean;
+}
+
+/**
+ * For a change of what is sent, to whom or when. Open to all in a draft; to
+ * Owners and Admins while it waits for approval, and after it was approved,
+ * until its first message.
+ */
+export async function lockEditable(
+  tx: Tx,
+  workspaceId: string,
+  id: string,
+  by: Editor = { canBroadcast: false },
+): Promise<LoadedCampaign> {
+  const row = await lockCampaign(tx, workspaceId, id);
+  const { status } = row.campaign;
+  if (status === 'draft') {
+    if (row.wa.approval === 'asked' && !by.canBroadcast) {
+      throw campaignError('AWAITING_APPROVAL');
+    }
+    return row;
+  }
+  const isNotStarted =
+    row.wa.lockedAt === null && (status === 'scheduled' || status === 'paused');
+  if (!isNotStarted || !by.canBroadcast) {
+    throw campaignError('CAMPAIGN_NOT_DRAFT');
+  }
+  return row;
+}
+
+export async function lockDraft(
+  tx: Tx,
+  workspaceId: string,
+  id: string,
+): Promise<LoadedCampaign> {
+  const row = await lockCampaign(tx, workspaceId, id);
   if (row.campaign.status !== 'draft')
     throw campaignError('CAMPAIGN_NOT_DRAFT');
   return row;
