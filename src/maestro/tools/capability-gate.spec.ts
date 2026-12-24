@@ -55,6 +55,7 @@ function stubDeps() {
     home: s,
     insights: s,
     reports: s,
+    channelAdmin: s,
   };
 }
 

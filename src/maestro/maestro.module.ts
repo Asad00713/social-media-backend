@@ -105,6 +105,11 @@ import { ComposerModule } from '../posts/composer/composer.module';
 import { PostCommentsModule } from '../post-comments/post-comments.module';
 import { PlannerModule } from '../planner/planner.module';
 import { MaestroCollabServices } from './tools/post-collab.shared';
+// Channel management, connect links, Discord inbox channels and WhatsApp
+// templates (parity phase 6). Neither module imports Maestro, so no cycle.
+import { AnalyticsModule } from '../channels/analytics/analytics.module';
+import { WhatsAppTemplatesModule } from '../whatsapp-templates/whatsapp-templates.module';
+import { MaestroChannelAdminServices } from './tools/channel-admin.shared';
 
 /**
  * Its own Redis client for the poll leases and the send limiter, like
@@ -196,6 +201,8 @@ const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
     ComposerModule,
     PostCommentsModule,
     PlannerModule,
+    AnalyticsModule,
+    WhatsAppTemplatesModule,
   ],
   controllers: [MaestroController],
   providers: [
@@ -208,6 +215,7 @@ const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
     // BillingModule, WhatsAppLaunch from ChannelsModule).
     MaestroToolFeatures,
     MaestroCollabServices,
+    MaestroChannelAdminServices,
     MentionSearchService,
     MaestroKeyService,
     StrandedTurnSweeperService,

@@ -45,6 +45,11 @@ import { createPostVersionTools } from './post-versions.tools';
 import { createPostCommentTools } from './post-comments.tools';
 import { createPlannerNoteTools } from './planner-note.tools';
 import { createPostApprovalTools } from './post-approval.tools';
+import type { MaestroChannelAdminServices } from './channel-admin.shared';
+import { createChannelManageTools } from './channel-manage.tools';
+import { createConnectLinkTools } from './connect-link.tools';
+import { createDiscordInboxTools } from './discord-inbox.tools';
+import { createWhatsAppTemplateTools } from './whatsapp-templates.tools';
 
 /** Every service the Maestro tool factories close over. */
 export interface MaestroToolDeps {
@@ -73,6 +78,8 @@ export interface MaestroToolDeps {
   reports: ReportsToolDeps;
   /** Versions, team comments, planner notes and approvals. */
   collab: Omit<PostCollabDeps, 'posts' | 'users'>;
+  /** Channel management, connect links, Discord inbox, WhatsApp templates. */
+  channelAdmin: MaestroChannelAdminServices;
 }
 
 export interface MaestroToolOptions {
@@ -156,5 +163,10 @@ export function assembleMaestroTools(
     ...createHomeTools(d.home),
     ...createInsightsTools(d.insights),
     ...createReportsTools(d.reports),
+    // Parity phase 6.
+    ...createChannelManageTools({ ...d.channelAdmin, channels: d.channels }),
+    ...createConnectLinkTools(d.channelAdmin),
+    ...createDiscordInboxTools({ channels: d.channels, discord: d.discord }),
+    ...createWhatsAppTemplateTools(d.channelAdmin),
   ];
 }

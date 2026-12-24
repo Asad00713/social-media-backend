@@ -35,6 +35,7 @@ import { assembleMaestroTools } from '../tools/assemble';
 import { gateTools } from '../tools/capability-gate';
 import { MaestroToolFeatures } from '../tools/tool-features.service';
 import { MaestroCollabServices } from '../tools/post-collab.shared';
+import { MaestroChannelAdminServices } from '../tools/channel-admin.shared';
 import {
   NO_LONGER_MEMBER_MESSAGE,
   WorkspaceAccessService,
@@ -317,6 +318,8 @@ export class MaestroService {
     private readonly subscriptions: SubscriptionLookupService,
     // Versions, team comments, planner notes and approvals (one provider).
     private readonly collab: MaestroCollabServices,
+    // Channels, connect links, Discord inbox, WhatsApp templates (one provider).
+    private readonly channelAdmin: MaestroChannelAdminServices,
     // Optional so specs that build the service by hand keep compiling; in the
     // app it is always provided (MaestroModule), and without it no plan or
     // launch gate would be checked.
@@ -678,6 +681,7 @@ export class MaestroService {
           scheduledMessages: this.scheduledMessages,
           drips: this.drips,
           collab: this.collab,
+          channelAdmin: this.channelAdmin,
           library: {
             items: this.libraryItems,
             templates: this.libraryTemplates,

@@ -283,6 +283,7 @@ function makeHarness(
     stub, // insightsChannels
     stub, // subscriptions
     stub, // collab
+    stub, // channelAdmin
   );
 
   jest
