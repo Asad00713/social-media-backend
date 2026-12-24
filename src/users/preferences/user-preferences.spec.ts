@@ -18,6 +18,37 @@ describe('DEFAULT_PREFERENCES', () => {
       startPage: 'home',
       hiddenModules: [],
       composerDefaultWhen: 'draft',
+      writingSuggestions: true,
+    });
+  });
+});
+
+describe('writingSuggestions', () => {
+  it('keeps a stored false: the user turned suggestions off', () => {
+    expect(
+      mergePreferences({ writingSuggestions: false }).writingSuggestions,
+    ).toBe(false);
+  });
+
+  it.each(['false', 0, null, 'off'])(
+    'falls back to on for the non-boolean %p',
+    (value) => {
+      expect(
+        mergePreferences({ writingSuggestions: value }).writingSuggestions,
+      ).toBe(true);
+      expect(explicitKeysOf({ writingSuggestions: value })).toEqual([]);
+    },
+  );
+
+  it('counts a stored boolean as chosen', () => {
+    expect(explicitKeysOf({ writingSuggestions: false })).toEqual([
+      'writingSuggestions',
+    ]);
+  });
+
+  it('is copied by a patch', () => {
+    expect(pickPreferencePatch({ writingSuggestions: false })).toEqual({
+      writingSuggestions: false,
     });
   });
 });
@@ -119,6 +150,7 @@ describe('explicitKeysOf', () => {
   it('follows the order of the preference keys, not the stored order', () => {
     expect(
       explicitKeysOf({
+        writingSuggestions: true,
         composerDefaultWhen: 'draft',
         hiddenModules: [],
         startPage: 'inbox',
@@ -139,6 +171,7 @@ describe('explicitKeysOf', () => {
       'startPage',
       'hiddenModules',
       'composerDefaultWhen',
+      'writingSuggestions',
     ]);
   });
 
@@ -190,10 +223,11 @@ describe('explicitKeysOf', () => {
       startPage: 'planner',
       hiddenModules: ['inbox'],
       composerDefaultWhen: 'best_time',
+      writingSuggestions: false,
     };
     const merged = mergePreferences(stored);
     const keys = explicitKeysOf(stored);
-    expect(keys).toHaveLength(9);
+    expect(keys).toHaveLength(10);
     for (const key of keys) {
       expect(merged[key]).toEqual(stored[key]);
     }

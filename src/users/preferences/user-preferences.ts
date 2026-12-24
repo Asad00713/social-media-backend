@@ -37,6 +37,11 @@ export interface UserPreferences {
   startPage: (typeof START_PAGES)[number];
   hiddenModules: Array<(typeof HIDEABLE_MODULES)[number]>;
   composerDefaultWhen: (typeof COMPOSER_DEFAULT_WHEN)[number];
+  /**
+   * Inline writing suggestions (ghost text, Tab to accept) in the Maestro
+   * input, the composer caption and the inbox reply box. On by default.
+   */
+  writingSuggestions: boolean;
 }
 
 export const DEFAULT_PREFERENCES: UserPreferences = {
@@ -50,6 +55,7 @@ export const DEFAULT_PREFERENCES: UserPreferences = {
   hiddenModules: [],
   // What Schedule does today with no time picked: save a draft.
   composerDefaultWhen: 'draft',
+  writingSuggestions: true,
 };
 
 const PREFERENCE_KEYS = Object.keys(DEFAULT_PREFERENCES) as Array<
@@ -92,6 +98,10 @@ export function mergePreferences(stored: unknown): UserPreferences {
     composerDefaultWhen: oneOf(COMPOSER_DEFAULT_WHEN, s.composerDefaultWhen)
       ? s.composerDefaultWhen
       : d.composerDefaultWhen,
+    writingSuggestions:
+      typeof s.writingSuggestions === 'boolean'
+        ? s.writingSuggestions
+        : d.writingSuggestions,
   };
 }
 
@@ -114,6 +124,7 @@ const IS_STORED_VALUE_VALID: Record<
   startPage: (v) => oneOf(START_PAGES, v),
   hiddenModules: (v) => Array.isArray(v),
   composerDefaultWhen: (v) => oneOf(COMPOSER_DEFAULT_WHEN, v),
+  writingSuggestions: (v) => typeof v === 'boolean',
 };
 
 /**

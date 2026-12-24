@@ -25,6 +25,7 @@ describe('UpdatePreferencesDto', () => {
         startPage: 'last',
         hiddenModules: ['inbox', 'campaigns'],
         composerDefaultWhen: 'next_free_slot',
+        writingSuggestions: false,
       }),
     ).toHaveLength(0);
   });
@@ -106,6 +107,8 @@ describe('UpdatePreferencesDto', () => {
     ['dateFormat', 'DD-MM'],
     ['startPage', 'campaigns'],
     ['composerDefaultWhen', 'now'],
+    ['writingSuggestions', 'false'],
+    ['writingSuggestions', 1],
   ])('rejects an invalid %s', async (key, value) => {
     expect(props(await errorsFor({ [key]: value }))).toContain(key);
   });

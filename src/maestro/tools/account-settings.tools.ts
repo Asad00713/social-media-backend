@@ -89,6 +89,7 @@ const PREFERENCE_KEYS = [
   'startPage',
   'hiddenModules',
   'composerDefaultWhen',
+  'writingSuggestions',
 ] as const;
 
 export function createAccountSettingsTools(
@@ -192,7 +193,7 @@ export function createAccountSettingsTools(
         '- get: name, email, who they post for, preferences, marketing emails.\n' +
         '- update_profile (name, useCase own_brand|clients).\n' +
         '- set_avatar (remove:true to remove it). A NEW picture is uploaded on the Profile page.\n' +
-        '- update_preferences (theme, language, timezone — an IANA zone or null to follow the device, timeFormat, weekStart, dateFormat, startPage, hiddenModules, composerDefaultWhen). Send only what changes.\n' +
+        '- update_preferences (theme, language, timezone — an IANA zone or null to follow the device, timeFormat, weekStart, dateFormat, startPage, hiddenModules, composerDefaultWhen, writingSuggestions — inline writing suggestions on or off). Send only what changes.\n' +
         '- set_marketing_emails (subscribed).\n' +
         '- change_email, change_password, two_factor, sign_out_sessions, delete_account: Maestro never does these — they return where to send the user.',
       inputSchema: {
@@ -210,6 +211,7 @@ export function createAccountSettingsTools(
         startPage: z.enum(START_PAGES).optional(),
         hiddenModules: z.array(z.enum(HIDEABLE_MODULES)).optional(),
         composerDefaultWhen: z.enum(COMPOSER_DEFAULT_WHEN).optional(),
+        writingSuggestions: z.boolean().optional(),
         subscribed: z.boolean().optional(),
       },
       policy: accountPolicy,
