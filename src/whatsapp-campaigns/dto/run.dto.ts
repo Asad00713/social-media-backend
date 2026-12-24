@@ -112,11 +112,21 @@ export class ResultsQueryDto {
   @Min(1)
   @Max(100)
   limit: number = 50;
+
+  /** `asOf` of the first page. */
+  @IsOptional()
+  @IsISO8601({ strict: true })
+  asOf?: string;
 }
 
 export class ResultsCsvQueryDto {
   @IsIn(RESULT_TABS)
   tab: ResultTab = 'all';
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  q?: string;
 }
 
 export class TagResultsDto {

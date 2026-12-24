@@ -329,6 +329,7 @@ export class WhatsAppCampaignRunController {
       workspaceId,
       id,
       query.tab,
+      query.q,
     );
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
