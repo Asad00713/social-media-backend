@@ -50,39 +50,59 @@ export interface MaestroToolDeps {
 }
 
 export interface MaestroToolOptions {
-  confirmBeforeSend: boolean;
   webSearchEnabled: boolean;
   /**
    * Whether the caller has a UI to navigate. False on the bridges, where
    * "I have opened Billing for you" would be a lie — there is no page there.
    */
   canNavigate?: boolean;
+  /**
+   * Whether the Slack tools are offered. Slack is not offered at launch, so
+   * they are off unless `MAESTRO_SLACK_TOOLS` is exactly `true`.
+   */
+  slackEnabled?: boolean;
 }
+
+/** Slack tools are off unless `MAESTRO_SLACK_TOOLS` is exactly `'true'`. */
+export function isMaestroSlackEnabled(
+  raw: string | undefined = process.env.MAESTRO_SLACK_TOOLS,
+): boolean {
+  return raw === 'true';
+}
+
+/**
+ * Legacy outward handlers build their own confirm card unless `confirmed` is
+ * set. They are ALWAYS built with the setting on: whether a card is shown is
+ * decided by gateTools alone (from the user's setting, the tool's policy and
+ * the server's approval), never by a handler skipping its card.
+ */
+const LEGACY_CARDS = { confirmBeforeSend: true } as const;
 
 /**
  * The full tool set for one turn, ungated.
  *
- * Lives apart from MaestroService so the access-classification spec can build
- * the very same list the service does: a tool added here without an entry in
- * TOOL_ACCESS fails that spec instead of shipping unclassified.
+ * Lives apart from MaestroService so the policy-classification spec can build
+ * the very same list the service does: a tool added here without a policy
+ * fails that spec instead of shipping unclassified.
  */
 export function assembleMaestroTools(
   d: MaestroToolDeps,
   opts: MaestroToolOptions,
 ): AgentToolDefinition[] {
-  const { confirmBeforeSend, webSearchEnabled } = opts;
+  const slackEnabled = opts.slackEnabled ?? isMaestroSlackEnabled();
   return [
     ...createUserTools(d.users, d.workspaces),
     ...createMediaTools(d.unsplash, d.pexels),
-    ...(webSearchEnabled ? createWebTools(d.tavily) : []),
-    ...createDiscordTools(d.discord, d.inbox, { confirmBeforeSend }),
-    ...createSlackTools(d.slack, d.inbox, { confirmBeforeSend }),
-    ...createTelegramTools(d.inbox, { confirmBeforeSend }),
-    ...createWhatsAppTools(d.inbox, { confirmBeforeSend }),
-    ...createPostTools(d.posts, { confirmBeforeSend }),
+    ...(opts.webSearchEnabled ? createWebTools(d.tavily) : []),
+    ...createDiscordTools(d.discord, d.inbox, LEGACY_CARDS),
+    // Slack is not offered at launch: its tools are not even assembled.
+    ...(slackEnabled ? createSlackTools(d.slack, d.inbox, LEGACY_CARDS) : []),
+    ...createTelegramTools(d.inbox, LEGACY_CARDS),
+    ...createWhatsAppTools(d.inbox, LEGACY_CARDS),
+    ...createPostTools(d.posts, LEGACY_CARDS),
     ...createChannelTools(d.channels),
     ...createCampaignTools(d.campaigns),
-    ...createLibraryTools(d.library, { confirmBeforeSend }),
+    ...createLibraryTools(d.library),
     ...createInboxTools(d.conversations),
     ...createPlannerTools({
       posts: d.posts,

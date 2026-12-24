@@ -73,8 +73,12 @@ describe('confirm gate', () => {
       expect(card.questions[0].header).toBe('Confirm');
     });
 
-    it('tells the model to re-call with confirmed:true rather than answer in prose', () => {
-      expect(card.instruction).toContain('confirmed:true');
+    it('tells the model to stop, not to re-call the tool itself', () => {
+      // The server runs the action on approval; a model told to re-call with
+      // confirmed:true would be told to approve its own action.
+      expect(card.instruction).not.toContain('confirmed');
+      expect(card.instruction).toMatch(/do NOT call this tool again/);
+      expect(card.instruction).toMatch(/app runs it/);
       expect(card.instruction).toContain('Yes, send it');
     });
   });

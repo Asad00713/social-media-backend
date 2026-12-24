@@ -536,6 +536,16 @@ export class MaestroService {
     return this.conversations.getMessages(conversationId);
   }
 
+  /** The caller's email, or undefined when it cannot be read. */
+  private async resolveEmail(userId: string): Promise<string | undefined> {
+    try {
+      const user = await this.usersService.findOne(userId);
+      return user.email || undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   /**
    * The tool set for one turn. Shared by the agent run and the approval path,
    * so an approved action re-invokes the SAME handler the card came from —
@@ -579,11 +589,18 @@ export class MaestroService {
             categories: this.libraryCategories,
           },
         },
-        opts,
+        {
+          webSearchEnabled: opts.webSearchEnabled,
+          canNavigate: opts.canNavigate,
+        },
       ),
-      // A WRITE tool is held to the same workspace role as the REST route that
-      // does the same thing, so a Viewer cannot publish or message through chat.
-      this.access,
+      // Every tool runs under its policy: a WRITE is held to the same
+      // workspace role as the REST route that does the same thing, and an R2
+      // action shows a card unless the SERVER released it (ctx.approved).
+      {
+        access: this.access,
+        confirmBeforeSend: opts.confirmBeforeSend,
+      },
     );
   }
 
@@ -648,10 +665,12 @@ export class MaestroService {
     if (!tool) return null;
 
     // Re-validate the stored arguments against the tool's own schema. They
-    // have been through the database since they were captured.
+    // have been through the database since they were captured. No
+    // `confirmed` is added: the release is `ctx.approved` below, which only
+    // this path sets — gateTools ignores a `confirmed` in the arguments.
     const parsed = z
       .object(tool.inputSchema as Record<string, z.ZodTypeAny>)
-      .safeParse({ ...pending.args, confirmed: true });
+      .safeParse(pending.args);
     if (!parsed.success) {
       this.logger.warn(
         `Approval rejected: stored args failed ${pending.tool} schema`,
@@ -664,7 +683,7 @@ export class MaestroService {
     // failed result the reply can explain, not end the stream.
     let result: unknown;
     try {
-      result = await tool.handler(parsed.data, ctx);
+      result = await tool.handler(parsed.data, { ...ctx, approved: true });
     } catch (err) {
       result = {
         ok: false,
@@ -823,13 +842,22 @@ export class MaestroService {
     const ctx: ToolContext = {
       userId,
       workspaceId: conversation.workspaceId,
+      surface: params.sourceChannel ?? 'web',
+      // Shared by every tool call of this turn (the object, not a copy), so a
+      // read of outside content marks every later card in the turn.
+      turn: { tainted: false },
     };
 
     // Owning the conversation is not enough: the workspace may have removed
     // the caller since it was created. Re-check membership on every turn, so a
-    // former member can neither read its data nor spend its tokens.
+    // former member can neither read its data nor spend its tokens. The role
+    // it resolves is kept on ctx for tools that apply ownership rules.
     try {
-      await this.access.assertCan(ctx.workspaceId, userId, 'posts:draft');
+      ctx.role = await this.access.assertCan(
+        ctx.workspaceId,
+        userId,
+        'posts:draft',
+      );
     } catch (err) {
       if (err instanceof NotFoundException) {
         // assertCan answers 404 for both cases. Tell them apart: a member whose
@@ -847,6 +875,11 @@ export class MaestroService {
       }
       throw err;
     }
+
+    // The caller's email, for the tester allowlists behind launch-gated
+    // tools. A failed lookup only leaves it unset — a gate that needs it then
+    // refuses, which is the safe side.
+    ctx.email = await this.resolveEmail(userId);
 
     // Resolve the Anthropic credential BEFORE persisting anything. A
     // misconfigured deployment (no ANTHROPIC_API_KEY) must surface as a clean
@@ -1044,7 +1077,10 @@ export class MaestroService {
     const tone = await this.resolveTone(userId);
     const toneBlock = tonePolicy(tone);
     if (toneBlock) promptParts.push(toneBlock);
-    if (confirmBeforeSend) promptParts.push(CONFIRM_BEFORE_SEND_POLICY);
+    // Always: deletes and other alwaysConfirm actions show a card even with
+    // "confirm before sending" off, and the model must never confirm in prose
+    // or try to re-run an approved action.
+    promptParts.push(CONFIRM_BEFORE_SEND_POLICY);
     if (params.sourceChannel) {
       promptParts.push(bridgeChannelPolicy(params.sourceChannel));
     }

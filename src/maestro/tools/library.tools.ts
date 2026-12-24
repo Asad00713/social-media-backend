@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import type { AgentToolDefinition, ToolContext } from '../maestro.types';
-import { confirmCard, isConfirmed } from './confirm';
 import {
   TEMPLATE_TYPES,
   TEXT_SNIPPET_TYPES,
@@ -265,12 +264,12 @@ function summarize(row: LibraryRow, kind: LibraryKind) {
   };
 }
 
-export function createLibraryTools(
-  deps: LibraryDeps,
-  opts: { confirmBeforeSend: boolean } = { confirmBeforeSend: true },
-): AgentToolDefinition[] {
-  const { confirmBeforeSend } = opts;
-
+/**
+ * The library tools. Saving a template, snippet or link is an R1 write (see
+ * TOOL_POLICY): reversible and in-app, so it runs without a confirm card —
+ * owner decision, "no card for snippets/links/notes".
+ */
+export function createLibraryTools(deps: LibraryDeps): AgentToolDefinition[] {
   /** Route a kind to its service, with the filters that kind implies. */
   async function listOf(
     kind: LibraryKind,
@@ -446,7 +445,7 @@ export function createLibraryTools(
         'The body supports {{placeholders}} for the parts that change each time ' +
         '(e.g. "Launching {{product}} today"). Prefer them over inventing specifics: ' +
         'a template with a real product name baked in is a post, not a template.\n\n' +
-        "This writes to the user's library. WRITES — it needs confirmation.\n\n" +
+        "This writes to the user's library. Saves directly — no confirmation card; tell the user it is saved.\n\n" +
         REFERENCE_USAGE_HINT,
       inputSchema: {
         name: z
@@ -471,7 +470,6 @@ export function createLibraryTools(
           .optional()
           .describe('Platforms this template is meant for, if the user said.'),
         description: z.string().optional(),
-        confirmed: z.boolean().optional(),
       },
       handler: async (args, ctx) => {
         const name = textArg(args.name);
@@ -486,13 +484,6 @@ export function createLibraryTools(
 
         const templateType =
           (args.templateType as TemplateType | undefined) ?? 'post';
-        if (!isConfirmed(confirmBeforeSend, args)) {
-          return confirmCard(
-            `Save "${name}" as a ${templateType} template in your library?`,
-            'Yes, save it',
-          );
-        }
-
         const created = await deps.templates.create(
           ctx.workspaceId,
           ctx.userId,
@@ -532,7 +523,7 @@ export function createLibraryTools(
         'Save a reusable piece of text to the workspace library — a caption, a ' +
         'hashtag set, a call to action, a bio. Use for "save these hashtags", ' +
         '"keep this caption for later".\n\n' +
-        'WRITES — it needs confirmation.\n\n' +
+        'Saves directly — no confirmation card; tell the user it is saved.\n\n' +
         REFERENCE_USAGE_HINT,
       inputSchema: {
         name: z.string().max(255).describe('Short recognisable name.'),
@@ -542,7 +533,6 @@ export function createLibraryTools(
           .describe(
             'What kind of text this is. Pick the one that matches — it is how the user finds it later.',
           ),
-        confirmed: z.boolean().optional(),
       },
       handler: async (args, ctx) => {
         const name = textArg(args.name);
@@ -557,13 +547,6 @@ export function createLibraryTools(
 
         const snippetType =
           (args.snippetType as TextSnippetType | undefined) ?? 'other';
-        if (!isConfirmed(confirmBeforeSend, args)) {
-          return confirmCard(
-            `Save "${name}" as a ${snippetType} snippet in your library?`,
-            'Yes, save it',
-          );
-        }
-
         const created = await deps.snippets.create(
           ctx.workspaceId,
           ctx.userId,
@@ -587,13 +570,12 @@ export function createLibraryTools(
       description:
         'Save a URL to the workspace library for later reference. Use for ' +
         '"save this link", "bookmark this article".\n\n' +
-        'WRITES — it needs confirmation.\n\n' +
+        'Saves directly — no confirmation card; tell the user it is saved.\n\n' +
         REFERENCE_USAGE_HINT,
       inputSchema: {
         name: z.string().max(255).describe('Short recognisable name.'),
         url: z.string().describe('The full URL, including https://'),
         description: z.string().optional(),
-        confirmed: z.boolean().optional(),
       },
       handler: async (args, ctx) => {
         const name = textArg(args.name);
@@ -612,10 +594,6 @@ export function createLibraryTools(
             created: false,
             message: `"${url}" is not a full URL. It needs to start with http:// or https://.`,
           };
-        }
-
-        if (!isConfirmed(confirmBeforeSend, args)) {
-          return confirmCard(`Save "${name}" to your library?`, 'Yes, save it');
         }
 
         const created = await deps.links.create(ctx.workspaceId, ctx.userId, {

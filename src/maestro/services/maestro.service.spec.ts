@@ -59,6 +59,19 @@ const DONE_EVENT = {
   usage: { inputTokens: 500, outputTokens: 500, costUsd: 0.01 },
 } as AgentEvent;
 
+/** What the fake runtime records of each run input. */
+interface RunInputSeen {
+  systemPrompt: string | string[];
+  ctx?: {
+    role?: string;
+    email?: string;
+    surface?: string;
+    approved?: boolean;
+    turn?: { tainted: boolean };
+  };
+  tools?: { name: string }[];
+}
+
 interface Harness {
   service: MaestroService;
   setMessageMetadata: jest.Mock<Promise<void>, unknown[]>;
@@ -69,7 +82,7 @@ interface Harness {
   deleteMessage: jest.Mock<Promise<void>, unknown[]>;
   recordUsage: jest.Mock<Promise<void>, unknown[]>;
   getDecryptedKey: jest.Mock<Promise<string | null>, unknown[]>;
-  runInputs: { systemPrompt: string | string[] }[];
+  runInputs: RunInputSeen[];
   users: { getMaestroTone: jest.Mock };
   inbox: { sendDm: jest.Mock };
   /** The conversation list the history route reads. */
@@ -103,9 +116,9 @@ function makeHarness(
     role?: 'viewer' | 'removed' | 'admin' | 'owner';
   } = {},
 ): Harness {
-  const runInputs: { systemPrompt: string | string[] }[] = [];
+  const runInputs: RunInputSeen[] = [];
   const runtime = {
-    run: (input: { systemPrompt: string | string[] }) => (
+    run: (input: RunInputSeen) => (
       runInputs.push(input),
       // eslint-disable-next-line @typescript-eslint/require-await -- scripted events, nothing to await
       (async function* () {
@@ -191,6 +204,7 @@ function makeHarness(
   } as never;
   const users = {
     getMaestroTone: jest.fn().mockResolvedValue(opts.tone ?? 'professional'),
+    findOne: jest.fn().mockResolvedValue({ email: 'me@example.com' }),
   };
   const groq = { isReady: () => false } as never;
   // A viewer holds only the read capabilities (the real role map), so the turn
@@ -331,6 +345,8 @@ describe('MaestroService.streamMessage', () => {
     process.env = { ...ORIGINAL_ENV };
     process.env.ANTHROPIC_API_KEY = 'sk-ant-platform-key';
     delete process.env.MAESTRO_AUTH_MODE;
+    // The approval cases use a Slack card; Slack tools are off by default.
+    process.env.MAESTRO_SLACK_TOOLS = 'true';
   });
 
   afterAll(() => {
@@ -918,6 +934,25 @@ describe('MaestroService.streamMessage', () => {
       expect(names(events)).not.toContain('error');
     });
 
+    it('puts the workspace role, email, surface and a fresh turn on ctx', async () => {
+      const h = makeHarness([...textDeltas('Hi'), DONE_EVENT], {
+        role: 'admin',
+      });
+
+      await run(h);
+
+      // The role is the one the membership check resolved — tools applying
+      // ownership rules read it from here.
+      expect(h.runInputs[0].ctx).toMatchObject({
+        role: 'ADMIN',
+        email: 'me@example.com',
+        surface: 'web',
+        turn: { tainted: false },
+      });
+      // Only the approval path may set it.
+      expect(h.runInputs[0].ctx?.approved).toBeUndefined();
+    });
+
     it('refuses an approval once the caller has left the workspace, and runs nothing', async () => {
       const h = makeHarness([DONE_EVENT], {
         messages: [cardMessage()],
@@ -1033,6 +1068,19 @@ describe('MaestroService.streamMessage', () => {
       expect(events[0].data.message).toContain("isn't configured");
       // The whole point of resolving auth first: no orphan user turn.
       expect(h.addMessage).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('slack tools', () => {
+    it('are not offered unless MAESTRO_SLACK_TOOLS is on', async () => {
+      delete process.env.MAESTRO_SLACK_TOOLS;
+      const h = makeHarness([...textDeltas('Hi'), DONE_EVENT]);
+
+      await run(h);
+
+      const offered = (h.runInputs[0].tools ?? []).map((t) => t.name);
+      expect(offered).toContain('send_discord_message');
+      expect(offered.filter((n) => n.includes('slack'))).toEqual([]);
     });
   });
 

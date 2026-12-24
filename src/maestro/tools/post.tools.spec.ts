@@ -227,6 +227,26 @@ describe('post tools', () => {
   });
 
   describe('publish_post', () => {
+    it('does not offer the model a confirmed flag: only the server releases it', () => {
+      expect(
+        tool(build([postRow()]), 'publish_post').inputSchema,
+      ).not.toHaveProperty('confirmed');
+    });
+
+    it('returns a card, and publishes nothing, when not released', async () => {
+      const service = fakeService([postRow()]);
+      const publish = jest.spyOn(service, 'publishPost');
+      const result = (await tool(
+        createPostTools(service, { confirmBeforeSend: true }),
+        'publish_post',
+      ).handler({ postId: 'p-1' }, CTX)) as { kind?: string };
+
+      expect(result.kind).toBe('question');
+      expect(publish).not.toHaveBeenCalled();
+    });
+
+    // `confirmed: true` here stands for gateTools' release: the gate strips the
+    // model's own value and injects it only on a server-approved call.
     it('cites the post with the status the publish actually reached', async () => {
       const result = (await tool(build([postRow()]), 'publish_post').handler(
         { postId: 'p-1', confirmed: true },

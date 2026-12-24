@@ -120,9 +120,10 @@ async function resolveChannel(
 }
 
 /** Friendly payload when no guild could be resolved. */
-function guildProblem(
-  r: { reason: 'none' | 'ambiguous' | 'not_found'; guilds: Guild[] },
-) {
+function guildProblem(r: {
+  reason: 'none' | 'ambiguous' | 'not_found';
+  guilds: Guild[];
+}) {
   const names = r.guilds.map((g) => g.guildName);
   if (r.reason === 'none') {
     return {
@@ -180,7 +181,11 @@ async function dmContacts(workspaceId: string): Promise<DmContact[]> {
 
   const byId = new Map<string, DmContact>();
   for (const r of rows) {
-    if (r.authorPlatformId && r.conversationId && !byId.has(r.authorPlatformId)) {
+    if (
+      r.authorPlatformId &&
+      r.conversationId &&
+      !byId.has(r.authorPlatformId)
+    ) {
       byId.set(r.authorPlatformId, {
         userId: r.authorPlatformId,
         name: r.authorDisplayName || 'Unknown',
@@ -198,13 +203,6 @@ export function createDiscordTools(
   opts: { confirmBeforeSend: boolean },
 ): AgentToolDefinition[] {
   const { confirmBeforeSend } = opts;
-  /** Schema field shared by every outward tool that goes through the gate. */
-  const confirmedField = z
-    .boolean()
-    .optional()
-    .describe(
-      'Leave UNSET on your first call. Only set to true when re-calling this tool after the user approved the confirmation prompt.',
-    );
   return [
     {
       name: 'list_discord_channels',
@@ -214,7 +212,9 @@ export function createDiscordTools(
         server: z
           .string()
           .optional()
-          .describe('Optional server (guild) name to filter, if several are connected.'),
+          .describe(
+            'Optional server (guild) name to filter, if several are connected.',
+          ),
       },
       handler: async (args, ctx) => {
         const server = args.server ? String(args.server) : undefined;
@@ -236,7 +236,12 @@ export function createDiscordTools(
             })),
           })),
         );
-        return { kind: 'discord' as const, ok: true, action: 'channels', servers };
+        return {
+          kind: 'discord' as const,
+          ok: true,
+          action: 'channels',
+          servers,
+        };
       },
     },
 
@@ -245,15 +250,23 @@ export function createDiscordTools(
       description:
         'Read the most recent messages from a Discord channel (newest first). Read-only.',
       inputSchema: {
-        channel: z.string().describe('Channel name (e.g. "general") or channel id.'),
+        channel: z
+          .string()
+          .describe('Channel name (e.g. "general") or channel id.'),
         limit: z
           .number()
           .optional()
           .describe('How many recent messages to fetch (1-50, default 10).'),
-        server: z.string().optional().describe('Server name if several are connected.'),
+        server: z
+          .string()
+          .optional()
+          .describe('Server name if several are connected.'),
       },
       handler: async (args, ctx) => {
-        const r = await resolveGuild(ctx, args.server ? String(args.server) : undefined);
+        const r = await resolveGuild(
+          ctx,
+          args.server ? String(args.server) : undefined,
+        );
         if (!r.ok) return guildProblem(r);
         const channel = await resolveChannel(
           discord,
@@ -261,7 +274,11 @@ export function createDiscordTools(
           String(args.channel || ''),
         );
         if (!channel) {
-          return { kind: 'discord' as const, ok: false, message: 'Channel not found in that server.' };
+          return {
+            kind: 'discord' as const,
+            ok: false,
+            message: 'Channel not found in that server.',
+          };
         }
         const limit = typeof args.limit === 'number' ? args.limit : 10;
         const messages = await discord.listChannelMessages(channel.id, limit);
@@ -281,14 +298,21 @@ export function createDiscordTools(
       description:
         'Send a message to a Discord channel — text and/or images. Posts publicly to the server — outward-facing. To attach images, pass their URLs in imageUrls (e.g. a search_media result, a web image, or a file the user attached — those URLs are provided to you). The sent message is recorded in the inbox.',
       inputSchema: {
-        channel: z.string().describe('Channel name (e.g. "general") or channel id.'),
-        message: z.string().optional().describe('The message text to post (optional if sending images).'),
+        channel: z
+          .string()
+          .describe('Channel name (e.g. "general") or channel id.'),
+        message: z
+          .string()
+          .optional()
+          .describe('The message text to post (optional if sending images).'),
         imageUrls: z
           .array(z.string())
           .optional()
           .describe('Optional image URLs to attach (max 4).'),
-        server: z.string().optional().describe('Server name if several are connected.'),
-        confirmed: confirmedField,
+        server: z
+          .string()
+          .optional()
+          .describe('Server name if several are connected.'),
       },
       handler: async (args, ctx) => {
         const text = String(args.message || '').trim();
@@ -300,7 +324,10 @@ export function createDiscordTools(
             message: 'Nothing to send — provide a message and/or image URLs.',
           };
         }
-        const r = await resolveGuild(ctx, args.server ? String(args.server) : undefined);
+        const r = await resolveGuild(
+          ctx,
+          args.server ? String(args.server) : undefined,
+        );
         if (!r.ok) return guildProblem(r);
         const channel = await resolveChannel(
           discord,
@@ -308,7 +335,11 @@ export function createDiscordTools(
           String(args.channel || ''),
         );
         if (!channel) {
-          return { kind: 'discord' as const, ok: false, message: 'Channel not found in that server.' };
+          return {
+            kind: 'discord' as const,
+            ok: false,
+            message: 'Channel not found in that server.',
+          };
         }
         if (!isConfirmed(confirmBeforeSend, args)) {
           const imgPart = imageUrls.length
@@ -362,13 +393,17 @@ export function createDiscordTools(
       description:
         "Send a direct message (DM) from the Schedura bot to a Discord user — text and/or images (pass image URLs in imageUrls). OUTWARD-FACING. You can ONLY DM people who have already messaged the bot (Discord forbids cold-DMing strangers) — use list_discord_dm_contacts to see who's available. Resolve the recipient by their display name.",
       inputSchema: {
-        recipient: z.string().describe("The recipient's display name (e.g. \"Asad\")."),
-        message: z.string().optional().describe('The message text to send (optional if sending images).'),
+        recipient: z
+          .string()
+          .describe('The recipient\'s display name (e.g. "Asad").'),
+        message: z
+          .string()
+          .optional()
+          .describe('The message text to send (optional if sending images).'),
         imageUrls: z
           .array(z.string())
           .optional()
           .describe('Optional image URLs to attach (max 4).'),
-        confirmed: confirmedField,
       },
       handler: async (args, ctx) => {
         const text = String(args.message || '').trim();
@@ -380,7 +415,9 @@ export function createDiscordTools(
             message: 'Nothing to send — provide a message and/or image URLs.',
           };
         }
-        const name = String(args.recipient || '').trim().toLowerCase();
+        const name = String(args.recipient || '')
+          .trim()
+          .toLowerCase();
         const contacts = await dmContacts(ctx.workspaceId);
         if (contacts.length === 0) {
           return {
@@ -390,7 +427,9 @@ export function createDiscordTools(
               "No one has DM'd the Schedura bot yet, so there's nobody I can DM. The bot can only message users who've contacted it first.",
           };
         }
-        const matches = contacts.filter((c) => c.name.toLowerCase().includes(name));
+        const matches = contacts.filter((c) =>
+          c.name.toLowerCase().includes(name),
+        );
         if (matches.length === 0) {
           return {
             kind: 'discord' as const,
@@ -456,7 +495,7 @@ export function createDiscordTools(
     {
       name: 'list_discord_dm_contacts',
       description:
-        "List the Discord users the bot can DM (everyone who has messaged the Schedura bot). Read-only — use it before send_discord_dm to pick the right person.",
+        'List the Discord users the bot can DM (everyone who has messaged the Schedura bot). Read-only — use it before send_discord_dm to pick the right person.',
       inputSchema: {},
       handler: async (_args, ctx) => {
         const contacts = await dmContacts(ctx.workspaceId);
@@ -474,16 +513,27 @@ export function createDiscordTools(
       description:
         'Create a new text channel in the connected Discord server. Outward-facing — changes the server.',
       inputSchema: {
-        name: z.string().describe('Name for the new text channel (lowercase, no spaces).'),
-        server: z.string().optional().describe('Server name if several are connected.'),
-        confirmed: confirmedField,
+        name: z
+          .string()
+          .describe('Name for the new text channel (lowercase, no spaces).'),
+        server: z
+          .string()
+          .optional()
+          .describe('Server name if several are connected.'),
       },
       handler: async (args, ctx) => {
         const name = String(args.name || '').trim();
         if (!name) {
-          return { kind: 'discord' as const, ok: false, message: 'Channel name is empty.' };
+          return {
+            kind: 'discord' as const,
+            ok: false,
+            message: 'Channel name is empty.',
+          };
         }
-        const r = await resolveGuild(ctx, args.server ? String(args.server) : undefined);
+        const r = await resolveGuild(
+          ctx,
+          args.server ? String(args.server) : undefined,
+        );
         if (!r.ok) return guildProblem(r);
         if (!isConfirmed(confirmBeforeSend, args)) {
           return confirmCard(
@@ -507,13 +557,20 @@ export function createDiscordTools(
       description:
         "Delete a message (that the Schedura bot posted) from a Discord channel. Outward-facing — can't be undone.",
       inputSchema: {
-        channel: z.string().describe('Channel name or id where the message is.'),
+        channel: z
+          .string()
+          .describe('Channel name or id where the message is.'),
         messageId: z.string().describe('The id of the message to delete.'),
-        server: z.string().optional().describe('Server name if several are connected.'),
-        confirmed: confirmedField,
+        server: z
+          .string()
+          .optional()
+          .describe('Server name if several are connected.'),
       },
       handler: async (args, ctx) => {
-        const r = await resolveGuild(ctx, args.server ? String(args.server) : undefined);
+        const r = await resolveGuild(
+          ctx,
+          args.server ? String(args.server) : undefined,
+        );
         if (!r.ok) return guildProblem(r);
         const channel = await resolveChannel(
           discord,
@@ -521,7 +578,11 @@ export function createDiscordTools(
           String(args.channel || ''),
         );
         if (!channel) {
-          return { kind: 'discord' as const, ok: false, message: 'Channel not found in that server.' };
+          return {
+            kind: 'discord' as const,
+            ok: false,
+            message: 'Channel not found in that server.',
+          };
         }
         if (!isConfirmed(confirmBeforeSend, args)) {
           return confirmCard(

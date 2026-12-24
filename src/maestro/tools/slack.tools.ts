@@ -73,7 +73,8 @@ async function resolveSlackChannel(
   ref: string,
 ): Promise<{ id: string; name: string } | null> {
   const raw = ref.trim();
-  if (/^[CG][A-Z0-9]+$/.test(raw)) return { id: raw, name: raw.replace(/^#/, '') };
+  if (/^[CG][A-Z0-9]+$/.test(raw))
+    return { id: raw, name: raw.replace(/^#/, '') };
   const clean = raw.replace(/^#/, '').toLowerCase();
   const { channels } = await slack.listAllChannels(token, {
     includePrivate: true,
@@ -99,8 +100,14 @@ async function resolveSlackMembers(
       ? [{ id: u.id, name: u.displayName || u.handle || u.id }]
       : [];
   }
-  const { members } = await slack.listMembers(token, { query: raw, limit: 200 });
-  return members.map((m) => ({ id: m.id, name: m.displayName || m.handle || m.id }));
+  const { members } = await slack.listMembers(token, {
+    query: raw,
+    limit: 200,
+  });
+  return members.map((m) => ({
+    id: m.id,
+    name: m.displayName || m.handle || m.id,
+  }));
 }
 
 export function createSlackTools(
@@ -111,12 +118,6 @@ export function createSlackTools(
   const { confirmBeforeSend } = opts;
   const conn = (ctx: ToolContext): Promise<SlackConn | null> =>
     inbox.resolveWorkspaceChannelToken(ctx.workspaceId, 'slack');
-  const confirmedField = z
-    .boolean()
-    .optional()
-    .describe(
-      'Leave UNSET on your first call. Only set to true when re-calling this tool after the user approved the confirmation prompt.',
-    );
   const fileUrlsField = z
     .array(z.string())
     .optional()
@@ -154,8 +155,13 @@ export function createSlackTools(
       description:
         'Read the most recent messages in a Slack channel (newest first). Read-only.',
       inputSchema: {
-        channel: z.string().describe('Channel name (e.g. "general") or channel id.'),
-        limit: z.number().optional().describe('How many messages (1-50, default 15).'),
+        channel: z
+          .string()
+          .describe('Channel name (e.g. "general") or channel id.'),
+        limit: z
+          .number()
+          .optional()
+          .describe('How many messages (1-50, default 15).'),
       },
       handler: async (args, ctx) => {
         const c = await conn(ctx);
@@ -169,11 +175,14 @@ export function createSlackTools(
           return {
             kind: 'slack' as const,
             ok: false,
-            message: 'Channel not found. Use list_slack_channels to see options.',
+            message:
+              'Channel not found. Use list_slack_channels to see options.',
           };
         }
         const limit = Math.min(Math.max(Number(args.limit) || 15, 1), 50);
-        const msgs = await slack.getChannelHistory(c.accessToken, ch.id, { limit });
+        const msgs = await slack.getChannelHistory(c.accessToken, ch.id, {
+          limit,
+        });
         return {
           kind: 'slack' as const,
           ok: true,
@@ -223,10 +232,14 @@ export function createSlackTools(
       description:
         'Send a message to a Slack channel — text and/or images/files (pass URLs in fileUrls, e.g. a search_media result, a web image, or a file the user attached). OUTWARD-FACING. The bot auto-joins public channels. The sent message is recorded in the inbox.',
       inputSchema: {
-        channel: z.string().describe('Channel name (e.g. "general") or channel id.'),
-        message: z.string().optional().describe('Message text (optional if sending files).'),
+        channel: z
+          .string()
+          .describe('Channel name (e.g. "general") or channel id.'),
+        message: z
+          .string()
+          .optional()
+          .describe('Message text (optional if sending files).'),
         fileUrls: fileUrlsField,
-        confirmed: confirmedField,
       },
       handler: async (args, ctx) => {
         const text = String(args.message || '').trim();
@@ -249,7 +262,8 @@ export function createSlackTools(
           return {
             kind: 'slack' as const,
             ok: false,
-            message: 'Channel not found. Use list_slack_channels to see options.',
+            message:
+              'Channel not found. Use list_slack_channels to see options.',
           };
         }
         if (!isConfirmed(confirmBeforeSend, args)) {
@@ -302,10 +316,14 @@ export function createSlackTools(
       description:
         'Send a direct message to a Slack workspace member — text and/or images/files (fileUrls). OUTWARD-FACING. Resolve the recipient by display name; if several match, ask which one. The DM is recorded in the inbox.',
       inputSchema: {
-        recipient: z.string().describe("The recipient's display name or Slack user id."),
-        message: z.string().optional().describe('Message text (optional if sending files).'),
+        recipient: z
+          .string()
+          .describe("The recipient's display name or Slack user id."),
+        message: z
+          .string()
+          .optional()
+          .describe('Message text (optional if sending files).'),
         fileUrls: fileUrlsField,
-        confirmed: confirmedField,
       },
       handler: async (args, ctx) => {
         const text = String(args.message || '').trim();
@@ -396,13 +414,20 @@ export function createSlackTools(
       description:
         'Create a new public Slack channel. Outward-facing — changes the workspace.',
       inputSchema: {
-        name: z.string().describe('Name for the new channel (lowercase, hyphens for spaces).'),
-        confirmed: confirmedField,
+        name: z
+          .string()
+          .describe(
+            'Name for the new channel (lowercase, hyphens for spaces).',
+          ),
       },
       handler: async (args, ctx) => {
         const name = String(args.name || '').trim();
         if (!name) {
-          return { kind: 'slack' as const, ok: false, message: 'Channel name is empty.' };
+          return {
+            kind: 'slack' as const,
+            ok: false,
+            message: 'Channel name is empty.',
+          };
         }
         const c = await conn(ctx);
         if (!c) return NO_SLACK;
@@ -437,14 +462,19 @@ export function createSlackTools(
       description:
         "Delete a message the bot posted in a Slack channel. Outward-facing — can't be undone.",
       inputSchema: {
-        channel: z.string().describe('Channel name or id where the message is.'),
+        channel: z
+          .string()
+          .describe('Channel name or id where the message is.'),
         ts: z.string().describe('The Slack message timestamp (ts) to delete.'),
-        confirmed: confirmedField,
       },
       handler: async (args, ctx) => {
         const ts = String(args.ts || '').trim();
         if (!ts) {
-          return { kind: 'slack' as const, ok: false, message: 'Message ts is empty.' };
+          return {
+            kind: 'slack' as const,
+            ok: false,
+            message: 'Message ts is empty.',
+          };
         }
         const c = await conn(ctx);
         if (!c) return NO_SLACK;
@@ -457,7 +487,8 @@ export function createSlackTools(
           return {
             kind: 'slack' as const,
             ok: false,
-            message: 'Channel not found. Use list_slack_channels to see options.',
+            message:
+              'Channel not found. Use list_slack_channels to see options.',
           };
         }
         if (!isConfirmed(confirmBeforeSend, args)) {

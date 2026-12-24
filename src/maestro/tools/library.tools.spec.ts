@@ -402,36 +402,41 @@ describe('library tools', () => {
   });
 
   describe('creating', () => {
-    /** Tools with the confirm gate switched off, for the act-and-assert cases. */
+    /** The library tools, which save without a card (R1). */
     function unguarded(deps: LibraryDeps) {
-      return createLibraryTools(deps, { confirmBeforeSend: false });
+      return createLibraryTools(deps);
     }
 
-    it('asks before writing anything to the library', async () => {
-      const calls: Call[] = [];
-      const tools = createLibraryTools(fakeDeps({}, calls));
+    it.each([
+      ['create_template', { name: 'Launch', text: 'Hello {{name}}' }],
+      [
+        'create_snippet',
+        { name: 'CTA', content: 'Link in bio', snippetType: 'cta' },
+      ],
+      ['save_link', { name: 'Docs', url: 'https://example.com' }],
+    ])(
+      '%s saves on the first call, with no confirm card (R1)',
+      async (name, args) => {
+        const calls: Call[] = [];
+        const tools = createLibraryTools(fakeDeps({}, calls));
 
-      const result = (await tool(tools, 'create_template').handler(
-        { name: 'Launch', text: 'Hello {{name}}' },
-        CTX,
-      )) as { kind: string };
+        const result = (await tool(tools, name).handler(args, CTX)) as {
+          kind?: string;
+        };
 
-      // A confirm CARD, and -- the part that matters -- nothing written yet.
-      expect(result.kind).toBe('question');
-      expect(calls).toHaveLength(0);
-    });
+        // Owner decision: no card for snippets, links or templates.
+        expect(result.kind).not.toBe('question');
+        expect(calls).toHaveLength(1);
+        expect(dataOf<{ created: boolean }>(result).created).toBe(true);
+      },
+    );
 
-    it('writes once the user has approved', async () => {
-      const calls: Call[] = [];
-      const tools = createLibraryTools(fakeDeps({}, calls));
-
-      const result = await tool(tools, 'create_template').handler(
-        { name: 'Launch', text: 'Hello {{name}}', confirmed: true },
-        CTX,
-      );
-
-      expect(calls[0].service).toBe('templates');
-      expect(dataOf<{ created: boolean }>(result).created).toBe(true);
+    it('no longer offers the model a confirmed flag', () => {
+      for (const name of ['create_template', 'create_snippet', 'save_link']) {
+        expect(
+          tool(createLibraryTools(fakeDeps({})), name).inputSchema,
+        ).not.toHaveProperty('confirmed');
+      }
     });
 
     it.each([

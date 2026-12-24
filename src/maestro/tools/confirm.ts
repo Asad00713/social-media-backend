@@ -4,15 +4,20 @@
  * When the user's "confirm before sending" setting is on, an outward tool must
  * NOT act on its first call. Instead the handler returns `confirmCard(...)`,
  * which renders through the SAME `kind:'question'` path as ask_user — so the UI
- * shows real Yes/No buttons with zero frontend changes. The model then re-calls
- * the same tool with `confirmed:true` after the user approves.
+ * shows real Yes/No buttons with zero frontend changes.
+ *
+ * Who decides is the SERVER: `gateTools` (capability-gate.ts) asks for the card
+ * and releases the action only when the approval path re-runs it with
+ * `ctx.approved` set. A `confirmed:true` the model passes is stripped there, so
+ * the model cannot approve its own action. Legacy handlers still read
+ * `confirmed` through `isConfirmed`; the gate injects it on a released call.
  *
  * Why this and not a prompt rule: a prompt-only policy only *asks* the model to
  * confirm, so weaker models (e.g. Haiku) sometimes narrate "Confirm? (you should
  * see buttons above)" in prose without ever calling ask_user — no card appears
  * and nothing is gated. This gate makes the handler physically refuse to act
- * until `confirmed:true`, so the model can never "send without asking". Worst
- * case it asks again — it never performs an unconfirmed outward action.
+ * until the server releases it, so the model can never "send without asking".
+ * Worst case it asks again — it never performs an unconfirmed outward action.
  *
  * That covers the OUTBOUND half. The return half — the user's approval getting
  * back to the action — used to travel as ordinary chat text ("Yes, send it"),
@@ -29,11 +34,14 @@
  */
 
 export interface ConfirmableArgs {
-  /** Set to true only when re-calling after the user approved. */
+  /**
+   * Injected by gateTools on a call the server released; any value the model
+   * passed is stripped before the handler sees it.
+   */
   confirmed?: unknown;
 }
 
-/** True when the action may proceed: setting off, or the user already approved. */
+/** True when the action may proceed: setting off, or the server released it. */
 export function isConfirmed(
   confirmBeforeSend: boolean,
   args: ConfirmableArgs,
@@ -71,6 +79,15 @@ export interface ConfirmCard {
   instruction: string;
   /** Present only on gate cards; `ask_user` questions have none. */
   pendingAction?: PendingAction;
+  /** Set by gateTools: this card is shown even with confirmation turned off. */
+  alwaysConfirm?: boolean;
+  /** Set by gateTools: the turn read content from outside the workspace. */
+  tainted?: boolean;
+  /**
+   * Set by gateTools: whether a typed "yes" on a bridge may release this
+   * card, or it must be approved in the web app.
+   */
+  approval?: 'typed-yes' | 'web-only';
 }
 
 /**
@@ -109,8 +126,8 @@ export function isConfirmCard(value: unknown): value is ConfirmCard {
  * the arguments — so adding a new outward tool cannot silently miss this the
  * way editing eleven call sites could.
  *
- * `confirmed` is stripped: by definition it was falsy on the call that
- * produced the card, and the approval path sets it itself.
+ * `confirmed` is stripped: the gate ignores it anyway, and the approval path
+ * releases the action through `ctx.approved`, never through the arguments.
  */
 export function stampPendingAction(
   result: unknown,
@@ -145,6 +162,6 @@ export function confirmCard(summary: string, yesLabel: string): ConfirmCard {
         multiSelect: false,
       },
     ],
-    instruction: `Confirmation is required before this action. STOP and end your turn now — the UI is already showing the user "${yesLabel}" and "No, cancel" buttons. Do NOT write the confirmation in words. If the user picks "${yesLabel}", call this SAME tool again with the SAME arguments plus confirmed:true to actually perform it. If they pick "No, cancel", do not call it — just acknowledge the cancellation in one short line.`,
+    instruction: `Confirmation is required before this action. STOP and end your turn now — the UI is already showing the user "${yesLabel}" and "No, cancel" buttons. Do NOT write the confirmation in words, and do NOT call this tool again: the app runs it itself when the user approves. If they pick "No, cancel", just acknowledge the cancellation in one short line.`,
   };
 }

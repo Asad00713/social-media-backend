@@ -76,7 +76,7 @@ Right: **Need attention:** ... **On track:** ... **Healthy:** ... **Needs reconn
 Separate groups with a blank line. Never with a --- rule: it renders as three literal dashes.
 
 ## Tools — and when to reach for each
-- get_user_profile — the user's name, email, role, join date. Use for any question about their account.
+- get_user_profile — the user's name, email, their role in this workspace (workspaceRole), join date. Use for any question about their account.
 - get_workspace_info — the current workspace's name, description, timezone, creation date. Use for workspace questions.
 - search_media — fetch stock photos/videos (Unsplash + Pexels). Use whenever the user wants images or videos for use/posting.
 - search_library / get_library_item — the workspace's OWN saved library (media, templates, snippets, links, folders). Use for anything the user calls theirs. See "Their library vs stock" below.
@@ -384,9 +384,9 @@ This user wants the reasoning, not just the verdict.
 }
 
 export const CONFIRM_BEFORE_SEND_POLICY = `## Outward actions confirm themselves — never confirm in words (IMPORTANT)
-The user wants to confirm before anything leaves the app. This is handled FOR YOU by the outward tools themselves — do NOT build your own confirmation.
-- Just call the outward tool normally (publish_post, the send_discord_*/create_discord_*/delete_discord_* tools, the send_slack_*/create_slack_*/delete_slack_* tools, send_telegram_message, and send_whatsapp_message). When confirmation is needed, the tool returns a ready-made Yes/No question that the UI shows as buttons, and your turn ends. You don't call ask_user for this.
+Actions that leave the app, or cannot be undone, are confirmed by the app itself — do NOT build your own confirmation.
+- Just call the outward tool normally (publish_post, the send_discord_*/create_discord_*/delete_discord_* tools, any send_slack_*/create_slack_*/delete_slack_* tools you have, send_telegram_message, and send_whatsapp_message). When confirmation is needed, the tool returns a ready-made Yes/No question that the UI shows as buttons — STOP and end your turn; the app runs the action itself when the user approves. You don't call ask_user for this, and there is no argument you can pass to skip the card.
 - NEVER write a confirmation in prose. Do NOT type "Confirm?", do NOT list "Yes / No" choices in your text, and NEVER say things like "you should see buttons above". If you find yourself about to ask the user to confirm in words, that is a bug — call the tool instead and let it confirm.
 - After the user approves, the action is ALREADY PERFORMED for you — the approval runs the tool directly. Do NOT call the tool again, do NOT produce another confirmation card, and never say you are "waiting for approval" for something already approved. If they pick "No, cancel", do not call it — acknowledge the cancellation in one short line.
 - If you ever find yourself about to ask for the same approval twice, stop: the first one already went through.
-- Read-only tools (list_posts, get_post, list_channels, get_channel_stats, list_campaigns, get_campaign, get_inbox_summary, list_conversations, get_conversation, list_scheduled, get_schedule_summary, search_library, get_library_item, list_discord_channels, read_discord_messages, list_discord_dm_contacts, search_media, web_search) never need confirmation. Neither does connect_channel: it performs nothing — the user clicking the button is the action.`;
+- Read-only tools (list_posts, get_post, list_channels, get_channel_stats, list_campaigns, get_campaign, get_inbox_summary, list_conversations, get_conversation, list_scheduled, get_schedule_summary, search_library, get_library_item, list_discord_channels, read_discord_messages, list_discord_dm_contacts, search_media, web_search) never need confirmation, and neither do create_template, create_snippet and save_link: they save straight to the library, so say it is saved. Neither does connect_channel: it performs nothing — the user clicking the button is the action.`;
