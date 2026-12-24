@@ -4,6 +4,7 @@ import {
   type Server,
   type ServerResponse,
 } from 'http';
+import { createHash, randomUUID } from 'crypto';
 import type { AddressInfo } from 'net';
 
 /**
@@ -21,6 +22,10 @@ import type { AddressInfo } from 'net';
  * - POST /messages: only the creator may be messaged (403 code 131005);
  *   text over 4096 -> 400 code 100.
  * - POST /statuses: recorded.
+ * - Media (§4): `addMedia()` stores an inbound file; GET /media/<id> returns
+ *   its metadata with a `url` on this server (GET <url> needs the bearer too);
+ *   POST /media (multipart) records the upload and returns an id; a media
+ *   message (`type` image/video/...) is recorded in `mediaSent`.
  * - `failNext()` scripts any status/code for the next N calls of a route.
  */
 
@@ -40,12 +45,23 @@ interface FakeAgent {
   firstOffset: bigint;
   entries: FakeMessage[];
   sent: Array<{ to: string; body: string; previewUrl: boolean }>;
+  mediaSent: Array<{
+    to: string;
+    type: string;
+    media: Record<string, unknown>;
+  }>;
   statuses: Array<{ messageId: string; typing: boolean }>;
   held: Array<{ end: (status: number, body?: string) => void }>;
   waiters: Array<() => void>;
 }
 
-type Route = 'updates' | 'messages' | 'statuses';
+type Route = 'updates' | 'messages' | 'statuses' | 'media' | 'media-content';
+
+export interface FakeStoredMedia {
+  bytes: Buffer;
+  mime: string;
+  filename?: string;
+}
 
 export interface FakeRequest {
   route: Route | 'other';
@@ -63,7 +79,17 @@ export class FakeAgentApi {
   private readonly scripted: Record<
     Route,
     Array<{ status: number; code?: number; details?: string }>
-  > = { updates: [], messages: [], statuses: [] };
+  > = {
+    updates: [],
+    messages: [],
+    statuses: [],
+    media: [],
+    'media-content': [],
+  };
+  /** Inbound files, by media id (any agent's key may read them). */
+  readonly media = new Map<string, FakeStoredMedia>();
+  /** Files the bridge uploaded with POST /media, in order. */
+  readonly uploads: Array<FakeStoredMedia & { id: string; key: string }> = [];
   private server!: Server;
   baseUrl = '';
   /** Upper bound on a held poll, so specs never wait the real 25 s. */
@@ -101,6 +127,7 @@ export class FakeAgentApi {
       firstOffset: opts.firstOffset ?? 1000n,
       entries: [],
       sent: [],
+      mediaSent: [],
       statuses: [],
       held: [],
       waiters: [],
@@ -124,6 +151,20 @@ export class FakeAgentApi {
       ...msg,
     });
     for (const w of a.waiters.splice(0)) w();
+  }
+
+  /**
+   * Store an inbound file. Returns the digests WhatsApp would send: Base64
+   * on the message (§2), hex from GET /media (§4).
+   */
+  addMedia(
+    id: string,
+    bytes: Buffer,
+    mime: string,
+  ): { sha256Base64: string; sha256Hex: string } {
+    this.media.set(id, { bytes, mime });
+    const d = createHash('sha256').update(bytes).digest();
+    return { sha256Base64: d.toString('base64'), sha256Hex: d.toString('hex') };
   }
 
   failNext(
@@ -160,7 +201,11 @@ export class FakeAgentApi {
           ? 'messages'
           : path === '/statuses'
             ? 'statuses'
-            : 'other';
+            : /^\/media\/[^/]+\/content$/.test(path)
+              ? 'media-content'
+              : /^\/media(\/[^/]+)?$/.test(path)
+                ? 'media'
+                : 'other';
     const auth = req.headers.authorization ?? '';
     const m = /^Bearer (\S+)$/.exec(auth);
     const key = m ? m[1] : null;
@@ -171,7 +216,8 @@ export class FakeAgentApi {
       key,
       at: Date.now(),
     });
-    const body = await readBody(req);
+    const raw = await readBody(req);
+    const body = raw.toString('utf8');
 
     if (route === 'other') return send(res, 404, err(100, 'not found'));
     if (!key) return send(res, 401, err(190, 'missing header'));
@@ -189,11 +235,32 @@ export class FakeAgentApi {
     if (!agent) return send(res, 400, err(100, 'Invalid OAuth access token'));
 
     if (route === 'updates') return this.updates(agent, url, res);
+    if (route === 'media' || route === 'media-content') {
+      return this.mediaRoute(route, path, req, raw, key, res);
+    }
     const json = (body ? JSON.parse(body) : {}) as Record<string, unknown>;
     if (route === 'messages') {
       const to = typeof json.to === 'string' ? json.to : '';
       if (to !== agent.creator)
         return send(res, 403, err(131005, 'not creator'));
+      const type = typeof json.type === 'string' ? json.type : 'text';
+      if (type !== 'text') {
+        const media = (json[type] ?? {}) as Record<string, unknown>;
+        const known = this.uploads.some((u) => u.id === media.id);
+        if (!known) return send(res, 400, err(131009, 'unknown media id'));
+        if (typeof media.caption === 'string' && media.caption.length > 1024)
+          return send(res, 400, err(100, `${type}.caption`));
+        agent.mediaSent.push({ to, type, media });
+        return send(
+          res,
+          200,
+          JSON.stringify({
+            messaging_product: 'whatsapp',
+            contacts: [{ input: to, wa_id: to }],
+            messages: [{ id: `wamid.media.${agent.mediaSent.length}` }],
+          }),
+        );
+      }
       const text = (json.text ?? {}) as {
         body?: string;
         preview_url?: boolean;
@@ -222,6 +289,67 @@ export class FakeAgentApi {
       typing,
     });
     return send(res, 200, JSON.stringify({ success: true }));
+  }
+
+  private async mediaRoute(
+    route: 'media' | 'media-content',
+    path: string,
+    req: IncomingMessage,
+    raw: Buffer,
+    key: string,
+    res: ServerResponse,
+  ) {
+    const id = decodeURIComponent(path.split('/')[2] ?? '');
+    if (route === 'media-content') {
+      const m = this.media.get(id);
+      if (!m) return send(res, 404, err(100, 'unknown media'));
+      res.writeHead(200, {
+        'Content-Type': m.mime,
+        'Content-Length': String(m.bytes.length),
+      });
+      res.end(m.bytes);
+      return;
+    }
+    if (req.method === 'GET') {
+      const m = this.media.get(id);
+      if (!m) return send(res, 400, err(100, 'unknown media id'));
+      return send(
+        res,
+        200,
+        JSON.stringify({
+          url: `${this.baseUrl}/media/${encodeURIComponent(id)}/content`,
+          mime_type: m.mime,
+          sha256: createHash('sha256').update(m.bytes).digest('hex'),
+          file_size: m.bytes.length,
+          id,
+          messaging_product: 'whatsapp',
+        }),
+      );
+    }
+    // POST /media, multipart: parse it the way any server would.
+    const form = await new Response(new Uint8Array(raw), {
+      headers: { 'content-type': req.headers['content-type'] ?? '' },
+    })
+      .formData()
+      .catch(() => null);
+    const file = form?.get('file');
+    if (
+      !form ||
+      form.get('messaging_product') !== 'whatsapp' ||
+      !(file instanceof Blob)
+    ) {
+      return send(res, 400, err(131009, 'messaging_product or file missing'));
+    }
+    const typeField = form.get('type');
+    const upload = {
+      id: randomUUID(),
+      key,
+      bytes: Buffer.from(await file.arrayBuffer()),
+      mime: typeof typeField === 'string' ? typeField : file.type,
+      filename: (file as Blob & { name?: string }).name,
+    };
+    this.uploads.push(upload);
+    return send(res, 200, JSON.stringify({ id: upload.id }));
   }
 
   private updates(agent: FakeAgent, url: URL, res: ServerResponse) {
@@ -337,11 +465,11 @@ function send(res: ServerResponse, status: number, body?: string) {
   res.end(body);
 }
 
-function readBody(req: IncomingMessage): Promise<string> {
+function readBody(req: IncomingMessage): Promise<Buffer> {
   return new Promise((resolve) => {
-    let data = '';
-    req.on('data', (c: Buffer) => (data += c.toString('utf8')));
-    req.on('end', () => resolve(data));
-    req.on('error', () => resolve(data));
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', () => resolve(Buffer.concat(chunks)));
   });
 }
