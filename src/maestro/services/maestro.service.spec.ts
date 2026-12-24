@@ -647,6 +647,91 @@ describe('MaestroService.streamMessage', () => {
       expect(meta?.maestroMedia.items).toHaveLength(1);
     });
 
+    /** A compose_post result as the tool returns it: a post body inside refs. */
+    const composed = {
+      kind: 'refs',
+      refs: [{ kind: 'post', id: 'p1', label: 'Launch' }],
+      data: {
+        kind: 'post',
+        ok: true,
+        action: 'drafted',
+        post: { id: 'p1', status: 'draft' },
+        preview: { intent: 'draft', proposal: { content: 'Launch' } },
+      },
+    };
+    const postResult = (name: string, payload: Record<string, unknown>) =>
+      ({
+        type: 'tool_result',
+        name,
+        output: [{ type: 'text', text: JSON.stringify(payload) }],
+        isError: false,
+      }) as AgentEvent;
+
+    it('keeps every post write of the turn, in order, so the card survives a reload', async () => {
+      const h = makeHarness([
+        postResult('compose_post', composed),
+        postResult('manage_post', {
+          kind: 'post',
+          ok: true,
+          action: 'deleted',
+          postId: 'p1',
+        }),
+        // Neither a failure nor another tool's post payload is stored.
+        postResult('compose_post', {
+          kind: 'post',
+          ok: false,
+          message: 'No channel',
+        }),
+        postResult('list_posts', { kind: 'post', ok: true, action: 'list' }),
+        ...textDeltas('Saved it.'),
+        DONE_EVENT,
+      ]);
+
+      await run(h);
+
+      const meta = savedMeta<{
+        maestroPostResults: { tool: string; data: Record<string, unknown> }[];
+      }>(h);
+      expect(meta?.maestroPostResults).toEqual([
+        { tool: 'compose_post', data: composed },
+        {
+          tool: 'manage_post',
+          data: { kind: 'post', ok: true, action: 'deleted', postId: 'p1' },
+        },
+      ]);
+    });
+
+    it('still completes a turn whose only output is a post write', async () => {
+      const h = makeHarness([postResult('compose_post', composed), DONE_EVENT]);
+
+      const events = await run(h);
+
+      expect(names(events)).toContain('message_complete');
+      expect(h.deleteMessage).not.toHaveBeenCalled();
+    });
+
+    it('an approved post write stores its result on the reply too', async () => {
+      const h = makeHarness([DONE_EVENT]);
+      const approval = (
+        h.service as unknown as {
+          completeApprovalTurn(p: unknown): AsyncGenerator<unknown>;
+        }
+      ).completeApprovalTurn({
+        conversationId: CONVERSATION_ID,
+        outcome: { approved: true, tool: 'compose_post', result: composed },
+        model: 'm',
+        userId: USER_ID,
+        ctx: { workspaceId: WORKSPACE_ID, userId: USER_ID },
+        isByok: false,
+      });
+      await collect(approval as AsyncGenerator<unknown, void, unknown>);
+
+      const reply = h.addMessage.mock.calls.find((c) => c[1] === 'assistant');
+      expect(reply?.[3]).toEqual({
+        maestroPostResults: [{ tool: 'compose_post', data: composed }],
+      });
+    });
+
     /**
      * A navigation leaves no trace on screen: the page simply changes. The
      * record of it lives only in the saved message, so these are the cases

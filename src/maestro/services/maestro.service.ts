@@ -37,6 +37,7 @@ import { gateTools } from '../tools/capability-gate';
 import { MaestroToolFeatures } from '../tools/tool-features.service';
 import { MaestroCollabServices } from '../tools/post-collab.shared';
 import { MaestroComposeDeps } from '../tools/compose.deps';
+import { postResultOf, type MaestroPostResult } from './post-results';
 import {
   NO_LONGER_MEMBER_MESSAGE,
   WorkspaceAccessService,
@@ -952,11 +953,14 @@ export class MaestroService {
     const text = failed
       ? `That did not go through: ${failureMessage(outcome.result)}`
       : 'Done — sent.';
+    // An approved schedule/publish draws the post card live; stored so the
+    // card is still there on reload (see post-results.ts).
+    const postResult = postResultOf(outcome.tool, outcome.result);
     const saved = await this.conversations.addMessage(
       conversationId,
       'assistant',
       text,
-      undefined,
+      postResult ? { maestroPostResults: [postResult] } : undefined,
       model,
       0,
     );
@@ -1339,6 +1343,9 @@ export class MaestroService {
     // later result replaces an earlier one): asking about two things in one
     // turn must leave every named entity clickable.
     let maestroRefs: EntityReference[] = [];
+    // Post writes accumulate too, in order: the card a compose drew, then any
+    // later write to that post in the same turn (see post-results.ts).
+    const maestroPostResults: MaestroPostResult[] = [];
     // Where this turn sent the user, if anywhere. Unlike refs this does NOT
     // accumulate: two navigations in one turn leave the user at the second,
     // so recording the first would point the record at a page they passed
@@ -1488,6 +1495,9 @@ export class MaestroService {
             break;
           case 'tool_result': {
             const data = this.parseToolPayload(ev.output);
+            // Outside the chain below: a post write is also a refs payload.
+            const postResult = postResultOf(ev.name, data);
+            if (postResult) maestroPostResults.push(postResult);
             if (data?.kind === 'media' && Array.isArray(data.items)) {
               maestroMedia = {
                 items: data.items,
@@ -1596,11 +1606,13 @@ export class MaestroService {
               .slice(0, 4);
 
       const hasRefs = maestroRefs.length > 0;
+      const hasPostResults = maestroPostResults.length > 0;
       const metadata =
         maestroMedia ||
         maestroQuestion ||
         maestroWeb ||
         hasRefs ||
+        hasPostResults ||
         maestroNavigated
           ? {
               ...(maestroMedia ? { maestroMedia } : {}),
@@ -1613,6 +1625,8 @@ export class MaestroService {
               // gone the moment it happens, so a turn that moved the user
               // would come back from history looking like it did nothing.
               ...(maestroNavigated ? { maestroNavigated } : {}),
+              // The post card, which is drawn from the tool result alone.
+              ...(hasPostResults ? { maestroPostResults } : {}),
             }
           : undefined;
 
@@ -1625,7 +1639,8 @@ export class MaestroService {
         maestroMedia ||
         maestroQuestion ||
         maestroWeb ||
-        maestroNavigated
+        maestroNavigated ||
+        hasPostResults
       ) {
         // Finish the row this turn opened, rather than inserting a second one.
         await this.conversations.updateMessage(rowId, {
