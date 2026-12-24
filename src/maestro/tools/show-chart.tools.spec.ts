@@ -232,6 +232,19 @@ describe('show_chart', () => {
       );
     });
 
+    it('a KPI delta is always a percent change, even on a currency tile', () => {
+      const r = validateChart({
+        type: 'kpi',
+        title: 'Revenue',
+        unit: 'currency',
+        currency: 'USD',
+        kpis: [{ label: 'Sales', value: 1200, delta: 12.5 }],
+      });
+      const text = chartSummaryText((r as { chart: MaestroChart }).chart);
+      expect(text).toContain('(+12.5%)');
+      expect(text).not.toContain('$12.5');
+    });
+
     it('a line chart gives the latest and the highest point', () => {
       const r = validateChart({
         type: 'line',

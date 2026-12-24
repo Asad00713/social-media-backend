@@ -272,7 +272,7 @@ export function chartSummaryText(chart: MaestroChart): string {
     for (const k of chart.kpis ?? []) {
       const delta =
         k.delta !== undefined
-          ? ` (${k.delta > 0 ? '+' : ''}${fmt(k.delta, k.unit)}${
+          ? ` (${k.delta > 0 ? '+' : ''}${fmt(k.delta, 'percent')}${
               k.deltaLabel ? ` ${k.deltaLabel}` : ''
             })`
           : '';
@@ -367,7 +367,9 @@ export function createShowChartTools(): AgentToolDefinition[] {
               delta: z
                 .number()
                 .optional()
-                .describe('Change vs the previous period, in the same unit.'),
+                .describe(
+                  'PERCENT change vs the previous period, always in percent points whatever the unit (12.5 = +12.5%). The card shows it as a % badge.',
+                ),
               deltaLabel: z
                 .string()
                 .max(MAX_LABEL)
