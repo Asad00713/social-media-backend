@@ -119,4 +119,55 @@ describe('generate_image', () => {
     expect(t.description).toContain('AS THEY SAID IT');
     expect(t.description).toContain('libraryItemId');
   });
+
+  it('a branded call passes style, the overlay text as given, and includeLogo', async () => {
+    const { t, generate } = tool({ ok: true, image: IMAGE, logoMissing: true });
+    const out = await t.handler(
+      {
+        prompt: 'eid sale post',
+        style: 'branded',
+        overlayText: { headline: 'EID SALE — 30% OFF', cta: 'Shop now' },
+        includeLogo: true,
+      },
+      ctx,
+    );
+    expect(generate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        style: 'branded',
+        overlayText: { headline: 'EID SALE — 30% OFF', cta: 'Shop now' },
+        includeLogo: true,
+      }),
+    );
+    expect(out).toMatchObject({ ok: true, logoMissing: true });
+  });
+
+  it('a simple call sends no branded fields, even if the model passed them', async () => {
+    const { t, generate } = tool({ ok: true, image: IMAGE });
+    await t.handler(
+      {
+        prompt: 'a football photo',
+        overlayText: { headline: 'GOAL' },
+        includeLogo: true,
+      },
+      ctx,
+    );
+    const call = (
+      generate.mock.calls[0] as unknown as [Record<string, unknown>]
+    )[0];
+    expect(call).not.toHaveProperty('style');
+    expect(call).not.toHaveProperty('overlayText');
+    expect(call).not.toHaveProperty('includeLogo');
+  });
+
+  it('caps each overlay line in the schema', () => {
+    const { t } = tool({ ok: true, image: IMAGE });
+    const schema = z.object(t.inputSchema as Record<string, z.ZodTypeAny>);
+    const ok = (overlayText: unknown) =>
+      schema.safeParse({ prompt: 'x', style: 'branded', overlayText }).success;
+    expect(ok({ headline: 'x'.repeat(80) })).toBe(true);
+    expect(ok({ headline: 'x'.repeat(81) })).toBe(false);
+    expect(ok({ headline: 'Hi', subline: 'x'.repeat(141) })).toBe(false);
+    expect(ok({ headline: 'Hi', cta: 'x'.repeat(41) })).toBe(false);
+    expect(ok({ headline: '' })).toBe(false);
+  });
 });

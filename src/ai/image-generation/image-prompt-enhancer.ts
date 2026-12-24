@@ -7,6 +7,8 @@ import {
   IMAGE_MODEL_KEYS,
   type ImageAspect,
   type ImageModelKey,
+  type ImageStyle,
+  type OverlayText,
 } from './image-generation.constants';
 
 /**
@@ -36,6 +38,12 @@ export interface EnhanceInput {
   /** How many reference images go with the prompt (image 0..n-1). */
   referenceCount?: number;
   brandKit?: BrandKitHint | null;
+  /** 'branded': a finished post graphic with the text below on it. */
+  style?: ImageStyle;
+  /** Branded only: text that must appear in the image exactly as written. */
+  overlayText?: OverlayText;
+  /** Branded only: image 0 is the brand logo, to be placed small in a corner. */
+  logoReference?: boolean;
 }
 
 export interface EnhancedPrompt {
@@ -143,6 +151,16 @@ If the request message gives an aspect, use exactly that one. Otherwise choose f
 ## Brand colours
 When brand colours are given, use them by default: assign one to two of them to specific elements (background, accents, text) as hex codes, in a way that suits the subject. When the person states their own colours, a colour mode (black and white, monochrome, pastel…) or a style whose colours conflict, their words always win and the brand colours are left out. When the message says brand colours are not applied, use none.
 
+## Branded post graphics
+When the message says the style is a branded post graphic, you are designing a finished, professional social media post or ad, not a photo:
+- Choose model "dev": it is the only one that renders text reliably.
+- Render ONLY the text listed under "Text to render", each piece exactly as written, character for character, inside double quotes in your prompt. Never add, translate, shorten, re-word or re-spell it, and never add any other words.
+- Hierarchy: the headline is the largest, boldest element; the subline is clearly smaller; the call to action sits in a solid button or pill shape. Name the typeface style for each (e.g. "bold geometric sans-serif headline").
+- Layout: one clear focal visual, generous safe margins (keep every word at least 8% away from each edge, so platform crops and profile overlays never cut it), text on a calm area, a solid panel or a gradient band so it is legible with strong contrast.
+- Palette: the brand colours, as hex codes, for the background or panels, the headline or the button, unless the person stated their own colours.
+- Logo: when the message says image 0 is the logo, place the logo from image 0 small in one corner (top-left or bottom-right), unchanged, clear of the text.
+- Fit the composition to the aspect: tall layouts stack text top and bottom; wide layouts put text on one side and the visual on the other.
+
 ## Output
 Reply with one JSON object only: {"prompt": "...", "model": "klein" | "dev", "aspect": "square" | "portrait" | "landscape" | "story", "reason": "one short line on the model choice"}.`;
 
@@ -155,17 +173,76 @@ export function enhancerUserMessage(input: EnhanceInput): string {
     : kitColours.length
       ? kitColours.join(', ')
       : 'none';
-  return [
+  const branded = input.style === 'branded';
+  const logo = branded && input.logoReference === true && refs > 0;
+  const lines = [
     `Request (the person's own words):\n<<<\n${input.prompt.trim()}\n>>>`,
+    `Style: ${branded ? 'branded post graphic' : 'simple image'}`,
     `Purpose / platform: ${input.purpose?.trim() || 'not given'}`,
     `Aspect: ${input.aspect ?? 'choose one'}`,
     `Reference images: ${
       refs === 0
         ? 'none'
-        : `${refs} (refer to them as ${Array.from({ length: refs }, (_, i) => `image ${i}`).join(', ')})`
+        : `${refs} (refer to them as ${Array.from({ length: refs }, (_, i) => `image ${i}`).join(', ')})${
+            logo ? '; image 0 is the brand logo' : ''
+          }`
     }`,
     `Brand colours: ${brandLine}`,
-  ].join('\n');
+  ];
+  if (branded) {
+    const text = overlayLines(input.overlayText);
+    lines.push(
+      text.length
+        ? `Text to render EXACTLY as written (nothing else):\n${text.join('\n')}`
+        : 'Text to render: none',
+    );
+    if (logo) {
+      lines.push(
+        'Logo: image 0 is the brand logo. Place it small in a corner, unchanged.',
+      );
+    }
+  }
+  return lines.join('\n');
+}
+
+/** The overlay as labelled lines, each value in double quotes. */
+function overlayLines(overlay: OverlayText | undefined): string[] {
+  if (!overlay) return [];
+  const out: string[] = [];
+  if (overlay.headline) out.push(`- Headline: "${overlay.headline}"`);
+  if (overlay.subline) out.push(`- Subline: "${overlay.subline}"`);
+  if (overlay.cta) out.push(`- Call to action (button): "${overlay.cta}"`);
+  return out;
+}
+
+/** The overlay strings, in reading order. */
+export function overlayStrings(overlay: OverlayText | undefined): string[] {
+  return overlay
+    ? [overlay.headline, overlay.subline, overlay.cta].filter(
+        (t): t is string => typeof t === 'string' && t.length > 0,
+      )
+    : [];
+}
+
+/**
+ * The model prompt with every overlay string in it verbatim. The enhancer is
+ * told to quote them; this makes sure, whatever it wrote (or when it did not
+ * run): a missing string is added — as a `text` field of a JSON prompt, or
+ * as a closing sentence of a prose one.
+ */
+export function withOverlayText(
+  prompt: string,
+  overlay: OverlayText | undefined,
+): string {
+  const missing = overlayStrings(overlay).filter((t) => !prompt.includes(t));
+  if (missing.length === 0) return prompt;
+  const json = prompt.trim().startsWith('{') ? firstJsonObject(prompt) : null;
+  if (json) {
+    const existing = Array.isArray(json.text) ? (json.text as unknown[]) : [];
+    return JSON.stringify({ ...json, text: [...existing, ...missing] });
+  }
+  const quoted = missing.map((t) => `"${t}"`).join(', ');
+  return `${prompt.trim()} The image shows this text exactly as written, in clean legible typography: ${quoted}.`;
 }
 
 /** The answer when the enhancer cannot run: the raw words, on klein. */

@@ -7,8 +7,11 @@ import {
   IMAGE_QUALITIES,
   MAX_PROMPT_CHARS,
   MAX_REFERENCE_IMAGES,
+  IMAGE_STYLES,
+  OVERLAY_LIMITS,
   type ImageAspect,
   type ImageQuality,
+  type OverlayText,
 } from '../../ai/image-generation/image-generation.constants';
 
 /**
@@ -41,6 +44,8 @@ export type GeneratedImageToolResult =
         aspect: ImageAspect;
       };
       prompt: string;
+      /** A logo was asked for, but the brand kit has none. */
+      logoMissing?: true;
     }
   | { kind: 'generated_image'; ok: false; message: string; prompt: string };
 
@@ -48,6 +53,21 @@ const POLICY: ToolPolicy = { access: 'posts:draft', risk: 'R1' };
 
 function textArg(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
+}
+
+/** The overlay lines as given (the service trims and checks the caps). */
+function overlayArg(value: unknown): OverlayText | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const v = value as Record<string, unknown>;
+  const headline = typeof v.headline === 'string' ? v.headline : '';
+  if (!headline.trim()) return undefined;
+  return {
+    headline,
+    ...(typeof v.subline === 'string' && v.subline.trim()
+      ? { subline: v.subline }
+      : {}),
+    ...(typeof v.cta === 'string' && v.cta.trim() ? { cta: v.cta } : {}),
+  };
 }
 
 export function createImageGenerationTools(
@@ -66,7 +86,11 @@ export function createImageGenerationTools(
         '(e.g. "make it for our Eid sale" after they gave the discount earlier).\n\n' +
         'The image is drawn in the chat by the app — never paste its URL or markdown. ' +
         'Afterwards, offer to use it in a post: compose_post with media ' +
-        '[{ libraryItemId }].',
+        '[{ libraryItemId }].\n\n' +
+        "style 'branded' makes a finished post graphic: the overlayText lines are " +
+        'printed on it exactly as given, in the brand colours, with the brand logo ' +
+        'when includeLogo is true. Use it only after the user chose a branded ' +
+        'graphic and confirmed its text (see the system prompt).',
       inputSchema: {
         prompt: z
           .string()
@@ -105,6 +129,26 @@ export function createImageGenerationTools(
           .describe(
             'True ONLY when the user insists their exact wording be used as the prompt, unchanged.',
           ),
+        style: z
+          .enum(IMAGE_STYLES)
+          .optional()
+          .describe(
+            "'simple' (default): a picture. 'branded': a professional post graphic with text on it.",
+          ),
+        overlayText: z
+          .object({
+            headline: z.string().min(1).max(OVERLAY_LIMITS.headline),
+            subline: z.string().max(OVERLAY_LIMITS.subline).optional(),
+            cta: z.string().max(OVERLAY_LIMITS.cta).optional(),
+          })
+          .optional()
+          .describe(
+            'Branded only: the exact text to print, as the user confirmed it. headline (short), optional subline (offer/details), optional cta (button text).',
+          ),
+        includeLogo: z
+          .boolean()
+          .optional()
+          .describe('Branded only: put the brand kit logo on it.'),
       },
       policy: POLICY,
       handler: async (args, ctx): Promise<GeneratedImageToolResult> => {
@@ -126,6 +170,8 @@ export function createImageGenerationTools(
               .filter(Boolean)
           : [];
         const purpose = textArg(args.purpose);
+        const branded = args.style === 'branded';
+        const overlayText = branded ? overlayArg(args.overlayText) : undefined;
 
         const result = await deps.images.generate({
           workspaceId: ctx.workspaceId,
@@ -136,6 +182,13 @@ export function createImageGenerationTools(
           quality,
           ...(referenceImageUrls.length ? { referenceImageUrls } : {}),
           exactPrompt: args.exactPrompt === true,
+          ...(branded
+            ? {
+                style: 'branded' as const,
+                ...(overlayText ? { overlayText } : {}),
+                includeLogo: args.includeLogo === true,
+              }
+            : {}),
         });
 
         if (!result.ok) {
@@ -160,6 +213,7 @@ export function createImageGenerationTools(
             aspect: result.image.aspect,
           },
           prompt,
+          ...(result.logoMissing ? { logoMissing: true as const } : {}),
         };
       },
     },
