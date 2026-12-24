@@ -6,6 +6,7 @@ import type {
 } from '../../../inbox/conversations/dto/contract';
 import type { ToolContext } from '../../maestro.types';
 import type { InboxActionDeps } from '../inbox-actions.deps';
+import type { ToolFeature } from '../tool-policy';
 
 /**
  * Hand-rolled fakes for the inbox action tool specs (no jest globals, so the
@@ -147,7 +148,7 @@ export interface Fakes {
   /** WhatsApp quality the health read reports. */
   quality: 'high' | 'medium' | 'low' | 'unknown';
   /** Make the next sendDm / reply throw this. */
-  sendError?: unknown;
+  sendError?: Error;
 }
 
 /** Fakes over one conversation, owned by WS. */
@@ -155,9 +156,9 @@ export function fakes(d: ConversationDetail = detail()): Fakes {
   const calls: Call[] = [];
   const rec =
     (method: string, result: (...a: unknown[]) => unknown = () => ({})) =>
-    async (...args: unknown[]) => {
+    (...args: unknown[]) => {
       calls.push({ method, args });
-      return result(...args) as never;
+      return Promise.resolve(result(...args) as never);
     };
   const f: Fakes = {
     calls,
@@ -168,10 +169,10 @@ export function fakes(d: ConversationDetail = detail()): Fakes {
   };
   const send =
     (method: string) =>
-    async (...args: unknown[]) => {
+    (...args: unknown[]) => {
       calls.push({ method, args });
-      if (f.sendError) throw f.sendError;
-      return {} as never;
+      if (f.sendError) return Promise.reject(f.sendError);
+      return Promise.resolve({} as never);
     };
   f.deps = {
     inbox: {
@@ -184,10 +185,11 @@ export function fakes(d: ConversationDetail = detail()): Fakes {
       sendDmTemplate: rec('sendDmTemplate'),
     },
     detail: {
-      getDetail: async (ws: string, id: string) => {
+      getDetail: (ws: string, id: string) => {
         calls.push({ method: 'getDetail', args: [ws, id] });
-        if (ws !== WS || id !== d.row.id) throw new NotFoundException();
-        return d;
+        if (ws !== WS || id !== d.row.id)
+          return Promise.reject(new NotFoundException());
+        return Promise.resolve(d);
       },
       getProfile: rec('getProfile', () => ({
         firstMessageAt: '2026-01-01T00:00:00.000Z',
@@ -288,12 +290,13 @@ export function fakes(d: ConversationDetail = detail()): Fakes {
         at: 'now',
         byUserId: 'u1',
       })),
-      health: async () => ({
-        quality: { rating: null, level: f.quality },
-        limit: null,
-        limitAvailable: false,
-        fetchedAt: 'now',
-      }),
+      health: () =>
+        Promise.resolve({
+          quality: { rating: null, level: f.quality },
+          limit: null,
+          limitAvailable: false,
+          fetchedAt: 'now',
+        }),
     },
     templatePicker: {
       forThread: rec('forThread', () => ({
@@ -338,25 +341,26 @@ export function fakes(d: ConversationDetail = detail()): Fakes {
       })),
     },
     libraryItems: {
-      findOne: async (ws: string, id: string) => {
+      findOne: (ws: string, id: string) => {
         calls.push({ method: 'libraryFindOne', args: [ws, id] });
-        if (ws !== WS || id !== LIB) throw new NotFoundException();
-        return {
+        if (ws !== WS || id !== LIB)
+          return Promise.reject(new NotFoundException());
+        return Promise.resolve({
           id: LIB,
           name: 'shirt.jpg',
           fileUrl: 'https://cdn.example.com/shirt.jpg',
           mimeType: 'image/jpeg',
           fileSize: 1000,
-        };
+        });
       },
     },
     features: {
-      check: async (features) => {
+      check: (features: ToolFeature[]): Promise<string | null> => {
         for (const ft of features) {
           if ('launch' in ft && f.refuseLaunch[ft.launch])
-            return f.refuseLaunch[ft.launch];
+            return Promise.resolve(f.refuseLaunch[ft.launch]);
         }
-        return null;
+        return Promise.resolve(null);
       },
     },
   } as unknown as InboxActionDeps;

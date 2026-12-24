@@ -323,7 +323,7 @@ async function loadTemplate(
     const t = await deps.templates.findOne(ctx.workspaceId, templateId);
     return {
       content: t.content,
-      platforms: Array.isArray(t.platforms) ? (t.platforms as string[]) : [],
+      platforms: Array.isArray(t.platforms) ? t.platforms : [],
     };
   } catch {
     return refuse(
@@ -461,7 +461,13 @@ async function planCompose(
     ids = [...new Set(stored.draft.channels.map((c) => String(c.channelId)))];
   }
   if (ids.length === 0 && perChannelRaw.length > 0) {
-    ids = [...new Set(perChannelRaw.map((c) => String(c.channelId ?? '')))];
+    ids = [
+      ...new Set(
+        perChannelRaw.map((c) =>
+          typeof c.channelId === 'string' ? c.channelId : '',
+        ),
+      ),
+    ];
   }
   if (ids.length === 0 && template) {
     ids = await templateChannelIds(template.platforms, deps, ctx);
@@ -485,7 +491,7 @@ async function planCompose(
     }
     channelTimes = new Map();
     for (const entry of perChannelRaw) {
-      const id = String(entry.channelId ?? '');
+      const id = typeof entry.channelId === 'string' ? entry.channelId : '';
       const raw = str(entry.at);
       if (!channels.some((c) => c.id === id)) {
         refuse(
@@ -1091,9 +1097,11 @@ function channelIdsOf(post: PostRow): string[] {
   const targets = Array.isArray(post.targets)
     ? (post.targets as Array<{ channelId?: unknown }>)
     : [];
-  return [...new Set(targets.map((t) => String(t.channelId ?? '')))].filter(
-    Boolean,
-  );
+  return [
+    ...new Set(
+      targets.map((t) => (typeof t.channelId === 'string' ? t.channelId : '')),
+    ),
+  ].filter(Boolean);
 }
 
 async function planManage(

@@ -129,7 +129,9 @@ async function sendableTemplate(
 function valuesOf(args: Record<string, unknown>): TemplateSendValues {
   const variables = Array.isArray(args.variables)
     ? (args.variables as Record<string, unknown>[]).map((v) => {
-        const component = String(v?.component ?? 'BODY');
+        // A non-string component can't name one; '' fails the check below.
+        const raw = v?.component ?? 'BODY';
+        const component = typeof raw === 'string' ? raw : '';
         if (!(VARIABLE_COMPONENTS as readonly string[]).includes(component)) {
           throw new Error(`Unknown template component "${component}".`);
         }

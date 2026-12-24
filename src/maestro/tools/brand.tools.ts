@@ -298,7 +298,7 @@ export function mergeKitPatch(
     dto.colors = mergeList(base, add, remove);
   }
   if (a.logoMediaId === null || typeof a.logoMediaId === 'string') {
-    dto.logoMediaId = a.logoMediaId as string | null;
+    dto.logoMediaId = a.logoMediaId;
   }
   return dto;
 }

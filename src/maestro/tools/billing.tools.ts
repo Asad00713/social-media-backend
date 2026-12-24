@@ -99,10 +99,10 @@ const ALWAYS = {
 /** The card text for each billing change. Exported for the spec. */
 export function billingCards(deps: BillingToolDeps) {
   return {
-    async changePlan(
+    changePlan: async (
       a: Record<string, unknown>,
       ctx: ToolContext,
-    ): Promise<ConfirmText> {
+    ): Promise<ConfirmText> => {
       const code = str(a.planCode).toUpperCase();
       if (!code)
         throw new Error('Give the planCode to move to (from list_plans).');
@@ -136,10 +136,10 @@ export function billingCards(deps: BillingToolDeps) {
         yesLabel: `Yes, downgrade to ${p.newPlan.name}`,
       };
     },
-    async cancel(
+    cancel: async (
       _a: Record<string, unknown>,
       ctx: ToolContext,
-    ): Promise<ConfirmText> {
+    ): Promise<ConfirmText> => {
       const o = await deps.overview.overview(ctx.workspaceId);
       const when = day(o.renewsAt ?? o.endsAt, 'the end of the billing period');
       return {
@@ -147,20 +147,20 @@ export function billingCards(deps: BillingToolDeps) {
         yesLabel: 'Yes, cancel the plan',
       };
     },
-    async resume(
+    resume: async (
       _a: Record<string, unknown>,
       ctx: ToolContext,
-    ): Promise<ConfirmText> {
+    ): Promise<ConfirmText> => {
       const o = await deps.overview.overview(ctx.workspaceId);
       return {
         summary: `Resume billing for ${o.plan.name}: ${money(o.plan.priceCents)}/${o.plan.interval} is charged again from now, and the plan's limits come back.`,
         yesLabel: 'Yes, resume billing',
       };
     },
-    async removeAddon(
+    removeAddon: async (
       a: Record<string, unknown>,
       ctx: ToolContext,
-    ): Promise<ConfirmText> {
+    ): Promise<ConfirmText> => {
       const type = str(a.addonType) as AddonTypeDto;
       const current = (await deps.addons.getCurrentAddons(
         ctx.workspaceId,
@@ -183,7 +183,7 @@ export function billingCards(deps: BillingToolDeps) {
         yesLabel: 'Yes, remove it',
       };
     },
-    updateBillingDetails(a: Record<string, unknown>): ConfirmText {
+    updateBillingDetails: (a: Record<string, unknown>): ConfirmText => {
       const addr = (a.address ?? {}) as Record<string, unknown>;
       const lines = [
         addr.line1,
