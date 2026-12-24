@@ -36,6 +36,17 @@ const METERED_OPERATIONS: ReadonlyArray<{
     worstCaseDollars: 0.01,
     why: 'ElevenLabs Scribe at $0.20/hour, capped at 180s by the service',
   },
+  {
+    // The base price (no reference images); a reference adds its own.
+    operation: 'image_generation_klein',
+    worstCaseDollars: 0.016,
+    why: 'FLUX.2 klein 9B, $0.015 first MP, + a Haiku prompt-enhancer call',
+  },
+  {
+    operation: 'image_generation_dev',
+    worstCaseDollars: 0.047,
+    why: 'FLUX.2 dev, 4 output tiles x 28 steps x $0.00041, + the enhancer',
+  },
 ];
 
 describe('AI_OPERATION_COSTS pricing floor', () => {
@@ -47,7 +58,9 @@ describe('AI_OPERATION_COSTS pricing floor', () => {
 
       // Allow a 25% margin: token counts move with image shape and the
       // model's thinking, and this is a floor, not a tariff.
-      const minimum = Math.floor((worstCaseDollars / DOLLARS_PER_CREDIT) * 0.75);
+      const minimum = Math.floor(
+        (worstCaseDollars / DOLLARS_PER_CREDIT) * 0.75,
+      );
       expect(credits).toBeGreaterThanOrEqual(minimum);
     },
   );

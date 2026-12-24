@@ -28,6 +28,7 @@ import {
   refusalMessage,
   utcDay,
 } from '../../ai-usage/daily-cap';
+import { IMAGE_GENERATION_COSTS } from '../image-generation/image-generation.constants';
 
 // Token costs per operation.
 //
@@ -141,6 +142,14 @@ export const AI_OPERATION_COSTS: Record<string, number> = {
   // per 30 seconds of `durationSeconds` (which the service already receives)
   // instead of adding a second flat tier.
   speech_to_text: 200,
+  // Tier 8 - Image generation (FLUX.2 on Cloudflare Workers AI)
+  //
+  // Billed by Cloudflare per megapixel (klein) or per tile per step (dev),
+  // not by the token. The BASE of base + perReference x reference images;
+  // the derivation is on IMAGE_GENERATION_COSTS. The hidden prompt enhancer
+  // (one Haiku call) is included, never billed on its own.
+  image_generation_klein: IMAGE_GENERATION_COSTS.klein.base,
+  image_generation_dev: IMAGE_GENERATION_COSTS.dev.base,
 };
 
 /**
