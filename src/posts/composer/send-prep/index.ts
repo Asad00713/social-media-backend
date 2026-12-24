@@ -13,6 +13,18 @@ export {
   withChannelMedia,
   withoutResolvedChannelMedia,
 } from './channel-media';
+export {
+  activePostTypeOf,
+  composedThread,
+  nonBlankOptions,
+  paddedThread,
+  THREAD_MIN_POSTS,
+  threadPadId,
+  withActiveFormatOnly,
+  type FormatPayloadSource,
+  type ThreadTweet,
+} from './format-payload';
+export { tiktokPrivacyOf } from './tiktok-privacy';
 export type {
   ChannelMediaBody,
   ComposerSendBody,

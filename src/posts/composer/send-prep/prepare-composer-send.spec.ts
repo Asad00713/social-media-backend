@@ -258,3 +258,81 @@ describe('prepareComposerSend — passthrough', () => {
     expect(JSON.stringify(b)).toBe(snapshot);
   });
 });
+
+describe('prepareComposerSend — active format first', () => {
+  it('an abandoned poll is not sent', () => {
+    const sent = prepareComposerSend(
+      publishBody(['threads'], {
+        text: 'Plain',
+        perPlatform: pp({
+          threads: {
+            inheritsFromBase: true,
+            overrides: {},
+            platformSpecific: {
+              postType: 'post',
+              poll: { options: ['a', 'b'] },
+            },
+          },
+        }),
+      }),
+    );
+    expect(entry(sent, 'threads')?.platformSpecific).not.toHaveProperty('poll');
+  });
+
+  it('thread post 1 is composed from the caption BEFORE it is resolved, so it matches the caption', () => {
+    const sent = prepareComposerSend(
+      scheduleBody(['instagram', 'twitter'], ROTATING, {
+        perPlatform: pp({
+          twitter: {
+            inheritsFromBase: true,
+            overrides: {},
+            platformSpecific: {
+              postType: 'thread',
+              thread: [
+                { id: 'a', text: 'stale' },
+                { id: 'b', text: 'Two {c|d}' },
+              ],
+            },
+          },
+        }),
+      }),
+    );
+    const thread = entry(sent, 'twitter')?.platformSpecific.thread as Array<{
+      text: string;
+    }>;
+    expect(thread[0].text).toBe(published(sent, 'twitter').text);
+    expect(thread[0].text).toBe(resolveVariationAt(CAPTION, 1));
+    expect(thread[1].text).toBe('Two d');
+    // The series keeps the composed thread with its groups.
+    expect(sent.variationSources?.twitter).toEqual({
+      text: CAPTION,
+      thread: [CAPTION, 'Two {c|d}'],
+      index: 1,
+    });
+  });
+
+  it("thread post 1 carries the channel's own copy of a file", () => {
+    const item: DraftMediaItem = {
+      ...plain,
+      channelVariants: { twitter: CLEAN },
+    };
+    const sent = prepareComposerSend(
+      publishBody(['twitter'], {
+        text: 'No groups',
+        mediaItems: [item],
+        perPlatform: pp({
+          twitter: {
+            inheritsFromBase: true,
+            overrides: {},
+            platformSpecific: { postType: 'thread' },
+          },
+        }),
+      }),
+    );
+    const thread = entry(sent, 'twitter')?.platformSpecific.thread as Array<{
+      mediaItems?: DraftMediaItem[];
+    }>;
+    expect(thread[0].mediaItems?.map((m) => m.id)).toEqual(['clean']);
+    expect(published(sent, 'twitter').mediaIds).toEqual(['clean']);
+  });
+});
