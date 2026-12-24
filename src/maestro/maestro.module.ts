@@ -27,6 +27,11 @@ import { MentionSearchService } from './services/mention-search.service';
 // DripModule exports DripService — for the planner tools, which merge drip
 // campaign posts with normal posts the way the Planner screen does.
 import { DripModule } from '../drips/drip.module';
+// BillingModule exports SubscriptionLookupService — the plan source the tool
+// feature gates share with PlanFeatureGuard. InboxModule already imports it
+// plainly (nothing in billing imports Maestro's chain), so no cycle.
+import { BillingModule } from '../billing/billing.module';
+import { MaestroToolFeatures } from './tools/tool-features.service';
 import { MaestroController } from './maestro.controller';
 import { MaestroLaunch, MaestroLaunchGuard } from './maestro-launch';
 import { MaestroService } from './services/maestro.service';
@@ -166,6 +171,7 @@ const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
     // For the composer's @-mention picker (workspace roster).
     WorkspaceMembersModule,
     DripModule,
+    BillingModule,
     BullModule.registerQueue({ name: QUEUES.MAESTRO_BRIDGE }),
   ],
   controllers: [MaestroController],
@@ -175,6 +181,9 @@ const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
     MaestroLaunch,
     MaestroLaunchGuard,
     MaestroService,
+    // Plan + launch gates for tools (SubscriptionLookupService from
+    // BillingModule, WhatsAppLaunch from ChannelsModule).
+    MaestroToolFeatures,
     MentionSearchService,
     MaestroKeyService,
     StrandedTurnSweeperService,
