@@ -9,7 +9,11 @@ import {
 } from '../../whatsapp-templates/lib/template-send';
 import { localDateOf } from '../../planner/lib/workspace-time';
 import type { TemplateSendValues } from '../../whatsapp-templates/types/send-contract';
-import type { ContactField, MessageRules, ValueRule } from '../types/message-rules';
+import type {
+  ContactField,
+  MessageRules,
+  ValueRule,
+} from '../types/message-rules';
 
 export interface MessagePerson {
   name: string | null;
@@ -19,13 +23,18 @@ export interface MessagePerson {
 }
 
 /** Someone saved with only a number: the weakest version of the message. */
-const NAMELESS: MessagePerson = { name: null, email: null, phone: '+10000000000' };
+const NAMELESS: MessagePerson = {
+  name: null,
+  email: null,
+  phone: '+10000000000',
+};
 
 /** `en` alone writes "5 January"; `en_US` writes "January 5". */
 const FALLBACK_LOCALE = 'en-GB';
 
 /** Meta refuses line breaks, tabs and long runs of spaces in a value. */
-const tidy = (v: string | null): string => (v ?? '').replace(/\s+/g, ' ').trim();
+const tidy = (v: string | null): string =>
+  (v ?? '').replace(/\s+/g, ' ').trim();
 
 export function fieldOf(person: MessagePerson, field: ContactField): string {
   switch (field) {
@@ -61,7 +70,11 @@ export function dayInWords(date: string, language: string): string {
   }).format(at);
 }
 
-function textOf(rule: ValueRule, person: MessagePerson, language: string): string {
+function textOf(
+  rule: ValueRule,
+  person: MessagePerson,
+  language: string,
+): string {
   switch (rule.from) {
     case 'same':
       return rule.text;
@@ -88,7 +101,8 @@ export function resolveValues(
   };
   if (rules.header) values.header = rules.header;
   if (rules.copyCode !== undefined) values.copyCode = rules.copyCode;
-  if (rules.ltoExpiresAt !== undefined) values.ltoExpiresAt = rules.ltoExpiresAt;
+  if (rules.ltoExpiresAt !== undefined)
+    values.ltoExpiresAt = rules.ltoExpiresAt;
   return values;
 }
 
@@ -96,13 +110,21 @@ export function resolveValues(
  * What still has to be filled in. Checked as someone without a name or email,
  * so a blank that would come out empty for them is found before sending.
  */
-export function messageIssues(row: SendableRow, rules: MessageRules): SendIssue[] {
-  return compileSendComponents(row, resolveValues(rules, NAMELESS, row.language))
-    .issues;
+export function messageIssues(
+  row: SendableRow,
+  rules: MessageRules,
+): SendIssue[] {
+  return compileSendComponents(
+    row,
+    resolveValues(rules, NAMELESS, row.language),
+  ).issues;
 }
 
 /** The last day anyone may get the offer (yyyy-MM-dd), or null. */
-export function offerEndOf(rules: MessageRules, timeZone: string): string | null {
+export function offerEndOf(
+  rules: MessageRules,
+  timeZone: string,
+): string | null {
   const days = rules.blanks.flatMap(({ rule }) =>
     rule.from === 'date' ? [rule.date] : [],
   );

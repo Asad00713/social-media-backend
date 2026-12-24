@@ -65,9 +65,9 @@ describe('planDays', () => {
   });
 
   it('leaves room for other campaigns and for what already went out', () => {
-    expect(
-      counts({ others: { '2026-12-25': 200 }, usedBefore: 50 }),
-    ).toEqual([200, 50, 250, 100]);
+    expect(counts({ others: { '2026-12-25': 200 }, usedBefore: 50 })).toEqual([
+      200, 50, 250, 100,
+    ]);
   });
 
   it('keeps a day another campaign fills, with nobody on it', () => {

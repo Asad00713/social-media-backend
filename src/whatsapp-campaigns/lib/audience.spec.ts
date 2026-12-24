@@ -56,7 +56,10 @@ describe('reasonOf', () => {
 describe('sortAudience', () => {
   it('counts a person in three lists once', () => {
     const { summary, getting } = sortAudience(
-      [person({ lists: ['tag', 'file', 'contacts'] }), person({ contactId: 'c2' })],
+      [
+        person({ lists: ['tag', 'file', 'contacts'] }),
+        person({ contactId: 'c2' }),
+      ],
       marketing,
     );
     expect(getting).toHaveLength(2);

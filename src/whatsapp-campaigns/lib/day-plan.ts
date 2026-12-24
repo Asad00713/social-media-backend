@@ -58,7 +58,11 @@ export function isQuiet(time: string, q: QuietHours): boolean {
 }
 
 /** `startAt`, or the next open morning when it falls in quiet hours. */
-export function openStart(startAt: Date, timeZone: string, q: QuietHours): Date {
+export function openStart(
+  startAt: Date,
+  timeZone: string,
+  q: QuietHours,
+): Date {
   const clock = zonedClock(startAt, timeZone);
   const time = hhmm(clock);
   if (!isQuiet(time, q)) return startAt;

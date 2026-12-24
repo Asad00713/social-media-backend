@@ -9,7 +9,7 @@
 //
 // A NEW CARD: add it to CARDS with the day it starts. Never edit an old one.
 
-import { callingCodeOf, countryOf } from './phone-country';
+import { countryOf } from './phone-country';
 
 /** [marketing, utility], USD per message. */
 type Rates = readonly [marketing: number, utility: number];
@@ -125,12 +125,9 @@ const CODES_BY_REGION = {
     '93 61 855 86 81 856 976 64 675 63 886 992 66 993 998 84',
   'Rest of Central & Eastern Europe':
     '355 374 994 375 359 385 420 995 30 371 370 373 389 381 421 386',
-  'Rest of Western Europe':
-    '43 32 45 358 353 47 351 46 41',
-  'Rest of Latin America':
-    '591 506 593 503 502 509 504 505 507 595 598 58',
-  'Rest of Middle East':
-    '973 962 961 967',
+  'Rest of Western Europe': '43 32 45 358 353 47 351 46 41',
+  'Rest of Latin America': '591 506 593 503 502 509 504 505 507 595 598 58',
+  'Rest of Middle East': '973 962 961 967',
 } satisfies Partial<Record<Market, string>>;
 
 for (const [region, codes] of Object.entries(CODES_BY_REGION)) {
@@ -149,12 +146,21 @@ const MARKET_BY_COUNTRY: Record<string, Market> = {
 };
 const SHARED_CODES = new Set(['1', '7']);
 
+/**
+ * No calling code starts with another one, so the first match is the code.
+ * Read from the digits because a list can hold 10,000 phones; only the shared
+ * codes need the number parsed.
+ */
 export function marketOf(phoneE164: string): Market {
-  const code = callingCodeOf(phoneE164) ?? '';
-  if (SHARED_CODES.has(code)) {
+  const digits = phoneE164.slice(1);
+  if (SHARED_CODES.has(digits[0])) {
     return MARKET_BY_COUNTRY[countryOf(phoneE164) ?? ''] ?? 'Other';
   }
-  return MARKET_BY_CODE[code] ?? 'Other';
+  for (const length of [2, 3]) {
+    const market = MARKET_BY_CODE[digits.slice(0, length)];
+    if (market) return market;
+  }
+  return 'Other';
 }
 
 export interface CampaignCost {

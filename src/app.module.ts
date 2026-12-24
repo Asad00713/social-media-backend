@@ -49,6 +49,7 @@ import { MediaSourcesModule } from './media-sources/media-sources.module';
 import { CalendarSyncModule } from './calendar-sync/calendar-sync.module';
 import { CampaignsModule } from './campaigns/campaigns.module';
 import { WhatsAppTemplatesModule } from './whatsapp-templates/whatsapp-templates.module';
+import { WhatsAppCampaignsModule } from './whatsapp-campaigns/whatsapp-campaigns.module';
 import { HomeModule } from './home/home.module';
 import { FirstWeekModule } from './first-week/first-week.module';
 import { InsightsModule } from './insights/insights.module';
@@ -134,6 +135,7 @@ import { QUEUES } from './queue/queue.module';
     CalendarSyncModule,
     CampaignsModule,
     WhatsAppTemplatesModule,
+    WhatsAppCampaignsModule,
     HomeModule,
     FirstWeekModule,
     InsightsModule,

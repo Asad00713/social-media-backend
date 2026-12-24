@@ -48,6 +48,10 @@ export interface AudienceSummary {
   missing: { name: number; email: number };
 }
 
+/** Parsing is slow for a long list, so only a +1 number is parsed. */
+const isUsNumber = (phone: string) =>
+  phone.startsWith('+1') && countryOf(phone) === 'US';
+
 /** Why this person is left out, or null when they get the message. */
 export function reasonOf(
   person: AudiencePerson,
@@ -57,7 +61,7 @@ export function reasonOf(
   if (person.hasLeftOutTag) return 'tag';
   if (!person.phone) return 'no_phone';
   // Meta doesn't deliver marketing messages to US numbers. Canada, also +1, is fine.
-  if (rules.isMarketing && countryOf(person.phone) === 'US') return 'us_number';
+  if (rules.isMarketing && isUsNumber(person.phone)) return 'us_number';
   if (person.hasStopped) return 'stopped';
   if (person.isRecent) return 'recent';
   if (!person.hasOptIn) return 'no_opt_in';

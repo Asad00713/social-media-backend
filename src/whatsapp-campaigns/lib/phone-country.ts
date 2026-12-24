@@ -4,7 +4,3 @@ import { parsePhoneNumberFromString } from 'libphonenumber-js/min';
 export function countryOf(phoneE164: string): string | null {
   return parsePhoneNumberFromString(phoneE164)?.country ?? null;
 }
-
-export function callingCodeOf(phoneE164: string): string | null {
-  return parsePhoneNumberFromString(phoneE164)?.countryCallingCode ?? null;
-}
