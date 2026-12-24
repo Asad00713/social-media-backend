@@ -9,6 +9,7 @@
 // over our own `inbox_items.metadata.delivery`.
 
 import { and, desc, eq, sql } from 'drizzle-orm';
+import { liveWorkspaces } from '../../posts/soft-delete/soft-delete';
 import type { DbType } from '../../drizzle/db';
 import { inboxItems } from '../../drizzle/schema/inbox.schema';
 import { inboxConversations } from '../../drizzle/schema/inbox-conversations.schema';
@@ -209,7 +210,7 @@ export async function workspaceZone(
   const [row] = await dbx
     .select({ timezone: workspace.timezone })
     .from(workspace)
-    .where(eq(workspace.id, workspaceId))
+    .where(and(eq(workspace.id, workspaceId), liveWorkspaces()))
     .limit(1);
   return row?.timezone ?? 'UTC';
 }

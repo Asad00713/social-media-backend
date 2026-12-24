@@ -124,13 +124,12 @@ describe('inbox_find', () => {
     expect(listed).not.toContain('Secret Name');
     expect(listed).not.toContain('secret words');
 
-    const searched = (await tools(f)('inbox_find').handler(
-      { q: 'secret' },
-      ctx(),
-    )) as {
-      showing: number;
-      threadsLeftOut: number;
-    };
+    // The list rides in a reference payload: the counts are under `data`.
+    const searched = (
+      (await tools(f)('inbox_find').handler({ q: 'secret' }, ctx())) as {
+        data: { showing: number; threadsLeftOut: number };
+      }
+    ).data;
     expect(searched.showing).toBe(0);
     expect(searched.threadsLeftOut).toBe(1);
   });

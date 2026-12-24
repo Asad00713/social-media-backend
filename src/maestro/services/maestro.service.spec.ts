@@ -702,6 +702,64 @@ describe('MaestroService.streamMessage', () => {
       ]);
     });
 
+    it('stores a confirm card with its gate flags, so a reload reads the same', async () => {
+      const card = {
+        kind: 'question',
+        shown: true,
+        questions: [
+          {
+            header: 'Confirm',
+            question: 'Delete the post?',
+            options: ['Yes, delete it', 'No, cancel'],
+            multiSelect: false,
+          },
+        ],
+        instruction: 'stop',
+        pendingAction: {
+          tool: 'manage_post',
+          args: { action: 'delete', postId: 'p1' },
+          yesLabel: 'Yes, delete it',
+        },
+        alwaysConfirm: true,
+        tainted: true,
+        approval: 'web-only',
+      };
+      const h = makeHarness([postResult('manage_post', card), DONE_EVENT]);
+
+      await run(h);
+
+      const meta = savedMeta<{ maestroQuestion: Record<string, unknown> }>(h);
+      expect(meta?.maestroQuestion).toMatchObject({
+        pendingAction: card.pendingAction,
+        alwaysConfirm: true,
+        tainted: true,
+        approval: 'web-only',
+      });
+    });
+
+    it('drops a confirm card flag of the wrong shape', async () => {
+      const h = makeHarness([
+        postResult('manage_post', {
+          kind: 'question',
+          questions: [
+            { header: 'Confirm', question: 'Go?', options: ['Yes', 'No'] },
+          ],
+          alwaysConfirm: 'yes',
+          tainted: 1,
+          approval: 'anything',
+        }),
+        DONE_EVENT,
+      ]);
+
+      await run(h);
+
+      const meta = savedMeta<{ maestroQuestion: Record<string, unknown> }>(h);
+      expect(meta?.maestroQuestion).toBeDefined();
+      expect(meta?.maestroQuestion).not.toHaveProperty('alwaysConfirm');
+      expect(meta?.maestroQuestion).not.toHaveProperty('tainted');
+      expect(meta?.maestroQuestion).not.toHaveProperty('approval');
+    });
+
     it('still completes a turn whose only output is a post write', async () => {
       const h = makeHarness([postResult('compose_post', composed), DONE_EVENT]);
 

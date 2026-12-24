@@ -136,7 +136,14 @@ describe('inbox tools withhold Threads content', () => {
   it('list_conversations keeps the row but not the name or the words', async () => {
     const t = tools([
       row(),
-      row({ id: 'x', platform: 'facebook', title: 'Omar' }),
+      row({
+        id: 'x',
+        platform: 'facebook',
+        title: 'Omar',
+        // Omar's own words: the Threads secrets must not be reused here, or
+        // the Facebook row (which keeps its text) trips the leak check.
+        snippet: { authorLabel: 'Omar', text: 'see you at 5', fromMe: false },
+      }),
     ]);
     const out = (await t.list_conversations.handler({}, CTX)) as {
       data: { conversations: Record<string, unknown>[] };
@@ -154,7 +161,11 @@ describe('inbox tools withhold Threads content', () => {
     expect(threads).not.toHaveProperty('snippet');
     expect(out.refs[0].label).toBe(THREADS_CONVERSATION_LABEL);
     // Other platforms are untouched.
-    expect(fb).toMatchObject({ title: 'Omar', platform: 'facebook' });
+    expect(fb).toMatchObject({
+      title: 'Omar',
+      platform: 'facebook',
+      snippet: 'see you at 5',
+    });
   });
 
   it('an unknown platform is treated as Threads', async () => {

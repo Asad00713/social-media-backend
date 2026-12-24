@@ -1,5 +1,6 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { and, asc, eq, inArray, ne } from 'drizzle-orm';
+import { liveWorkspaces } from '../posts/soft-delete/soft-delete';
 import type { DbType } from '../drizzle/db';
 import { DRIZZLE } from '../drizzle/drizzle.module';
 import { workspace } from '../drizzle/schema/workspace.schema';
@@ -165,7 +166,7 @@ export class TemplateNotifyService {
     const [ws] = await this.db
       .select({ ownerId: workspace.ownerId })
       .from(workspace)
-      .where(eq(workspace.id, row.workspaceId))
+      .where(and(eq(workspace.id, row.workspaceId), liveWorkspaces()))
       .limit(1);
     const ownerId = ws?.ownerId ?? null;
     const others = candidates.filter((id) => id !== ownerId);

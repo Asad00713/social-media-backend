@@ -188,8 +188,11 @@ describe('library manage tools', () => {
           downloadLocation: 'https://api.unsplash.com/photos/x/download',
         },
         CTX,
-      )) as { imported: boolean };
-      expect(res.imported).toBe(true);
+      )) as { kind: string; data: { imported: boolean } };
+      // A success rides in a reference payload (the item's chip).
+      expect(res.kind).toBe('refs');
+      expect(res.data.imported).toBe(true);
+      expect(d.trackStockDownload).toHaveBeenCalled();
     });
 
     it('applies a given name and alt text to the new item', async () => {

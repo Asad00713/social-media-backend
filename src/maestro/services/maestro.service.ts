@@ -1340,6 +1340,13 @@ export class MaestroService {
       }[];
       /** Present only on confirm-gate cards — what the card is waiting to do. */
       pendingAction?: PendingAction;
+      /**
+       * Gate-card flags, kept so a reloaded card reads as it did live. Display
+       * only: the approval path re-derives the policy and never trusts these.
+       */
+      alwaysConfirm?: boolean;
+      tainted?: boolean;
+      approval?: 'typed-yes' | 'web-only';
     } | null = null;
     let maestroWeb: { title: string; url: string; content: string }[] | null =
       null;
@@ -1529,6 +1536,16 @@ export class MaestroService {
                 // handler that asked. Absent for ask_user questions.
                 ...(isPendingAction(data.pendingAction)
                   ? { pendingAction: data.pendingAction }
+                  : {}),
+                ...(typeof data.alwaysConfirm === 'boolean'
+                  ? { alwaysConfirm: data.alwaysConfirm }
+                  : {}),
+                ...(typeof data.tainted === 'boolean'
+                  ? { tainted: data.tainted }
+                  : {}),
+                ...(data.approval === 'typed-yes' ||
+                data.approval === 'web-only'
+                  ? { approval: data.approval }
                   : {}),
               };
             } else if (isReferencePayload(data)) {

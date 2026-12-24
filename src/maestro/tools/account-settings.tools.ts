@@ -60,9 +60,21 @@ export const ACCOUNT_ACTIONS = [
 ] as const;
 type AccountAction = (typeof ACCOUNT_ACTIONS)[number];
 
+/**
+ * The R3 actions: Maestro writes nothing for them, it only says where the
+ * user goes. A handoff is R0 — no card, no confirm, nothing to undo.
+ */
+const HANDOFF_ACTIONS: ReadonlySet<string> = new Set<AccountAction>([
+  'change_email',
+  'change_password',
+  'two_factor',
+  'sign_out_sessions',
+  'delete_account',
+]);
+
 /** Every write is a reversible change to the caller's own account. */
 export function accountPolicy(args: Record<string, unknown>): ToolPolicy {
-  return args.action === 'get'
+  return args.action === 'get' || HANDOFF_ACTIONS.has(String(args.action))
     ? { access: 'self', risk: 'R0' }
     : { access: 'self', risk: 'R1' };
 }
