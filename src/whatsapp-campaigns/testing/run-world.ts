@@ -106,7 +106,7 @@ export function sendingServices(
   const notify = asType<CampaignNotifyService>({
     tell: (id: string, n: CampaignNews) => {
       news.push({ id, news: n });
-      return Promise.resolve();
+      return Promise.resolve([]);
     },
   });
   const realtime = silent<InboxRealtimeService>();

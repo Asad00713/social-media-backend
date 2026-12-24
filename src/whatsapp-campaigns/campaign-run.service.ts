@@ -18,10 +18,11 @@ import { errName } from '../inbox/contacts/contact-errors';
 import { loadWorkspaceTimezone } from '../planner/lib/workspace-time';
 import { QUEUES } from '../queue/queue.module';
 import { CampaignAudienceService } from './campaign-audience.service';
-import { recordEvent } from './campaign-events';
+import { noteTold, recordEvent } from './campaign-events';
 import { CampaignNotifyService } from './campaign-notify.service';
 import { loadCampaign } from './campaign.repository';
 import { hasOutgrown, readyProblems, templateStateOf } from './lib/readiness';
+import { loadCounts } from './report.queries';
 import {
   insertPeople,
   markFinished,
@@ -167,12 +168,18 @@ export class CampaignRunService {
          WHERE m.campaign_id = ${id}::uuid AND t.id = m.template_id AND t.status = 'APPROVED'`);
     }
     if (!(await markPaused(this.db, id, i, now))) return;
-    await recordEvent(this.db, id, 'paused', {
+    const counts = (await loadCounts(this.db, [id])).get(id);
+    const eventId = await recordEvent(this.db, id, 'paused', {
       reason: i.reason,
+      waiting: counts?.waiting ?? 0,
       ...(i.code ? { code: i.code } : {}),
       ...(i.until ? { until: i.until.toISOString() } : {}),
     });
-    await this.notify.tell(id, { kind: 'paused', reason: i.reason });
+    const told = await this.notify.tell(id, {
+      kind: 'paused',
+      reason: i.reason,
+    });
+    await noteTold(this.db, eventId, told);
   }
 
   async finish(id: string, now: Date = new Date()): Promise<boolean> {

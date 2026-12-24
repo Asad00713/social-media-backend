@@ -11,6 +11,8 @@ export interface PeopleCounts {
   total: number;
   /** Not sent yet, or no answer from Meta yet. */
   waiting: number;
+  /** Of those waiting: Meta took it and holds it back, to see how others react. */
+  held: number;
   /** Meta took the message. */
   reached: number;
   delivered: number;
@@ -46,6 +48,7 @@ export async function loadCounts(
   >(sql`
     SELECT r.campaign_id AS id, count(*)::int AS total,
            (count(*) FILTER (WHERE r.state IN ('waiting', 'claimed', 'checking', 'held')))::int AS waiting,
+           (count(*) FILTER (WHERE r.state = 'held'))::int AS held,
            (count(*) FILTER (WHERE ${IS_REACHED}))::int AS reached,
            (count(*) FILTER (WHERE ${IS_DELIVERED}))::int AS delivered,
            (count(*) FILTER (WHERE ${IS_READ}))::int AS read,
@@ -178,6 +181,8 @@ export interface CampaignEventDto {
   data: Record<string, unknown>;
   /** Null when Meta or Schedura did it. */
   by: { id: string; name: string | null } | null;
+  /** Who got a notification about it. */
+  told: { id: string; name: string | null }[];
 }
 
 export async function loadEvents(
@@ -190,8 +195,13 @@ export async function loadEvents(
     data: Record<string, unknown>;
     user_id: string | null;
     user_name: string | null;
+    told: { id: string; name: string | null }[] | null;
   }>(sql`
-    SELECT e.type, e.created_at AS at, e.data, u.id AS user_id, u.name AS user_name
+    SELECT e.type, e.created_at AS at, e.data - 'told' AS data,
+           u.id AS user_id, u.name AS user_name,
+           (SELECT jsonb_agg(jsonb_build_object('id', t.id, 'name', t.name) ORDER BY x.n)
+              FROM jsonb_array_elements_text(e.data->'told') WITH ORDINALITY x(id, n)
+              JOIN users t ON t.id = x.id::uuid) AS told
       FROM whatsapp_campaign_events e LEFT JOIN users u ON u.id = e.actor_user_id
      WHERE e.campaign_id = ${id}::uuid
      ORDER BY e.created_at, e.id LIMIT 500`);
@@ -200,6 +210,7 @@ export async function loadEvents(
     at: new Date(r.at).toISOString(),
     data: r.data,
     by: r.user_id ? { id: r.user_id, name: r.user_name } : null,
+    told: r.told ?? [],
   }));
 }
 
@@ -257,6 +268,8 @@ export interface ResultPerson {
   phone: string;
   state: RecipientState;
   reason: string | null;
+  /** Still waiting: the day they are expected to get it (yyyy-MM-dd). */
+  plannedOn: string | null;
   sentAt: string | null;
   deliveredAt: string | null;
   readAt: string | null;
@@ -290,6 +303,7 @@ export async function loadResults(
     phone: string;
     state: RecipientState;
     reason: string | null;
+    planned_on: string | null;
     reply: string | null;
     conversation_id: string | null;
   };
@@ -297,6 +311,7 @@ export async function loadResults(
     db.execute<Row>(sql`
       SELECT r.id, r.contact_id, coalesce(p.name, r.name) AS name,
              r.phone_e164 AS phone, r.state, r.reason, r.sent_at,
+             CASE WHEN r.state = 'waiting' THEN r.planned_on::text END AS planned_on,
              r.delivered_at, r.read_at, r.replied_at, r.failed_at, r.stopped_at,
              ic.id AS conversation_id, a.text AS reply
         FROM whatsapp_campaign_recipients r
@@ -328,6 +343,7 @@ export async function loadResults(
       phone: r.phone,
       state: r.state,
       reason: r.reason,
+      plannedOn: r.planned_on,
       sentAt: iso(r.sent_at),
       deliveredAt: iso(r.delivered_at),
       readAt: iso(r.read_at),
