@@ -1552,3 +1552,146 @@ describe('MaestroService.streamMessage', () => {
     });
   });
 });
+
+describe('MaestroService.runHeadlessTurn (bridge)', () => {
+  const CARD_YES = 'Yes, publish';
+  const cardPayload = (extra: Record<string, unknown> = {}) => ({
+    kind: 'question',
+    shown: true,
+    questions: [
+      {
+        header: 'Confirm',
+        question: 'Publish now?',
+        options: [CARD_YES, 'No, cancel'],
+        multiSelect: false,
+      },
+    ],
+    instruction: 'stop',
+    pendingAction: { tool: 'publish_post', args: {}, yesLabel: CARD_YES },
+    ...extra,
+  });
+
+  /** Replace streamMessage with a scripted event list; returns the spy. */
+  function scripted(
+    h: ReturnType<typeof makeHarness>,
+    events: Array<{ event: string; data: Record<string, unknown> }>,
+  ) {
+    return jest
+      .spyOn(h.service, 'streamMessage')
+      .mockImplementation(async function* () {
+        for (const ev of events) yield ev as never;
+      } as never);
+  }
+
+  const toolResult = (payload: unknown) => ({
+    event: 'tool_result',
+    data: {
+      tool: 'publish_post',
+      output: [{ type: 'text', text: JSON.stringify(payload) }],
+      isError: false,
+    },
+  });
+  const complete = (messageId: string) => ({
+    event: 'message_complete',
+    data: { content: '', messageId },
+  });
+
+  it('forwards an approval to streamMessage', async () => {
+    const h = makeHarness([DONE_EVENT]);
+    const spy = scripted(h, [complete('m-2')]);
+
+    await h.service.runHeadlessTurn({
+      conversationId: CONVERSATION_ID,
+      userId: USER_ID,
+      message: CARD_YES,
+      approval: { messageId: 'm-card', option: CARD_YES },
+    });
+
+    expect(spy.mock.calls[0][0]).toMatchObject({
+      approval: { messageId: 'm-card', option: CARD_YES },
+    });
+  });
+
+  it('sends no approval on a typed turn', async () => {
+    const h = makeHarness([DONE_EVENT]);
+    const spy = scripted(h, [complete('m-2')]);
+
+    await h.service.runHeadlessTurn({
+      conversationId: CONVERSATION_ID,
+      userId: USER_ID,
+      message: 'hello',
+    });
+
+    expect(spy.mock.calls[0][0]).not.toHaveProperty('approval');
+  });
+
+  it('a typed-yes confirm card carries its message id, yes label and mode', async () => {
+    const h = makeHarness([DONE_EVENT]);
+    scripted(h, [
+      toolResult(cardPayload({ approval: 'typed-yes' })),
+      complete('m-card'),
+    ]);
+
+    const result = await h.service.runHeadlessTurn({
+      conversationId: CONVERSATION_ID,
+      userId: USER_ID,
+      message: 'publish it',
+    });
+
+    expect(result.confirm).toEqual({
+      messageId: 'm-card',
+      yesLabel: CARD_YES,
+      approval: 'typed-yes',
+    });
+  });
+
+  it.each([
+    ['no approval field', {}],
+    ['an unknown mode', { approval: 'anything' }],
+    ['a tainted typed-yes card', { approval: 'typed-yes', tainted: true }],
+  ])('%s is web-only', async (_label, extra) => {
+    const h = makeHarness([DONE_EVENT]);
+    scripted(h, [toolResult(cardPayload(extra)), complete('m-card')]);
+
+    const result = await h.service.runHeadlessTurn({
+      conversationId: CONVERSATION_ID,
+      userId: USER_ID,
+      message: 'publish it',
+    });
+
+    expect(result.confirm?.approval).toBe('web-only');
+  });
+
+  it('an ask_user question carries no confirm facts', async () => {
+    const h = makeHarness([DONE_EVENT]);
+    const ask = cardPayload();
+    delete (ask as { pendingAction?: unknown }).pendingAction;
+    scripted(h, [toolResult(ask), complete('m-ask')]);
+
+    const result = await h.service.runHeadlessTurn({
+      conversationId: CONVERSATION_ID,
+      userId: USER_ID,
+      message: 'when?',
+    });
+
+    expect(result.question?.questions).toHaveLength(1);
+    expect(result.confirm).toBeUndefined();
+  });
+
+  it('a card from a turn that errored has no message id to approve', async () => {
+    const h = makeHarness([DONE_EVENT]);
+    scripted(h, [
+      toolResult(cardPayload({ approval: 'typed-yes' })),
+      { event: 'error', data: { message: 'boom' } },
+    ]);
+
+    const result = await h.service.runHeadlessTurn({
+      conversationId: CONVERSATION_ID,
+      userId: USER_ID,
+      message: 'publish it',
+    });
+
+    expect(result.confirm).toBeDefined();
+    expect(result.confirm?.messageId).toBeUndefined();
+  });
+});
