@@ -71,6 +71,15 @@ export interface ConfirmCard {
   instruction: string;
   /** Present only on gate cards; `ask_user` questions have none. */
   pendingAction?: PendingAction;
+  /**
+   * How a chat bridge may approve this card: a typed "yes" there, or only in
+   * the web app. Absent = 'web-only' on a card with a pendingAction.
+   */
+  approval?: 'typed-yes' | 'web-only';
+  /** The card was shown even though "confirm before sending" is off. */
+  alwaysConfirm?: boolean;
+  /** The turn read content written outside the workspace before asking. */
+  tainted?: boolean;
 }
 
 /**

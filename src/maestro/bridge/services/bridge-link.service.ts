@@ -16,7 +16,8 @@ const TOKEN_TTL_MS = 10 * 60 * 1000;
 /** Bytes of the truncated HMAC kept in the token (80-bit tag — ample for a
  *  10-minute, single-purpose link). */
 const SIG_BYTES = 10;
-const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const UUID_RE =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
 /** UUID (with dashes) → 16 raw bytes. Throws if the id isn't a UUID. */
 function uuidToBytes(uuid: string): Buffer {
@@ -35,13 +36,30 @@ function bytesToUuid(buf: Buffer): string {
   )}-${h.slice(20)}`;
 }
 
-/** A choice prompt awaiting a button tap (stored on the link's metadata). */
+/**
+ * A choice prompt awaiting a button tap (stored on the link's metadata JSON,
+ * so a new kind or field needs no migration).
+ *
+ *  - 'question': an ask_user question; the pick is fed back as a text turn.
+ *  - 'workspace': `/switch`; the pick becomes the link's default workspace.
+ *  - 'approval': a confirm card a typed "yes" may release; the pick is sent
+ *    as an approval of `messageId`, resolved by the server — never as text
+ *    the model is hoped to act on.
+ */
 export interface PendingChoice {
-  kind: 'question' | 'workspace';
-  /** Values to act on: option text (question) or workspace id (switch). */
+  kind: 'question' | 'workspace' | 'approval';
+  /** Values to act on: option text (question/approval) or workspace id (switch). */
   items: string[];
   /** Button captions shown to the user. */
   labels: string[];
+  /** approval: the assistant message the card was saved on. */
+  messageId?: string;
+  /** approval: the conversation holding that message. */
+  conversationId?: string;
+  /** approval: the option that means "go ahead". */
+  yesLabel?: string;
+  /** approval: only 'typed-yes' cards are ever stored. */
+  approval?: 'typed-yes';
 }
 
 /**
@@ -159,7 +177,10 @@ export class BridgeLinkService {
     return row ?? null;
   }
 
-  async setDefaultWorkspace(linkId: string, workspaceId: string): Promise<void> {
+  async setDefaultWorkspace(
+    linkId: string,
+    workspaceId: string,
+  ): Promise<void> {
     await db
       .update(maestroChannelLinks)
       .set({ defaultWorkspaceId: workspaceId, updatedAt: new Date() })
@@ -263,10 +284,7 @@ export class BridgeLinkService {
       .insert(maestroBridgeThreads)
       .values({ userId, workspaceId, conversationId })
       .onConflictDoUpdate({
-        target: [
-          maestroBridgeThreads.userId,
-          maestroBridgeThreads.workspaceId,
-        ],
+        target: [maestroBridgeThreads.userId, maestroBridgeThreads.workspaceId],
         set: { conversationId, updatedAt: new Date() },
       });
   }

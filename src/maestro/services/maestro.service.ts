@@ -214,11 +214,33 @@ export interface HeadlessMediaItem {
   title?: string;
 }
 
+/**
+ * How a confirm card may be approved from a chat bridge.
+ *  - 'typed-yes': the bridge may offer the options and send the pick back as an
+ *    approval (`runHeadlessTurn({ approval })`).
+ *  - 'web-only': no buttons on the bridge; the card is approved in the web app.
+ */
+export type HeadlessApprovalMode = 'typed-yes' | 'web-only';
+
+/** The confirm card behind a headless question, when it is one. */
+export interface HeadlessConfirm {
+  /**
+   * The assistant message the card was saved on — what an approval names.
+   * Absent when the turn failed before its message was saved.
+   */
+  messageId?: string;
+  /** The option that means "go ahead". */
+  yesLabel: string;
+  approval: HeadlessApprovalMode;
+}
+
 /** Result of a headless turn — text plus any question/media the agent emitted. */
 export interface HeadlessTurnResult {
   text: string;
   question?: HeadlessQuestionSet;
   media?: HeadlessMediaItem[];
+  /** Present only when `question` is a confirm card awaiting approval. */
+  confirm?: HeadlessConfirm;
 }
 
 /**
@@ -435,11 +457,18 @@ export class MaestroService {
     sourceChannel?: 'telegram' | 'whatsapp';
     /** Fired the instant the inbound user turn is persisted (before the reply). */
     onUserMessagePersisted?: () => void;
+    /**
+     * Set when this turn answers a confirm card (a bridge user picked an
+     * option). Resolved by the server exactly like a web-panel answer.
+     */
+    approval?: { messageId: string; option: string };
   }): Promise<HeadlessTurnResult> {
     const controller = new AbortController();
     let streamed = '';
     let final = '';
+    let messageId: string | undefined;
     let question: HeadlessQuestionSet | undefined;
+    let confirm: Omit<HeadlessConfirm, 'messageId'> | undefined;
     let media: HeadlessMediaItem[] | undefined;
     for await (const ev of this.streamMessage(
       {
@@ -449,6 +478,7 @@ export class MaestroService {
         confirmBeforeSend: params.confirmBeforeSend ?? true,
         sourceChannel: params.sourceChannel,
         onUserMessagePersisted: params.onUserMessagePersisted,
+        ...(params.approval ? { approval: params.approval } : {}),
       },
       controller.signal,
     )) {
@@ -456,12 +486,17 @@ export class MaestroService {
         streamed += ev.data.token;
       } else if (ev.event === 'message_complete') {
         final = ev.data.content;
+        messageId = ev.data.messageId;
       } else if (ev.event === 'tool_result' && !ev.data.isError) {
         const data = this.parseToolPayload(ev.data.output);
         if (!data) continue;
         if (data.kind === 'question') {
           const qs = this.normalizeHeadlessQuestions(data);
-          if (qs) question = qs;
+          if (qs) {
+            question = qs;
+            // A later question replaces an earlier one, card-ness included.
+            confirm = this.headlessConfirmOf(data);
+          }
         } else if (data.kind === 'media' && Array.isArray(data.items)) {
           const items = (data.items as Record<string, unknown>[])
             .map((it) => ({
@@ -478,10 +513,33 @@ export class MaestroService {
             "Sorry — I hit an error and couldn't finish that.",
           question,
           media,
+          // Never saved, so there is no message an approval could name.
+          ...(confirm ? { confirm } : {}),
         };
       }
     }
-    return { text: (final || streamed).trim(), question, media };
+    return {
+      text: (final || streamed).trim(),
+      question,
+      media,
+      ...(confirm ? { confirm: { ...confirm, messageId } } : {}),
+    };
+  }
+
+  /**
+   * The approval facts of a confirm card, or undefined for an ask_user
+   * question. Anything but an explicit 'typed-yes' on an untainted card is
+   * 'web-only': a bridge must never offer a release the policy did not grant.
+   */
+  private headlessConfirmOf(
+    data: Record<string, unknown>,
+  ): Omit<HeadlessConfirm, 'messageId'> | undefined {
+    if (!isPendingAction(data.pendingAction)) return undefined;
+    const typedYes = data.approval === 'typed-yes' && data.tainted !== true;
+    return {
+      yesLabel: data.pendingAction.yesLabel,
+      approval: typedYes ? 'typed-yes' : 'web-only',
+    };
   }
 
   /** Normalize an ask_user / confirm-card payload into a headless question set. */
