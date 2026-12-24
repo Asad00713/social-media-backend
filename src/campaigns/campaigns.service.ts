@@ -1157,6 +1157,14 @@ export class CampaignsService {
     schedule: BulkSchedule,
   ): Promise<void> {
     const { startDate, endDate } = schedule;
+    const { schedule: before } = existing;
+    if (
+      before.type === 'bulk' &&
+      startDate <= before.startDate &&
+      endDate >= before.endDate
+    ) {
+      return;
+    }
     const outside = (await this.loadSlots(existing.id)).filter(
       (s) => s.date < startDate || s.date > endDate,
     );
