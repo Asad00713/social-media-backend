@@ -775,6 +775,41 @@ describe('MessagesApiRuntime', () => {
       );
     });
 
+    it('a picture result and queued text both reach the model, in that order', async () => {
+      const b64 = Buffer.from('jpeg bytes').toString('base64');
+      mockStream
+        .mockReturnValueOnce(toolTurn('t-1'))
+        .mockReturnValueOnce(answer());
+      const queue = queueOf([{ id: 'q-1', text: 'is it the red one?' }]);
+
+      await collect(
+        input({
+          queue,
+          tools: [
+            tool({
+              name: 'list_posts',
+              handler: () =>
+                Promise.resolve(
+                  new ToolResultWithImages({ kind: 'media_view', ok: true }, [
+                    { mediaType: 'image/jpeg', data: b64 },
+                  ]),
+                ),
+            }),
+          ],
+        }),
+      );
+
+      const sent = messagesOfCall(1);
+      const last = sent[sent.length - 1] as {
+        content: Array<{ type: string; text?: string; content?: unknown }>;
+      };
+      expect(last.content.map((b) => b.type)).toEqual(['tool_result', 'text']);
+      expect(
+        (last.content[0].content as Array<{ type: string }>).map((b) => b.type),
+      ).toEqual(['text', 'image']);
+      expect(last.content[1].text).toContain('is it the red one?');
+    });
+
     it('takes nothing when the round asked a question', async () => {
       mockStream
         .mockReturnValueOnce(toolTurn('t-1'))
