@@ -11,7 +11,7 @@ import {
 import { roleCan } from '../../workspace-members/role-capabilities';
 import { runTool } from './run-tool';
 import { CANCEL_LABEL, confirmCard, type ConfirmCard } from './confirm';
-import { policyFor, type ToolPolicy } from './tool-policy';
+import { CARD_RAISED_AT, policyFor, type ToolPolicy } from './tool-policy';
 import type { ToolFeatureChecker } from './tool-features.types';
 
 function ctx(over: Partial<ToolContext> = {}): ToolContext {
@@ -57,6 +57,8 @@ function stubDeps() {
     reports: s,
     // Assembled too, so its tools are held to the classification test.
     compose: s,
+    // The inbox action tools are classified too.
+    inboxActions: s,
   };
 }
 
@@ -642,5 +644,62 @@ describe('gateTools: plan and launch features', () => {
 
     await expect(gated.handler({}, ctx())).resolves.toEqual({ ok: true });
     expect(features.check).not.toHaveBeenCalled();
+  });
+});
+
+describe('gateTools: server-built cards', () => {
+  const r2 = (confirm: ToolPolicy['confirm']): ToolPolicy => ({
+    access: 'inbox:reply',
+    risk: 'R2',
+    bridge: 'typed-yes',
+    confirm,
+  });
+
+  it('an async confirm that throws refuses: no card, the handler never runs', async () => {
+    const tool = fakeTool(
+      'inbox_reply',
+      r2(async () => {
+        throw new Error('The reply window closed.');
+      }),
+    );
+    const [gated] = gateTools([tool], deps());
+    await expect(gated.handler({}, ctx())).rejects.toThrow(
+      'The reply window closed.',
+    );
+    expect(tool.handler).not.toHaveBeenCalled();
+  });
+
+  it('pins the server card time into the stored args, and passes it only on the approved run', async () => {
+    const tool = fakeTool(
+      'inbox_reply',
+      r2(async () => ({ summary: 'Send?', yesLabel: 'Yes, send it' })),
+    );
+    const [gated] = gateTools([tool], deps());
+    const card = (await gated.handler({ text: 'hi' }, ctx())) as ConfirmCard;
+
+    expect(card.pendingAction?.tool).toBe('inbox_reply');
+    expect(card.pendingAction?.yesLabel).toBe('Yes, send it');
+    const at = card.pendingAction?.args[CARD_RAISED_AT];
+    expect(typeof at).toBe('string');
+    expect(Number.isNaN(new Date(at as string).getTime())).toBe(false);
+
+    await gated.handler(card.pendingAction!.args, ctx({ approved: true }));
+    expect(tool.handler).toHaveBeenCalledWith(
+      { text: 'hi', [CARD_RAISED_AT]: at, confirmed: true },
+      expect.anything(),
+    );
+  });
+
+  it('drops a card time the model passed itself', async () => {
+    const tool = fakeTool(
+      'inbox_reply',
+      r2(async () => ({ summary: 'Send?', yesLabel: 'Yes' })),
+    );
+    const [gated] = gateTools([tool], deps({ confirmBeforeSend: false }));
+    await gated.handler({ text: 'hi', [CARD_RAISED_AT]: '2000-01-01' }, ctx());
+    expect(tool.handler).toHaveBeenCalledWith(
+      { text: 'hi', confirmed: true },
+      expect.anything(),
+    );
   });
 });

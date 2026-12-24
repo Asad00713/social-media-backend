@@ -106,6 +106,8 @@ import { TemplateTestSendService } from './services/template-test-send.service';
     TemplateNotifyService,
     TemplateMediaService,
     TemplateDraftsService,
+    // Maestro's whatsapp_template_send lists templates through it.
+    TemplatePickerService,
   ],
 })
 export class WhatsAppTemplatesModule {}

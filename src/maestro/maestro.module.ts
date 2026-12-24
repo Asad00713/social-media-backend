@@ -44,6 +44,8 @@ import { InsightsModule } from '../insights/insights.module';
 // queue + best times, for compose_post / manage_post / get_posting_slots
 // (ComposerModule / PlannerModule are imported below with the team-work tools).
 import { MaestroComposeDeps } from './tools/compose.deps';
+import { MaestroInboxActionServices } from './tools/inbox-actions.deps';
+import { WhatsAppTemplatesModule } from '../whatsapp-templates/whatsapp-templates.module';
 import { MaestroController } from './maestro.controller';
 import { MaestroLaunch, MaestroLaunchGuard } from './maestro-launch';
 import { MaestroService } from './services/maestro.service';
@@ -196,6 +198,8 @@ const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
     HomeModule,
     FirstWeekModule,
     InsightsModule,
+    // The template picker behind whatsapp_template_send.
+    WhatsAppTemplatesModule,
     BullModule.registerQueue({ name: QUEUES.MAESTRO_BRIDGE }),
     ComposerModule,
     PostCommentsModule,
@@ -213,6 +217,8 @@ const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
     MaestroToolFeatures,
     MaestroCollabServices,
     MaestroComposeDeps,
+    // The inbox / contacts / WhatsApp action tools' services, in one provider.
+    MaestroInboxActionServices,
     MentionSearchService,
     MaestroKeyService,
     StrandedTurnSweeperService,

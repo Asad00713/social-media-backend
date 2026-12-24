@@ -57,7 +57,7 @@ const NOT_FOUND = {
 };
 
 /** Collapse whitespace and clip, so a preview stays one readable line. */
-function preview(
+export function preview(
   text: string | null | undefined,
   limit = PREVIEW_CHARS,
 ): string {
@@ -116,7 +116,7 @@ function summarizeWithheldRow(r: ConversationRow) {
 }
 
 /** One row as the model sees it. */
-function summarizeRow(r: ConversationRow) {
+export function summarizeRow(r: ConversationRow) {
   if (isThreadsOrUnknown(r.platform)) return summarizeWithheldRow(r);
   const action = suggestedAction(r);
   return {
@@ -157,7 +157,7 @@ function rowDetails(r: ConversationRow): ReferenceDetail[] {
 }
 
 /** One conversation as a chip. `id` is the conversation uuid. */
-function referenceFor(r: ConversationRow): EntityReference {
+export function referenceFor(r: ConversationRow): EntityReference {
   return {
     kind: 'conversation',
     id: r.id,

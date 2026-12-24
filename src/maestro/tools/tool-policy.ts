@@ -116,6 +116,14 @@ export type ToolDefinitionPolicy =
   | ToolPolicy
   | ((args: Record<string, unknown>) => ToolPolicy);
 
+/**
+ * The moment a confirm card was raised, pinned by the SERVER into the card's
+ * stored arguments, so the approved run can tell what changed since (e.g. a
+ * teammate replying first). A value the model passes is dropped by the gate;
+ * a tool that wants it declares this key in its input schema.
+ */
+export const CARD_RAISED_AT = 'cardRaisedAt';
+
 /** Resolve the policy for one call. */
 export function policyFor(
   p: ToolDefinitionPolicy,

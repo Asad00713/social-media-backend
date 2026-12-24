@@ -3,6 +3,7 @@ import type { AgentToolDefinition, ToolContext } from '../maestro.types';
 import type { WorkspaceAccessService } from '../../workspace-members/workspace-access.service';
 import { confirmCard, isConfirmCard, type ConfirmCard } from './confirm';
 import {
+  CARD_RAISED_AT,
   READ,
   READ_EXTERNAL,
   policyFor,
@@ -131,12 +132,18 @@ export interface GateDeps {
 
 const logger = new Logger('MaestroCapabilityGate');
 
-/** The model's arguments, minus any attempt to approve its own action. */
+/**
+ * The model's arguments, minus any attempt to approve its own action. The
+ * card time is the server's: kept only on the approved run, where it was
+ * read back from the card the server stamped.
+ */
 function withoutConfirmed(
   args: Record<string, unknown>,
+  approved: boolean,
 ): Record<string, unknown> {
   const rest = { ...args };
   delete rest.confirmed;
+  if (!approved) delete rest[CARD_RAISED_AT];
   return rest;
 }
 
@@ -232,7 +239,7 @@ export function gateTools(
             `${tool.name} is not available: it has no safety policy, so Maestro will not run it.`,
           );
         }
-        const args = withoutConfirmed(rawArgs);
+        const args = withoutConfirmed(rawArgs, ctx.approved === true);
         const policy = policyFor(declared, args);
         // Server-only keys arrive only on a released call, from the card's
         // stored pending action. Anything else passing them is the model.
@@ -275,23 +282,23 @@ export function gateTools(
                     `${tool.name} pinned keys its policy does not declare (${stray.join(', ')}), so Maestro will not run it.`,
                   );
                 }
-                // Stamped here, not by runTool: the stored args must carry
-                // the pin, and stampPendingAction leaves a stamped card be.
-                card.pendingAction = {
-                  tool: tool.name,
-                  args: { ...args, ...text.pin },
-                  yesLabel: text.yesLabel,
-                };
               }
-              // The compose tools' re-run args (removed when their pins
-              // move onto `pin`).
-              if (text.args) {
-                card.pendingAction = {
-                  tool: tool.name,
-                  args: { ...withoutConfirmed(text.args), ...text.pin },
-                  yesLabel: text.yesLabel,
-                };
-              }
+              // Stamped here, not by runTool: the stored args must carry the
+              // pin and the server's card time (see CARD_RAISED_AT), and
+              // stampPendingAction leaves a stamped card be. The compose
+              // tools' re-run args are replaced by `pin` in the next commit.
+              const base = text.args
+                ? withoutConfirmed(text.args, true)
+                : args;
+              card.pendingAction = {
+                tool: tool.name,
+                args: {
+                  ...base,
+                  ...text.pin,
+                  [CARD_RAISED_AT]: new Date().toISOString(),
+                },
+                yesLabel: text.yesLabel,
+              };
               return card;
             }
             // Only a legacy (TOOL_POLICY) handler may build its own card:

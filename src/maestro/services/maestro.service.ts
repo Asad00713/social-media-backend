@@ -50,6 +50,7 @@ import {
 import { ChannelService } from '../../channels/services/channel.service';
 import { CampaignsService } from '../../campaigns/campaigns.service';
 import { MediaItemService } from '../../media-library/services/media-item.service';
+import { MaestroInboxActionServices } from '../tools/inbox-actions.deps';
 import { TemplateService } from '../../media-library/services/template.service';
 import { TextSnippetService } from '../../media-library/services/text-snippet.service';
 import { SavedLinkService } from '../../media-library/services/saved-link.service';
@@ -324,6 +325,8 @@ export class MaestroService {
     @Optional() private readonly toolFeatures?: MaestroToolFeatures,
     // Optional for the same reason; always provided by MaestroModule.
     @Optional() private readonly compose?: MaestroComposeDeps,
+    // Optional for the same reason; MaestroModule always provides it.
+    @Optional() private readonly inboxActions?: MaestroInboxActionServices,
   ) {}
 
   /**
@@ -716,6 +719,7 @@ export class MaestroService {
           },
           reports: { reports: this.reports },
           compose: this.compose,
+          inboxActions: this.inboxActions,
         },
         {
           webSearchEnabled: opts.webSearchEnabled,
@@ -974,7 +978,7 @@ export class MaestroService {
       surface: params.sourceChannel ?? 'web',
       // Shared by every tool call of this turn (the object, not a copy), so a
       // read of outside content marks every later card in the turn.
-      turn: { tainted: false },
+      turn: { tainted: false, startedAt: new Date().toISOString() },
     };
 
     // Owning the conversation is not enough: the workspace may have removed
