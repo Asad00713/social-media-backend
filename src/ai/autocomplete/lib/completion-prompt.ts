@@ -30,7 +30,7 @@ export interface AutocompleteContext {
 }
 
 /** Characters of the text before the cursor the model sees (its end). */
-export const TYPED_CHARS = 1500;
+export const TYPED_CHARS = 1200;
 /** Characters of the text after the cursor the model sees (its start). */
 export const AFTER_CHARS = 200;
 const PAST_ITEM_CHARS = 200;
@@ -38,7 +38,7 @@ const PAST_TOTAL_CHARS = 2000;
 const CONVERSATION_ITEM_CHARS = 300;
 const CONVERSATION_TOTAL_CHARS = 1600;
 const BRAND_VOICE_CHARS = 600;
-const SAVED_TITLES_MAX = 20;
+const SAVED_TITLES_MAX = 15;
 const SAVED_TITLE_CHARS = 60;
 
 export const AUTOCOMPLETE_SYSTEM_PROMPT = [

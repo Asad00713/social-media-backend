@@ -36,7 +36,7 @@ export function shouldSkipInput(text: string, after?: string): boolean {
 export function cleanCompletion(typed: string, raw: string): string {
   let out = firstLine(raw);
   out = unwrapQuotes(out);
-  out = out.replace(/^(\s*)(?:\.\.\.|…)\s*/, '$1');
+  out = out.replace(/^(\s*)(?:\.\.\.|…)/, '$1');
   out = stripEchoedTail(typed, out);
   if (out.trim() === '') return '';
   out = joinSpacing(typed, out);

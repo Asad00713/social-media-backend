@@ -14,6 +14,7 @@ import {
 } from '../maestro/maestro-launch';
 import { AiController } from './ai.controller';
 import { ComposerAssistController } from './composer-assist.controller';
+import { AutocompleteController } from './autocomplete/autocomplete.controller';
 
 /**
  * AI writing is live at launch; Maestro, the agent, is not (owner, 2026-12-12).
@@ -36,6 +37,9 @@ const WRITERS: Record<string, Ctor> = {
   ComposerAssistController,
   MediaLibraryController, // alt text
   FirstWeekController, // the Home "first week" drafts
+  // Inline suggestions: the maestro surface checks MaestroLaunch itself, so
+  // the composer and inbox surfaces never sit behind the agent's gate.
+  AutocompleteController,
 };
 
 /**
