@@ -15,6 +15,7 @@ import { NotificationPreferencesService } from './notification-preferences.servi
     NotificationPreferencesService,
     NotificationPauseService,
   ],
-  exports: [NotificationPreferencesService],
+  // NotificationPauseService: Maestro's notifications tool.
+  exports: [NotificationPreferencesService, NotificationPauseService],
 })
 export class NotificationPreferencesModule {}

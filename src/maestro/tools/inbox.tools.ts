@@ -19,6 +19,11 @@ import {
   type EntityReference,
   type ReferenceDetail,
 } from './references';
+import {
+  THREADS_CONVERSATION_LABEL,
+  THREADS_WITHHELD_NOTE,
+  isThreadsOrUnknown,
+} from './threads-filter';
 
 /** The conversation services these read tools close over. */
 export interface InboxToolDeps {
@@ -52,7 +57,7 @@ const NOT_FOUND = {
 };
 
 /** Collapse whitespace and clip, so a preview stays one readable line. */
-function preview(
+export function preview(
   text: string | null | undefined,
   limit = PREVIEW_CHARS,
 ): string {
@@ -84,8 +89,35 @@ function snippetText(r: ConversationRow): string {
   return preview(r.snippet.text);
 }
 
+/**
+ * A Threads (or unknown-platform) row: workflow state only. The title is the
+ * other person's name and the snippet their words — both Threads-API data,
+ * which never reaches the model (threads-filter.ts).
+ */
+function summarizeWithheldRow(r: ConversationRow) {
+  const action = suggestedAction(r);
+  return {
+    id: r.id,
+    kind: r.kind,
+    status: r.status,
+    title: THREADS_CONVERSATION_LABEL,
+    platform: r.platform,
+    channel: r.channelLabel,
+    contentWithheld: THREADS_WITHHELD_NOTE,
+    unreadMessages: r.unreadCount,
+    assignee: r.assignee?.name ?? null,
+    lastMessageAt: r.lastMessageAt,
+    replyWindow: {
+      state: r.replyWindow.state,
+      closesAt: r.replyWindow.closesAt,
+    },
+    ...(action ? { suggestedAction: action } : {}),
+  };
+}
+
 /** One row as the model sees it. */
-function summarizeRow(r: ConversationRow) {
+export function summarizeRow(r: ConversationRow) {
+  if (isThreadsOrUnknown(r.platform)) return summarizeWithheldRow(r);
   const action = suggestedAction(r);
   return {
     id: r.id,
@@ -110,7 +142,9 @@ function summarizeRow(r: ConversationRow) {
 /** The facts a hover card shows about a conversation. */
 function rowDetails(r: ConversationRow): ReferenceDetail[] {
   const details: ReferenceDetail[] = [];
-  const text = snippetText(r);
+  // A Threads snippet is someone else's words: withheld from the card too,
+  // because the reference rides in the same tool result the model reads.
+  const text = isThreadsOrUnknown(r.platform) ? '' : snippetText(r);
   if (text) {
     details.push({
       label: r.snippet.fromMe ? 'You said' : 'They said',
@@ -123,11 +157,13 @@ function rowDetails(r: ConversationRow): ReferenceDetail[] {
 }
 
 /** One conversation as a chip. `id` is the conversation uuid. */
-function referenceFor(r: ConversationRow): EntityReference {
+export function referenceFor(r: ConversationRow): EntityReference {
   return {
     kind: 'conversation',
     id: r.id,
-    label: r.title || 'Conversation',
+    label: isThreadsOrUnknown(r.platform)
+      ? THREADS_CONVERSATION_LABEL
+      : r.title || 'Conversation',
     status: r.status,
     platform: r.platform,
     details: rowDetails(r),
@@ -361,6 +397,18 @@ export function createInboxTools(deps: InboxToolDeps): AgentToolDefinition[] {
             return NOT_FOUND;
           }
           throw err;
+        }
+
+        // Threads: no messages, no mention text, no caption (it may have been
+        // fetched from the Threads API for a post made outside Schedura).
+        if (isThreadsOrUnknown(detail.row.platform)) {
+          return withReferences(
+            {
+              conversation: summarizeRow(detail.row),
+              contentWithheld: THREADS_WITHHELD_NOTE,
+            },
+            [referenceFor(detail.row)],
+          );
         }
 
         const { messages, cut, notShown } = messagesOf(detail);

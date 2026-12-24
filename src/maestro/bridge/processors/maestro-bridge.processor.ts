@@ -11,6 +11,8 @@ import { UsersService } from '../../../users/users.service';
 import { AnalyticsEventEmitter } from '../../../realtime/analytics-event-emitter.service';
 import {
   MaestroService,
+  type HeadlessConfirm,
+  type HeadlessQuestionItem,
   type HeadlessTurnResult,
 } from '../../services/maestro.service';
 import {
@@ -34,6 +36,26 @@ const SESSION_GAP_MS = 12 * 60 * 60 * 1000;
 /** The first reply on a freshly connected channel (every transport). */
 export const BRIDGE_WELCOME_TEXT =
   '✅ Connected to Schedura. Send me anything — I can check your inbox, draft and publish posts, and more.\n\nTips: /switch to change workspace · /new for a fresh chat.';
+
+/**
+ * Sent instead of buttons for a confirm card that may only be approved in the
+ * web app (team, billing, delete, … — or anything after outside content was
+ * read). The card stays open in the shared conversation, so the panel can
+ * approve or cancel it. No link: a URL here would be one more thing to leak.
+ */
+export const BRIDGE_WEB_APPROVAL_TEXT =
+  'This needs your approval in Schedura — open the Maestro panel to approve or cancel it.';
+
+/** Typed replies that answer a confirm card (case-insensitive). */
+const APPROVE_WORDS = new Set(['yes', 'y', 'haan', 'ha']);
+const DECLINE_WORDS = new Set(['no', 'cancel', 'nahi']);
+
+/** A pick sent to the server as the answer to a confirm card. */
+interface BridgeApproval {
+  approval: { messageId: string; option: string };
+  /** The conversation the card lives in (the thread may have rolled since). */
+  conversationId?: string;
+}
 
 interface TelegramFrom {
   id: number;
@@ -360,6 +382,18 @@ export class MaestroBridgeProcessor extends WorkerHost {
       await this.startNewSession(replier, link);
       return;
     }
+    // A typed "yes"/"no" answers an open typed-yes confirm card. Other pending
+    // kinds are answered by a tap only, as before.
+    const pending = (link.metadata as { pending?: PendingChoice }).pending;
+    if (pending?.kind === 'approval') {
+      const index = this.resolveChoice(pending, text);
+      if (index !== null) {
+        await this.applyChoice(replier, link, pending, index, 'telegram');
+        return;
+      }
+      // Something else — the buttons go stale; the card stays open on web.
+      await this.links.setPending(link.id, null);
+    }
     await this.safeRun(replier, link, text, 'telegram');
   }
 
@@ -585,7 +619,10 @@ export class MaestroBridgeProcessor extends WorkerHost {
     await this.safeRun(replier, link, text, channel);
   }
 
-  /** Map a free-text WhatsApp reply onto a pending choice index, or null. */
+  /**
+   * Map a free-text reply onto a pending choice index, or null. A confirm card
+   * also takes a plain "yes"/"y"/"haan"/"ha" or "no"/"cancel"/"nahi".
+   */
   private resolveChoice(pending: PendingChoice, text: string): number | null {
     const t = text.trim().toLowerCase();
     const num = Number(t);
@@ -593,7 +630,19 @@ export class MaestroBridgeProcessor extends WorkerHost {
       return num - 1;
     }
     const byLabel = pending.labels.findIndex((l) => l.toLowerCase() === t);
-    return byLabel >= 0 ? byLabel : null;
+    if (byLabel >= 0) return byLabel;
+    if (pending.kind !== 'approval') return null;
+    const word = t.replace(/[\s.!]+$/, '');
+    const yes = pending.yesLabel ?? pending.items[0];
+    if (APPROVE_WORDS.has(word)) {
+      const i = pending.items.indexOf(yes);
+      return i >= 0 ? i : null;
+    }
+    if (DECLINE_WORDS.has(word)) {
+      const i = pending.items.findIndex((it) => it !== yes);
+      return i >= 0 ? i : null;
+    }
+    return null;
   }
 
   // ==========================================================================
@@ -655,9 +704,10 @@ export class MaestroBridgeProcessor extends WorkerHost {
     link: MaestroChannelLink,
     message: string,
     channel: 'telegram' | 'whatsapp',
+    answer?: BridgeApproval,
   ): Promise<void> {
     try {
-      await this.runAndReply(replier, link, message, channel);
+      await this.runAndReply(replier, link, message, channel, answer);
     } catch (err) {
       this.logger.error(
         `bridge run failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -674,6 +724,7 @@ export class MaestroBridgeProcessor extends WorkerHost {
     link: MaestroChannelLink,
     message: string,
     channel: 'telegram' | 'whatsapp',
+    answer?: BridgeApproval,
   ): Promise<void> {
     // One shared thread per (user, workspace) — every linked number/channel for
     // this workspace continues the same conversation, until it goes idle past
@@ -683,7 +734,14 @@ export class MaestroBridgeProcessor extends WorkerHost {
       link.defaultWorkspaceId,
     );
     let conversationId: string;
-    if (
+    if (answer?.conversationId) {
+      // An approval goes to the conversation holding its card, even if the
+      // thread has rolled since — the server only resolves it there.
+      conversationId = answer.conversationId;
+      if (existing?.conversationId === conversationId) {
+        await this.links.touchThread(link.userId, link.defaultWorkspaceId);
+      }
+    } else if (
       existing &&
       Date.now() - existing.updatedAt.getTime() < SESSION_GAP_MS
     ) {
@@ -721,8 +779,9 @@ export class MaestroBridgeProcessor extends WorkerHost {
       confirmBeforeSend: true,
       sourceChannel: channel,
       onUserMessagePersisted: () => nudge('inbound', message),
+      ...(answer ? { approval: answer.approval } : {}),
     });
-    await this.renderResult(replier, link, result);
+    await this.renderResult(replier, link, result, conversationId);
     nudge('reply');
   }
 
@@ -731,6 +790,7 @@ export class MaestroBridgeProcessor extends WorkerHost {
     replier: BridgeReplier,
     link: MaestroChannelLink,
     result: HeadlessTurnResult,
+    conversationId: string,
   ): Promise<void> {
     let sent = false;
     if (result.text) {
@@ -745,7 +805,18 @@ export class MaestroBridgeProcessor extends WorkerHost {
     }
 
     const question = result.question?.questions[0];
-    if (question && question.options.length) {
+    if (result.confirm) {
+      const shown = await this.renderConfirm(
+        replier,
+        link,
+        result.confirm,
+        question,
+        conversationId,
+      );
+      if (shown) {
+        sent = true;
+      }
+    } else if (question && question.options.length) {
       await this.links.setPending(link.id, {
         kind: 'question',
         items: question.options,
@@ -765,6 +836,57 @@ export class MaestroBridgeProcessor extends WorkerHost {
     if (!sent) await replier.sendText('…');
   }
 
+  /**
+   * A confirm card. A typed-yes card offers its options and records a pending
+   * approval; any other card says it is approved in the web app and offers
+   * nothing to tap — but is still recorded (flagged web-only) so a typed
+   * "no" can cancel it from here. Returns whether anything was sent.
+   */
+  private async renderConfirm(
+    replier: BridgeReplier,
+    link: MaestroChannelLink,
+    confirm: HeadlessConfirm,
+    question: HeadlessQuestionItem | undefined,
+    conversationId: string,
+  ): Promise<boolean> {
+    if (!confirm.messageId || !question) {
+      // The turn failed before the card was saved: nothing to approve.
+      await this.links.setPending(link.id, null);
+      return false;
+    }
+    if (
+      confirm.approval === 'typed-yes' &&
+      question.options.includes(confirm.yesLabel)
+    ) {
+      await this.links.setPending(link.id, {
+        kind: 'approval',
+        items: question.options,
+        labels: question.options,
+        messageId: confirm.messageId,
+        conversationId,
+        yesLabel: confirm.yesLabel,
+        approval: 'typed-yes',
+      });
+      await replier.sendChoices(question.question, question.options);
+      return true;
+    }
+    await this.links.setPending(link.id, {
+      kind: 'approval',
+      items: question.options,
+      labels: question.options,
+      messageId: confirm.messageId,
+      conversationId,
+      yesLabel: confirm.yesLabel,
+      approval: 'web-only',
+    });
+    await replier.sendText(
+      question.question
+        ? `${question.question}\n\n${BRIDGE_WEB_APPROVAL_TEXT}`
+        : BRIDGE_WEB_APPROVAL_TEXT,
+    );
+    return true;
+  }
+
   /** Resolve a tapped/typed choice: switch workspace, or feed the option back. */
   private async applyChoice(
     replier: BridgeReplier,
@@ -773,9 +895,19 @@ export class MaestroBridgeProcessor extends WorkerHost {
     index: number,
     channel: 'telegram' | 'whatsapp',
   ): Promise<void> {
-    await this.links.setPending(link.id, null);
     const value = pending.items[index];
     const label = pending.labels[index] ?? value;
+    if (
+      pending.kind === 'approval' &&
+      pending.approval !== 'typed-yes' &&
+      value === (pending.yesLabel ?? pending.items[0])
+    ) {
+      // A web-only card is never released from a bridge. It stays pending
+      // (a "no" may still cancel it) and the panel is where it is approved.
+      await replier.sendText(BRIDGE_WEB_APPROVAL_TEXT);
+      return;
+    }
+    await this.links.setPending(link.id, null);
 
     if (pending.kind === 'workspace') {
       await this.links.setDefaultWorkspace(link.id, value);
@@ -785,8 +917,19 @@ export class MaestroBridgeProcessor extends WorkerHost {
       return;
     }
 
-    // Question — feed the chosen option back as the next turn. The model re-calls
-    // the pending tool with confirmed:true / the answer (history carries the ask).
+    if (pending.kind === 'approval' && pending.messageId) {
+      // The server resolves the card (runs the stored action, or closes it on
+      // a decline). A stale/replayed card falls through to a normal turn
+      // inside streamMessage; the pending was cleared above either way.
+      await this.safeRun(replier, link, label, channel, {
+        approval: { messageId: pending.messageId, option: value },
+        conversationId: pending.conversationId,
+      });
+      return;
+    }
+
+    // ask_user question — feed the chosen option back as the next turn (history
+    // carries the ask).
     await this.safeRun(replier, link, value, channel);
   }
 

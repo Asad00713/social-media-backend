@@ -1,5 +1,6 @@
 import { HttpException, Inject, Injectable, Logger } from '@nestjs/common';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
+import { liveWorkspaces } from '../../posts/soft-delete/soft-delete';
 import type { DbType } from '../../drizzle/db';
 import { DRIZZLE } from '../../drizzle/drizzle.module';
 import type {
@@ -339,7 +340,7 @@ export class TemplateGroupOpsService {
     const [ws] = await this.db
       .select({ timezone: workspace.timezone })
       .from(workspace)
-      .where(eq(workspace.id, workspaceId))
+      .where(and(eq(workspace.id, workspaceId), liveWorkspaces()))
       .limit(1);
     const date = formatTemplateDate(
       lockedUntil,

@@ -5,7 +5,8 @@ import {
   Logger,
   Optional,
 } from '@nestjs/common';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
+import { liveWorkspaces } from '../../posts/soft-delete/soft-delete';
 import { isPhoneNumber } from 'class-validator';
 import type Redis from 'ioredis';
 import { parsePhoneNumberFromString } from 'libphonenumber-js';
@@ -344,7 +345,7 @@ export class TemplateTestSendService {
       const [ws] = await this.db
         .select({ timezone: workspace.timezone })
         .from(workspace)
-        .where(eq(workspace.id, workspaceId))
+        .where(and(eq(workspace.id, workspaceId), liveWorkspaces()))
         .limit(1);
       return usableZone(ws?.timezone ?? 'UTC');
     } catch {

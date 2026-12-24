@@ -43,6 +43,8 @@ import { BillingModule } from '../billing/billing.module';
     QueueSlotsService,
   ],
   // The channel page reads one channel's best times.
-  exports: [BestTimesService],
+  // PlannerNotesService: Maestro's planner_note tool. QueueSlotsService (and
+  // best times): Maestro's get_posting_slots.
+  exports: [BestTimesService, PlannerNotesService, QueueSlotsService],
 })
 export class PlannerModule {}

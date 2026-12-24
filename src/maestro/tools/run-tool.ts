@@ -1,6 +1,7 @@
 import { Logger } from '@nestjs/common';
 import type { AgentToolDefinition, ToolContext } from '../maestro.types';
 import { stampPendingAction } from './confirm';
+import { redactSecrets, redactSecretsDeep } from './redact-secrets';
 
 /**
  * Running one tool, the same way for every runtime.
@@ -74,8 +75,10 @@ export async function runTool(
   // the line that says whether a wrong answer came from a wrong question.
   toolLogger.debug(`${def.name} args=${JSON.stringify(args)}`);
   try {
+    // Credentials are stripped BEFORE the card is stamped: the stamp carries
+    // the model's own args, which the approval path re-runs unchanged.
     const data = stampPendingAction(
-      await def.handler(args, ctx),
+      redactSecretsDeep(await def.handler(args, ctx)),
       def.name,
       args,
     );
@@ -85,7 +88,9 @@ export async function runTool(
     toolLogger.warn(`${def.name} failed: ${String(err)}`);
     return {
       text: JSON.stringify({
-        error: err instanceof Error ? err.message : 'Tool failed',
+        // A provider error can quote its request URL, token and all.
+        error:
+          err instanceof Error ? redactSecrets(err.message) : 'Tool failed',
       }),
       isError: true,
     };

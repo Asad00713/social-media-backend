@@ -59,6 +59,19 @@ const DONE_EVENT = {
   usage: { inputTokens: 500, outputTokens: 500, costUsd: 0.01 },
 } as AgentEvent;
 
+/** What the fake runtime records of each run input. */
+interface RunInputSeen {
+  systemPrompt: string | string[];
+  ctx?: {
+    role?: string;
+    email?: string;
+    surface?: string;
+    approved?: boolean;
+    turn?: { tainted: boolean };
+  };
+  tools?: { name: string }[];
+}
+
 interface Harness {
   service: MaestroService;
   setMessageMetadata: jest.Mock<Promise<void>, unknown[]>;
@@ -69,7 +82,7 @@ interface Harness {
   deleteMessage: jest.Mock<Promise<void>, unknown[]>;
   recordUsage: jest.Mock<Promise<void>, unknown[]>;
   getDecryptedKey: jest.Mock<Promise<string | null>, unknown[]>;
-  runInputs: { systemPrompt: string | string[] }[];
+  runInputs: RunInputSeen[];
   users: { getMaestroTone: jest.Mock };
   inbox: { sendDm: jest.Mock };
   /** The conversation list the history route reads. */
@@ -103,9 +116,9 @@ function makeHarness(
     role?: 'viewer' | 'removed' | 'admin' | 'owner';
   } = {},
 ): Harness {
-  const runInputs: { systemPrompt: string | string[] }[] = [];
+  const runInputs: RunInputSeen[] = [];
   const runtime = {
-    run: (input: { systemPrompt: string | string[] }) => (
+    run: (input: RunInputSeen) => (
       runInputs.push(input),
       // eslint-disable-next-line @typescript-eslint/require-await -- scripted events, nothing to await
       (async function* () {
@@ -191,6 +204,7 @@ function makeHarness(
   } as never;
   const users = {
     getMaestroTone: jest.fn().mockResolvedValue(opts.tone ?? 'professional'),
+    findOne: jest.fn().mockResolvedValue({ email: 'me@example.com' }),
   };
   const groq = { isReady: () => false } as never;
   // A viewer holds only the read capabilities (the real role map), so the turn
@@ -253,6 +267,24 @@ function makeHarness(
     stub, // drips
     roles,
     access,
+    // parity phase 3: library, cloud import, brand, home, insights, reports
+    stub, // libraryIngest
+    stub, // libraryUsage
+    stub, // libraryBin
+    stub, // mediaSources
+    stub, // brandVoice
+    stub, // brandKit
+    stub, // home
+    stub, // firstWeek
+    stub, // aiTokens
+    stub, // insights
+    stub, // audience
+    stub, // reports
+    stub, // insightsChannels
+    stub, // subscriptions
+    stub, // collab
+    stub, // accountTools (parity phase 5)
+    stub, // channelAdmin
   );
 
   jest
@@ -331,6 +363,8 @@ describe('MaestroService.streamMessage', () => {
     process.env = { ...ORIGINAL_ENV };
     process.env.ANTHROPIC_API_KEY = 'sk-ant-platform-key';
     delete process.env.MAESTRO_AUTH_MODE;
+    // The approval cases use a Slack card; Slack tools are off by default.
+    process.env.MAESTRO_SLACK_TOOLS = 'true';
   });
 
   afterAll(() => {
@@ -612,6 +646,149 @@ describe('MaestroService.streamMessage', () => {
       expect(names(events)).toContain('message_complete');
       const meta = savedMeta<{ maestroMedia: { items: unknown[] } }>(h);
       expect(meta?.maestroMedia.items).toHaveLength(1);
+    });
+
+    /** A compose_post result as the tool returns it: a post body inside refs. */
+    const composed = {
+      kind: 'refs',
+      refs: [{ kind: 'post', id: 'p1', label: 'Launch' }],
+      data: {
+        kind: 'post',
+        ok: true,
+        action: 'drafted',
+        post: { id: 'p1', status: 'draft' },
+        preview: { intent: 'draft', proposal: { content: 'Launch' } },
+      },
+    };
+    const postResult = (name: string, payload: Record<string, unknown>) =>
+      ({
+        type: 'tool_result',
+        name,
+        output: [{ type: 'text', text: JSON.stringify(payload) }],
+        isError: false,
+      }) as AgentEvent;
+
+    it('keeps every post write of the turn, in order, so the card survives a reload', async () => {
+      const h = makeHarness([
+        postResult('compose_post', composed),
+        postResult('manage_post', {
+          kind: 'post',
+          ok: true,
+          action: 'deleted',
+          postId: 'p1',
+        }),
+        // Neither a failure nor another tool's post payload is stored.
+        postResult('compose_post', {
+          kind: 'post',
+          ok: false,
+          message: 'No channel',
+        }),
+        postResult('list_posts', { kind: 'post', ok: true, action: 'list' }),
+        ...textDeltas('Saved it.'),
+        DONE_EVENT,
+      ]);
+
+      await run(h);
+
+      const meta = savedMeta<{
+        maestroPostResults: { tool: string; data: Record<string, unknown> }[];
+      }>(h);
+      expect(meta?.maestroPostResults).toEqual([
+        { tool: 'compose_post', data: composed },
+        {
+          tool: 'manage_post',
+          data: { kind: 'post', ok: true, action: 'deleted', postId: 'p1' },
+        },
+      ]);
+    });
+
+    it('stores a confirm card with its gate flags, so a reload reads the same', async () => {
+      const card = {
+        kind: 'question',
+        shown: true,
+        questions: [
+          {
+            header: 'Confirm',
+            question: 'Delete the post?',
+            options: ['Yes, delete it', 'No, cancel'],
+            multiSelect: false,
+          },
+        ],
+        instruction: 'stop',
+        pendingAction: {
+          tool: 'manage_post',
+          args: { action: 'delete', postId: 'p1' },
+          yesLabel: 'Yes, delete it',
+        },
+        alwaysConfirm: true,
+        tainted: true,
+        approval: 'web-only',
+      };
+      const h = makeHarness([postResult('manage_post', card), DONE_EVENT]);
+
+      await run(h);
+
+      const meta = savedMeta<{ maestroQuestion: Record<string, unknown> }>(h);
+      expect(meta?.maestroQuestion).toMatchObject({
+        pendingAction: card.pendingAction,
+        alwaysConfirm: true,
+        tainted: true,
+        approval: 'web-only',
+      });
+    });
+
+    it('drops a confirm card flag of the wrong shape', async () => {
+      const h = makeHarness([
+        postResult('manage_post', {
+          kind: 'question',
+          questions: [
+            { header: 'Confirm', question: 'Go?', options: ['Yes', 'No'] },
+          ],
+          alwaysConfirm: 'yes',
+          tainted: 1,
+          approval: 'anything',
+        }),
+        DONE_EVENT,
+      ]);
+
+      await run(h);
+
+      const meta = savedMeta<{ maestroQuestion: Record<string, unknown> }>(h);
+      expect(meta?.maestroQuestion).toBeDefined();
+      expect(meta?.maestroQuestion).not.toHaveProperty('alwaysConfirm');
+      expect(meta?.maestroQuestion).not.toHaveProperty('tainted');
+      expect(meta?.maestroQuestion).not.toHaveProperty('approval');
+    });
+
+    it('still completes a turn whose only output is a post write', async () => {
+      const h = makeHarness([postResult('compose_post', composed), DONE_EVENT]);
+
+      const events = await run(h);
+
+      expect(names(events)).toContain('message_complete');
+      expect(h.deleteMessage).not.toHaveBeenCalled();
+    });
+
+    it('an approved post write stores its result on the reply too', async () => {
+      const h = makeHarness([DONE_EVENT]);
+      const approval = (
+        h.service as unknown as {
+          completeApprovalTurn(p: unknown): AsyncGenerator<unknown>;
+        }
+      ).completeApprovalTurn({
+        conversationId: CONVERSATION_ID,
+        outcome: { approved: true, tool: 'compose_post', result: composed },
+        model: 'm',
+        userId: USER_ID,
+        ctx: { workspaceId: WORKSPACE_ID, userId: USER_ID },
+        isByok: false,
+      });
+      await collect(approval as AsyncGenerator<unknown, void, unknown>);
+
+      const reply = h.addMessage.mock.calls.find((c) => c[1] === 'assistant');
+      expect(reply?.[3]).toEqual({
+        maestroPostResults: [{ tool: 'compose_post', data: composed }],
+      });
     });
 
     /**
@@ -918,6 +1095,25 @@ describe('MaestroService.streamMessage', () => {
       expect(names(events)).not.toContain('error');
     });
 
+    it('puts the workspace role, email, surface and a fresh turn on ctx', async () => {
+      const h = makeHarness([...textDeltas('Hi'), DONE_EVENT], {
+        role: 'admin',
+      });
+
+      await run(h);
+
+      // The role is the one the membership check resolved — tools applying
+      // ownership rules read it from here.
+      expect(h.runInputs[0].ctx).toMatchObject({
+        role: 'ADMIN',
+        email: 'me@example.com',
+        surface: 'web',
+        turn: { tainted: false },
+      });
+      // Only the approval path may set it.
+      expect(h.runInputs[0].ctx?.approved).toBeUndefined();
+    });
+
     it('refuses an approval once the caller has left the workspace, and runs nothing', async () => {
       const h = makeHarness([DONE_EVENT], {
         messages: [cardMessage()],
@@ -1033,6 +1229,19 @@ describe('MaestroService.streamMessage', () => {
       expect(events[0].data.message).toContain("isn't configured");
       // The whole point of resolving auth first: no orphan user turn.
       expect(h.addMessage).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('slack tools', () => {
+    it('are not offered unless MAESTRO_SLACK_TOOLS is on', async () => {
+      delete process.env.MAESTRO_SLACK_TOOLS;
+      const h = makeHarness([...textDeltas('Hi'), DONE_EVENT]);
+
+      await run(h);
+
+      const offered = (h.runInputs[0].tools ?? []).map((t) => t.name);
+      expect(offered).toContain('send_discord_message');
+      expect(offered.filter((n) => n.includes('slack'))).toEqual([]);
     });
   });
 
@@ -1502,5 +1711,148 @@ describe('MaestroService.streamMessage', () => {
 
       expect(assistantSaves(h)).toHaveLength(1);
     });
+  });
+});
+
+describe('MaestroService.runHeadlessTurn (bridge)', () => {
+  const CARD_YES = 'Yes, publish';
+  const cardPayload = (extra: Record<string, unknown> = {}) => ({
+    kind: 'question',
+    shown: true,
+    questions: [
+      {
+        header: 'Confirm',
+        question: 'Publish now?',
+        options: [CARD_YES, 'No, cancel'],
+        multiSelect: false,
+      },
+    ],
+    instruction: 'stop',
+    pendingAction: { tool: 'publish_post', args: {}, yesLabel: CARD_YES },
+    ...extra,
+  });
+
+  /** Replace streamMessage with a scripted event list; returns the spy. */
+  function scripted(
+    h: ReturnType<typeof makeHarness>,
+    events: Array<{ event: string; data: Record<string, unknown> }>,
+  ) {
+    return jest
+      .spyOn(h.service, 'streamMessage')
+      .mockImplementation(async function* () {
+        for (const ev of events) yield ev as never;
+      } as never);
+  }
+
+  const toolResult = (payload: unknown) => ({
+    event: 'tool_result',
+    data: {
+      tool: 'publish_post',
+      output: [{ type: 'text', text: JSON.stringify(payload) }],
+      isError: false,
+    },
+  });
+  const complete = (messageId: string) => ({
+    event: 'message_complete',
+    data: { content: '', messageId },
+  });
+
+  it('forwards an approval to streamMessage', async () => {
+    const h = makeHarness([DONE_EVENT]);
+    const spy = scripted(h, [complete('m-2')]);
+
+    await h.service.runHeadlessTurn({
+      conversationId: CONVERSATION_ID,
+      userId: USER_ID,
+      message: CARD_YES,
+      approval: { messageId: 'm-card', option: CARD_YES },
+    });
+
+    expect(spy.mock.calls[0][0]).toMatchObject({
+      approval: { messageId: 'm-card', option: CARD_YES },
+    });
+  });
+
+  it('sends no approval on a typed turn', async () => {
+    const h = makeHarness([DONE_EVENT]);
+    const spy = scripted(h, [complete('m-2')]);
+
+    await h.service.runHeadlessTurn({
+      conversationId: CONVERSATION_ID,
+      userId: USER_ID,
+      message: 'hello',
+    });
+
+    expect(spy.mock.calls[0][0]).not.toHaveProperty('approval');
+  });
+
+  it('a typed-yes confirm card carries its message id, yes label and mode', async () => {
+    const h = makeHarness([DONE_EVENT]);
+    scripted(h, [
+      toolResult(cardPayload({ approval: 'typed-yes' })),
+      complete('m-card'),
+    ]);
+
+    const result = await h.service.runHeadlessTurn({
+      conversationId: CONVERSATION_ID,
+      userId: USER_ID,
+      message: 'publish it',
+    });
+
+    expect(result.confirm).toEqual({
+      messageId: 'm-card',
+      yesLabel: CARD_YES,
+      approval: 'typed-yes',
+    });
+  });
+
+  it.each([
+    ['no approval field', {}],
+    ['an unknown mode', { approval: 'anything' }],
+    ['a tainted typed-yes card', { approval: 'typed-yes', tainted: true }],
+  ])('%s is web-only', async (_label, extra) => {
+    const h = makeHarness([DONE_EVENT]);
+    scripted(h, [toolResult(cardPayload(extra)), complete('m-card')]);
+
+    const result = await h.service.runHeadlessTurn({
+      conversationId: CONVERSATION_ID,
+      userId: USER_ID,
+      message: 'publish it',
+    });
+
+    expect(result.confirm?.approval).toBe('web-only');
+  });
+
+  it('an ask_user question carries no confirm facts', async () => {
+    const h = makeHarness([DONE_EVENT]);
+    const ask = cardPayload();
+    delete (ask as { pendingAction?: unknown }).pendingAction;
+    scripted(h, [toolResult(ask), complete('m-ask')]);
+
+    const result = await h.service.runHeadlessTurn({
+      conversationId: CONVERSATION_ID,
+      userId: USER_ID,
+      message: 'when?',
+    });
+
+    expect(result.question?.questions).toHaveLength(1);
+    expect(result.confirm).toBeUndefined();
+  });
+
+  it('a card from a turn that errored has no message id to approve', async () => {
+    const h = makeHarness([DONE_EVENT]);
+    scripted(h, [
+      toolResult(cardPayload({ approval: 'typed-yes' })),
+      { event: 'error', data: { message: 'boom' } },
+    ]);
+
+    const result = await h.service.runHeadlessTurn({
+      conversationId: CONVERSATION_ID,
+      userId: USER_ID,
+      message: 'publish it',
+    });
+
+    expect(result.confirm).toBeDefined();
+    expect(result.confirm?.messageId).toBeUndefined();
   });
 });

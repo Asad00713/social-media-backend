@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import type { AgentToolDefinition, ToolContext } from '../maestro.types';
-import { confirmCard, isConfirmed } from './confirm';
 import {
   TEMPLATE_TYPES,
   TEXT_SNIPPET_TYPES,
@@ -168,7 +167,44 @@ export interface LibraryDeps {
       query?: Record<string, unknown>,
     ): Promise<unknown>;
   };
+  /**
+   * Where a media item is used (MediaUsageService.getUsage). Optional so the
+   * read tools still build where it is not wired; get_library_item then just
+   * leaves usage out.
+   */
+  usage?: {
+    getUsage(
+      workspaceId: string,
+      itemId: string,
+    ): Promise<{ items: LibraryUsageEntry[]; total: number }>;
+  };
 }
+
+/** One place a media item is used — the contract's UsageEntry. */
+export interface LibraryUsageEntry {
+  kind: 'post' | 'campaign_slot';
+  id: string;
+  campaignId: string | null;
+  title: string;
+  platform: string;
+  date: string;
+  status: 'draft' | 'scheduled' | 'published' | 'failed';
+}
+
+/** Sorts every library list accepts (links have no `recently_used`). */
+export const LIBRARY_SORTS = [
+  'newest',
+  'oldest',
+  'most_used',
+  'recently_used',
+  'name',
+] as const;
+
+/** Aspect ratios the media list can filter on (lib/ratio.ts RATIOS). */
+export const LIBRARY_RATIOS = ['1:1', '4:5', '9:16', '16:9'] as const;
+
+/** A YYYY-MM-DD date the item list's `addedSince` accepts. */
+const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
 
 /** Bytes as something a person would say out loud. */
 function humanSize(bytes: number | null | undefined): string | null {
@@ -265,12 +301,12 @@ function summarize(row: LibraryRow, kind: LibraryKind) {
   };
 }
 
-export function createLibraryTools(
-  deps: LibraryDeps,
-  opts: { confirmBeforeSend: boolean } = { confirmBeforeSend: true },
-): AgentToolDefinition[] {
-  const { confirmBeforeSend } = opts;
-
+/**
+ * The library tools. Saving a template, snippet or link is an R1 write (see
+ * TOOL_POLICY): reversible and in-app, so it runs without a confirm card —
+ * owner decision, "no card for snippets/links/notes".
+ */
+export function createLibraryTools(deps: LibraryDeps): AgentToolDefinition[] {
   /** Route a kind to its service, with the filters that kind implies. */
   async function listOf(
     kind: LibraryKind,
@@ -335,6 +371,35 @@ export function createLibraryTools(
             'Order by most recently used rather than most recently added. ' +
               'Use for "the image I used last week".',
           ),
+        folderId: z
+          .string()
+          .uuid()
+          .optional()
+          .describe(
+            "Only items in this folder (an id from search_library kind 'folder').",
+          ),
+        tags: z
+          .array(z.string().max(100))
+          .max(20)
+          .optional()
+          .describe('Media only: items carrying these tags.'),
+        ratio: z
+          .enum(LIBRARY_RATIOS)
+          .optional()
+          .describe('Media only: images/videos of this aspect ratio.'),
+        neverUsed: z
+          .boolean()
+          .optional()
+          .describe('Media only: items no post or campaign has used yet.'),
+        addedSince: z
+          .string()
+          .regex(ISO_DAY)
+          .optional()
+          .describe('Media only: added on or after this date (YYYY-MM-DD).'),
+        sort: z
+          .enum(LIBRARY_SORTS)
+          .optional()
+          .describe('Order of the results. Overrides recentlyUsed.'),
         limit: z.number().int().min(1).max(MAX_LIMIT).optional(),
       },
       handler: async (args, ctx) => {
@@ -352,6 +417,33 @@ export function createLibraryTools(
         if (args.recentlyUsed === true) {
           query.sortBy = 'lastUsedAt';
           query.sortOrder = 'desc';
+        }
+        if (typeof args.folderId === 'string' && args.folderId) {
+          query.categoryId = args.folderId;
+        }
+        if (typeof args.sort === 'string') {
+          // Links have no "recently used" order; the nearest is most used.
+          query.sort =
+            SOURCE_BY_KIND[kind] === 'links' && args.sort === 'recently_used'
+              ? 'most_used'
+              : args.sort;
+        }
+        // The filters only the media list understands. Sent to the other
+        // lists they would be dropped silently, so they are not sent.
+        if (SOURCE_BY_KIND[kind] === 'items') {
+          if (Array.isArray(args.tags) && args.tags.length > 0) {
+            query.tags = args.tags.filter(
+              (t): t is string => typeof t === 'string' && t.trim() !== '',
+            );
+          }
+          if (typeof args.ratio === 'string') query.ratio = args.ratio;
+          if (args.neverUsed === true) query.neverUsed = true;
+          if (
+            typeof args.addedSince === 'string' &&
+            ISO_DAY.test(args.addedSince)
+          ) {
+            query.addedSince = args.addedSince;
+          }
         }
 
         const { items, total } = await listOf(kind, ctx, query);
@@ -382,7 +474,8 @@ export function createLibraryTools(
         'Full detail for one item in the workspace library — its URL, dimensions, ' +
         'file size, folder, tags, and how often it has been used. ' +
         'For a template, also returns the template body: its text, placeholders, ' +
-        'hashtags and media slots. Read-only.\n\n' +
+        'hashtags and media slots. For media, also where it is used (posts and ' +
+        'campaign slots) — check this before offering to delete it. Read-only.\n\n' +
         REFERENCE_USAGE_HINT,
       inputSchema: {
         id: z.string().describe('The item id, as returned by search_library.'),
@@ -413,6 +506,25 @@ export function createLibraryTools(
         }
 
         const base = summarize(row, kind as LibraryKind);
+
+        // Where a media item is used, so "is this used anywhere?" and "can I
+        // delete it?" are answered from the real references, not usageCount.
+        let usage: {
+          total: number;
+          scheduledOrDraft: number;
+          places: LibraryUsageEntry[];
+        } | null = null;
+        if (kind === 'media' && deps.usage) {
+          const u = await deps.usage.getUsage(ctx.workspaceId, row.id);
+          usage = {
+            total: u.total,
+            scheduledOrDraft: u.items.filter(
+              (e) => e.status === 'scheduled' || e.status === 'draft',
+            ).length,
+            places: u.items.slice(0, 10),
+          };
+        }
+
         return withReferences(
           {
             found: true,
@@ -431,6 +543,7 @@ export function createLibraryTools(
             template: kind === 'template' ? (row.content ?? null) : null,
             snippet: kind === 'snippet' ? (row.content ?? null) : null,
             section: SECTION_BY_KIND[kind as LibraryKind],
+            usage,
           },
           [chipFor(row, kind as LibraryKind)],
         );
@@ -446,7 +559,7 @@ export function createLibraryTools(
         'The body supports {{placeholders}} for the parts that change each time ' +
         '(e.g. "Launching {{product}} today"). Prefer them over inventing specifics: ' +
         'a template with a real product name baked in is a post, not a template.\n\n' +
-        "This writes to the user's library. WRITES — it needs confirmation.\n\n" +
+        "This writes to the user's library. Saves directly — no confirmation card; tell the user it is saved.\n\n" +
         REFERENCE_USAGE_HINT,
       inputSchema: {
         name: z
@@ -471,7 +584,6 @@ export function createLibraryTools(
           .optional()
           .describe('Platforms this template is meant for, if the user said.'),
         description: z.string().optional(),
-        confirmed: z.boolean().optional(),
       },
       handler: async (args, ctx) => {
         const name = textArg(args.name);
@@ -486,13 +598,6 @@ export function createLibraryTools(
 
         const templateType =
           (args.templateType as TemplateType | undefined) ?? 'post';
-        if (!isConfirmed(confirmBeforeSend, args)) {
-          return confirmCard(
-            `Save "${name}" as a ${templateType} template in your library?`,
-            'Yes, save it',
-          );
-        }
-
         const created = await deps.templates.create(
           ctx.workspaceId,
           ctx.userId,
@@ -532,7 +637,7 @@ export function createLibraryTools(
         'Save a reusable piece of text to the workspace library — a caption, a ' +
         'hashtag set, a call to action, a bio. Use for "save these hashtags", ' +
         '"keep this caption for later".\n\n' +
-        'WRITES — it needs confirmation.\n\n' +
+        'Saves directly — no confirmation card; tell the user it is saved.\n\n' +
         REFERENCE_USAGE_HINT,
       inputSchema: {
         name: z.string().max(255).describe('Short recognisable name.'),
@@ -542,7 +647,6 @@ export function createLibraryTools(
           .describe(
             'What kind of text this is. Pick the one that matches — it is how the user finds it later.',
           ),
-        confirmed: z.boolean().optional(),
       },
       handler: async (args, ctx) => {
         const name = textArg(args.name);
@@ -557,13 +661,6 @@ export function createLibraryTools(
 
         const snippetType =
           (args.snippetType as TextSnippetType | undefined) ?? 'other';
-        if (!isConfirmed(confirmBeforeSend, args)) {
-          return confirmCard(
-            `Save "${name}" as a ${snippetType} snippet in your library?`,
-            'Yes, save it',
-          );
-        }
-
         const created = await deps.snippets.create(
           ctx.workspaceId,
           ctx.userId,
@@ -587,13 +684,12 @@ export function createLibraryTools(
       description:
         'Save a URL to the workspace library for later reference. Use for ' +
         '"save this link", "bookmark this article".\n\n' +
-        'WRITES — it needs confirmation.\n\n' +
+        'Saves directly — no confirmation card; tell the user it is saved.\n\n' +
         REFERENCE_USAGE_HINT,
       inputSchema: {
         name: z.string().max(255).describe('Short recognisable name.'),
         url: z.string().describe('The full URL, including https://'),
         description: z.string().optional(),
-        confirmed: z.boolean().optional(),
       },
       handler: async (args, ctx) => {
         const name = textArg(args.name);
@@ -612,10 +708,6 @@ export function createLibraryTools(
             created: false,
             message: `"${url}" is not a full URL. It needs to start with http:// or https://.`,
           };
-        }
-
-        if (!isConfirmed(confirmBeforeSend, args)) {
-          return confirmCard(`Save "${name}" to your library?`, 'Yes, save it');
         }
 
         const created = await deps.links.create(ctx.workspaceId, ctx.userId, {

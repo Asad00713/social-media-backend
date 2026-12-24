@@ -100,12 +100,6 @@ export function createWhatsAppTools(
   opts: { confirmBeforeSend: boolean },
 ): AgentToolDefinition[] {
   const { confirmBeforeSend } = opts;
-  const confirmedField = z
-    .boolean()
-    .optional()
-    .describe(
-      'Leave UNSET on your first call. Only set to true when re-calling this tool after the user approved the confirmation prompt.',
-    );
 
   return [
     {
@@ -130,7 +124,10 @@ export function createWhatsAppTools(
         'Read the most recent messages in a WhatsApp chat (newest first), from the stored inbox history. Read-only.',
       inputSchema: {
         chat: z.string().describe("The contact's name or phone number."),
-        limit: z.number().optional().describe('How many messages (1-30, default 15).'),
+        limit: z
+          .number()
+          .optional()
+          .describe('How many messages (1-30, default 15).'),
       },
       handler: async (args, ctx) => {
         const chats = await whatsappChats(ctx.workspaceId);
@@ -202,7 +199,6 @@ export function createWhatsAppTools(
       inputSchema: {
         recipient: z.string().describe("The contact's name or phone number."),
         message: z.string().describe('The message text to send.'),
-        confirmed: confirmedField,
       },
       handler: async (args, ctx) => {
         const text = String(args.message || '').trim();

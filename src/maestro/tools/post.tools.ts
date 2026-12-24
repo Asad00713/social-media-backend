@@ -304,12 +304,6 @@ export function createPostTools(
         "Publish a draft post NOW to its configured target channels. OUTWARD-FACING — it posts publicly. Reports per-platform success/failure. Doesn't change which platforms the draft targets; if the user wants different platforms, tell them that's a draft edit.",
       inputSchema: {
         postId: z.string().describe('The id of the draft post to publish.'),
-        confirmed: z
-          .boolean()
-          .optional()
-          .describe(
-            'Leave UNSET on your first call. Only set to true when re-calling this tool after the user approved the confirmation prompt.',
-          ),
       },
       handler: async (args, ctx) => {
         let post: PostRow;

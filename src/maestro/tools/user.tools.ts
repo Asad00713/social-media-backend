@@ -14,14 +14,17 @@ export function createUserTools(
     {
       name: 'get_user_profile',
       description:
-        "Get the current user's profile: name, email, role and join date. Use when the user asks about their account, name, email, or role.",
+        "Get the current user's profile: name, email, their role in THIS workspace (workspaceRole: OWNER, ADMIN, MEMBER or GUEST) and join date. Use when the user asks about their account, name, email, or role. The role is the workspace role — the one that decides what they may do here.",
       inputSchema: {},
       handler: async (_args, ctx) => {
         const user = await usersService.findOne(ctx.userId);
         return {
           name: user.name,
           email: user.email,
-          role: user.role,
+          // The WORKSPACE role, resolved at turn start by the same check the
+          // REST routes use. `user.role` is the platform role (USER/ADMIN/
+          // SUPER_ADMIN), which says nothing about what they may do here.
+          workspaceRole: ctx.role ?? 'unknown',
           createdAt: user.createdAt,
         };
       },
@@ -29,7 +32,7 @@ export function createUserTools(
     {
       name: 'get_workspace_info',
       description:
-        "Get the current workspace: name, description, timezone and creation date. Use when the user asks about their workspace or team.",
+        'Get the current workspace: name, description, timezone and creation date. Use when the user asks about their workspace or team.',
       inputSchema: {},
       handler: async (_args, ctx) => {
         const ws = await workspaceService.findOne(ctx.workspaceId, ctx.userId);

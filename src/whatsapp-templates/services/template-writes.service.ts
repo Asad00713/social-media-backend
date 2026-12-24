@@ -1,5 +1,6 @@
 import { HttpException, Inject, Injectable, Logger } from '@nestjs/common';
 import { and, eq } from 'drizzle-orm';
+import { liveWorkspaces } from '../../posts/soft-delete/soft-delete';
 import type { DbType } from '../../drizzle/db';
 import { DRIZZLE } from '../../drizzle/drizzle.module';
 import { whatsappWabaStates } from '../../drizzle/schema/whatsapp-template-records.schema';
@@ -980,7 +981,7 @@ export class TemplateWritesService {
     const [row] = await this.db
       .select({ timezone: workspace.timezone })
       .from(workspace)
-      .where(eq(workspace.id, workspaceId))
+      .where(and(eq(workspace.id, workspaceId), liveWorkspaces()))
       .limit(1);
     return usableZone(row?.timezone ?? 'UTC');
   }

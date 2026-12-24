@@ -96,6 +96,9 @@ const EXEMPT: Readonly<Record<string, string>> = {
   'maestro/tools/post.tools.ts':
     'Agent tools publish through ctx.workspaceId, the session workspace, and ' +
     'load the post via getPost which carries the guard.',
+  'maestro/tools/compose.tools.ts':
+    'manage_post retry publishes through ctx.workspaceId, the session ' +
+    'workspace, only after getPost (liveWorkspacePosts) found the post.',
   'posts/lib/held-targets.ts':
     'A pure helper. enqueueHeldPost takes the queue, db and post from its ' +
     'caller and reads nothing itself; its callers are channel-pause ' +

@@ -27,6 +27,33 @@ import { MentionSearchService } from './services/mention-search.service';
 // DripModule exports DripService — for the planner tools, which merge drip
 // campaign posts with normal posts the way the Planner screen does.
 import { DripModule } from '../drips/drip.module';
+// BillingModule exports SubscriptionLookupService — the plan source the tool
+// feature gates share with PlanFeatureGuard. InboxModule already imports it
+// plainly (nothing in billing imports Maestro's chain), so no cycle.
+import { BillingModule } from '../billing/billing.module';
+import { MaestroToolFeatures } from './tools/tool-features.service';
+// Library, brand, home, insights and reports tools (parity phase 3). None of
+// these modules imports Maestro's chain, so plain imports, no forwardRef.
+import { MediaSourcesModule } from '../media-sources/media-sources.module';
+import { BrandVoiceModule } from '../brand-voice/brand-voice.module';
+import { BrandKitModule } from '../brand-kit/brand-kit.module';
+import { HomeModule } from '../home/home.module';
+import { FirstWeekModule } from '../first-week/first-week.module';
+import { InsightsModule } from '../insights/insights.module';
+// The composer's draft/schedule/publish/approval services and the Planner's
+// queue + best times, for compose_post / manage_post / get_posting_slots
+// (ComposerModule / PlannerModule are imported below with the team-work tools).
+import { MaestroComposeDeps } from './tools/compose.deps';
+import { MaestroInboxActionServices } from './tools/inbox-actions.deps';
+// Workspace, team, notifications, account, billing, integrations and help
+// tools (parity phase 5). None of these modules imports Maestro's chain.
+import { NotificationsModule } from '../notifications/notifications.module';
+import { NotificationPreferencesModule } from '../notification-preferences/notification-preferences.module';
+import { MarketingModule } from '../marketing/marketing.module';
+import { CalendarSyncModule } from '../calendar-sync/calendar-sync.module';
+import { FeedbackModule } from '../feedback/feedback.module';
+import { EmailModule } from '../email/email.module';
+import { MaestroAccountToolServices } from './tools/account-tool-services';
 import { MaestroController } from './maestro.controller';
 import { MaestroLaunch, MaestroLaunchGuard } from './maestro-launch';
 import { MaestroService } from './services/maestro.service';
@@ -86,6 +113,17 @@ import {
   WA_AGENT_LIMITER,
   WhatsAppAgentTransport,
 } from './bridge/whatsapp-agent/whatsapp-agent.transport';
+// Versions, team comments, planner notes and approvals tools, and the compose
+// tools. None of these modules imports Maestro, so no cycle.
+import { ComposerModule } from '../posts/composer/composer.module';
+import { PostCommentsModule } from '../post-comments/post-comments.module';
+import { PlannerModule } from '../planner/planner.module';
+import { MaestroCollabServices } from './tools/post-collab.shared';
+// Channel management, connect links, Discord inbox channels and WhatsApp
+// templates (parity phase 6). Neither module imports Maestro, so no cycle.
+import { AnalyticsModule } from '../channels/analytics/analytics.module';
+import { WhatsAppTemplatesModule } from '../whatsapp-templates/whatsapp-templates.module';
+import { MaestroChannelAdminServices } from './tools/channel-admin.shared';
 
 /**
  * Its own Redis client for the poll leases and the send limiter, like
@@ -166,7 +204,28 @@ const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
     // For the composer's @-mention picker (workspace roster).
     WorkspaceMembersModule,
     DripModule,
+    BillingModule,
+    MediaSourcesModule,
+    BrandVoiceModule,
+    BrandKitModule,
+    HomeModule,
+    FirstWeekModule,
+    InsightsModule,
+    // Parity phase 5.
+    NotificationsModule,
+    NotificationPreferencesModule,
+    MarketingModule,
+    CalendarSyncModule,
+    FeedbackModule,
+    EmailModule,
     BullModule.registerQueue({ name: QUEUES.MAESTRO_BRIDGE }),
+    ComposerModule,
+    PostCommentsModule,
+    PlannerModule,
+    AnalyticsModule,
+    // whatsapp_templates, and the template picker behind
+    // whatsapp_template_send.
+    WhatsAppTemplatesModule,
   ],
   controllers: [MaestroController],
   providers: [
@@ -175,6 +234,16 @@ const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
     MaestroLaunch,
     MaestroLaunchGuard,
     MaestroService,
+    // Plan + launch gates for tools (SubscriptionLookupService from
+    // BillingModule, WhatsAppLaunch from ChannelsModule).
+    MaestroToolFeatures,
+    MaestroCollabServices,
+    MaestroComposeDeps,
+    // The inbox / contacts / WhatsApp action tools' services, in one provider.
+    MaestroInboxActionServices,
+    // The parity phase 5 tools' services, as one MaestroService dependency.
+    MaestroAccountToolServices,
+    MaestroChannelAdminServices,
     MentionSearchService,
     MaestroKeyService,
     StrandedTurnSweeperService,

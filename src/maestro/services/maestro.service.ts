@@ -4,6 +4,7 @@ import {
   ForbiddenException,
   BadRequestException,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import type { MaestroTone } from '../../drizzle/schema/users.schema';
 import { UsersService } from '../../users/users.service';
@@ -31,7 +32,13 @@ import {
 } from '../runtime/runtime-selector';
 import { MaestroKeyService } from './maestro-key.service';
 import { assembleMaestroTools } from '../tools/assemble';
+import { MAESTRO_MODELS } from '../maestro-models';
 import { gateTools } from '../tools/capability-gate';
+import { MaestroToolFeatures } from '../tools/tool-features.service';
+import { MaestroCollabServices } from '../tools/post-collab.shared';
+import { MaestroComposeDeps } from '../tools/compose.deps';
+import { postResultOf, type MaestroPostResult } from './post-results';
+import { MaestroChannelAdminServices } from '../tools/channel-admin.shared';
 import {
   NO_LONGER_MEMBER_MESSAGE,
   WorkspaceAccessService,
@@ -46,10 +53,27 @@ import {
 import { ChannelService } from '../../channels/services/channel.service';
 import { CampaignsService } from '../../campaigns/campaigns.service';
 import { MediaItemService } from '../../media-library/services/media-item.service';
+import { MaestroInboxActionServices } from '../tools/inbox-actions.deps';
 import { TemplateService } from '../../media-library/services/template.service';
 import { TextSnippetService } from '../../media-library/services/text-snippet.service';
 import { SavedLinkService } from '../../media-library/services/saved-link.service';
 import { CategoryService } from '../../media-library/services/category.service';
+import { LibraryIngestService } from '../../media-library/services/library-ingest.service';
+import { MediaUsageService } from '../../media-library/services/media-usage.service';
+import { RecycleBinService } from '../../media-library/services/recycle-bin.service';
+import { MediaSourcesService } from '../../media-sources/media-sources.service';
+import { BrandVoiceService } from '../../brand-voice/brand-voice.service';
+import { BrandKitService } from '../../brand-kit/brand-kit.service';
+import { HomeService } from '../../home/home.service';
+import { FirstWeekService } from '../../first-week/first-week.service';
+import { AiTokenService } from '../../ai/services/ai-token.service';
+import { InsightsService } from '../../insights/insights.service';
+import { AudienceService } from '../../insights/audience/audience.service';
+import { ReportsService } from '../../insights/reports/reports.service';
+import { InsightsChannelsRepository } from '../../insights/insights-channels.repository';
+import { SubscriptionLookupService } from '../../billing/services/subscription-lookup.service';
+import { MaestroAccountToolServices } from '../tools/account-tool-services';
+import type { AccountToolDeps } from '../tools/assemble';
 import {
   resolveAgentAuth,
   MaestroAuthUnavailableError,
@@ -83,7 +107,7 @@ export const MAESTRO_ROLE_REFUSAL =
   "Your role can't use Maestro in this workspace.";
 
 const DEFAULT_MODEL = process.env.MAESTRO_MODEL || 'claude-haiku-4-5';
-const ALLOWED_MODELS = new Set(['claude-haiku-4-5', 'claude-sonnet-4-6']);
+const ALLOWED_MODELS = new Set<string>(MAESTRO_MODELS);
 const HISTORY_LIMIT = 20;
 /**
  * The agent meters REAL Anthropic tokens (a turn easily costs 1,000+). We bill
@@ -214,11 +238,33 @@ export interface HeadlessMediaItem {
   title?: string;
 }
 
+/**
+ * How a confirm card may be approved from a chat bridge.
+ *  - 'typed-yes': the bridge may offer the options and send the pick back as an
+ *    approval (`runHeadlessTurn({ approval })`).
+ *  - 'web-only': no buttons on the bridge; the card is approved in the web app.
+ */
+export type HeadlessApprovalMode = 'typed-yes' | 'web-only';
+
+/** The confirm card behind a headless question, when it is one. */
+export interface HeadlessConfirm {
+  /**
+   * The assistant message the card was saved on — what an approval names.
+   * Absent when the turn failed before its message was saved.
+   */
+  messageId?: string;
+  /** The option that means "go ahead". */
+  yesLabel: string;
+  approval: HeadlessApprovalMode;
+}
+
 /** Result of a headless turn — text plus any question/media the agent emitted. */
 export interface HeadlessTurnResult {
   text: string;
   question?: HeadlessQuestionSet;
   media?: HeadlessMediaItem[];
+  /** Present only when `question` is a confirm card awaiting approval. */
+  confirm?: HeadlessConfirm;
 }
 
 /**
@@ -261,6 +307,36 @@ export class MaestroService {
     private readonly drips: DripService,
     private readonly roles: WorkspaceRoleService,
     private readonly access: WorkspaceAccessService,
+    // Parity phase 3: library writes, cloud import, brand, home, insights, reports.
+    private readonly libraryIngest: LibraryIngestService,
+    private readonly libraryUsage: MediaUsageService,
+    private readonly libraryBin: RecycleBinService,
+    private readonly mediaSources: MediaSourcesService,
+    private readonly brandVoice: BrandVoiceService,
+    private readonly brandKit: BrandKitService,
+    private readonly home: HomeService,
+    private readonly firstWeek: FirstWeekService,
+    private readonly aiTokens: AiTokenService,
+    private readonly insights: InsightsService,
+    private readonly audience: AudienceService,
+    private readonly reports: ReportsService,
+    private readonly insightsChannels: InsightsChannelsRepository,
+    private readonly subscriptions: SubscriptionLookupService,
+    // Versions, team comments, planner notes and approvals (one provider).
+    private readonly collab: MaestroCollabServices,
+    // Parity phase 5: workspace, team, notifications, account, billing,
+    // integrations, Maestro settings, help.
+    private readonly accountTools: MaestroAccountToolServices,
+    // Channels, connect links, Discord inbox, WhatsApp templates (one provider).
+    private readonly channelAdmin: MaestroChannelAdminServices,
+    // Optional so specs that build the service by hand keep compiling; in the
+    // app it is always provided (MaestroModule), and without it no plan or
+    // launch gate would be checked.
+    @Optional() private readonly toolFeatures?: MaestroToolFeatures,
+    // Optional for the same reason; always provided by MaestroModule.
+    @Optional() private readonly compose?: MaestroComposeDeps,
+    // Optional for the same reason; MaestroModule always provides it.
+    @Optional() private readonly inboxActions?: MaestroInboxActionServices,
   ) {}
 
   /**
@@ -435,11 +511,18 @@ export class MaestroService {
     sourceChannel?: 'telegram' | 'whatsapp';
     /** Fired the instant the inbound user turn is persisted (before the reply). */
     onUserMessagePersisted?: () => void;
+    /**
+     * Set when this turn answers a confirm card (a bridge user picked an
+     * option). Resolved by the server exactly like a web-panel answer.
+     */
+    approval?: { messageId: string; option: string };
   }): Promise<HeadlessTurnResult> {
     const controller = new AbortController();
     let streamed = '';
     let final = '';
+    let messageId: string | undefined;
     let question: HeadlessQuestionSet | undefined;
+    let confirm: Omit<HeadlessConfirm, 'messageId'> | undefined;
     let media: HeadlessMediaItem[] | undefined;
     for await (const ev of this.streamMessage(
       {
@@ -449,6 +532,7 @@ export class MaestroService {
         confirmBeforeSend: params.confirmBeforeSend ?? true,
         sourceChannel: params.sourceChannel,
         onUserMessagePersisted: params.onUserMessagePersisted,
+        ...(params.approval ? { approval: params.approval } : {}),
       },
       controller.signal,
     )) {
@@ -456,12 +540,17 @@ export class MaestroService {
         streamed += ev.data.token;
       } else if (ev.event === 'message_complete') {
         final = ev.data.content;
+        messageId = ev.data.messageId;
       } else if (ev.event === 'tool_result' && !ev.data.isError) {
         const data = this.parseToolPayload(ev.data.output);
         if (!data) continue;
         if (data.kind === 'question') {
           const qs = this.normalizeHeadlessQuestions(data);
-          if (qs) question = qs;
+          if (qs) {
+            question = qs;
+            // A later question replaces an earlier one, card-ness included.
+            confirm = this.headlessConfirmOf(data);
+          }
         } else if (data.kind === 'media' && Array.isArray(data.items)) {
           const items = (data.items as Record<string, unknown>[])
             .map((it) => ({
@@ -478,10 +567,33 @@ export class MaestroService {
             "Sorry — I hit an error and couldn't finish that.",
           question,
           media,
+          // Never saved, so there is no message an approval could name.
+          ...(confirm ? { confirm } : {}),
         };
       }
     }
-    return { text: (final || streamed).trim(), question, media };
+    return {
+      text: (final || streamed).trim(),
+      question,
+      media,
+      ...(confirm ? { confirm: { ...confirm, messageId } } : {}),
+    };
+  }
+
+  /**
+   * The approval facts of a confirm card, or undefined for an ask_user
+   * question. Anything but an explicit 'typed-yes' on an untainted card is
+   * 'web-only': a bridge must never offer a release the policy did not grant.
+   */
+  private headlessConfirmOf(
+    data: Record<string, unknown>,
+  ): Omit<HeadlessConfirm, 'messageId'> | undefined {
+    if (!isPendingAction(data.pendingAction)) return undefined;
+    const typedYes = data.approval === 'typed-yes' && data.tainted !== true;
+    return {
+      yesLabel: data.pendingAction.yesLabel,
+      approval: typedYes ? 'typed-yes' : 'web-only',
+    };
   }
 
   /** Normalize an ask_user / confirm-card payload into a headless question set. */
@@ -536,6 +648,16 @@ export class MaestroService {
     return this.conversations.getMessages(conversationId);
   }
 
+  /** The caller's email, or undefined when it cannot be read. */
+  private async resolveEmail(userId: string): Promise<string | undefined> {
+    try {
+      const user = await this.usersService.findOne(userId);
+      return user.email || undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   /**
    * The tool set for one turn. Shared by the agent run and the approval path,
    * so an approved action re-invokes the SAME handler the card came from —
@@ -571,20 +693,117 @@ export class MaestroService {
           campaigns: this.campaigns,
           scheduledMessages: this.scheduledMessages,
           drips: this.drips,
+          collab: this.collab,
+          channelAdmin: this.channelAdmin,
           library: {
             items: this.libraryItems,
             templates: this.libraryTemplates,
             snippets: this.librarySnippets,
             links: this.libraryLinks,
             categories: this.libraryCategories,
+            usage: this.libraryUsage,
           },
+          libraryManage: {
+            ingest: this.libraryIngest,
+            trackStockDownload: (location) =>
+              this.unsplash.trackDownload(location),
+            items: this.libraryItems,
+            templates: this.libraryTemplates,
+            snippets: this.librarySnippets,
+            links: this.libraryLinks,
+            usage: this.libraryUsage,
+            categories: this.libraryCategories,
+            bin: this.libraryBin,
+          },
+          cloudImport: { sources: this.mediaSources, channels: this.channels },
+          brand: { voice: this.brandVoice, kit: this.brandKit },
+          home: {
+            home: this.home,
+            firstWeek: this.firstWeek,
+            aiUsage: this.aiTokens,
+          },
+          insights: {
+            insights: this.insights,
+            audience: this.audience,
+            channels: this.insightsChannels,
+            plan: this.subscriptions,
+          },
+          reports: { reports: this.reports },
+          compose: this.compose,
+          inboxActions: this.inboxActions,
+          account: this.accountToolDeps(),
         },
-        opts,
+        {
+          webSearchEnabled: opts.webSearchEnabled,
+          canNavigate: opts.canNavigate,
+        },
       ),
-      // A WRITE tool is held to the same workspace role as the REST route that
-      // does the same thing, so a Viewer cannot publish or message through chat.
-      this.access,
+      // Every tool runs under its policy: a WRITE is held to the same
+      // workspace role as the REST route that does the same thing, and an R2
+      // action shows a card unless the SERVER released it (ctx.approved).
+      {
+        access: this.access,
+        features: this.toolFeatures,
+        confirmBeforeSend: opts.confirmBeforeSend,
+      },
     );
+  }
+
+  /**
+   * The parity phase 5 tools' deps: the injected services, plus this
+   * service's own key, tone and usage methods for maestro_settings (they
+   * carry the same access checks as the REST routes that call them).
+   */
+  private accountToolDeps(): AccountToolDeps {
+    const s = this.accountTools;
+    return {
+      workspace: {
+        workspaces: this.workspaceService,
+        myWorkspaces: s.myWorkspaces,
+      },
+      team: { members: s.members, inviteLinks: s.inviteLinks },
+      notifications: {
+        notifications: s.notifications,
+        gateway: s.notificationsGateway,
+        preferences: s.notificationPreferences,
+        pause: s.notificationPause,
+        routes: s.notificationRoutes,
+      },
+      account: {
+        users: this.usersService,
+        preferences: s.userPreferences,
+        marketing: s.marketing,
+        r2: this.r2,
+      },
+      billing: {
+        overview: s.billingOverview,
+        plans: s.planChange,
+        subscription: s.subscription,
+        addons: s.addons,
+        usage: s.usage,
+      },
+      integrations: {
+        channels: this.channels,
+        disconnects: s.disconnects,
+        calendars: s.calendars,
+      },
+      maestroSettings: {
+        getTone: (userId) => this.getTone(userId),
+        setTone: (userId, tone) => this.setTone(userId, tone),
+        getUsage: (workspaceId) => this.getUsage(workspaceId),
+        getKeyStatus: (userId, workspaceId) =>
+          this.getKeyStatus(userId, workspaceId),
+        removeKey: (userId, workspaceId) =>
+          this.removeOwnKey(userId, workspaceId),
+        listBridges: (userId) => s.bridges.listLinks(userId),
+        disconnectWhatsAppAgent: (userId) => s.whatsappAgent.disconnect(userId),
+      },
+      help: {
+        feedback: s.feedback,
+        users: this.usersService,
+        supportEmail: s.links?.supportEmail() ?? 'support@schedura.ai',
+      },
+    };
   }
 
   /**
@@ -648,10 +867,12 @@ export class MaestroService {
     if (!tool) return null;
 
     // Re-validate the stored arguments against the tool's own schema. They
-    // have been through the database since they were captured.
+    // have been through the database since they were captured. No
+    // `confirmed` is added: the release is `ctx.approved` below, which only
+    // this path sets — gateTools ignores a `confirmed` in the arguments.
     const parsed = z
       .object(tool.inputSchema as Record<string, z.ZodTypeAny>)
-      .safeParse({ ...pending.args, confirmed: true });
+      .safeParse(pending.args);
     if (!parsed.success) {
       this.logger.warn(
         `Approval rejected: stored args failed ${pending.tool} schema`,
@@ -664,7 +885,7 @@ export class MaestroService {
     // failed result the reply can explain, not end the stream.
     let result: unknown;
     try {
-      result = await tool.handler(parsed.data, ctx);
+      result = await tool.handler(parsed.data, { ...ctx, approved: true });
     } catch (err) {
       result = {
         ok: false,
@@ -736,11 +957,14 @@ export class MaestroService {
     const text = failed
       ? `That did not go through: ${failureMessage(outcome.result)}`
       : 'Done — sent.';
+    // An approved schedule/publish draws the post card live; stored so the
+    // card is still there on reload (see post-results.ts).
+    const postResult = postResultOf(outcome.tool, outcome.result);
     const saved = await this.conversations.addMessage(
       conversationId,
       'assistant',
       text,
-      undefined,
+      postResult ? { maestroPostResults: [postResult] } : undefined,
       model,
       0,
     );
@@ -823,13 +1047,22 @@ export class MaestroService {
     const ctx: ToolContext = {
       userId,
       workspaceId: conversation.workspaceId,
+      surface: params.sourceChannel ?? 'web',
+      // Shared by every tool call of this turn (the object, not a copy), so a
+      // read of outside content marks every later card in the turn.
+      turn: { tainted: false, startedAt: new Date().toISOString() },
     };
 
     // Owning the conversation is not enough: the workspace may have removed
     // the caller since it was created. Re-check membership on every turn, so a
-    // former member can neither read its data nor spend its tokens.
+    // former member can neither read its data nor spend its tokens. The role
+    // it resolves is kept on ctx for tools that apply ownership rules.
     try {
-      await this.access.assertCan(ctx.workspaceId, userId, 'posts:draft');
+      ctx.role = await this.access.assertCan(
+        ctx.workspaceId,
+        userId,
+        'posts:draft',
+      );
     } catch (err) {
       if (err instanceof NotFoundException) {
         // assertCan answers 404 for both cases. Tell them apart: a member whose
@@ -847,6 +1080,11 @@ export class MaestroService {
       }
       throw err;
     }
+
+    // The caller's email, for the tester allowlists behind launch-gated
+    // tools. A failed lookup only leaves it unset — a gate that needs it then
+    // refuses, which is the safe side.
+    ctx.email = await this.resolveEmail(userId);
 
     // Resolve the Anthropic credential BEFORE persisting anything. A
     // misconfigured deployment (no ANTHROPIC_API_KEY) must surface as a clean
@@ -1044,7 +1282,10 @@ export class MaestroService {
     const tone = await this.resolveTone(userId);
     const toneBlock = tonePolicy(tone);
     if (toneBlock) promptParts.push(toneBlock);
-    if (confirmBeforeSend) promptParts.push(CONFIRM_BEFORE_SEND_POLICY);
+    // Always: deletes and other alwaysConfirm actions show a card even with
+    // "confirm before sending" off, and the model must never confirm in prose
+    // or try to re-run an approved action.
+    promptParts.push(CONFIRM_BEFORE_SEND_POLICY);
     if (params.sourceChannel) {
       promptParts.push(bridgeChannelPolicy(params.sourceChannel));
     }
@@ -1099,6 +1340,13 @@ export class MaestroService {
       }[];
       /** Present only on confirm-gate cards — what the card is waiting to do. */
       pendingAction?: PendingAction;
+      /**
+       * Gate-card flags, kept so a reloaded card reads as it did live. Display
+       * only: the approval path re-derives the policy and never trusts these.
+       */
+      alwaysConfirm?: boolean;
+      tainted?: boolean;
+      approval?: 'typed-yes' | 'web-only';
     } | null = null;
     let maestroWeb: { title: string; url: string; content: string }[] | null =
       null;
@@ -1106,6 +1354,9 @@ export class MaestroService {
     // later result replaces an earlier one): asking about two things in one
     // turn must leave every named entity clickable.
     let maestroRefs: EntityReference[] = [];
+    // Post writes accumulate too, in order: the card a compose drew, then any
+    // later write to that post in the same turn (see post-results.ts).
+    const maestroPostResults: MaestroPostResult[] = [];
     // Where this turn sent the user, if anywhere. Unlike refs this does NOT
     // accumulate: two navigations in one turn leave the user at the second,
     // so recording the first would point the record at a page they passed
@@ -1255,6 +1506,9 @@ export class MaestroService {
             break;
           case 'tool_result': {
             const data = this.parseToolPayload(ev.output);
+            // Outside the chain below: a post write is also a refs payload.
+            const postResult = postResultOf(ev.name, data);
+            if (postResult) maestroPostResults.push(postResult);
             if (data?.kind === 'media' && Array.isArray(data.items)) {
               maestroMedia = {
                 items: data.items,
@@ -1282,6 +1536,16 @@ export class MaestroService {
                 // handler that asked. Absent for ask_user questions.
                 ...(isPendingAction(data.pendingAction)
                   ? { pendingAction: data.pendingAction }
+                  : {}),
+                ...(typeof data.alwaysConfirm === 'boolean'
+                  ? { alwaysConfirm: data.alwaysConfirm }
+                  : {}),
+                ...(typeof data.tainted === 'boolean'
+                  ? { tainted: data.tainted }
+                  : {}),
+                ...(data.approval === 'typed-yes' ||
+                data.approval === 'web-only'
+                  ? { approval: data.approval }
                   : {}),
               };
             } else if (isReferencePayload(data)) {
@@ -1363,11 +1627,13 @@ export class MaestroService {
               .slice(0, 4);
 
       const hasRefs = maestroRefs.length > 0;
+      const hasPostResults = maestroPostResults.length > 0;
       const metadata =
         maestroMedia ||
         maestroQuestion ||
         maestroWeb ||
         hasRefs ||
+        hasPostResults ||
         maestroNavigated
           ? {
               ...(maestroMedia ? { maestroMedia } : {}),
@@ -1380,6 +1646,8 @@ export class MaestroService {
               // gone the moment it happens, so a turn that moved the user
               // would come back from history looking like it did nothing.
               ...(maestroNavigated ? { maestroNavigated } : {}),
+              // The post card, which is drawn from the tool result alone.
+              ...(hasPostResults ? { maestroPostResults } : {}),
             }
           : undefined;
 
@@ -1392,7 +1660,8 @@ export class MaestroService {
         maestroMedia ||
         maestroQuestion ||
         maestroWeb ||
-        maestroNavigated
+        maestroNavigated ||
+        hasPostResults
       ) {
         // Finish the row this turn opened, rather than inserting a second one.
         await this.conversations.updateMessage(rowId, {

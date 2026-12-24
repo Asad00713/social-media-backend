@@ -1,5 +1,6 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { and, desc, eq, sql } from 'drizzle-orm';
+import { liveWorkspaces } from '../posts/soft-delete/soft-delete';
 import type { DbType } from '../drizzle/db';
 import { DRIZZLE } from '../drizzle/drizzle.module';
 import { textSnippets } from '../drizzle/schema/media-library.schema';
@@ -281,7 +282,7 @@ export class BrandVoiceService {
           workspaceBrandVoice,
           eq(workspaceBrandVoice.workspaceId, workspace.id),
         )
-        .where(eq(workspace.id, workspaceId))
+        .where(and(eq(workspace.id, workspaceId), liveWorkspaces()))
         .limit(1);
       const brandName = usableBrandName(found?.name);
       const named = brandName ? { brandName } : {};

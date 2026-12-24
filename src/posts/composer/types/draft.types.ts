@@ -66,7 +66,28 @@ export interface DraftMediaItem {
   variants?: Partial<Record<SupportedPlatform, MediaVariant>>;
   /** The Library item this entry was picked from (posts.library_refs, 0055). */
   libraryItemId?: string;
+  /**
+   * This file's own copy for a channel that must get different pixels (a
+   * channel switched off the editor's watermark, TikTok). Made by the
+   * composer's editor; swapped into that channel's `overrides.mediaItems`
+   * before a publish/schedule by `withChannelMedia`
+   * (`../send-prep/channel-media.ts`). No publisher reads it.
+   */
+  channelVariants?: ChannelMediaVariants;
 }
+
+/** A channel's own copy of a media item: the file, nothing else. */
+export interface ChannelMediaVariant {
+  id: string;
+  url: string;
+  width?: number;
+  height?: number;
+  sizeBytes: number;
+}
+
+export type ChannelMediaVariants = Partial<
+  Record<SupportedPlatform, ChannelMediaVariant>
+>;
 
 export interface MediaVariant {
   url: string;
@@ -143,4 +164,21 @@ export interface PlatformOverride<TFields> {
   inheritsFromBase: boolean;
   overrides: Partial<BaseContent>;
   platformSpecific: Partial<TFields>;
+  /**
+   * Which `{a|b}` wording this channel publishes (0-based, counted as
+   * `resolveVariationAt` counts). Absent = its place in the rotation.
+   * Resolved into `overrides.text` before send (`withResolvedVariations`);
+   * no publisher reads the key.
+   */
+  variationPick?: number;
+  /**
+   * Written only by `withChannelMedia` on a send body: what the entry held
+   * before the channel's own media copies were swapped in, so the composer
+   * can undo the swap when the stored post is reopened
+   * (`withoutResolvedChannelMedia`). No publisher reads the key.
+   */
+  unresolvedMedia?: {
+    items?: DraftMediaItem[];
+    isNewEntry?: boolean;
+  };
 }

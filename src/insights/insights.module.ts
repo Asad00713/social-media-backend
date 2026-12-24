@@ -74,6 +74,12 @@ import { BillingModule } from '../billing/billing.module';
     ReportsScheduler,
   ],
   // The channel page composes one channel's overview, posts and signals.
-  exports: [InsightsService],
+  // Maestro's insights and reports tools use the rest.
+  exports: [
+    InsightsService,
+    AudienceService,
+    ReportsService,
+    InsightsChannelsRepository,
+  ],
 })
 export class InsightsModule {}

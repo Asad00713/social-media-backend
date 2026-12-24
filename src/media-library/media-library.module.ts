@@ -54,6 +54,9 @@ import { WorkspaceRoleModule } from '../workspace-members/workspace-role.module'
     StorageQuotaService,
     // Task 16: Canva and media-source imports save through these (B14).
     LibraryIngestService,
+    // Maestro's library tools: where an item is used, and the Bin.
+    MediaUsageService,
+    RecycleBinService,
   ],
 })
 export class MediaLibraryModule {}

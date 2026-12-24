@@ -187,6 +187,8 @@ import { YoutubeAuthorizationCheckScheduler } from './schedulers/youtube-authori
   ],
   exports: [
     ChannelService,
+    // Maestro's integrations tool disconnects an integration.
+    ChannelDisconnectService,
     CoexistenceStateRepository,
     WhatsAppAccountUpdateService,
     OAuthService,
@@ -223,6 +225,12 @@ import { YoutubeAuthorizationCheckScheduler } from './schedulers/youtube-authori
     LeadFormService,
     LeadCampaignService,
     LeadIntakeService,
+    // Maestro's channel tools call the services the REST routes call.
+    ChannelPauseService,
+    ChannelSettingsService,
+    ChannelDisconnectService,
+    ConnectLinksService,
+    YoutubeDataDeletionService,
   ],
 })
 export class ChannelsModule {}

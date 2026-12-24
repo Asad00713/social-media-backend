@@ -1,5 +1,6 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { and, desc, eq, inArray } from 'drizzle-orm';
+import { liveWorkspaces } from '../posts/soft-delete/soft-delete';
 import { isUUID } from 'class-validator';
 import type { DbType } from '../drizzle/db';
 import { DRIZZLE } from '../drizzle/drizzle.module';
@@ -400,7 +401,7 @@ export class TemplateReadService {
       this.db
         .select({ timezone: workspace.timezone })
         .from(workspace)
-        .where(eq(workspace.id, workspaceId))
+        .where(and(eq(workspace.id, workspaceId), liveWorkspaces()))
         .limit(1),
     ]);
 

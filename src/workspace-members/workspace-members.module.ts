@@ -34,6 +34,7 @@ import { UsersModule } from 'src/users/users.module';
   // The service itself is exported for the admin dashboard, which performs
   // member removals and role changes through these same methods rather than
   // reimplementing them — the usage counters and side effects live in here.
-  exports: [WorkspaceRoleModule, WorkspaceMembersService],
+  // InviteLinkService: Maestro's team tool reads the link's on/off state.
+  exports: [WorkspaceRoleModule, WorkspaceMembersService, InviteLinkService],
 })
 export class WorkspaceMembersModule {}

@@ -136,12 +136,6 @@ export function createTelegramTools(
   opts: { confirmBeforeSend: boolean },
 ): AgentToolDefinition[] {
   const { confirmBeforeSend } = opts;
-  const confirmedField = z
-    .boolean()
-    .optional()
-    .describe(
-      'Leave UNSET on your first call. Only set to true when re-calling this tool after the user approved the confirmation prompt.',
-    );
 
   return [
     {
@@ -166,7 +160,10 @@ export function createTelegramTools(
         'Read the most recent messages in a Telegram chat (newest first), from the stored inbox history. Read-only.',
       inputSchema: {
         chat: z.string().describe("The chat/person's name."),
-        limit: z.number().optional().describe('How many messages (1-30, default 15).'),
+        limit: z
+          .number()
+          .optional()
+          .describe('How many messages (1-30, default 15).'),
       },
       handler: async (args, ctx) => {
         const chats = await telegramChats(ctx.workspaceId);
@@ -237,12 +234,14 @@ export function createTelegramTools(
         'Send a Telegram message to a chat — text and/or images/files (pass URLs in fileUrls). OUTWARD-FACING. You can only message people who have already messaged a connected bot (use list_telegram_chats). Resolve the recipient by name. The message is recorded in the inbox.',
       inputSchema: {
         recipient: z.string().describe("The chat/person's name to message."),
-        message: z.string().optional().describe('Message text (optional if sending files).'),
+        message: z
+          .string()
+          .optional()
+          .describe('Message text (optional if sending files).'),
         fileUrls: z
           .array(z.string())
           .optional()
           .describe('Optional image/file URLs to attach (max 5).'),
-        confirmed: confirmedField,
       },
       handler: async (args, ctx) => {
         const text = String(args.message || '').trim();

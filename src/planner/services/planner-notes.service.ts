@@ -91,6 +91,11 @@ export class PlannerNotesService {
     return this.present(row);
   }
 
+  /** One note of this workspace; 404 for an id from another one. */
+  async get(workspaceId: string, id: string): Promise<PlannerNoteDto> {
+    return await this.load(workspaceId, id);
+  }
+
   async list(
     workspaceId: string,
     from: string,
