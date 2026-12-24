@@ -51,6 +51,13 @@ export interface ConfirmText {
    * Every key must be listed in the policy's `pinKeys`.
    */
   pin?: Record<string, unknown>;
+  /**
+   * The arguments the approval re-runs with, when they must differ from the
+   * call's: a relative time ("tomorrow 09:00", "the next queue slot")
+   * resolved to the instant the card names, so approving later cannot move
+   * it. Built by the server, never by the model. Absent: the call's own.
+   */
+  args?: Record<string, unknown>;
 }
 
 /**

@@ -45,6 +45,7 @@ import { createPostVersionTools } from './post-versions.tools';
 import { createPostCommentTools } from './post-comments.tools';
 import { createPlannerNoteTools } from './planner-note.tools';
 import { createPostApprovalTools } from './post-approval.tools';
+import { createComposeTools, type ComposeToolDeps } from './compose.tools';
 
 /** Every service the Maestro tool factories close over. */
 export interface MaestroToolDeps {
@@ -73,6 +74,12 @@ export interface MaestroToolDeps {
   reports: ReportsToolDeps;
   /** Versions, team comments, planner notes and approvals. */
   collab: Omit<PostCollabDeps, 'posts' | 'users'>;
+  /**
+   * The composer / Planner services behind compose_post, manage_post and
+   * get_posting_slots. Absent (a spec that builds the service by hand): those
+   * tools are not assembled.
+   */
+  compose?: ComposeToolDeps;
 }
 
 export interface MaestroToolOptions {
@@ -126,6 +133,7 @@ export function assembleMaestroTools(
     ...createTelegramTools(d.inbox, LEGACY_CARDS),
     ...createWhatsAppTools(d.inbox, LEGACY_CARDS),
     ...createPostTools(d.posts, LEGACY_CARDS),
+    ...(d.compose ? createComposeTools(d.compose) : []),
     ...createChannelTools(d.channels),
     ...createCampaignTools(d.campaigns),
     ...createLibraryTools(d.library),

@@ -55,6 +55,8 @@ function stubDeps() {
     home: s,
     insights: s,
     reports: s,
+    // Assembled too, so its tools are held to the classification test.
+    compose: s,
   };
 }
 

@@ -283,6 +283,15 @@ export function gateTools(
                   yesLabel: text.yesLabel,
                 };
               }
+              // The compose tools' re-run args (removed when their pins
+              // move onto `pin`).
+              if (text.args) {
+                card.pendingAction = {
+                  tool: tool.name,
+                  args: { ...withoutConfirmed(text.args), ...text.pin },
+                  yesLabel: text.yesLabel,
+                };
+              }
               return card;
             }
             // Only a legacy (TOOL_POLICY) handler may build its own card:

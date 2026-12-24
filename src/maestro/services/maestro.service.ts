@@ -35,6 +35,7 @@ import { assembleMaestroTools } from '../tools/assemble';
 import { gateTools } from '../tools/capability-gate';
 import { MaestroToolFeatures } from '../tools/tool-features.service';
 import { MaestroCollabServices } from '../tools/post-collab.shared';
+import { MaestroComposeDeps } from '../tools/compose.deps';
 import {
   NO_LONGER_MEMBER_MESSAGE,
   WorkspaceAccessService,
@@ -321,6 +322,8 @@ export class MaestroService {
     // app it is always provided (MaestroModule), and without it no plan or
     // launch gate would be checked.
     @Optional() private readonly toolFeatures?: MaestroToolFeatures,
+    // Optional for the same reason; always provided by MaestroModule.
+    @Optional() private readonly compose?: MaestroComposeDeps,
   ) {}
 
   /**
@@ -712,6 +715,7 @@ export class MaestroService {
             plan: this.subscriptions,
           },
           reports: { reports: this.reports },
+          compose: this.compose,
         },
         {
           webSearchEnabled: opts.webSearchEnabled,

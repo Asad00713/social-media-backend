@@ -40,6 +40,10 @@ import { BrandKitModule } from '../brand-kit/brand-kit.module';
 import { HomeModule } from '../home/home.module';
 import { FirstWeekModule } from '../first-week/first-week.module';
 import { InsightsModule } from '../insights/insights.module';
+// The composer's draft/schedule/publish/approval services and the Planner's
+// queue + best times, for compose_post / manage_post / get_posting_slots
+// (ComposerModule / PlannerModule are imported below with the team-work tools).
+import { MaestroComposeDeps } from './tools/compose.deps';
 import { MaestroController } from './maestro.controller';
 import { MaestroLaunch, MaestroLaunchGuard } from './maestro-launch';
 import { MaestroService } from './services/maestro.service';
@@ -99,8 +103,8 @@ import {
   WA_AGENT_LIMITER,
   WhatsAppAgentTransport,
 } from './bridge/whatsapp-agent/whatsapp-agent.transport';
-// Versions, team comments, planner notes and approvals tools. None of these
-// modules imports Maestro, so no cycle.
+// Versions, team comments, planner notes and approvals tools, and the compose
+// tools. None of these modules imports Maestro, so no cycle.
 import { ComposerModule } from '../posts/composer/composer.module';
 import { PostCommentsModule } from '../post-comments/post-comments.module';
 import { PlannerModule } from '../planner/planner.module';
@@ -208,6 +212,7 @@ const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
     // BillingModule, WhatsAppLaunch from ChannelsModule).
     MaestroToolFeatures,
     MaestroCollabServices,
+    MaestroComposeDeps,
     MentionSearchService,
     MaestroKeyService,
     StrandedTurnSweeperService,
