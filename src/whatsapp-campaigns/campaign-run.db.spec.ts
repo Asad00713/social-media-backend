@@ -1,5 +1,8 @@
 import { describeInboxDb, seedMember } from '../inbox/testing/inbox-db';
+import { RecipientsService } from '../notifications/recipients.service';
+import type { TemplateTestSendService } from '../whatsapp-templates/services/template-test-send.service';
 import { loadCampaignBriefs } from './campaign-brief';
+import { CampaignReadyService } from './campaign-ready.service';
 import { codeOf, seedTemplate } from './testing/campaign-db';
 import {
   metaError,
@@ -253,6 +256,80 @@ describeInboxDb('Launching and running a campaign (real Postgres)', () => {
         'asked',
         'approved',
       ]);
+    }));
+
+  it('a yes given before the question was taken back sends nothing', () =>
+    withRunWorld(async (w) => {
+      const id = await seedReady(w, 1);
+      await w.approval.ask(w.workspaceId, w.ownerId, id, {});
+      const { updatedAt } = await w.campaigns.get(w.workspaceId, id);
+      await w.approval.takeBack(w.workspaceId, w.ownerId, id);
+      expect(
+        await codeOf(
+          w.lifecycle.launch(w.workspaceId, w.ownerId, id, {
+            people: 1,
+            updatedAt,
+          }),
+        ),
+      ).toBe('CAMPAIGN_CHANGED');
+      expect(await w.statusOf(id)).toBe('draft');
+    }));
+
+  it('"Send now" still leaves out whoever would get the offer too late', () =>
+    withRunWorld(async (w) => {
+      const id = await seedReady(w, 1);
+      await w.campaigns.update(w.workspaceId, id, {
+        sendMode: 'later',
+        startAt: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+      await w.lifecycle.launch(w.workspaceId, w.ownerId, id, {
+        people: 1,
+        leaveOutLate: true,
+      });
+      await w.lifecycle.sendNow(w.workspaceId, w.ownerId, id, { people: 1 });
+      expect(await w.campaigns.get(w.workspaceId, id)).toMatchObject({
+        status: 'active',
+        isLeavingOutLate: true,
+        isFirst: false,
+      });
+    }));
+
+  it('a scheduled campaign is not late while Meta still reads its message', () =>
+    withRunWorld(async (w) => {
+      const id = await seedReady(w, 1, { status: 'PENDING' });
+      const startAt = new Date(Date.now() + 3_600_000);
+      await w.campaigns.update(w.workspaceId, id, {
+        sendMode: 'later',
+        startAt: startAt.toISOString(),
+      });
+      const ready = new CampaignReadyService(
+        w.db,
+        w.audience,
+        w.accounts,
+        new RecipientsService(w.db),
+        {} as TemplateTestSendService,
+      );
+      const later = new Date(startAt.getTime() + 60_000);
+      const problems = async () =>
+        (await ready.ready(w.workspaceId, id, later)).problems;
+      expect(await problems()).toEqual(['time_passed']);
+      await launch(w, id, 1);
+      expect(await problems()).toEqual([]);
+    }));
+
+  it('the list says "no message" until one is chosen', () =>
+    withRunWorld(async (w) => {
+      const { id } = await w.campaigns.create(w.workspaceId, w.ownerId, {
+        name: 'Empty',
+      });
+      const count = async () =>
+        (await loadCampaignBriefs(w.db, [id])).get(id)?.messageCount;
+      expect(await count()).toBe(0);
+      await w.campaigns.setMessage(w.workspaceId, id, {
+        templateId: await seedTemplate(w),
+        rules: RULES,
+      });
+      expect(await count()).toBe(1);
     }));
 
   it('a late yes sends nothing once the start has passed', () =>
