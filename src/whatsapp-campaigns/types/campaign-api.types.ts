@@ -93,6 +93,10 @@ export interface WhatsAppCampaignDto {
   plannedPeople: number;
   /** The list was made and the first message went: it can't be edited now. */
   startedAt: string | null;
+  /** Whoever would get the offer after it ended is left out. Decided at launch. */
+  isLeavingOutLate: boolean;
+  /** It was moved before the others that share its daily limit. */
+  isFirst: boolean;
   messages: CampaignMessageDto[];
 }
 
@@ -131,6 +135,10 @@ export interface CampaignSummaryDto {
   };
   /** This workspace's campaigns that go before this one and use its limit. */
   sharesLimitWith: { campaignId: string; name: string; people: number }[];
+  /** When it would start, also while Meta hasn't told the limit. */
+  startsAt: string;
+  /** `startsAt` is later than asked: the quiet hours come first. */
+  isMovedByQuietHours: boolean;
   plan: DayPlan | null;
 }
 

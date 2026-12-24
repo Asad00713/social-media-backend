@@ -66,7 +66,8 @@ export async function loadCampaignBriefs(
              w.allowed_again_at IS NOT NULL AS is_allowed_again,
              w.stopped_at IS NOT NULL AS is_stopped,
              (SELECT count(*)::int FROM whatsapp_campaign_messages m
-               WHERE m.campaign_id = w.campaign_id) AS messages,
+               WHERE m.campaign_id = w.campaign_id
+                 AND m.template_id IS NOT NULL) AS messages,
              (SELECT t.status FROM whatsapp_campaign_messages m
                 JOIN whatsapp_message_templates t ON t.id = m.template_id
                WHERE m.campaign_id = w.campaign_id

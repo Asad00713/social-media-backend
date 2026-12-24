@@ -298,6 +298,8 @@ export class CampaignAudienceService {
       quality: health?.quality.level ?? 'unknown',
       limit: { isKnown, perDay: limit?.perDay ?? null },
       sharesLimitWith: sharing,
+      startsAt: startAt.toISOString(),
+      isMovedByQuietHours: startAt > asked,
       plan:
         isKnown && people > 0
           ? planDays({

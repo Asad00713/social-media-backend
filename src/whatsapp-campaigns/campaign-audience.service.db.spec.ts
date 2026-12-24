@@ -387,7 +387,21 @@ describeInboxDb('CampaignAudienceService (real Postgres)', () => {
         limit: { isKnown: false, perDay: null },
         plan: null,
         audience: { people: 6 },
+        startsAt: now.toISOString(),
+        isMovedByQuietHours: false,
       });
+
+      // The start is known even when Meta doesn't tell the limit.
+      const night = new Date(now);
+      night.setUTCHours(23);
+      await w.campaigns.update(w.workspaceId, id, {
+        quietHours: { enabled: true, from: '21:00', to: '09:00' },
+      });
+      const moved = await w.audience.summary(w.workspaceId, id, night);
+      expect(moved).toMatchObject({ plan: null, isMovedByQuietHours: true });
+      expect(new Date(moved.startsAt).getTime()).toBeGreaterThan(
+        night.getTime(),
+      );
     }));
 
   it('finds people by name, email or a phone typed the local way', () =>

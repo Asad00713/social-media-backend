@@ -29,6 +29,9 @@ const NAMELESS: MessagePerson = {
   phone: '+10000000000',
 };
 
+/** What a copy button's code can be, as when a template is made. */
+const COPY_CODE = /^[A-Za-z0-9]+$/;
+
 /** `en` alone writes "5 January"; `en_US` writes "January 5". */
 const FALLBACK_LOCALE = 'en-GB';
 
@@ -114,10 +117,35 @@ export function messageIssues(
   row: SendableRow,
   rules: MessageRules,
 ): SendIssue[] {
-  return compileSendComponents(
+  const { issues } = compileSendComponents(
     row,
     resolveValues(rules, NAMELESS, row.language),
-  ).issues;
+  );
+  if (issues.some((i) => i.path === 'copyCode')) return issues;
+  return [...issues, ...codeIssues(rules.copyCode)];
+}
+
+/**
+ * A single send without a code falls back to the template's own. Here an empty
+ * one means it was cleared: nobody may get a code that was taken out.
+ */
+function codeIssues(code: string | undefined): SendIssue[] {
+  if (code === undefined || COPY_CODE.test(code.trim())) return [];
+  return code.trim() === ''
+    ? [
+        {
+          path: 'copyCode',
+          rule: 'value.required',
+          message: 'Add a value for the code.',
+        },
+      ]
+    : [
+        {
+          path: 'copyCode',
+          rule: 'value.format',
+          message: 'The code can only have letters and numbers.',
+        },
+      ];
 }
 
 /** When the offer in the message ends: its earliest day, and its countdown. */
