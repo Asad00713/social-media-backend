@@ -234,6 +234,11 @@ export function gateTools(
         }
         const args = withoutConfirmed(rawArgs);
         const policy = policyFor(declared, args);
+        // Server-only keys arrive only on a released call, from the card's
+        // stored pending action. Anything else passing them is the model.
+        if (ctx.approved !== true) {
+          for (const key of policy.pinKeys ?? []) delete args[key];
+        }
 
         await assertAccess(deps, tool.name, policy, ctx);
 
@@ -254,12 +259,31 @@ export function gateTools(
             (policy.alwaysConfirm === true || deps.confirmBeforeSend);
           if (needsCard) {
             if (policy.confirm) {
-              const text = policy.confirm(args, ctx);
-              return decorateCard(
+              const text = await policy.confirm(args, ctx);
+              const card = decorateCard(
                 confirmCard(text.summary, text.yesLabel),
                 policy,
                 ctx,
-              );
+              ) as ConfirmCard;
+              if (text.pin) {
+                const allowed = new Set(policy.pinKeys ?? []);
+                const stray = Object.keys(text.pin).filter(
+                  (k) => !allowed.has(k),
+                );
+                if (stray.length) {
+                  throw new Error(
+                    `${tool.name} pinned keys its policy does not declare (${stray.join(', ')}), so Maestro will not run it.`,
+                  );
+                }
+                // Stamped here, not by runTool: the stored args must carry
+                // the pin, and stampPendingAction leaves a stamped card be.
+                card.pendingAction = {
+                  tool: tool.name,
+                  args: { ...args, ...text.pin },
+                  yesLabel: text.yesLabel,
+                };
+              }
+              return card;
             }
             // Only a legacy (TOOL_POLICY) handler may build its own card:
             // they all do when `confirmed` is unset, and assemble always

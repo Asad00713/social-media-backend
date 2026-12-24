@@ -44,6 +44,13 @@ export interface ConfirmText {
   summary: string;
   /** The affirmative button, e.g. "Yes, publish". */
   yesLabel: string;
+  /**
+   * Facts the server read while building the card (e.g. the post's version),
+   * stored with the card's pending action and handed back to the handler on
+   * release, so it can refuse when the thing changed after the user saw it.
+   * Every key must be listed in the policy's `pinKeys`.
+   */
+  pin?: Record<string, unknown>;
 }
 
 /**
@@ -73,14 +80,28 @@ export interface ToolPolicy {
   /**
    * Server-built card text for an R2 action. When absent, the handler builds
    * its own card (legacy tools) via `confirmCard(...)`.
+   *
+   * May be async, to name the thing from the database (a post's caption, its
+   * author) rather than from the model's words. A throw refuses the action
+   * before any card is shown — e.g. an id from another workspace.
    */
-  confirm?: (args: Record<string, unknown>, ctx: ToolContext) => ConfirmText;
+  confirm?: (
+    args: Record<string, unknown>,
+    ctx: ToolContext,
+  ) => ConfirmText | Promise<ConfirmText>;
   /**
    * The result carries content written by someone outside the workspace
    * (inbox messages, comments, web pages). Running it marks the turn tainted:
    * later R2 cards in the same turn carry a warning.
    */
   taints?: boolean;
+  /**
+   * Argument keys only the server sets, through `ConfirmText.pin`. On a call
+   * the server has not released they are stripped, so the model cannot
+   * pre-set them. They must also be in the tool's inputSchema (optional),
+   * or the approval path's schema parse would drop them.
+   */
+  pinKeys?: readonly string[];
 }
 
 /** A tool's policy: fixed, or chosen per call from the args. */

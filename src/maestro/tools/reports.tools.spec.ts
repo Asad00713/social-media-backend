@@ -5,6 +5,13 @@ import {
   type ReportsToolDeps,
 } from './reports.tools';
 import { policyFor } from './tool-policy';
+import type { ConfirmText, ToolPolicy } from './tool-policy';
+
+/** These tools build their card text synchronously; read it as such. */
+function syncConfirm(p: ToolPolicy) {
+  return (args: Record<string, unknown>, ctx: ToolContext): ConfirmText =>
+    p.confirm!(args, ctx) as ConfirmText;
+}
 
 const CTX: ToolContext = { userId: 'u1', workspaceId: 'ws-1' };
 const PLAN = [{ plan: 'insights:scheduled-reports' }];
@@ -94,7 +101,7 @@ describe('reports policy', () => {
     expect(p.alwaysConfirm).toBe(true);
     expect(p.access).toBe('reports:manage');
     expect(p.features).toEqual(PLAN);
-    expect(p.confirm!(args, CTX).summary).toContain('client@outside.com');
+    expect(syncConfirm(p)(args, CTX).summary).toContain('client@outside.com');
   });
 
   it.each(['send', 'delete'])('%s is R2 and always confirmed', (action) => {
@@ -105,7 +112,7 @@ describe('reports policy', () => {
       alwaysConfirm: true,
       features: PLAN,
     });
-    expect(p.confirm!({ action, reportId: 'r-1' }, CTX).summary).toContain(
+    expect(syncConfirm(p)({ action, reportId: 'r-1' }, CTX).summary).toContain(
       'r-1',
     );
   });

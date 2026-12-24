@@ -10,6 +10,13 @@ import {
 } from './brand.tools';
 import type { BrandVoice } from '../../brand-voice/brand-voice.types';
 import type { BrandKitDto } from '../../brand-kit/dto/brand-kit.dto';
+import type { ConfirmText } from './tool-policy';
+
+/** These tools build their card text synchronously; read it as such. */
+function syncConfirm(p: ToolPolicy) {
+  return (args: Record<string, unknown>, ctx: ToolContext): ConfirmText =>
+    p.confirm!(args, ctx) as ConfirmText;
+}
 
 const CTX: ToolContext = { userId: 'u1', workspaceId: 'ws-1', role: 'ADMIN' };
 
@@ -84,7 +91,7 @@ describe('brand tool policy', () => {
       const p = policy({ action, tone: ['Bold'], colors: ['#000000'] });
       expect(p.access).toBe('brand:manage');
       expect(p.risk).toBe('R2');
-      const card = p.confirm!({ action, tone: ['Bold'] }, CTX);
+      const card = syncConfirm(p)({ action, tone: ['Bold'] }, CTX);
       expect(card.summary.length).toBeGreaterThan(0);
       expect(card.yesLabel).toMatch(/^Yes/);
     },
@@ -105,7 +112,7 @@ describe('brand tool policy', () => {
   });
 
   it('card text names exactly the requested change', () => {
-    const card = policy({ action: 'update_voice' }).confirm!(
+    const card = syncConfirm(policy({ action: 'update_voice' }))(
       {
         action: 'update_voice',
         addWordsAvoid: ['synergy'],

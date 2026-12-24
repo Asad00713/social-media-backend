@@ -4,6 +4,13 @@ import {
   createLibraryManageTools,
   type LibraryManageDeps,
 } from './library-manage.tools';
+import type { ConfirmText } from './tool-policy';
+
+/** These tools build their card text synchronously; read it as such. */
+function syncConfirm(p: ToolPolicy) {
+  return (args: Record<string, unknown>, ctx: ToolContext): ConfirmText =>
+    p.confirm!(args, ctx) as ConfirmText;
+}
 
 const CTX: ToolContext = { userId: 'u1', workspaceId: 'ws-1' };
 const ID = '11111111-1111-4111-8111-111111111111';
@@ -282,14 +289,14 @@ describe('library manage tools', () => {
       expect(p.access).toBe('posts:draft');
       expect(p.risk).toBe('R2');
       expect(p.alwaysConfirm).toBe(true);
-      const card = p.confirm!({ kind: 'media', ids: [ID, ID2] }, CTX);
+      const card = syncConfirm(p)({ kind: 'media', ids: [ID, ID2] }, CTX);
       expect(card.summary).toContain('2 media items');
       expect(card.summary).not.toContain('scheduled');
     });
 
     it('the card warns when binning used media was asked for', () => {
       const p = policy(tool(fakeDeps(), 'library_delete'));
-      const card = p.confirm!(
+      const card = syncConfirm(p)(
         { kind: 'media', ids: [ID], evenIfUsed: true },
         CTX,
       );
@@ -382,7 +389,9 @@ describe('library manage tools', () => {
         risk: 'R2',
         alwaysConfirm: true,
       });
-      expect(del.confirm!({}, CTX).summary).toContain('stay in the Library');
+      expect(syncConfirm(del)({}, CTX).summary).toContain(
+        'stay in the Library',
+      );
     });
 
     it('creates a folder of the asked kind as ctx.userId', async () => {
@@ -434,7 +443,7 @@ describe('library manage tools', () => {
           alwaysConfirm: true,
         });
         expect(
-          p.confirm!({ action, items: [{ kind: 'media', id: ID }] }, CTX)
+          syncConfirm(p)({ action, items: [{ kind: 'media', id: ID }] }, CTX)
             .summary,
         ).toContain('cannot be undone');
       }

@@ -40,6 +40,11 @@ import { createBrandTools, type BrandToolDeps } from './brand.tools';
 import { createHomeTools, type HomeToolDeps } from './home.tools';
 import { createInsightsTools, type InsightsToolDeps } from './insights.tools';
 import { createReportsTools, type ReportsToolDeps } from './reports.tools';
+import type { PostCollabDeps } from './post-collab.shared';
+import { createPostVersionTools } from './post-versions.tools';
+import { createPostCommentTools } from './post-comments.tools';
+import { createPlannerNoteTools } from './planner-note.tools';
+import { createPostApprovalTools } from './post-approval.tools';
 
 /** Every service the Maestro tool factories close over. */
 export interface MaestroToolDeps {
@@ -66,6 +71,8 @@ export interface MaestroToolDeps {
   home: HomeToolDeps;
   insights: InsightsToolDeps;
   reports: ReportsToolDeps;
+  /** Versions, team comments, planner notes and approvals. */
+  collab: Omit<PostCollabDeps, 'posts' | 'users'>;
 }
 
 export interface MaestroToolOptions {
@@ -129,6 +136,15 @@ export function assembleMaestroTools(
       drips: d.drips,
       workspaces: d.workspaces,
       campaigns: d.campaigns,
+    }),
+    // Team work on posts: versions, comments, day notes, approvals.
+    ...createPostVersionTools(d.collab),
+    ...createPostCommentTools(d.collab),
+    ...createPlannerNoteTools(d.collab),
+    ...createPostApprovalTools({
+      ...d.collab,
+      posts: d.posts,
+      users: d.users,
     }),
     ...createInteractionTools(),
     // Only where there is a page to navigate: the bridges are plain chat.

@@ -70,6 +70,11 @@ import { LabelsModule } from '../../labels/labels.module';
     // For FirstWeekModule: it schedules/unschedules drafts through the composer's own path.
     DraftStoreService,
     ComposerSchedulingService,
+    // For Maestro's version and approval tools: the same services the
+    // composer's routes call.
+    DraftVersionsService,
+    DraftApprovalService,
+    ApprovalsListService,
   ],
 })
 export class ComposerModule {}

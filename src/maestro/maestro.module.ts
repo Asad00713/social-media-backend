@@ -99,6 +99,12 @@ import {
   WA_AGENT_LIMITER,
   WhatsAppAgentTransport,
 } from './bridge/whatsapp-agent/whatsapp-agent.transport';
+// Versions, team comments, planner notes and approvals tools. None of these
+// modules imports Maestro, so no cycle.
+import { ComposerModule } from '../posts/composer/composer.module';
+import { PostCommentsModule } from '../post-comments/post-comments.module';
+import { PlannerModule } from '../planner/planner.module';
+import { MaestroCollabServices } from './tools/post-collab.shared';
 
 /**
  * Its own Redis client for the poll leases and the send limiter, like
@@ -187,6 +193,9 @@ const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
     FirstWeekModule,
     InsightsModule,
     BullModule.registerQueue({ name: QUEUES.MAESTRO_BRIDGE }),
+    ComposerModule,
+    PostCommentsModule,
+    PlannerModule,
   ],
   controllers: [MaestroController],
   providers: [
@@ -198,6 +207,7 @@ const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
     // Plan + launch gates for tools (SubscriptionLookupService from
     // BillingModule, WhatsAppLaunch from ChannelsModule).
     MaestroToolFeatures,
+    MaestroCollabServices,
     MentionSearchService,
     MaestroKeyService,
     StrandedTurnSweeperService,
