@@ -2,6 +2,7 @@ import { Transform } from 'class-transformer';
 import {
   ArrayMaxSize,
   IsArray,
+  IsBoolean,
   IsIn,
   IsOptional,
   ValidateIf,
@@ -69,4 +70,8 @@ export class UpdatePreferencesDto implements Partial<UserPreferences> {
   @IsOptional()
   @IsIn(COMPOSER_DEFAULT_WHEN)
   composerDefaultWhen?: UserPreferences['composerDefaultWhen'];
+
+  @IsOptional()
+  @IsBoolean()
+  writingSuggestions?: boolean;
 }
