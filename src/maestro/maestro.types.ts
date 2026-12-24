@@ -1,3 +1,6 @@
+import type { WorkspaceRole } from '../workspace-members/role-capabilities';
+import type { ToolDefinitionPolicy } from './tools/tool-policy';
+
 /**
  * Shared types for the Maestro agent module.
  *
@@ -11,6 +14,27 @@
 export interface ToolContext {
   userId: string;
   workspaceId: string;
+  /**
+   * The caller's role in this workspace, resolved once at turn start by the
+   * same check the REST routes use. Tools that apply ownership rules (e.g. a
+   * Member may only remove their own post) read it from here.
+   */
+  role?: WorkspaceRole | 'SUPER_ADMIN';
+  /** The caller's email, for tester allowlists (launch gates). */
+  email?: string;
+  /** Where the turn came from: the web app or a chat bridge. */
+  surface?: 'web' | 'telegram' | 'whatsapp';
+  /**
+   * Set ONLY by the approval path (MaestroService.resolveApproval) when the
+   * user approved the confirm card for exactly this action. The model can
+   * never set it: ctx is built on the server, args are the model's.
+   */
+  approved?: boolean;
+  /**
+   * Per-turn state shared by every tool call of the turn. `tainted` flips
+   * once a tool returns content written outside the workspace.
+   */
+  turn?: { tainted: boolean };
 }
 
 /**
@@ -23,6 +47,12 @@ export interface AgentToolDefinition {
   description: string;
   inputSchema: Record<string, unknown>;
   handler: (args: Record<string, unknown>, ctx: ToolContext) => Promise<unknown>;
+  /**
+   * How the tool is governed (risk tier, role, plan/launch gates). New tools
+   * declare it here; older ones are classified in TOOL_POLICY
+   * (capability-gate.ts). A tool with neither is refused.
+   */
+  policy?: ToolDefinitionPolicy;
 }
 
 /** One prior conversation turn, replayed from our DB (stateless persistence). */
