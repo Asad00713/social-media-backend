@@ -18,6 +18,7 @@ import { CampaignNotifyService } from './campaign-notify.service';
 import {
   loadCampaign,
   lockCampaign,
+  touch,
   type LoadedCampaign,
 } from './campaign.repository';
 
@@ -158,6 +159,7 @@ export class CampaignApprovalService {
   }
 }
 
+/** Asking, taking back and sending back count as a change: a launch confirmed before it is refused. */
 async function set(
   tx: Tx,
   id: string,
@@ -167,4 +169,5 @@ async function set(
     .update(whatsappCampaigns)
     .set({ ...values, updatedAt: new Date() })
     .where(eq(whatsappCampaigns.campaignId, id));
+  await touch(tx, id);
 }

@@ -44,7 +44,7 @@ export class CampaignReadyService {
     now: Date = new Date(),
   ): Promise<CampaignReadyDto> {
     return this.guarded('ready', workspaceId, async () => {
-      const [{ wa, template, rules, audience }, timeZone, admins] =
+      const [{ campaign, wa, template, rules, audience }, timeZone, admins] =
         await Promise.all([
           this.audience.load(this.db, workspaceId, id),
           loadWorkspaceTimezone(this.db, workspaceId),
@@ -59,7 +59,12 @@ export class CampaignReadyService {
             rules,
             people,
             timeZone,
-            when: { sendMode: wa.sendMode, startAt: wa.startAt },
+            // Once launched its time was fine: it may be past while Meta still
+            // reads the message, and it goes out by itself after that.
+            when:
+              campaign.status === 'draft'
+                ? { sendMode: wa.sendMode, startAt: wa.startAt }
+                : undefined,
           },
           now,
         ),

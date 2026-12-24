@@ -184,6 +184,8 @@ export class WhatsAppCampaignsService {
         approval,
         plannedPeople: wa.plannedPeople,
         startedAt: wa.lockedAt?.toISOString() ?? null,
+        isLeavingOutLate: wa.leaveOutLate,
+        isFirst: wa.goFirstAt !== null,
         messages: messages.map((m) => toMessage(m.message, m.template, ctx)),
       };
     });

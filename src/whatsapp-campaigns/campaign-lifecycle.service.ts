@@ -166,7 +166,10 @@ export class CampaignLifecycleService {
             launchedByUserId: userId,
             plannedPeople: people,
             quietOffUntil: choice.startNow && open > asked ? open : null,
-            leaveOutLate: choice.leaveOutLate ?? false,
+            // "Send now" keeps what was decided when it was scheduled.
+            leaveOutLate:
+              choice.leaveOutLate ??
+              (from === 'scheduled' && row.wa.leaveOutLate),
             ...(isApproval
               ? {
                   approval: 'approved' as const,

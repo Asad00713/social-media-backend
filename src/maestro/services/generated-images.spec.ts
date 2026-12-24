@@ -55,4 +55,16 @@ describe('generatedImageOf', () => {
       }),
     ).toMatchObject({ ok: false });
   });
+
+  it('keeps logoMissing on a success, so a reload can say the logo was skipped', () => {
+    expect(
+      generatedImageOf('generate_image', {
+        kind: 'generated_image',
+        ok: true,
+        image,
+        prompt: 'p',
+        logoMissing: true,
+      }),
+    ).toEqual({ prompt: 'p', ok: true, image, logoMissing: true });
+  });
 });

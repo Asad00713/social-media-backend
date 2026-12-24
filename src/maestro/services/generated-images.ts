@@ -21,6 +21,8 @@ export interface MaestroGeneratedImage {
     aspect: string;
   };
   message?: string;
+  /** A logo was asked for, but the brand kit has none. */
+  logoMissing?: true;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -52,6 +54,7 @@ export function generatedImageOf(
         model: str(i.model),
         aspect: str(i.aspect),
       },
+      ...(data.logoMissing === true ? { logoMissing: true as const } : {}),
     };
   }
   return {
