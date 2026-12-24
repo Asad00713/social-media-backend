@@ -104,7 +104,9 @@ export class CampaignNotifyService {
     private readonly recipients: RecipientsService,
   ) {}
 
-  async tell(campaignId: string, news: CampaignNews): Promise<void> {
+  /** Answers with who was told. */
+  async tell(campaignId: string, news: CampaignNews): Promise<string[]> {
+    const told: string[] = [];
     try {
       const [row] = await this.db
         .select({ campaign: campaigns, wa: whatsappCampaigns })
@@ -114,7 +116,7 @@ export class CampaignNotifyService {
           eq(whatsappCampaigns.campaignId, campaigns.id),
         )
         .where(eq(campaigns.id, campaignId));
-      if (!row) return;
+      if (!row) return told;
       const { workspaceId, name } = row.campaign;
       const { title, message, priority } = wordsOf(news);
       for (const userId of await this.whoFor(news, workspaceId, row.wa)) {
@@ -133,12 +135,14 @@ export class CampaignNotifyService {
             },
           },
         );
+        told.push(userId);
       }
     } catch (err) {
       this.logger.warn(
         `Notification "${news.kind}" of campaign ${campaignId} failed (${errName(err)})`,
       );
     }
+    return told;
   }
 
   private async whoFor(

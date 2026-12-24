@@ -53,10 +53,34 @@ export function outcomeOf(data: unknown): string {
   return parts.length ? parts.join(' ') : 'ok';
 }
 
+/** One picture a tool hands the MODEL (view_media), base64 encoded. */
+export interface ToolImage {
+  mediaType: 'image/jpeg' | 'image/png' | 'image/gif' | 'image/webp';
+  /** Base64 of the bytes. */
+  data: string;
+}
+
+/**
+ * A tool result that also carries pictures for the model to look at.
+ *
+ * `data` is the ordinary JSON result (what the chat, the logs and the
+ * persistence see); `images` go to the model ONLY, as image content blocks
+ * next to that JSON in the tool_result. They are never put in an AgentEvent,
+ * so no base64 ever reaches the SSE stream, the message metadata or a log.
+ */
+export class ToolResultWithImages {
+  constructor(
+    readonly data: unknown,
+    readonly images: readonly ToolImage[],
+  ) {}
+}
+
 /** What a tool produced: JSON text for the model, plus whether it failed. */
 export interface ToolOutcome {
   text: string;
   isError: boolean;
+  /** Pictures for the model, after the text (see ToolResultWithImages). */
+  images?: ToolImage[];
 }
 
 /**
@@ -75,15 +99,23 @@ export async function runTool(
   // the line that says whether a wrong answer came from a wrong question.
   toolLogger.debug(`${def.name} args=${JSON.stringify(args)}`);
   try {
+    const raw = await def.handler(args, ctx);
+    // Pictures ride beside the JSON, never inside it (redaction would walk
+    // megabytes of base64, and the JSON is what the chat and logs see).
+    const withImages = raw instanceof ToolResultWithImages ? raw : null;
     // Credentials are stripped BEFORE the card is stamped: the stamp carries
     // the model's own args, which the approval path re-runs unchanged.
     const data = stampPendingAction(
-      redactSecretsDeep(await def.handler(args, ctx)),
+      redactSecretsDeep(withImages ? withImages.data : raw),
       def.name,
       args,
     );
     toolLogger.debug(`${def.name} -> ${outcomeOf(data)}`);
-    return { text: JSON.stringify(data), isError: false };
+    return {
+      text: JSON.stringify(data),
+      isError: false,
+      ...(withImages?.images.length ? { images: [...withImages.images] } : {}),
+    };
   } catch (err) {
     toolLogger.warn(`${def.name} failed: ${String(err)}`);
     return {

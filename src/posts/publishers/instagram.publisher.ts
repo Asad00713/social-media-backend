@@ -11,8 +11,8 @@ import { MediaItem } from '../../drizzle/schema/posts.schema';
 import { InstagramJpegService } from '../../media/instagram-jpeg.service';
 import { SupportedPlatform } from '../../drizzle/schema/channels.schema';
 
-const INSTAGRAM_MAX_HASHTAGS = 30;
-const INSTAGRAM_MAX_MENTIONS = 20;
+export const INSTAGRAM_MAX_HASHTAGS = 30;
+export const INSTAGRAM_MAX_MENTIONS = 20;
 /** A `#tag` in any script - the composer's `hashtag-limits.ts` pattern. */
 const INSTAGRAM_HASHTAG = /(?<![\p{L}\p{N}_#])#[\p{L}\p{N}_]+/gu;
 /** An `@handle` - the composer's `platform-validation.ts` pattern. */
@@ -55,7 +55,9 @@ export class InstagramPublisher extends BasePublisher {
    * Cloudinary, goes out as a converted copy. Videos are left alone. One
    * picture at a time, so a carousel never holds ten decodes at once.
    */
-  private async withJpegPictures(mediaItems: MediaItem[]): Promise<MediaItem[]> {
+  private async withJpegPictures(
+    mediaItems: MediaItem[],
+  ): Promise<MediaItem[]> {
     const out: MediaItem[] = [];
     for (const item of mediaItems) {
       out.push(

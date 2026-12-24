@@ -48,6 +48,11 @@ const OUTBOUND_MEDIA_TYPE: Record<string, AgentMediaType> = {
   'image/png': 'image',
   'video/mp4': 'video',
   'video/3gpp': 'video',
+  // A file Maestro made (export_file) goes as a document. WhatsApp takes
+  // PDF and xlsx documents; a CSV (not on its list) falls back to its link.
+  'application/pdf': 'document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':
+    'document',
 };
 
 /** WhatsApp lets a typing indicator live 25 s; refresh a little before. */
@@ -61,8 +66,9 @@ export interface AgentReplier {
   sendText(text: string): Promise<void>;
   sendChoices(prompt: string, labels: string[]): Promise<void>;
   /**
-   * The turn's media (search results, a generated image ...) as real
-   * WhatsApp image/video messages with the title as caption -- up to
+   * The turn's media (search results, a generated image, an exported
+   * PDF/xlsx ...) as real WhatsApp image/video/document messages with the
+   * title as caption -- up to
    * WA_AGENT_MAX_MEDIA_PER_REPLY; the rest, and any that cannot be sent
    * (wrong type, too big, upload failed), as one message of links.
    */
@@ -336,6 +342,10 @@ export class WhatsAppAgentTransport {
           this.api.sendMedia(ctx.apiKey, ctx.to, mediaType, {
             id: mediaId,
             caption: item.title,
+            // A document shows its file name (report.xlsx), not "media".
+            ...(mediaType === 'document'
+              ? { filename: outboundFilename(item.url, mime) }
+              : {}),
           }),
         ),
       );
@@ -395,7 +405,15 @@ export class WhatsAppAgentTransport {
 /** A filename WhatsApp shows for an outbound file: the url's last segment. */
 function outboundFilename(url: string, mime: string): string {
   const ext =
-    mime === 'image/png' ? '.png' : mime.startsWith('video/') ? '.mp4' : '.jpg';
+    mime === 'image/png'
+      ? '.png'
+      : mime.startsWith('video/')
+        ? '.mp4'
+        : mime === 'application/pdf'
+          ? '.pdf'
+          : mime.includes('spreadsheetml')
+            ? '.xlsx'
+            : '.jpg';
   try {
     const last = decodeURIComponent(
       new URL(url).pathname.split('/').pop() ?? '',

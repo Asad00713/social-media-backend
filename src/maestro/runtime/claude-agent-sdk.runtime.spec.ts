@@ -1,6 +1,7 @@
 import {
   ClaudeAgentSdkRuntime,
   __setSdkLoaderForTests,
+  textBlocksOf,
 } from './claude-agent-sdk.runtime';
 import { withToolProgress } from './tool-progress';
 import type { AgentEvent, AgentRunInput } from '../maestro.types';
@@ -213,6 +214,51 @@ describe('ClaudeAgentSdkRuntime', () => {
       const result = events.find((e) => e.type === 'tool_result');
 
       expect(result).toMatchObject({ name: 'list_channels', isError: true });
+    });
+
+    it('keeps a view_media picture (base64) out of the event: text blocks only', async () => {
+      const b64 = Buffer.from('jpeg bytes').toString('base64');
+      scriptMessages([
+        assistantToolUse('call-1', 'view_media'),
+        {
+          type: 'user',
+          message: {
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: 'call-1',
+                content: [
+                  { type: 'text', text: '{"kind":"media_view","ok":true}' },
+                  {
+                    type: 'image',
+                    source: {
+                      type: 'base64',
+                      media_type: 'image/jpeg',
+                      data: b64,
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      ]);
+
+      const events = await collect();
+      const result = events.find((e) => e.type === 'tool_result');
+
+      expect(result).toMatchObject({
+        name: 'view_media',
+        output: [{ type: 'text', text: '{"kind":"media_view","ok":true}' }],
+      });
+      expect(JSON.stringify(events)).not.toContain(b64);
+    });
+
+    it('a bare-string result becomes one text block', () => {
+      expect(textBlocksOf('{"ok":true}')).toEqual([
+        { type: 'text', text: '{"ok":true}' },
+      ]);
+      expect(textBlocksOf(undefined)).toEqual([]);
     });
 
     // A result with no matching call is still a result: dropping the name is

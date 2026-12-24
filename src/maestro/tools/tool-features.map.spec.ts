@@ -13,6 +13,8 @@ function stubDeps() {
     unsplash: s,
     pexels: s,
     imageGeneration: s,
+    exportFile: s,
+    viewMedia: s,
     tavily: s,
     discord: s,
     slack: s,

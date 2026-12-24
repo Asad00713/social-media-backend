@@ -11,6 +11,7 @@ import type {
   AgentRunInput,
   AgentRuntime,
   QueuedUserMessage,
+  ToolResultContent,
   TurnMessageQueue,
 } from '../maestro.types';
 import { isQuestionOutput } from './queued-messages';
@@ -23,6 +24,24 @@ import {
 } from '../tools/build-mcp-server';
 
 type AgentSdk = typeof import('@anthropic-ai/claude-agent-sdk');
+
+/**
+ * The text blocks of a tool_result's content, as the event carries them.
+ * A bare string (the SDK may flatten a one-block result) becomes one block.
+ */
+export function textBlocksOf(content: unknown): ToolResultContent {
+  if (typeof content === 'string') return [{ type: 'text', text: content }];
+  if (!Array.isArray(content)) return [];
+  return content
+    .filter(
+      (b): b is { type: 'text'; text: string } =>
+        Boolean(b) &&
+        typeof b === 'object' &&
+        (b as { type?: unknown }).type === 'text' &&
+        typeof (b as { text?: unknown }).text === 'string',
+    )
+    .map((b) => ({ type: 'text' as const, text: b.text }));
+}
 
 let sdkPromise: Promise<AgentSdk> | null = null;
 
@@ -422,7 +441,10 @@ export class ClaudeAgentSdkRuntime implements AgentRuntime {
                     // used once, and a turn with many tool calls would
                     // otherwise grow a map it never releases.
                     name: toolNameById.get(id) ?? '',
-                    output: b.content,
+                    // Text blocks only: a view_media result also carries
+                    // the pictures (base64) for the model, which must never
+                    // reach the client stream, the metadata or a log.
+                    output: textBlocksOf((b as { content?: unknown }).content),
                     isError: Boolean(b.is_error),
                   };
                   toolNameById.delete(id);

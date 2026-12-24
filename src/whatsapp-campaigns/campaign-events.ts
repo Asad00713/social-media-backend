@@ -1,4 +1,4 @@
-import { sql } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import type { DbType } from '../drizzle/db';
 import { whatsappCampaignEvents } from '../drizzle/schema/whatsapp-campaigns.schema';
 import type { Tx } from './audience.queries';
@@ -27,13 +27,32 @@ export async function recordEvent(
   type: CampaignEventType,
   data: Record<string, unknown> = {},
   actorUserId: string | null = null,
+): Promise<string> {
+  const [row] = await db
+    .insert(whatsappCampaignEvents)
+    .values({
+      campaignId,
+      type,
+      data,
+      actorUserId,
+      // Not now(): two events of one transaction keep their order.
+      createdAt: sql`clock_timestamp()`,
+    })
+    .returning({ id: whatsappCampaignEvents.id });
+  return row.id;
+}
+
+/** Who got the notification about an event, by user id. */
+export async function noteTold(
+  db: DbType,
+  eventId: string,
+  userIds: string[],
 ): Promise<void> {
-  await db.insert(whatsappCampaignEvents).values({
-    campaignId,
-    type,
-    data,
-    actorUserId,
-    // Not now(): two events of one transaction keep their order.
-    createdAt: sql`clock_timestamp()`,
-  });
+  if (userIds.length === 0) return;
+  await db
+    .update(whatsappCampaignEvents)
+    .set({
+      data: sql`${whatsappCampaignEvents.data} || ${JSON.stringify({ told: userIds })}::jsonb`,
+    })
+    .where(eq(whatsappCampaignEvents.id, eventId));
 }

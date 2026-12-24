@@ -42,6 +42,12 @@ export interface ToolContext {
      * `typingStartedAt`).
      */
     startedAt?: string;
+    /**
+     * The citation number of every web source this turn's web_search calls
+     * returned, by URL: 1-based, continued across calls, and stable (a URL
+     * found twice keeps its first number). See web.tools.ts.
+     */
+    webCitations?: Map<string, number>;
   };
   /**
    * Streams a running tool's progress to the client as a `tool_progress`

@@ -95,7 +95,12 @@ export class ConversationListService {
          WHERE r.workspace_id = ${workspaceId}::uuid
            AND r.campaign_id = ${q.campaignId}::uuid
            AND r.thread_key IS NOT NULL
-           ${q.campaignReplied ? sql`AND r.replied_at IS NOT NULL` : sql``})`);
+           ${q.campaignReplied || q.campaignWaiting ? sql`AND r.replied_at IS NOT NULL` : sql``})`);
+      // The same people as the campaign report's "waiting" (`isReplyWaiting`).
+      if (q.campaignWaiting) {
+        where.push(sql`c.status = 'open' AND NOT c.last_from_me
+          AND c.reply_window_closes_at > ${now.toISOString()}::timestamptz`);
+      }
     }
     if (q.hideCampaigns === true) {
       // Ours was the last word, a campaign said it, and nothing is unread: a

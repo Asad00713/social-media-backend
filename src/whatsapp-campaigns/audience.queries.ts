@@ -342,7 +342,15 @@ export interface LimitUse {
   others: Record<string, number>;
   usedBefore: number;
   /** This workspace's campaigns among them. */
-  sharing: { campaignId: string; name: string; people: number }[];
+  sharing: LimitSharer[];
+}
+
+export interface LimitSharer {
+  campaignId: string;
+  name: string;
+  people: number;
+  /** Its people by the day they are expected to go. */
+  days: Record<string, number>;
 }
 
 /**
@@ -396,16 +404,23 @@ export async function loadLimitUse(
      ORDER BY start_at NULLS FIRST, day
   `);
   const others: Record<string, number> = {};
-  const sharing = new Map<string, LimitUse['sharing'][number]>();
+  const sharing = new Map<string, LimitSharer>();
   for (const r of res.rows) {
     const people = Number(r.people);
-    if (r.is_mine) {
-      const known = sharing.get(r.id);
-      if (known) known.people += people;
-      else sharing.set(r.id, { campaignId: r.id, name: r.name, people });
-    }
+    const sharer = sharing.get(r.id) ?? {
+      campaignId: r.id,
+      name: r.name,
+      people: 0,
+      days: {},
+    };
+    sharer.people += people;
+    if (r.is_mine) sharing.set(r.id, sharer);
+    const take = (day: string, n: number) => {
+      others[day] = (others[day] ?? 0) + n;
+      sharer.days[day] = (sharer.days[day] ?? 0) + n;
+    };
     if (r.day !== null) {
-      others[r.day] = (others[r.day] ?? 0) + people;
+      take(r.day, people);
       continue;
     }
     const { days } = planDays({
@@ -418,7 +433,7 @@ export async function loadLimitUse(
       usedBefore: 0,
       offerEnd: { on: null, at: null },
     });
-    for (const d of days) others[d.date] = (others[d.date] ?? 0) + d.people;
+    for (const d of days) take(d.date, d.people);
   }
   return {
     others,

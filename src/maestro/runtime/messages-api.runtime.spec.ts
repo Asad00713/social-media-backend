@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { MessagesApiRuntime } from './messages-api.runtime';
 import { withToolProgress } from './tool-progress';
 import { MAESTRO_API_RUNTIME_KEY_ENV } from '../auth/agent-auth';
+import { ToolResultWithImages } from '../tools/run-tool';
 import type {
   AgentEvent,
   AgentRunInput,
@@ -328,6 +329,57 @@ describe('MessagesApiRuntime', () => {
         tool_use_id: 't-1',
       });
       expect(String(blocks[0].content)).toContain('posts');
+    });
+
+    it('a tool that returns pictures: image blocks to the MODEL, text only in the event', async () => {
+      const b64 = Buffer.from('jpeg bytes').toString('base64');
+      const handler = jest
+        .fn<Promise<unknown>, unknown[]>()
+        .mockResolvedValue(
+          new ToolResultWithImages({ kind: 'media_view', ok: true }, [
+            { mediaType: 'image/jpeg', data: b64 },
+          ]),
+        );
+      mockStream
+        .mockReturnValueOnce(
+          scriptReply({
+            content: [
+              { type: 'tool_use', id: 't-1', name: 'view_media', input: {} },
+            ],
+          }),
+        )
+        .mockReturnValueOnce(
+          scriptReply({ content: [{ type: 'text', text: 'A red logo.' }] }),
+        );
+
+      const events = await collect(
+        input({ tools: [tool({ name: 'view_media', handler })] }),
+      );
+
+      const second = messagesOfCall(1);
+      const [result] = second[second.length - 1].content as Array<
+        Record<string, unknown>
+      >;
+      expect(result).toMatchObject({ type: 'tool_result', tool_use_id: 't-1' });
+      expect(result.content).toEqual([
+        {
+          type: 'text',
+          text: JSON.stringify({ kind: 'media_view', ok: true }),
+        },
+        {
+          type: 'image',
+          source: { type: 'base64', media_type: 'image/jpeg', data: b64 },
+        },
+      ]);
+      // The client stream never carries the base64.
+      const ev = events.find((e) => e.type === 'tool_result');
+      expect(ev && ev.type === 'tool_result' && ev.output).toEqual([
+        {
+          type: 'text',
+          text: JSON.stringify({ kind: 'media_view', ok: true }),
+        },
+      ]);
+      expect(JSON.stringify(events)).not.toContain(b64);
     });
 
     it('replays the assistant turn verbatim, thinking blocks included', async () => {

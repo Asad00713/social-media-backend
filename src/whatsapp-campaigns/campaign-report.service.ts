@@ -36,6 +36,7 @@ import {
   type ResultPerson,
   type ResultTab,
 } from './report.queries';
+import { loadPauseFacts, shareDays } from './report-facts.queries';
 import { perDayOf } from './run.queries';
 import type {
   CampaignReportDto,
@@ -48,6 +49,7 @@ const CSV_MAX = 10_000;
 const NOBODY: PeopleCounts & { repliesWaiting: number } = {
   total: 0,
   waiting: 0,
+  held: 0,
   reached: 0,
   delivered: 0,
   read: 0,
@@ -124,6 +126,20 @@ export class CampaignReportService {
       void this.refreshClicks(workspaceId, id, wa);
 
       const { repliesWaiting, ...people } = counts;
+      const today = localDateOf(now, timeZone);
+      const pauseReason = campaign.status === 'paused' ? wa.pauseReason : null;
+      const [shared, pauseFacts] = await Promise.all([
+        shareDays(this.db, {
+          workspaceId,
+          wabaId: wa.wabaId,
+          campaignId: id,
+          timeZone,
+          days,
+          today,
+          now,
+        }),
+        pauseReason ? loadPauseFacts(this.db, id) : Promise.resolve(null),
+      ]);
       const on = localDateOf(wa.lockedAt ?? now, timeZone);
       const usd = (['MARKETING', 'UTILITY'] as const).reduce(
         (sum, category) =>
@@ -140,19 +156,23 @@ export class CampaignReportService {
         startedAt: wa.lockedAt?.toISOString() ?? null,
         stoppedAt: wa.stoppedAt?.toISOString() ?? null,
         pause:
-          campaign.status === 'paused' && wa.pauseReason
+          pauseReason && pauseFacts
             ? {
-                reason: wa.pauseReason,
+                reason: pauseReason,
                 at: wa.pausedAt?.toISOString() ?? null,
-                until: wa.pauseUntil?.toISOString() ?? null,
+                until: wa.pauseUntil?.toISOString() ?? pauseFacts.until,
                 code: wa.pauseCode,
                 allowedAgainAt: wa.allowedAgainAt?.toISOString() ?? null,
+                nth: pauseFacts.nth,
+                firstStopAt: pauseFacts.firstStopAt,
+                earlierMessage: pauseFacts.earlierMessage,
               }
             : null,
         people,
         replies: { waiting: repliesWaiting, firstClosesAt: closesAt },
-        days,
-        today: localDateOf(now, timeZone),
+        days: shared.days,
+        sharing: shared.sharing,
+        today,
         nextAt: people.waiting > 0 ? nextAt : null,
         notDelivered: notDelivered(failed, now),
         readByHour: hours,
