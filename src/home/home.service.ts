@@ -87,6 +87,12 @@ export interface WeekOptions {
   weekStart?: WeekStartDay;
   /** IANA time zone. Absent: UTC, cut by each post's UTC date as ever. */
   tz?: string;
+  /**
+   * Keep only the channels this returns true for. Maestro passes a filter
+   * that drops Threads (and unknown platforms): Threads analytics never
+   * reach the model provider (Meta App Review). Absent: every channel.
+   */
+  channelFilter?: (platform: string) => boolean;
 }
 
 interface ActiveChannel {
@@ -134,7 +140,9 @@ export class HomeService {
     // spec). The fetch ends tomorrow so today's rows are included; pulseOf
     // and the per-channel filters below cut each view to its own days.
     const tomorrow = new Date(today.getTime() + DAY_MS);
-    const channels = await this.activeChannels(workspaceId);
+    const channels = (await this.activeChannels(workspaceId)).filter((c) =>
+      options.channelFilter ? options.channelFilter(c.platform) : true,
+    );
     const followers = await this.followerRows(
       channels,
       window.previousFrom,
@@ -226,10 +234,15 @@ export class HomeService {
     workspaceId: string,
     days: PulseRange,
     now = new Date(),
+    options: Pick<WeekOptions, 'channelFilter'> = {},
   ): Promise<HomePulseDto> {
     const today = utcToday(now);
     const window = windowOf(today, days);
-    const channels = (await this.activeChannels(workspaceId)).filter(isSocial);
+    const channels = (await this.activeChannels(workspaceId))
+      .filter(isSocial)
+      .filter((c) =>
+        options.channelFilter ? options.channelFilter(c.platform) : true,
+      );
     const followers = await this.followerRows(
       channels,
       window.previousFrom,

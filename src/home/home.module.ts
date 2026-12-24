@@ -10,5 +10,7 @@ import { HomeService } from './home.service';
   imports: [WorkspaceRoleModule, PostPerformanceModule],
   controllers: [HomeController],
   providers: [HomeService],
+  // Maestro's get_home tool.
+  exports: [HomeService],
 })
 export class HomeModule {}
