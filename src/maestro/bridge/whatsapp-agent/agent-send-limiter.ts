@@ -2,10 +2,26 @@ import { Logger } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import type { AgentCoordinationStore } from './agent-coordination.store';
 
+/** DI token of the one limiter MaestroModule builds (shared by every caller). */
+export const WA_AGENT_LIMITER = 'WA_AGENT_LIMITER';
+
 /** WhatsApp's per-agent limits, rolling 60 s (manual §6). */
 export const AGENT_SEND_LIMIT_PER_MIN = 12;
 export const AGENT_STATUS_LIMIT_PER_MIN = 12;
+/** Each media method (POST / GET / DELETE /media) has its OWN 12/min (§6). */
+export const AGENT_MEDIA_LIMIT_PER_MIN = 12;
 const WINDOW_MS = 60_000;
+
+/** One counter per media method, per agent (manual §6). */
+export type AgentMediaMethod = 'get' | 'post' | 'delete';
+
+/** The Redis window key of one bucket -- exported so specs can read it. */
+export function limiterKey(
+  bucket: 'messages' | 'statuses' | `media-${AgentMediaMethod}`,
+  agentKey: string,
+): string {
+  return `wa-agent-rate:${bucket}:${agentKey}`;
+}
 
 export interface AgentSendLimiterOptions {
   /** Longest a send waits for a slot before going anyway (WhatsApp then 429s). */
@@ -29,6 +45,10 @@ const defaultSleep = (ms: number) =>
  *   The window is shared through Redis, so two processes count together.
  * - **Statuses (read receipt / typing) never wait**: they are cosmetic, so one
  *   over the limit is simply skipped.
+ * - **Media calls** count in their own per-method window. `media()` waits for
+ *   a slot (an inbound file must be fetched to answer at all); `tryMedia()`
+ *   never waits (an outbound upload that would delay the reply is skipped
+ *   and the file goes as a link instead).
  *
  * Fail open on a Redis error: WhatsApp enforces the hard limit itself and the
  * transport backs off on 429, so an unreachable Redis costs at worst a retry,
@@ -60,7 +80,7 @@ export class AgentSendLimiter {
     const run = prev
       .catch(() => undefined)
       .then(async () => {
-        await this.waitForSlot(agentKey);
+        await this.waitForSlot(limiterKey('messages', agentKey));
         return fn();
       });
     const tail = run.catch(() => undefined);
@@ -72,11 +92,42 @@ export class AgentSendLimiter {
   }
 
   /** One status slot if free right now; false = skip this status. */
-  async tryStatus(agentKey: string): Promise<boolean> {
+  tryStatus(agentKey: string): Promise<boolean> {
+    return this.trySlot(
+      limiterKey('statuses', agentKey),
+      AGENT_STATUS_LIMIT_PER_MIN,
+    );
+  }
+
+  /**
+   * Run one media call (`GET /media/<id>`, `POST /media`, ...) once a slot of
+   * that method's window is free. Not serialised: media calls carry no order.
+   */
+  async media<T>(
+    agentKey: string,
+    method: AgentMediaMethod,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    await this.waitForSlot(
+      limiterKey(`media-${method}`, agentKey),
+      AGENT_MEDIA_LIMIT_PER_MIN,
+    );
+    return fn();
+  }
+
+  /** One media slot if free right now; false = do without this call. */
+  tryMedia(agentKey: string, method: AgentMediaMethod): Promise<boolean> {
+    return this.trySlot(
+      limiterKey(`media-${method}`, agentKey),
+      AGENT_MEDIA_LIMIT_PER_MIN,
+    );
+  }
+
+  private async trySlot(key: string, limit: number): Promise<boolean> {
     try {
       const wait = await this.store.takeSlot(
-        `wa-agent-rate:statuses:${agentKey}`,
-        AGENT_STATUS_LIMIT_PER_MIN,
+        key,
+        limit,
         WINDOW_MS,
         this.now(),
         randomUUID(),
@@ -87,14 +138,17 @@ export class AgentSendLimiter {
     }
   }
 
-  private async waitForSlot(agentKey: string): Promise<void> {
+  private async waitForSlot(
+    key: string,
+    limit: number = AGENT_SEND_LIMIT_PER_MIN,
+  ): Promise<void> {
     const started = this.now();
     for (;;) {
       let wait: number;
       try {
         wait = await this.store.takeSlot(
-          `wa-agent-rate:messages:${agentKey}`,
-          AGENT_SEND_LIMIT_PER_MIN,
+          key,
+          limit,
           WINDOW_MS,
           this.now(),
           randomUUID(),

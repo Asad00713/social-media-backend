@@ -3,15 +3,18 @@
  * Developer Manual v1 (25 Aug 2026). The whole beta surface is isolated here:
  * if WhatsApp changes an endpoint, a code or a limit, this is the one file.
  *
- * v1 uses three endpoints: GET /updates (long poll), POST /messages (text)
- * and POST /statuses (read receipt + typing). Media is not wired yet (v1 is
- * text only; see `whatsapp-agent.transport.ts`).
+ * Endpoints used: GET /updates (long poll), POST /messages (text and media),
+ * POST /statuses (read receipt + typing), GET /media/<id> (metadata) + its
+ * `url` (the bytes, same bearer) and POST /media (multipart upload, §4).
+ * Rate limiting is the caller's (`AgentSendLimiter`): this client only talks.
  *
  * The API key is a bearer secret. It is only ever placed in the
  * `Authorization` header and is never part of an error message, a log line or
  * a thrown value -- `AgentApiError` carries the status, the numeric code,
  * WhatsApp's `details` and `fbtrace_id`, nothing else.
  */
+
+import { createHash } from 'crypto';
 
 export const DEFAULT_AGENT_API_BASE = 'https://api.whatsapp.com/agent/v1';
 
@@ -130,6 +133,84 @@ export function readNextOffset(raw: string): string | null {
   return m && isInt64String(m[1]) ? m[1] : null;
 }
 
+/** The five media types a message can carry, both ways (§1, §2). */
+export type AgentMediaType =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'document'
+  | 'sticker';
+
+export const AGENT_MEDIA_TYPES: readonly AgentMediaType[] = [
+  'image',
+  'audio',
+  'video',
+  'document',
+  'sticker',
+];
+
+const MB = 1024 * 1024;
+
+/** WhatsApp's per-type size limits (§Quick reference, §4). */
+export const AGENT_MEDIA_MAX_BYTES: Record<AgentMediaType, number> = {
+  image: 5 * MB,
+  sticker: 500 * 1024,
+  audio: 16 * MB,
+  video: 16 * MB,
+  document: 16 * MB,
+};
+
+/** Caption cap on image / video / document (§1). */
+export const AGENT_CAPTION_MAX = 1024;
+
+/** GET /media/<id> (§4). */
+export interface AgentMediaMeta {
+  id: string;
+  url: string;
+  mimeType: string | null;
+  /** Hex digest of the stored bytes. */
+  sha256Hex: string | null;
+  fileSize: number | null;
+}
+
+export type AgentMediaErrorReason =
+  /** The bytes are over the cap for their type. */
+  | 'too_large'
+  /** The bytes do not hash to the digest WhatsApp sent. */
+  | 'sha_mismatch'
+  /** The media url is not a WhatsApp/Meta host: the key is never sent there. */
+  | 'host_refused';
+
+/** A download that arrived but must not be used. Carries no url or key. */
+export class AgentMediaError extends Error {
+  constructor(readonly reason: AgentMediaErrorReason) {
+    super(`WhatsApp agent media ${reason}`);
+    this.name = 'AgentMediaError';
+  }
+}
+
+/**
+ * Hosts the bearer key may be sent to for a media download: the manual's
+ * example url is `lookaside.fbsbx.com`; the rest are Meta's own CDNs. Any
+ * other host is refused, so a url in a response can never phish the key.
+ */
+const MEDIA_HOST_SUFFIXES = [
+  'fbsbx.com',
+  'whatsapp.com',
+  'whatsapp.net',
+  'facebook.com',
+  'fbcdn.net',
+];
+
+export function isAllowedMediaHost(url: URL): boolean {
+  if (url.protocol !== 'https:') return false;
+  const host = url.hostname.toLowerCase();
+  return MEDIA_HOST_SUFFIXES.some((s) => host === s || host.endsWith(`.${s}`));
+}
+
+/** Redirect hops a media download may follow, each re-checked. */
+const MAX_MEDIA_REDIRECTS = 3;
+
 export interface AgentApiOptions {
   baseUrl?: string;
   /** Extra time on top of a poll's own `timeout` before we give up reading. */
@@ -148,9 +229,14 @@ export class WhatsAppAgentApiClient {
   private readonly pollReadGraceMs: number;
   private readonly requestTimeoutMs: number;
   private readonly fetchImpl: typeof fetch;
+  private readonly mediaHostAllowed: (url: URL) => boolean;
 
   constructor(opts: AgentApiOptions = {}) {
     this.baseUrl = (opts.baseUrl || DEFAULT_AGENT_API_BASE).replace(/\/+$/, '');
+    // The API's own origin is always allowed (the fake server in specs).
+    const apiOrigin = new URL(this.baseUrl).origin;
+    this.mediaHostAllowed = (u) =>
+      u.origin === apiOrigin || isAllowedMediaHost(u);
     this.pollReadGraceMs = opts.pollReadGraceMs ?? 10_000;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 30_000;
     this.fetchImpl =
@@ -253,6 +339,177 @@ export class WhatsAppAgentApiClient {
     }
   }
 
+  /**
+   * POST /messages with a media object (§1). `caption` is dropped where
+   * WhatsApp has none (audio, sticker) and cut to 1024; `filename` is sent
+   * on a document only.
+   */
+  async sendMedia(
+    apiKey: string,
+    to: string,
+    type: AgentMediaType,
+    media: { id: string; caption?: string; filename?: string },
+  ): Promise<{ messageId: string | null }> {
+    const object: Record<string, string> = { id: media.id };
+    const caption = media.caption?.trim();
+    if (
+      caption &&
+      (type === 'image' || type === 'video' || type === 'document')
+    ) {
+      object.caption =
+        caption.length > AGENT_CAPTION_MAX
+          ? `${caption.slice(0, AGENT_CAPTION_MAX - 1)}…`
+          : caption;
+    }
+    if (media.filename && type === 'document') object.filename = media.filename;
+    const res = await this.request(
+      apiKey,
+      'POST',
+      '/messages',
+      { messaging_product: 'whatsapp', to, type, [type]: object },
+      this.requestTimeoutMs,
+    );
+    try {
+      const parsed = JSON.parse(res.body) as {
+        messages?: Array<{ id?: string }>;
+      };
+      return { messageId: parsed.messages?.[0]?.id ?? null };
+    } catch {
+      return { messageId: null };
+    }
+  }
+
+  /** GET /media/<id>: where the bytes are, their type, size and hex digest. */
+  async getMediaMeta(apiKey: string, mediaId: string): Promise<AgentMediaMeta> {
+    const res = await this.request(
+      apiKey,
+      'GET',
+      `/media/${encodeURIComponent(mediaId)}`,
+      undefined,
+      this.requestTimeoutMs,
+    );
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(res.body) as Record<string, unknown>;
+    } catch {
+      throw new AgentApiError('api', res.status, null, 'unparseable body');
+    }
+    if (typeof parsed.url !== 'string' || !parsed.url) {
+      throw new AgentApiError('api', res.status, null, 'media has no url');
+    }
+    return {
+      id: typeof parsed.id === 'string' ? parsed.id : mediaId,
+      url: parsed.url,
+      mimeType: typeof parsed.mime_type === 'string' ? parsed.mime_type : null,
+      sha256Hex: typeof parsed.sha256 === 'string' ? parsed.sha256 : null,
+      fileSize: typeof parsed.file_size === 'number' ? parsed.file_size : null,
+    };
+  }
+
+  /**
+   * Fetch a media `url` with the same bearer (§4 Download media). Streams
+   * with a hard cap (`maxBytes`, the per-type limit) and checks the bytes
+   * against WhatsApp's digest: the inbound Base64 one when given, else the
+   * hex one from GET /media. Only Meta hosts (or this client's own API host)
+   * ever see the key; every redirect hop is re-checked.
+   */
+  async downloadMedia(
+    apiKey: string,
+    url: string,
+    opts: {
+      maxBytes: number;
+      sha256Base64?: string | null;
+      sha256Hex?: string | null;
+    },
+  ): Promise<{ buffer: Buffer; contentType: string | null }> {
+    let current = url;
+    for (let hop = 0; hop <= MAX_MEDIA_REDIRECTS; hop++) {
+      let parsed: URL;
+      try {
+        parsed = new URL(current);
+      } catch {
+        throw new AgentMediaError('host_refused');
+      }
+      if (!this.mediaHostAllowed(parsed)) {
+        throw new AgentMediaError('host_refused');
+      }
+      const timeout = AbortSignal.timeout(this.requestTimeoutMs * 2);
+      let res: Response;
+      try {
+        res = await this.fetchImpl(parsed.href, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${apiKey}` },
+          redirect: 'manual',
+          signal: timeout,
+        });
+      } catch {
+        if (timeout.aborted) throw new AgentApiError('timeout', 0, null);
+        throw new AgentApiError('network', 0, null);
+      }
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get('location');
+        await res.body?.cancel().catch(() => undefined);
+        if (!location) throw new AgentApiError('api', res.status, null);
+        current = new URL(location, parsed).href;
+        continue;
+      }
+      if (res.status < 200 || res.status >= 300) {
+        const body = await res.text().catch(() => '');
+        throw parseError(res.status, body);
+      }
+      const declared = Number(res.headers.get('content-length'));
+      if (Number.isFinite(declared) && declared > opts.maxBytes) {
+        await res.body?.cancel().catch(() => undefined);
+        throw new AgentMediaError('too_large');
+      }
+      const buffer = await readCapped(res, opts.maxBytes);
+      const digest = createHash('sha256').update(buffer);
+      const raw = digest.digest();
+      if (opts.sha256Base64) {
+        if (raw.toString('base64') !== opts.sha256Base64.trim()) {
+          throw new AgentMediaError('sha_mismatch');
+        }
+      } else if (opts.sha256Hex) {
+        if (raw.toString('hex') !== opts.sha256Hex.trim().toLowerCase()) {
+          throw new AgentMediaError('sha_mismatch');
+        }
+      }
+      return { buffer, contentType: res.headers.get('content-type') };
+    }
+    throw new AgentApiError('api', 0, null, 'too many redirects');
+  }
+
+  /** POST /media, multipart (§4). Returns the id to send. */
+  async uploadMedia(
+    apiKey: string,
+    buffer: Buffer,
+    mimeType: string,
+    filename: string,
+  ): Promise<{ id: string }> {
+    const form = new FormData();
+    form.append('messaging_product', 'whatsapp');
+    form.append('type', mimeType);
+    form.append(
+      'file',
+      new Blob([new Uint8Array(buffer)], { type: mimeType }),
+      filename,
+    );
+    const res = await this.request(
+      apiKey,
+      'POST',
+      '/media',
+      form,
+      this.requestTimeoutMs * 2,
+    );
+    try {
+      const parsed = JSON.parse(res.body) as { id?: unknown };
+      if (typeof parsed.id === 'string' && parsed.id) return { id: parsed.id };
+    } catch {
+      // fall through
+    }
+    throw new AgentApiError('api', res.status, null, 'upload returned no id');
+  }
+
   /** POST /statuses: mark read, optionally with a typing indicator (§3). */
   async markRead(
     apiKey: string,
@@ -285,14 +542,22 @@ export class WhatsAppAgentApiClient {
     const signal = outer ? AbortSignal.any([outer, timeout]) : timeout;
     let res: Response;
     let body: string;
+    const isForm = json instanceof FormData;
     try {
       res = await this.fetchImpl(`${this.baseUrl}${path}`, {
         method,
         headers: {
           Authorization: `Bearer ${apiKey}`,
-          ...(json !== undefined ? { 'Content-Type': 'application/json' } : {}),
+          // A multipart body sets its own Content-Type (with the boundary).
+          ...(json !== undefined && !isForm
+            ? { 'Content-Type': 'application/json' }
+            : {}),
         },
-        ...(json !== undefined ? { body: JSON.stringify(json) } : {}),
+        ...(isForm
+          ? { body: json }
+          : json !== undefined
+            ? { body: JSON.stringify(json) }
+            : {}),
         signal,
       });
       body = await res.text();
@@ -307,6 +572,30 @@ export class WhatsAppAgentApiClient {
     }
     throw parseError(res.status, body);
   }
+}
+
+/** Read a response body, refusing past `maxBytes` (the stream is cancelled). */
+async function readCapped(res: Response, maxBytes: number): Promise<Buffer> {
+  if (!res.body) return Buffer.alloc(0);
+  const reader = res.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for (;;) {
+    let step: ReadableStreamReadResult<Uint8Array>;
+    try {
+      step = await reader.read();
+    } catch {
+      throw new AgentApiError('network', 0, null);
+    }
+    if (step.done) break;
+    total += step.value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      throw new AgentMediaError('too_large');
+    }
+    chunks.push(Buffer.from(step.value));
+  }
+  return Buffer.concat(chunks);
 }
 
 /** Map the error envelope (§5) to a typed error. Never echoes the request. */
