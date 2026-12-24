@@ -73,8 +73,15 @@ export interface ToolPolicy {
   /**
    * Server-built card text for an R2 action. When absent, the handler builds
    * its own card (legacy tools) via `confirmCard(...)`.
+   *
+   * May be async: it can read what the card must name (the recipient, the
+   * template) and re-check preconditions (an open reply window). Throwing
+   * refuses the action with that message and no card is shown.
    */
-  confirm?: (args: Record<string, unknown>, ctx: ToolContext) => ConfirmText;
+  confirm?: (
+    args: Record<string, unknown>,
+    ctx: ToolContext,
+  ) => ConfirmText | Promise<ConfirmText>;
   /**
    * The result carries content written by someone outside the workspace
    * (inbox messages, comments, web pages). Running it marks the turn tainted:
@@ -87,6 +94,14 @@ export interface ToolPolicy {
 export type ToolDefinitionPolicy =
   | ToolPolicy
   | ((args: Record<string, unknown>) => ToolPolicy);
+
+/**
+ * The moment a confirm card was raised, pinned by the SERVER into the card's
+ * stored arguments, so the approved run can tell what changed since (e.g. a
+ * teammate replying first). A value the model passes is dropped by the gate;
+ * a tool that wants it declares this key in its input schema.
+ */
+export const CARD_RAISED_AT = 'cardRaisedAt';
 
 /** Resolve the policy for one call. */
 export function policyFor(

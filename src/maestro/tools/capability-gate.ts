@@ -3,6 +3,7 @@ import type { AgentToolDefinition, ToolContext } from '../maestro.types';
 import type { WorkspaceAccessService } from '../../workspace-members/workspace-access.service';
 import { confirmCard, isConfirmCard, type ConfirmCard } from './confirm';
 import {
+  CARD_RAISED_AT,
   READ,
   READ_EXTERNAL,
   policyFor,
@@ -131,12 +132,18 @@ export interface GateDeps {
 
 const logger = new Logger('MaestroCapabilityGate');
 
-/** The model's arguments, minus any attempt to approve its own action. */
+/**
+ * The model's arguments, minus any attempt to approve its own action. The
+ * card time is the server's: kept only on the approved run, where it was
+ * read back from the card the server stamped.
+ */
 function withoutConfirmed(
   args: Record<string, unknown>,
+  approved: boolean,
 ): Record<string, unknown> {
   const rest = { ...args };
   delete rest.confirmed;
+  if (!approved) delete rest[CARD_RAISED_AT];
   return rest;
 }
 
@@ -232,7 +239,7 @@ export function gateTools(
             `${tool.name} is not available: it has no safety policy, so Maestro will not run it.`,
           );
         }
-        const args = withoutConfirmed(rawArgs);
+        const args = withoutConfirmed(rawArgs, ctx.approved === true);
         const policy = policyFor(declared, args);
 
         await assertAccess(deps, tool.name, policy, ctx);
@@ -254,12 +261,22 @@ export function gateTools(
             (policy.alwaysConfirm === true || deps.confirmBeforeSend);
           if (needsCard) {
             if (policy.confirm) {
-              const text = policy.confirm(args, ctx);
-              return decorateCard(
+              const text = await policy.confirm(args, ctx);
+              const card = decorateCard(
                 confirmCard(text.summary, text.yesLabel),
                 policy,
                 ctx,
-              );
+              ) as ConfirmCard;
+              // Stamped here rather than by runTool, so the stored args carry
+              // the server's card time (see CARD_RAISED_AT).
+              return {
+                ...card,
+                pendingAction: {
+                  tool: tool.name,
+                  args: { ...args, [CARD_RAISED_AT]: new Date().toISOString() },
+                  yesLabel: text.yesLabel,
+                },
+              };
             }
             // Only a legacy (TOOL_POLICY) handler may build its own card:
             // they all do when `confirmed` is unset, and assemble always

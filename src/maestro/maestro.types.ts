@@ -34,7 +34,15 @@ export interface ToolContext {
    * Per-turn state shared by every tool call of the turn. `tainted` flips
    * once a tool returns content written outside the workspace.
    */
-  turn?: { tainted: boolean };
+  turn?: {
+    tainted: boolean;
+    /**
+     * ISO time the turn started. A reply sent without a card treats a
+     * teammate's reply after it as "they replied first" (the composer's
+     * `typingStartedAt`).
+     */
+    startedAt?: string;
+  };
 }
 
 /**
@@ -46,7 +54,10 @@ export interface AgentToolDefinition {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
-  handler: (args: Record<string, unknown>, ctx: ToolContext) => Promise<unknown>;
+  handler: (
+    args: Record<string, unknown>,
+    ctx: ToolContext,
+  ) => Promise<unknown>;
   /**
    * How the tool is governed (risk tier, role, plan/launch gates). New tools
    * declare it here; older ones are classified in TOOL_POLICY
