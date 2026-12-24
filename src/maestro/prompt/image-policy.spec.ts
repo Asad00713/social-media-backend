@@ -37,3 +37,21 @@ describe('image generation policy', () => {
     expect(section).toContain('never schedule or publish on your own');
   });
 });
+
+describe('image batch policy', () => {
+  const prompt = STATIC_SYSTEM_PROMPT;
+
+  it('sends 2+ images to ONE generate_images call, variations as repeated prompts', () => {
+    expect(prompt).toContain(
+      'Two or more (up to 4) → ONE generate_images call',
+    );
+    expect(prompt).toContain('repeats the same prompt N times');
+    expect(prompt).toContain(
+      'Never call generate_image several times for a set',
+    );
+  });
+
+  it('asks simple vs branded once for the whole set', () => {
+    expect(prompt).toContain('ask this ONCE for the whole set');
+  });
+});

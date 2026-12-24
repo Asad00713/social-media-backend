@@ -63,3 +63,63 @@ export function generatedImageOf(
     message: str(data.message) || 'The image could not be made.',
   };
 }
+
+/** One image of a stored batch. `index` is 0-based. */
+export interface MaestroGeneratedBatchItem {
+  index: number;
+  prompt: string;
+  ok: boolean;
+  image?: NonNullable<MaestroGeneratedImage['image']>;
+  message?: string;
+  logoMissing?: true;
+}
+
+/** One generate_images call, as `maestroGeneratedImageBatches` stores it. */
+export interface MaestroGeneratedImageBatch {
+  items: MaestroGeneratedBatchItem[];
+}
+
+/**
+ * The entry to store for a generate_images result, or null when it is not
+ * one, or the batch never ran (refused before starting: nothing to draw,
+ * and the reply already says why).
+ */
+export function generatedImageBatchOf(
+  tool: string | undefined,
+  data: unknown,
+): MaestroGeneratedImageBatch | null {
+  if (tool !== 'generate_images' || !isRecord(data)) return null;
+  if (data.kind !== 'generated_images' || data.ok !== true) return null;
+  if (!Array.isArray(data.items)) return null;
+  const items: MaestroGeneratedBatchItem[] = [];
+  for (const raw of data.items as unknown[]) {
+    if (!isRecord(raw)) continue;
+    const index = num(raw.index);
+    const prompt = str(raw.prompt);
+    const image = isRecord(raw.image) ? raw.image : null;
+    if (raw.ok === true && image && str(image.url)) {
+      items.push({
+        index,
+        prompt,
+        ok: true,
+        image: {
+          url: str(image.url),
+          width: num(image.width),
+          height: num(image.height),
+          libraryItemId: str(image.libraryItemId),
+          model: str(image.model),
+          aspect: str(image.aspect),
+        },
+        ...(raw.logoMissing === true ? { logoMissing: true as const } : {}),
+      });
+    } else {
+      items.push({
+        index,
+        prompt,
+        ok: false,
+        message: str(raw.message) || 'The image could not be made.',
+      });
+    }
+  }
+  return items.length ? { items } : null;
+}

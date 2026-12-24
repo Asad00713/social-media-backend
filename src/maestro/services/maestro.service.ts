@@ -39,8 +39,10 @@ import { MaestroCollabServices } from '../tools/post-collab.shared';
 import { MaestroComposeDeps } from '../tools/compose.deps';
 import { postResultOf, type MaestroPostResult } from './post-results';
 import {
+  generatedImageBatchOf,
   generatedImageOf,
   type MaestroGeneratedImage,
+  type MaestroGeneratedImageBatch,
 } from './generated-images';
 import { MaestroChannelAdminServices } from '../tools/channel-admin.shared';
 import {
@@ -99,7 +101,9 @@ import type {
   MaestroAttachment,
   MaestroVoiceNote,
   ToolContext,
+  ToolProgressData,
 } from '../maestro.types';
+import { withToolProgress } from '../runtime/tool-progress';
 import {
   MAESTRO_IMAGE_MIME,
   MAESTRO_IMAGE_MAX_BYTES,
@@ -185,6 +189,11 @@ export type MaestroSseEvent =
       data: { tool: string; output: unknown; isError: boolean };
     }
   | { event: 'message_stream'; data: { token: string } }
+  /**
+   * A running tool's progress (generate_images: a full snapshot of every
+   * item on each status change). Live only; never stored.
+   */
+  | { event: 'tool_progress'; data: ToolProgressData }
   /**
    * The turn's assistant row has been opened; this is its id.
    *
@@ -585,6 +594,17 @@ export class MaestroService {
             url: generated.image.url,
             title: generated.prompt,
           });
+          continue;
+        }
+        // A batch: every image that was made goes out, in order (the bridge's
+        // own media cap sends the rest as links).
+        const batch = generatedImageBatchOf(ev.data.tool, data);
+        if (batch) {
+          for (const item of batch.items) {
+            if (item.ok && item.image) {
+              generatedMedia.push({ url: item.image.url, title: item.prompt });
+            }
+          }
           continue;
         }
         if (data.kind === 'question') {
@@ -1406,6 +1426,8 @@ export class MaestroService {
     const maestroPostResults: MaestroPostResult[] = [];
     // generate_image results, in order, so the pictures survive a reload.
     const maestroGeneratedImages: MaestroGeneratedImage[] = [];
+    // generate_images results, one entry per call, in order.
+    const maestroGeneratedImageBatches: MaestroGeneratedImageBatch[] = [];
     // Where this turn sent the user, if anywhere. Unlike refs this does NOT
     // accumulate: two navigations in one turn leave the user at the second,
     // so recording the first would point the record at a page they passed
@@ -1506,7 +1528,9 @@ export class MaestroService {
       turnId = turnRow.id;
       yield { event: 'message_start', data: { messageId: turnId } };
 
-      for await (const ev of runtime.run(input)) {
+      // Merged with the progress a running tool streams (generate_images);
+      // runtime-agnostic, so it works for both runtimes.
+      for await (const ev of withToolProgress(runtime.run(input), ctx)) {
         if (signal.aborted) break;
         switch (ev.type) {
           case 'thinking_delta':
@@ -1560,6 +1584,8 @@ export class MaestroService {
             if (postResult) maestroPostResults.push(postResult);
             const generated = generatedImageOf(ev.name, data);
             if (generated) maestroGeneratedImages.push(generated);
+            const batch = generatedImageBatchOf(ev.name, data);
+            if (batch) maestroGeneratedImageBatches.push(batch);
             if (data?.kind === 'media' && Array.isArray(data.items)) {
               maestroMedia = {
                 items: data.items,
@@ -1647,6 +1673,11 @@ export class MaestroService {
           case 'error':
             yield { event: 'error', data: { message: ev.message } };
             return;
+          // A running tool's progress, passed on as it is; not stored (the
+          // tool's final result is).
+          case 'tool_progress':
+            yield { event: 'tool_progress', data: ev.data };
+            break;
         }
       }
 
@@ -1679,7 +1710,9 @@ export class MaestroService {
 
       const hasRefs = maestroRefs.length > 0;
       const hasPostResults = maestroPostResults.length > 0;
-      const hasGeneratedImages = maestroGeneratedImages.length > 0;
+      const hasGeneratedImages =
+        maestroGeneratedImages.length > 0 ||
+        maestroGeneratedImageBatches.length > 0;
       const metadata =
         maestroMedia ||
         maestroQuestion ||
@@ -1702,7 +1735,12 @@ export class MaestroService {
               // The post card, which is drawn from the tool result alone.
               ...(hasPostResults ? { maestroPostResults } : {}),
               // The generated picture is drawn from the tool result alone too.
-              ...(hasGeneratedImages ? { maestroGeneratedImages } : {}),
+              ...(maestroGeneratedImages.length
+                ? { maestroGeneratedImages }
+                : {}),
+              ...(maestroGeneratedImageBatches.length
+                ? { maestroGeneratedImageBatches }
+                : {}),
             }
           : undefined;
 

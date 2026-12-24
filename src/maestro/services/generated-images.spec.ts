@@ -1,4 +1,4 @@
-import { generatedImageOf } from './generated-images';
+import { generatedImageBatchOf, generatedImageOf } from './generated-images';
 
 const image = {
   url: 'https://media.example.com/ai.png',
@@ -66,5 +66,47 @@ describe('generatedImageOf', () => {
         logoMissing: true,
       }),
     ).toEqual({ prompt: 'p', ok: true, image, logoMissing: true });
+  });
+});
+
+describe('generatedImageBatchOf', () => {
+  it('keeps every item field by field, failures included', () => {
+    expect(
+      generatedImageBatchOf('generate_images', {
+        kind: 'generated_images',
+        ok: true,
+        items: [
+          { index: 0, prompt: 'a', ok: true, image: { ...image, hidden: 'X' } },
+          { index: 1, prompt: 'b', ok: false, message: 'busy' },
+          { index: 2, prompt: 'c', ok: true, image, logoMissing: true },
+        ],
+      }),
+    ).toEqual({
+      items: [
+        { index: 0, prompt: 'a', ok: true, image },
+        { index: 1, prompt: 'b', ok: false, message: 'busy' },
+        { index: 2, prompt: 'c', ok: true, image, logoMissing: true },
+      ],
+    });
+  });
+
+  it.each([
+    [
+      'a refused batch',
+      'generate_images',
+      { kind: 'generated_images', ok: false, message: 'x', items: [] },
+    ],
+    [
+      'another tool',
+      'generate_image',
+      { kind: 'generated_images', ok: true, items: [] },
+    ],
+    [
+      'an empty batch',
+      'generate_images',
+      { kind: 'generated_images', ok: true, items: [] },
+    ],
+  ])('stores nothing for %s', (_l, tool, data) => {
+    expect(generatedImageBatchOf(tool, data)).toBeNull();
   });
 });

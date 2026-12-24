@@ -161,3 +161,9 @@ export interface OverlayText {
   subline?: string;
   cta?: string;
 }
+
+/** The most images one batch may ask for. */
+export const MAX_BATCH_IMAGES = 4;
+
+/** How many images of one batch are made at the same time. */
+export const IMAGE_BATCH_CONCURRENCY = 2;

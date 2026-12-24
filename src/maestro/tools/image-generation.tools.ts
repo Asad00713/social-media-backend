@@ -1,12 +1,18 @@
 import { z } from 'zod';
 import type { AgentToolDefinition } from '../maestro.types';
 import type { ToolPolicy } from './tool-policy';
-import type { ImageGenerationService } from '../../ai/image-generation/image-generation.service';
+import type {
+  BatchImageItem,
+  BatchItemStatus,
+  GeneratedImage,
+  ImageGenerationService,
+} from '../../ai/image-generation/image-generation.service';
 import {
   IMAGE_ASPECTS,
   IMAGE_QUALITIES,
   MAX_PROMPT_CHARS,
   MAX_REFERENCE_IMAGES,
+  MAX_BATCH_IMAGES,
   IMAGE_STYLES,
   OVERLAY_LIMITS,
   type ImageAspect,
@@ -27,7 +33,17 @@ import {
  */
 
 export interface ImageGenerationToolDeps {
-  images: Pick<ImageGenerationService, 'generate'>;
+  images: Pick<ImageGenerationService, 'generate' | 'generateBatch'>;
+}
+
+/** A made picture as a tool result carries it. */
+export interface GeneratedImageView {
+  url: string;
+  width: number;
+  height: number;
+  libraryItemId: string;
+  model: string;
+  aspect: ImageAspect;
 }
 
 /** What generate_image returns; the chat draws it, and it is stored for reload. */
@@ -35,19 +51,41 @@ export type GeneratedImageToolResult =
   | {
       kind: 'generated_image';
       ok: true;
-      image: {
-        url: string;
-        width: number;
-        height: number;
-        libraryItemId: string;
-        model: string;
-        aspect: ImageAspect;
-      };
+      image: GeneratedImageView;
       prompt: string;
       /** A logo was asked for, but the brand kit has none. */
       logoMissing?: true;
     }
   | { kind: 'generated_image'; ok: false; message: string; prompt: string };
+
+/** One image of a `tool_progress` snapshot. `index` is 0-based. */
+export interface ImageProgressItem {
+  index: number;
+  prompt: string;
+  status: 'queued' | 'generating' | 'done' | 'failed';
+  image?: GeneratedImageView;
+  message?: string;
+}
+
+/** One image of generate_images' result. `index` is 0-based. */
+export interface GeneratedImagesItem {
+  index: number;
+  prompt: string;
+  ok: boolean;
+  image?: GeneratedImageView;
+  message?: string;
+  logoMissing?: true;
+}
+
+/** What generate_images returns; stored for reload. */
+export type GeneratedImagesToolResult =
+  | { kind: 'generated_images'; ok: true; items: GeneratedImagesItem[] }
+  | {
+      kind: 'generated_images';
+      ok: false;
+      message: string;
+      items: [];
+    };
 
 const POLICY: ToolPolicy = { access: 'posts:draft', risk: 'R1' };
 
@@ -68,6 +106,111 @@ function overlayArg(value: unknown): OverlayText | undefined {
       : {}),
     ...(typeof v.cta === 'string' && v.cta.trim() ? { cta: v.cta } : {}),
   };
+}
+
+/** One image's settings: generate_image's input, and each generate_images item. */
+const IMAGE_ITEM_SHAPE = {
+  prompt: z
+    .string()
+    .min(1)
+    .max(MAX_PROMPT_CHARS)
+    .describe("The user's own words for the image, unedited."),
+  aspect: z
+    .enum(IMAGE_ASPECTS)
+    .optional()
+    .describe(
+      'Shape. Pick from the platform: Instagram feed portrait; story/reel/TikTok story; YouTube, LinkedIn, X landscape; otherwise square. Omit when nothing implies one.',
+    ),
+  quality: z
+    .enum(IMAGE_QUALITIES)
+    .optional()
+    .describe(
+      "Default 'auto' (the server picks). 'high' only when the user asks for the best quality or detail; 'standard' when they ask for fast or cheap.",
+    ),
+  referenceImages: z
+    .array(z.string().url().max(2048))
+    .max(MAX_REFERENCE_IMAGES)
+    .optional()
+    .describe(
+      'Up to 4 https URLs of pictures to work from: attachments in this chat or Library items. Mention them in the prompt as the user did ("put my product in a beach scene").',
+    ),
+  exactPrompt: z
+    .boolean()
+    .optional()
+    .describe(
+      'True ONLY when the user insists their exact wording be used as the prompt, unchanged.',
+    ),
+  style: z
+    .enum(IMAGE_STYLES)
+    .optional()
+    .describe(
+      "'simple' (default): a picture. 'branded': a professional post graphic with text on it.",
+    ),
+  overlayText: z
+    .object({
+      headline: z.string().min(1).max(OVERLAY_LIMITS.headline),
+      subline: z.string().max(OVERLAY_LIMITS.subline).optional(),
+      cta: z.string().max(OVERLAY_LIMITS.cta).optional(),
+    })
+    .optional()
+    .describe(
+      'Branded only: the exact text to print, as the user confirmed it. headline (short), optional subline (offer/details), optional cta (button text).',
+    ),
+  includeLogo: z
+    .boolean()
+    .optional()
+    .describe('Branded only: put the brand kit logo on it.'),
+};
+
+const PURPOSE = z
+  .string()
+  .max(100)
+  .optional()
+  .describe(
+    'What it is for, when known: "Instagram post", "story", "YouTube thumbnail", "LinkedIn post".',
+  );
+
+/** One image's settings from the model's arguments, defaults applied. */
+function itemFromArgs(args: Record<string, unknown>): BatchImageItem {
+  const prompt = textArg(args.prompt);
+  const aspect = (IMAGE_ASPECTS as readonly string[]).includes(
+    args.aspect as string,
+  )
+    ? (args.aspect as ImageAspect)
+    : undefined;
+  const quality = (IMAGE_QUALITIES as readonly string[]).includes(
+    args.quality as string,
+  )
+    ? (args.quality as ImageQuality)
+    : 'auto';
+  const referenceImageUrls = Array.isArray(args.referenceImages)
+    ? args.referenceImages
+        .filter((u): u is string => typeof u === 'string')
+        .map((u) => u.trim())
+        .filter(Boolean)
+    : [];
+  const branded = args.style === 'branded';
+  const overlayText = branded ? overlayArg(args.overlayText) : undefined;
+  return {
+    prompt,
+    ...(aspect ? { aspect } : {}),
+    quality,
+    ...(referenceImageUrls.length ? { referenceImageUrls } : {}),
+    exactPrompt: args.exactPrompt === true,
+    ...(branded
+      ? {
+          style: 'branded' as const,
+          ...(overlayText ? { overlayText } : {}),
+          includeLogo: args.includeLogo === true,
+        }
+      : {}),
+  };
+}
+
+/** The picture fields a result may carry, field by field: nothing else leaks. */
+function pictureOf(image: GeneratedImage): GeneratedImageView {
+  const { url, width, height, libraryItemId, model, aspect } = image;
+  return { url, width, height, libraryItemId, model, aspect };
 }
 
 export function createImageGenerationTools(
@@ -92,103 +235,19 @@ export function createImageGenerationTools(
         'when includeLogo is true. Use it only after the user chose a branded ' +
         'graphic and confirmed its text (see the system prompt).',
       inputSchema: {
-        prompt: z
-          .string()
-          .min(1)
-          .max(MAX_PROMPT_CHARS)
-          .describe("The user's own words for the image, unedited."),
-        purpose: z
-          .string()
-          .max(100)
-          .optional()
-          .describe(
-            'What it is for, when known: "Instagram post", "story", "YouTube thumbnail", "LinkedIn post".',
-          ),
-        aspect: z
-          .enum(IMAGE_ASPECTS)
-          .optional()
-          .describe(
-            'Shape. Pick from the platform: Instagram feed portrait; story/reel/TikTok story; YouTube, LinkedIn, X landscape; otherwise square. Omit when nothing implies one.',
-          ),
-        quality: z
-          .enum(IMAGE_QUALITIES)
-          .optional()
-          .describe(
-            "Default 'auto' (the server picks). 'high' only when the user asks for the best quality or detail; 'standard' when they ask for fast or cheap.",
-          ),
-        referenceImages: z
-          .array(z.string().url().max(2048))
-          .max(MAX_REFERENCE_IMAGES)
-          .optional()
-          .describe(
-            'Up to 4 https URLs of pictures to work from: attachments in this chat or Library items. Mention them in the prompt as the user did ("put my product in a beach scene").',
-          ),
-        exactPrompt: z
-          .boolean()
-          .optional()
-          .describe(
-            'True ONLY when the user insists their exact wording be used as the prompt, unchanged.',
-          ),
-        style: z
-          .enum(IMAGE_STYLES)
-          .optional()
-          .describe(
-            "'simple' (default): a picture. 'branded': a professional post graphic with text on it.",
-          ),
-        overlayText: z
-          .object({
-            headline: z.string().min(1).max(OVERLAY_LIMITS.headline),
-            subline: z.string().max(OVERLAY_LIMITS.subline).optional(),
-            cta: z.string().max(OVERLAY_LIMITS.cta).optional(),
-          })
-          .optional()
-          .describe(
-            'Branded only: the exact text to print, as the user confirmed it. headline (short), optional subline (offer/details), optional cta (button text).',
-          ),
-        includeLogo: z
-          .boolean()
-          .optional()
-          .describe('Branded only: put the brand kit logo on it.'),
+        ...IMAGE_ITEM_SHAPE,
+        purpose: PURPOSE,
       },
       policy: POLICY,
       handler: async (args, ctx): Promise<GeneratedImageToolResult> => {
-        const prompt = textArg(args.prompt);
-        const aspect = (IMAGE_ASPECTS as readonly string[]).includes(
-          args.aspect as string,
-        )
-          ? (args.aspect as ImageAspect)
-          : undefined;
-        const quality = (IMAGE_QUALITIES as readonly string[]).includes(
-          args.quality as string,
-        )
-          ? (args.quality as ImageQuality)
-          : 'auto';
-        const referenceImageUrls = Array.isArray(args.referenceImages)
-          ? args.referenceImages
-              .filter((u): u is string => typeof u === 'string')
-              .map((u) => u.trim())
-              .filter(Boolean)
-          : [];
+        const item = itemFromArgs(args);
+        const prompt = item.prompt;
         const purpose = textArg(args.purpose);
-        const branded = args.style === 'branded';
-        const overlayText = branded ? overlayArg(args.overlayText) : undefined;
-
         const result = await deps.images.generate({
           workspaceId: ctx.workspaceId,
           userId: ctx.userId,
-          prompt,
+          ...item,
           ...(purpose ? { purpose } : {}),
-          ...(aspect ? { aspect } : {}),
-          quality,
-          ...(referenceImageUrls.length ? { referenceImageUrls } : {}),
-          exactPrompt: args.exactPrompt === true,
-          ...(branded
-            ? {
-                style: 'branded' as const,
-                ...(overlayText ? { overlayText } : {}),
-                includeLogo: args.includeLogo === true,
-              }
-            : {}),
         });
 
         if (!result.ok) {
@@ -199,23 +258,94 @@ export function createImageGenerationTools(
             prompt,
           };
         }
-        // Field by field: nothing the service adds later can leak through.
-        const { url, width, height, libraryItemId, model } = result.image;
         return {
           kind: 'generated_image',
           ok: true,
-          image: {
-            url,
-            width,
-            height,
-            libraryItemId,
-            model,
-            aspect: result.image.aspect,
-          },
+          image: pictureOf(result.image),
           prompt,
           ...(result.logoMissing ? { logoMissing: true as const } : {}),
         };
       },
     },
+
+    {
+      name: 'generate_images',
+      description:
+        `Create ${MAX_BATCH_IMAGES} or fewer NEW pictures in one go (2 or more; ` +
+        'for one image use generate_image) and save each to the workspace Library. ' +
+        'One item per image, each with its own prompt and settings: "3 cover photos: ' +
+        'a lioness, a husky, a summit" is three items with three prompts; "4 ' +
+        'variations of X" is four items with the SAME prompt (the server makes each ' +
+        'take different).\n\n' +
+        "Same rules as generate_image: each prompt is the user's own words, unedited; " +
+        'never paste URLs (the chat shows a live grid). The whole batch must fit the ' +
+        "user's credits or nothing runs; if ok is false, relay the message.",
+      inputSchema: {
+        items: z
+          .array(z.object(IMAGE_ITEM_SHAPE))
+          .min(1)
+          .max(MAX_BATCH_IMAGES)
+          .describe('One entry per image, in the order the user listed them.'),
+        purpose: PURPOSE,
+      },
+      policy: POLICY,
+      handler: async (args, ctx): Promise<GeneratedImagesToolResult> => {
+        const items = Array.isArray(args.items)
+          ? args.items
+              .filter(
+                (i): i is Record<string, unknown> =>
+                  Boolean(i) && typeof i === 'object',
+              )
+              .map(itemFromArgs)
+          : [];
+        const purpose = textArg(args.purpose);
+        const result = await deps.images.generateBatch(
+          {
+            workspaceId: ctx.workspaceId,
+            userId: ctx.userId,
+            ...(purpose ? { purpose } : {}),
+            items,
+          },
+          // Live grid: a full snapshot on every status change. Absent on
+          // the approval path and the bridges, where nothing is drawn.
+          (snapshot) =>
+            ctx.emitProgress?.({
+              tool: 'generate_images',
+              items: snapshot.map(progressItemOf),
+            }),
+        );
+        if (!result.ok) {
+          return {
+            kind: 'generated_images',
+            ok: false,
+            message: result.message,
+            items: [],
+          };
+        }
+        return {
+          kind: 'generated_images',
+          ok: true,
+          items: result.items.map((item) => ({
+            index: item.index,
+            prompt: item.prompt,
+            ok: item.ok,
+            ...(item.image ? { image: pictureOf(item.image) } : {}),
+            ...(item.message ? { message: item.message } : {}),
+            ...(item.logoMissing ? { logoMissing: true as const } : {}),
+          })),
+        };
+      },
+    },
   ];
+}
+
+/** One item of a progress snapshot, field by field. */
+function progressItemOf(item: BatchItemStatus): ImageProgressItem {
+  return {
+    index: item.index,
+    prompt: item.prompt,
+    status: item.status,
+    ...(item.image ? { image: pictureOf(item.image) } : {}),
+    ...(item.message ? { message: item.message } : {}),
+  };
 }

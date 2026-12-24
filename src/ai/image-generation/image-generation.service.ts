@@ -5,7 +5,11 @@ import { StorageQuotaService } from '../../media-library/services/storage-quota.
 import { BrandKitService } from '../../brand-kit/brand-kit.service';
 import { fetchPublicMedia } from '../../common/net/public-fetch';
 import { toReferencePng } from '../../media/image-tools';
+import { WorkSlots } from '../../media/image-slots';
 import {
+  IMAGE_ASPECTS,
+  IMAGE_BATCH_CONCURRENCY,
+  MAX_BATCH_IMAGES,
   IMAGE_MODELS,
   IMAGE_OPERATIONS,
   IMAGE_SIZES,
@@ -93,6 +97,175 @@ const REFERENCE_MAX_BYTES = 20 * 1024 * 1024;
 const REFERENCE_TIMEOUT_MS = 20_000;
 /** The Library name column is varchar(255). */
 const NAME_MAX_CHARS = 200;
+
+/** One image of a batch: everything but the tenant and the shared purpose. */
+export type BatchImageItem = Omit<
+  GenerateImageInput,
+  'workspaceId' | 'userId' | 'purpose'
+>;
+
+export interface GenerateImageBatchInput {
+  workspaceId: string;
+  userId: string;
+  purpose?: string;
+  items: BatchImageItem[];
+}
+
+/** One item's live state, sent whole on every change. `index` is 0-based. */
+export interface BatchItemStatus {
+  index: number;
+  prompt: string;
+  status: 'queued' | 'generating' | 'done' | 'failed';
+  image?: GeneratedImage;
+  message?: string;
+}
+
+/** One item's outcome. `index` is 0-based, in the order asked. */
+export interface BatchItemResult {
+  index: number;
+  prompt: string;
+  ok: boolean;
+  image?: GeneratedImage;
+  message?: string;
+  logoMissing?: true;
+}
+
+/** Never carries an enhanced prompt. */
+export type ImageBatchResult =
+  | { ok: true; items: BatchItemResult[] }
+  | { ok: false; message: string };
+
+/**
+ * The credits a batch has to spare beyond what its items reserved. An auto
+ * item whose enhancer picked dev may take the extra from here; when there
+ * is not enough, it runs on klein, so no other item ever goes short.
+ */
+class BatchBudget {
+  constructor(private slack: number) {}
+
+  take(amount: number): boolean {
+    if (amount > this.slack) return false;
+    this.slack -= amount;
+    return true;
+  }
+
+  release(amount: number): void {
+    if (amount > 0) this.slack += amount;
+  }
+}
+
+/** A batch item's share of the batch's credits. */
+interface BatchSlot {
+  /** Credits set aside for this item; what it does not spend is released. */
+  held: number;
+  budget: BatchBudget;
+  variation?: { index: number; total: number };
+}
+
+/**
+ * The most an item can cost before its prompt is enhanced: dev at its
+ * aspect (or the dearest one when not chosen yet) when it can only run on
+ * dev, otherwise klein. A logo counts as a reference: it may be there.
+ */
+export function reservationFor(input: GenerateImageInput): number {
+  const refs =
+    new Set(input.referenceImageUrls ?? []).size +
+    (input.style === 'branded' && input.includeLogo === true ? 1 : 0);
+  if (!devOnly(input)) return imageGenerationCost('klein', 'square', refs);
+  if (input.aspect) return imageGenerationCost('dev', input.aspect, refs);
+  return Math.max(
+    ...IMAGE_ASPECTS.map((aspect) => imageGenerationCost('dev', aspect, refs)),
+  );
+}
+
+/**
+ * The model a batch item runs on, within its share: what it picked when the
+ * price fits what it holds, or what the batch can spare on top; otherwise
+ * klein for an auto pick. A dev-only item always fits (it reserved dev).
+ * Takes the price out of `held`, leaving the rest to be released.
+ */
+function batchModel(
+  input: GenerateImageInput,
+  picked: ImageModelKey,
+  aspect: ImageAspect,
+  referenceCount: number,
+  slot: BatchSlot,
+): ImageModelKey {
+  const cost = (m: ImageModelKey) =>
+    imageGenerationCost(m, aspect, referenceCount);
+  const fits = (m: ImageModelKey): boolean => {
+    const price = cost(m);
+    if (price <= slot.held) {
+      slot.held -= price;
+      return true;
+    }
+    if (slot.budget.take(price - slot.held)) {
+      slot.held = 0;
+      return true;
+    }
+    return false;
+  };
+  if (fits(picked)) return picked;
+  if (picked === 'dev' && !devOnly(input) && fits('klein')) return 'klein';
+  throw new GenerationRefusal(
+    'credits',
+    'Not enough AI credits left for this image.',
+  );
+}
+
+/**
+ * Variation k of n for an item whose prompt is asked for more than once, so
+ * the enhancer makes each take clearly different. Others: none.
+ */
+export function variationsOf(
+  inputs: Pick<GenerateImageInput, 'prompt'>[],
+): Array<{ index: number; total: number } | undefined> {
+  const key = (p: string | undefined) =>
+    (p ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+  const totals = new Map<string, number>();
+  for (const i of inputs)
+    totals.set(key(i.prompt), (totals.get(key(i.prompt)) ?? 0) + 1);
+  const seen = new Map<string, number>();
+  return inputs.map((i) => {
+    const k = key(i.prompt);
+    const total = totals.get(k) ?? 1;
+    if (total < 2) return undefined;
+    const index = (seen.get(k) ?? 0) + 1;
+    seen.set(k, index);
+    return { index, total };
+  });
+}
+
+/**
+ * "You have credits for N of M images…": N is how many of the batch's
+ * items, in order, the balance covers. A plan without AI keeps its own
+ * message.
+ */
+export function batchCreditsMessage(
+  check: {
+    tokensAvailable: number;
+    monthlyLimit: number;
+    limitedBy: 'monthly' | 'daily' | null;
+    message?: string;
+  },
+  reserved: number[],
+): string {
+  if (check.monthlyLimit === 0 && check.message) return check.message;
+  let left = Math.max(0, check.tokensAvailable);
+  let n = 0;
+  for (const price of reserved) {
+    if (price > left) break;
+    left -= price;
+    n += 1;
+  }
+  const total = reserved.reduce((sum, p) => sum + p, 0);
+  const m = reserved.length;
+  return `You have credits for ${n} of ${m} images${
+    check.limitedBy === 'daily' ? ' today' : ''
+  }: these need ${total} credits and ${Math.max(0, check.tokensAvailable)} are left. Ask for ${
+    n > 0 ? `${n} or fewer` : 'fewer'
+  } images, or add AI credits.`;
+}
 
 /** What the pipeline reads from the brand kit. */
 interface BrandKitRead {
@@ -241,35 +414,164 @@ export class ImageGenerationService {
     try {
       return { ok: true, ...(await this.run(input)) };
     } catch (err) {
-      if (err instanceof GenerationRefusal) {
-        return { ok: false, code: err.code, message: err.message };
-      }
-      if (err instanceof ImageProviderError) {
-        return { ok: false, code: 'provider', message: err.message };
-      }
-      if (err instanceof HttpException) {
-        // The credit refusals (403 not in plan, 400 daily cap / exhausted)
-        // and the Library's own (413 storage full, 415…) carry plain copy.
-        const status = err.getStatus();
-        return {
-          ok: false,
-          code: status === 413 ? 'storage' : 'failed',
-          message: httpMessage(err),
-        };
-      }
-      this.logger.error(
-        `Image generation failed: ${err instanceof Error ? err.name : 'Error'}`,
-      );
+      return this.failureOf(err);
+    }
+  }
+
+  /** Any failure of one image, as the result a user can be shown. */
+  private failureOf(
+    err: unknown,
+  ): Extract<ImageGenerationResult, { ok: false }> {
+    if (err instanceof GenerationRefusal) {
+      return { ok: false, code: err.code, message: err.message };
+    }
+    if (err instanceof ImageProviderError) {
+      return { ok: false, code: 'provider', message: err.message };
+    }
+    if (err instanceof HttpException) {
+      // The credit refusals (403 not in plan, 400 daily cap / exhausted)
+      // and the Library's own (413 storage full, 415…) carry plain copy.
+      const status = err.getStatus();
       return {
         ok: false,
-        code: 'failed',
-        message: 'The image could not be made. Try again in a moment.',
+        code: status === 413 ? 'storage' : 'failed',
+        message: httpMessage(err),
       };
     }
+    this.logger.error(
+      `Image generation failed: ${err instanceof Error ? err.name : 'Error'}`,
+    );
+    return {
+      ok: false,
+      code: 'failed',
+      message: 'The image could not be made. Try again in a moment.',
+    };
+  }
+
+  /**
+   * Several images in one go (at most MAX_BATCH_IMAGES), each with its own
+   * prompt and settings.
+   *
+   * All or nothing on credits: the whole batch is priced (each item at the
+   * most it can cost before its prompt is enhanced) and checked BEFORE any
+   * of it runs, so a batch never stops half-way for want of credits. Each
+   * image is still charged on its own, after it is saved, at what it
+   * really cost.
+   *
+   * Runs IMAGE_BATCH_CONCURRENCY at a time, first come first served; one
+   * failing image never stops the others. `onProgress` gets a full snapshot
+   * of every item on each status change (queued -> generating -> done or
+   * failed).
+   */
+  async generateBatch(
+    batch: GenerateImageBatchInput,
+    onProgress?: (items: BatchItemStatus[]) => void,
+  ): Promise<ImageBatchResult> {
+    const items = batch.items;
+    if (items.length === 0 || items.length > MAX_BATCH_IMAGES) {
+      return {
+        ok: false,
+        message: `Ask for between 1 and ${MAX_BATCH_IMAGES} images at a time.`,
+      };
+    }
+    if (!this.client.isConfigured()) {
+      return { ok: false, message: NOT_CONFIGURED_MESSAGE };
+    }
+
+    const inputs: GenerateImageInput[] = items.map((item) => ({
+      ...item,
+      workspaceId: batch.workspaceId,
+      userId: batch.userId,
+      ...(batch.purpose ? { purpose: batch.purpose } : {}),
+    }));
+    const reserved = inputs.map(reservationFor);
+    const total = reserved.reduce((sum, n) => sum + n, 0);
+    const check = await this.tokens.checkTokens(
+      batch.workspaceId,
+      IMAGE_OPERATIONS.klein,
+      total,
+    );
+    if (!check.hasAccess) {
+      return { ok: false, message: batchCreditsMessage(check, reserved) };
+    }
+    try {
+      await this.quota.assertCanStore(batch.workspaceId, 1);
+    } catch (err) {
+      return { ok: false, message: this.failureOf(err).message };
+    }
+
+    const budget = new BatchBudget(check.tokensAvailable - total);
+    const variations = variationsOf(inputs);
+    const status: BatchItemStatus[] = inputs.map((input, index) => ({
+      index,
+      prompt: input.prompt?.trim() ?? '',
+      status: 'queued',
+    }));
+    const emit = () => {
+      if (!onProgress) return;
+      try {
+        onProgress(status.map((s) => ({ ...s })));
+      } catch {
+        // A listener that throws must not fail the batch.
+      }
+    };
+    emit();
+
+    const slots = new WorkSlots(IMAGE_BATCH_CONCURRENCY);
+    const results = await Promise.all(
+      inputs.map((input, index) =>
+        slots.run(async (): Promise<BatchItemResult> => {
+          status[index] = { ...status[index], status: 'generating' };
+          emit();
+          const slot: BatchSlot = {
+            held: reserved[index],
+            budget,
+            variation: variations[index],
+          };
+          let outcome: ImageGenerationResult;
+          try {
+            outcome = { ok: true, ...(await this.run(input, slot)) };
+          } catch (err) {
+            outcome = this.failureOf(err);
+          }
+          // Whatever this item did not spend, a later one may.
+          budget.release(slot.held);
+          slot.held = 0;
+          const prompt = status[index].prompt;
+          if (outcome.ok) {
+            status[index] = {
+              index,
+              prompt,
+              status: 'done',
+              image: outcome.image,
+            };
+            emit();
+            return {
+              index,
+              prompt,
+              ok: true,
+              image: outcome.image,
+              ...(outcome.logoMissing ? { logoMissing: true as const } : {}),
+            };
+          }
+          status[index] = {
+            index,
+            prompt,
+            status: 'failed',
+            message: outcome.message,
+          };
+          emit();
+          return { index, prompt, ok: false, message: outcome.message };
+        }),
+      ),
+    );
+    return { ok: true, items: results };
   }
 
   private async run(
     input: GenerateImageInput,
+    /** Set inside a batch: its credits were checked for the whole batch. */
+    slot?: BatchSlot,
   ): Promise<{ image: GeneratedImage; logoMissing?: true }> {
     if (!this.client.isConfigured()) {
       throw new GenerationRefusal('not_configured', NOT_CONFIGURED_MESSAGE);
@@ -305,19 +607,22 @@ export class ImageGenerationService {
     }
 
     // Refuse before any paid call: the cheapest image this request can
-    // become must be affordable, and the Library must have room for it.
-    const floor = await this.tokens.checkTokens(
-      input.workspaceId,
-      IMAGE_OPERATIONS[floorModel(input)],
-      floorCost(input, urls.length + (logoUrl ? 1 : 0)),
-    );
-    if (!floor.hasAccess) {
-      throw new GenerationRefusal(
-        'credits',
-        floor.message ?? 'Not enough AI credits to make an image.',
+    // become must be affordable, and the Library must have room for it. A
+    // batch has already checked both for all of its images.
+    if (!slot) {
+      const floor = await this.tokens.checkTokens(
+        input.workspaceId,
+        IMAGE_OPERATIONS[floorModel(input)],
+        floorCost(input, urls.length + (logoUrl ? 1 : 0)),
       );
+      if (!floor.hasAccess) {
+        throw new GenerationRefusal(
+          'credits',
+          floor.message ?? 'Not enough AI credits to make an image.',
+        );
+      }
+      await this.quota.assertCanStore(input.workspaceId, 1);
     }
-    await this.quota.assertCanStore(input.workspaceId, 1);
 
     // The logo goes first, as input_image_0. One that will not load is
     // skipped and reported, never a failure: the graphic is still wanted.
@@ -331,15 +636,14 @@ export class ImageGenerationService {
       kit,
       overlay,
       logo: Boolean(logo),
+      variation: slot?.variation,
     });
     const aspect = plan.aspect;
     const size = IMAGE_SIZES[aspect];
-    const model = await this.affordableModel(
-      input,
-      chooseModel(input.quality, plan.model, input.style),
-      aspect,
-      references.length,
-    );
+    const picked = chooseModel(input.quality, plan.model, input.style);
+    const model = slot
+      ? batchModel(input, picked, aspect, references.length, slot)
+      : await this.affordableModel(input, picked, aspect, references.length);
     // Every line of the overlay is in the prompt verbatim, whatever the
     // enhancer wrote (or when it did not run).
     const modelPrompt = branded
@@ -445,6 +749,7 @@ export class ImageGenerationService {
       kit: BrandKitRead | null;
       overlay: OverlayText | null;
       logo: boolean;
+      variation?: { index: number; total: number };
     },
   ): Promise<EnhancedPrompt> {
     if (input.exactPrompt) {
@@ -466,6 +771,7 @@ export class ImageGenerationService {
       aspect: input.aspect,
       referenceCount,
       brandKit,
+      ...(extra.variation ? { variation: extra.variation } : {}),
       ...(input.style === 'branded'
         ? {
             style: 'branded' as const,
