@@ -2,6 +2,7 @@ import type { AgentToolDefinition } from '../maestro.types';
 import { FEATURE_MIN_PLAN } from '../../billing/plan/plan-features';
 import { assembleMaestroTools } from './assemble';
 import { TOOL_FEATURES } from './tool-features.map';
+import { policyFor, type ToolFeature } from './tool-policy';
 
 /** Every service stubbed: the factories only close over them. */
 function stubDeps() {
@@ -35,18 +36,50 @@ function stubDeps() {
     home: s,
     insights: s,
     reports: s,
+    compose: s,
+    inboxActions: s,
     account: s,
   };
 }
 
-function allToolNames(): string[] {
-  const tools: AgentToolDefinition[] = assembleMaestroTools(stubDeps(), {
+function allTools(): AgentToolDefinition[] {
+  return assembleMaestroTools(stubDeps(), {
     webSearchEnabled: true,
     canNavigate: true,
     // Slack is off at launch; build it here so its keys are checked too.
     slackEnabled: true,
   });
-  return tools.map((t) => t.name);
+}
+
+function allToolNames(): string[] {
+  return allTools().map((t) => t.name);
+}
+
+/** A tool's `action` enum values, when its schema has one. */
+function actionsOf(tool: AgentToolDefinition): unknown[] {
+  type Enumish = { options?: unknown; unwrap?: () => Enumish };
+  const raw = tool.inputSchema.action as Enumish | undefined;
+  const inner = typeof raw?.unwrap === 'function' ? raw.unwrap() : raw;
+  return Array.isArray(inner?.options) ? inner.options : [];
+}
+
+/**
+ * The features a call to this tool runs under, once per policy branch the
+ * test can reach: no args, then each `action`. Gates live either in
+ * TOOL_FEATURES (older tools) or inline on the policy (newer ones), and the
+ * gate enforces both, so both count.
+ */
+function featureSets(tool: AgentToolDefinition): ToolFeature[][] {
+  const table = TOOL_FEATURES[tool.name] ?? [];
+  if (!tool.policy) return [table];
+  const samples: Record<string, unknown>[] = [
+    {},
+    ...actionsOf(tool).map((action) => ({ action })),
+  ];
+  return samples.map((args) => [
+    ...table,
+    ...(policyFor(tool.policy!, args).features ?? []),
+  ]);
 }
 
 describe('TOOL_FEATURES', () => {
@@ -65,18 +98,26 @@ describe('TOOL_FEATURES', () => {
     }
   });
 
-  it('every inbox and channel-message tool needs inbox:use', () => {
-    const messaging = allToolNames().filter(
-      (n) =>
-        /conversation|inbox/.test(n) ||
-        /^(list|read|send|delete)_(discord|slack|telegram|whatsapp)_/.test(n),
+  it('every inbox and channel-message tool needs inbox:use, on every branch', () => {
+    const messaging = allTools().filter(
+      (t) =>
+        /conversation|inbox/.test(t.name) ||
+        /^(list|read|send|delete)_(discord|slack|telegram|whatsapp)_/.test(
+          t.name,
+        ),
     );
     expect(messaging.length).toBeGreaterThan(10);
-    for (const name of messaging) {
-      expect([name, TOOL_FEATURES[name]]).toEqual([
-        name,
-        expect.arrayContaining([{ plan: 'inbox:use' }]),
-      ]);
+    // The inbox action tools (inline policies) are in the set too.
+    expect(messaging.map((t) => t.name)).toEqual(
+      expect.arrayContaining(['inbox_reply', 'inbox_find', 'inbox_scheduled']),
+    );
+    for (const tool of messaging) {
+      for (const features of featureSets(tool)) {
+        expect([tool.name, features]).toEqual([
+          tool.name,
+          expect.arrayContaining([{ plan: 'inbox:use' }]),
+        ]);
+      }
     }
   });
 
@@ -97,8 +138,10 @@ describe('TOOL_FEATURES', () => {
   });
 
   it('telegram has no launch switch (it is live)', () => {
-    for (const name of allToolNames().filter((n) => n.includes('telegram'))) {
-      expect(TOOL_FEATURES[name].some((f) => 'launch' in f)).toBe(false);
+    for (const tool of allTools().filter((t) => t.name.includes('telegram'))) {
+      for (const features of featureSets(tool)) {
+        expect(features.some((f) => 'launch' in f)).toBe(false);
+      }
     }
   });
 });
