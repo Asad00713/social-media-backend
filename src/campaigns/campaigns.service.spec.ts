@@ -3,7 +3,10 @@ import { getTableName } from 'drizzle-orm';
 import { CampaignsService } from './campaigns.service';
 import type { ChannelDayContentJson } from '../drizzle/schema/campaigns.schema';
 import type { CampaignDay, CampaignSlotContent } from '../drizzle/schema/campaigns.schema';
-import type { CampaignScheduleJson } from '../drizzle/schema/campaigns.schema';
+import type {
+  CampaignScheduleBulkJson,
+  CampaignScheduleJson,
+} from '../drizzle/schema/campaigns.schema';
 
 // ==========================================================================
 // Pure-helper tests — no DB. These exercise isSlotFilled / computeMetrics /
@@ -245,7 +248,10 @@ describe('CampaignsService.computeNextRun', () => {
   // required for real (module-wired) construction.
   const service = new CampaignsService(undefined as never);
 
-  const bulkSchedule = (start: string, end: string): CampaignScheduleJson => ({
+  const bulkSchedule = (
+    start: string,
+    end: string,
+  ): CampaignScheduleBulkJson => ({
     type: 'bulk',
     startDate: start,
     endDate: end,

@@ -15,7 +15,12 @@ import { workspace } from './workspace.schema';
 // =============================================================================
 // Campaign Type / Status
 // =============================================================================
-export const CAMPAIGN_TYPES = ['bulk', 'drip', 'evergreen'] as const;
+export const CAMPAIGN_TYPES = [
+  'bulk',
+  'drip',
+  'evergreen',
+  'whatsapp',
+] as const;
 export type CampaignTypeDb = (typeof CAMPAIGN_TYPES)[number];
 
 export const CAMPAIGN_STATUSES = [
@@ -75,10 +80,30 @@ export interface CampaignScheduleEvergreenJson {
   loop: boolean;
 }
 
-export type CampaignScheduleJson =
+/**
+ * A WhatsApp campaign has no posting days: when it goes is in
+ * `whatsapp_campaigns`. Only the zone its times are read in is kept here.
+ */
+export interface CampaignScheduleWhatsAppJson {
+  type: 'whatsapp';
+  timezone: string;
+}
+
+/** The schedules made of posting days. */
+export type PostsScheduleJson =
   | CampaignScheduleBulkJson
   | CampaignScheduleDripJson
   | CampaignScheduleEvergreenJson;
+
+export type CampaignScheduleJson =
+  | PostsScheduleJson
+  | CampaignScheduleWhatsAppJson;
+
+export function isPostsSchedule(
+  schedule: CampaignScheduleJson,
+): schedule is PostsScheduleJson {
+  return schedule.type !== 'whatsapp';
+}
 
 // =============================================================================
 // Channel Day Content JSON — mirrors the frontend `ChannelDayContent` shape.

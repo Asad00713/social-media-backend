@@ -1,7 +1,6 @@
 import type {
-  Campaign,
-  CampaignScheduleJson,
   CampaignSlotContent,
+  PostsScheduleJson,
 } from '../../drizzle/schema/campaigns.schema';
 import { wallClockToUtc, zonedClock } from '../../planner/lib/workspace-time';
 
@@ -30,7 +29,7 @@ const ALL_DAYS = [0, 1, 2, 3, 4, 5, 6];
 const MON_TO_FRI = [1, 2, 3, 4, 5];
 
 /** How often a campaign fires, for the calendar bar's label. */
-export function cadenceOf(schedule: CampaignScheduleJson): Cadence {
+export function cadenceOf(schedule: PostsScheduleJson): Cadence {
   if (schedule.type === 'bulk') {
     return schedule.skipWeekends
       ? {
@@ -52,7 +51,7 @@ export function cadenceOf(schedule: CampaignScheduleJson): Cadence {
   return { kind: isMonToFri ? 'weekdays' : 'custom', weekdays, times };
 }
 
-function firstTimeOf(schedule: CampaignScheduleJson, date: string): string {
+function firstTimeOf(schedule: PostsScheduleJson, date: string): string {
   if (schedule.type === 'bulk') {
     return schedule.perDayTimes?.[date] ?? schedule.defaultTime;
   }
@@ -66,7 +65,7 @@ function firstTimeOf(schedule: CampaignScheduleJson, date: string): string {
  * different date for two workspaces.
  */
 export function computeSpan(input: {
-  campaign: Pick<Campaign, 'schedule'>;
+  campaign: { schedule: PostsScheduleJson };
   slots: SpanSlot[];
   skippedDates: Set<string>;
   workspaceTz: string;

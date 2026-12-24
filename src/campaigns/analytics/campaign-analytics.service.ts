@@ -1,11 +1,12 @@
 import { Inject, Injectable, NotFoundException } from '@nestjs/common';
-import { and, eq, inArray, isNotNull, ne } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, notInArray } from 'drizzle-orm';
 import type { DbType } from '../../drizzle/db';
 import { DRIZZLE } from '../../drizzle/drizzle.module';
 import {
   campaigns,
   campaignSlotContent,
-  type CampaignScheduleJson,
+  isPostsSchedule,
+  type PostsScheduleJson,
 } from '../../drizzle/schema/campaigns.schema';
 import { channelSyncState } from '../../drizzle/schema/channel-sync-state.schema';
 import { users } from '../../drizzle/schema/users.schema';
@@ -79,7 +80,7 @@ export interface CampaignAnalyticsDto {
   followers: { channelId: string; date: string; gained: number }[];
 }
 
-const endOf = (schedule: CampaignScheduleJson): string | null =>
+const endOf = (schedule: PostsScheduleJson): string | null =>
   schedule.type === 'evergreen' ? null : schedule.endDate;
 
 @Injectable()
@@ -112,7 +113,10 @@ export class CampaignAnalyticsService {
           eq(campaigns.workspaceId, workspaceId),
         ),
       );
-    if (!row) throw new NotFoundException('Campaign not found');
+    // A WhatsApp campaign has its own report.
+    if (!row || !isPostsSchedule(row.schedule)) {
+      throw new NotFoundException('Campaign not found');
+    }
 
     const [slots, social] = await Promise.all([
       this.db
@@ -127,7 +131,7 @@ export class CampaignAnalyticsService {
       this.channels.socialChannels(workspaceId),
     ]);
 
-    const { schedule } = row;
+    const schedule = row.schedule;
     const used = new Set(slots.map((s) => s.channelId));
     const mine = social.filter((c) => used.has(String(c.id)));
     const ids = mine.map((c) => c.id);
@@ -224,7 +228,7 @@ export class CampaignAnalyticsService {
       .where(
         and(
           eq(campaigns.workspaceId, workspaceId),
-          ne(campaigns.type, 'evergreen'),
+          notInArray(campaigns.type, ['evergreen', 'whatsapp']),
           eq(campaignSlotContent.slotStatus, 'published'),
           isNotNull(campaignSlotContent.postId),
         ),
@@ -233,9 +237,10 @@ export class CampaignAnalyticsService {
 
     const byCampaign = new Map<
       string,
-      { schedule: CampaignScheduleJson; slots: ResultSlot[] }
+      { schedule: PostsScheduleJson; slots: ResultSlot[] }
     >();
     for (const r of rows) {
+      if (!isPostsSchedule(r.schedule)) continue;
       const entry = byCampaign.get(r.campaignId) ?? {
         schedule: r.schedule,
         slots: [],
@@ -289,7 +294,7 @@ export class CampaignAnalyticsService {
   }
 
   private gainedIn(
-    schedule: CampaignScheduleJson,
+    schedule: PostsScheduleJson,
     channelIds: string[],
     followers: FollowerRow[],
     now: Date,
