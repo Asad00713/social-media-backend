@@ -120,6 +120,8 @@ const PROVIDER_ADAPTER_REGISTRATION = {
   ],
   controllers: [BillingController],
   exports: [
+    // Maestro's billing tool reads the overview and edits invoice details.
+    BillingOverviewService,
     CustomerService,
     SubscriptionService,
     WebhookService,

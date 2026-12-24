@@ -55,5 +55,7 @@ import { MarketingSyncService } from './sync/marketing-sync.service';
     MarketingSyncScheduler,
     MarketingEmailsService,
   ],
+  // Maestro's account tool reads and sets the marketing-email opt-in.
+  exports: [MarketingEmailsService],
 })
 export class MarketingModule {}

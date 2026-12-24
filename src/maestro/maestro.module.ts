@@ -40,6 +40,15 @@ import { BrandKitModule } from '../brand-kit/brand-kit.module';
 import { HomeModule } from '../home/home.module';
 import { FirstWeekModule } from '../first-week/first-week.module';
 import { InsightsModule } from '../insights/insights.module';
+// Workspace, team, notifications, account, billing, integrations and help
+// tools (parity phase 5). None of these modules imports Maestro's chain.
+import { NotificationsModule } from '../notifications/notifications.module';
+import { NotificationPreferencesModule } from '../notification-preferences/notification-preferences.module';
+import { MarketingModule } from '../marketing/marketing.module';
+import { CalendarSyncModule } from '../calendar-sync/calendar-sync.module';
+import { FeedbackModule } from '../feedback/feedback.module';
+import { EmailModule } from '../email/email.module';
+import { MaestroAccountToolServices } from './tools/account-tool-services';
 import { MaestroController } from './maestro.controller';
 import { MaestroLaunch, MaestroLaunchGuard } from './maestro-launch';
 import { MaestroService } from './services/maestro.service';
@@ -186,6 +195,13 @@ const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
     HomeModule,
     FirstWeekModule,
     InsightsModule,
+    // Parity phase 5.
+    NotificationsModule,
+    NotificationPreferencesModule,
+    MarketingModule,
+    CalendarSyncModule,
+    FeedbackModule,
+    EmailModule,
     BullModule.registerQueue({ name: QUEUES.MAESTRO_BRIDGE }),
   ],
   controllers: [MaestroController],
@@ -198,6 +214,8 @@ const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
     // Plan + launch gates for tools (SubscriptionLookupService from
     // BillingModule, WhatsAppLaunch from ChannelsModule).
     MaestroToolFeatures,
+    // The parity phase 5 tools' services, as one MaestroService dependency.
+    MaestroAccountToolServices,
     MentionSearchService,
     MaestroKeyService,
     StrandedTurnSweeperService,

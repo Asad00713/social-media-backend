@@ -54,6 +54,7 @@ function stubDeps() {
     home: s,
     insights: s,
     reports: s,
+    account: s,
   };
 }
 

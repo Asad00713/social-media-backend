@@ -32,6 +32,7 @@ import {
 } from '../runtime/runtime-selector';
 import { MaestroKeyService } from './maestro-key.service';
 import { assembleMaestroTools } from '../tools/assemble';
+import { MAESTRO_MODELS } from '../maestro-models';
 import { gateTools } from '../tools/capability-gate';
 import { MaestroToolFeatures } from '../tools/tool-features.service';
 import {
@@ -66,6 +67,8 @@ import { AudienceService } from '../../insights/audience/audience.service';
 import { ReportsService } from '../../insights/reports/reports.service';
 import { InsightsChannelsRepository } from '../../insights/insights-channels.repository';
 import { SubscriptionLookupService } from '../../billing/services/subscription-lookup.service';
+import { MaestroAccountToolServices } from '../tools/account-tool-services';
+import type { AccountToolDeps } from '../tools/assemble';
 import {
   resolveAgentAuth,
   MaestroAuthUnavailableError,
@@ -99,7 +102,7 @@ export const MAESTRO_ROLE_REFUSAL =
   "Your role can't use Maestro in this workspace.";
 
 const DEFAULT_MODEL = process.env.MAESTRO_MODEL || 'claude-haiku-4-5';
-const ALLOWED_MODELS = new Set(['claude-haiku-4-5', 'claude-sonnet-4-6']);
+const ALLOWED_MODELS = new Set<string>(MAESTRO_MODELS);
 const HISTORY_LIMIT = 20;
 /**
  * The agent meters REAL Anthropic tokens (a turn easily costs 1,000+). We bill
@@ -314,6 +317,9 @@ export class MaestroService {
     private readonly reports: ReportsService,
     private readonly insightsChannels: InsightsChannelsRepository,
     private readonly subscriptions: SubscriptionLookupService,
+    // Parity phase 5: workspace, team, notifications, account, billing,
+    // integrations, Maestro settings, help.
+    private readonly accountTools: MaestroAccountToolServices,
     // Optional so specs that build the service by hand keep compiling; in the
     // app it is always provided (MaestroModule), and without it no plan or
     // launch gate would be checked.
@@ -708,6 +714,7 @@ export class MaestroService {
             plan: this.subscriptions,
           },
           reports: { reports: this.reports },
+          account: this.accountToolDeps(),
         },
         {
           webSearchEnabled: opts.webSearchEnabled,
@@ -723,6 +730,63 @@ export class MaestroService {
         confirmBeforeSend: opts.confirmBeforeSend,
       },
     );
+  }
+
+  /**
+   * The parity phase 5 tools' deps: the injected services, plus this
+   * service's own key, tone and usage methods for maestro_settings (they
+   * carry the same access checks as the REST routes that call them).
+   */
+  private accountToolDeps(): AccountToolDeps {
+    const s = this.accountTools;
+    return {
+      workspace: {
+        workspaces: this.workspaceService,
+        myWorkspaces: s.myWorkspaces,
+      },
+      team: { members: s.members, inviteLinks: s.inviteLinks },
+      notifications: {
+        notifications: s.notifications,
+        gateway: s.notificationsGateway,
+        preferences: s.notificationPreferences,
+        pause: s.notificationPause,
+        routes: s.notificationRoutes,
+      },
+      account: {
+        users: this.usersService,
+        preferences: s.userPreferences,
+        marketing: s.marketing,
+        r2: this.r2,
+      },
+      billing: {
+        overview: s.billingOverview,
+        plans: s.planChange,
+        subscription: s.subscription,
+        addons: s.addons,
+        usage: s.usage,
+      },
+      integrations: {
+        channels: this.channels,
+        disconnects: s.disconnects,
+        calendars: s.calendars,
+      },
+      maestroSettings: {
+        getTone: (userId) => this.getTone(userId),
+        setTone: (userId, tone) => this.setTone(userId, tone),
+        getUsage: (workspaceId) => this.getUsage(workspaceId),
+        getKeyStatus: (userId, workspaceId) =>
+          this.getKeyStatus(userId, workspaceId),
+        removeKey: (userId, workspaceId) =>
+          this.removeOwnKey(userId, workspaceId),
+        listBridges: (userId) => s.bridges.listLinks(userId),
+        disconnectWhatsAppAgent: (userId) => s.whatsappAgent.disconnect(userId),
+      },
+      help: {
+        feedback: s.feedback,
+        users: this.usersService,
+        supportEmail: s.links?.supportEmail() ?? 'support@schedura.ai',
+      },
+    };
   }
 
   /**
