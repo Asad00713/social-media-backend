@@ -4,6 +4,7 @@ import {
   ForbiddenException,
   BadRequestException,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import type { MaestroTone } from '../../drizzle/schema/users.schema';
 import { UsersService } from '../../users/users.service';
@@ -32,6 +33,7 @@ import {
 import { MaestroKeyService } from './maestro-key.service';
 import { assembleMaestroTools } from '../tools/assemble';
 import { gateTools } from '../tools/capability-gate';
+import { MaestroToolFeatures } from '../tools/tool-features.service';
 import {
   NO_LONGER_MEMBER_MESSAGE,
   WorkspaceAccessService,
@@ -283,6 +285,10 @@ export class MaestroService {
     private readonly drips: DripService,
     private readonly roles: WorkspaceRoleService,
     private readonly access: WorkspaceAccessService,
+    // Optional so specs that build the service by hand keep compiling; in the
+    // app it is always provided (MaestroModule), and without it no plan or
+    // launch gate would be checked.
+    @Optional() private readonly toolFeatures?: MaestroToolFeatures,
   ) {}
 
   /**
@@ -657,6 +663,7 @@ export class MaestroService {
       // action shows a card unless the SERVER released it (ctx.approved).
       {
         access: this.access,
+        features: this.toolFeatures,
         confirmBeforeSend: opts.confirmBeforeSend,
       },
     );

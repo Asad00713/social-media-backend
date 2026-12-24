@@ -10,6 +10,7 @@ import {
   type ToolPolicy,
 } from './tool-policy';
 import type { ToolFeatureChecker } from './tool-features.types';
+import { TOOL_FEATURES } from './tool-features.map';
 
 /** Any member may run it; it acts only on the caller's own account. */
 const SELF: ToolPolicy = { access: 'self', risk: 'R0' };
@@ -236,8 +237,14 @@ export function gateTools(
 
         await assertAccess(deps, tool.name, policy, ctx);
 
-        if (policy.features?.length && deps.features) {
-          const refusal = await deps.features.check(policy.features, ctx);
+        // Inline features plus the table for the older tools, so a gate
+        // declared in either place is enforced.
+        const features = [
+          ...(policy.features ?? []),
+          ...(TOOL_FEATURES[tool.name] ?? []),
+        ];
+        if (features.length && deps.features) {
+          const refusal = await deps.features.check(features, ctx);
           if (refusal) throw new Error(refusal);
         }
 

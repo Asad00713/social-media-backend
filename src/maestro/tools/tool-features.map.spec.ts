@@ -33,9 +33,10 @@ function stubDeps() {
 
 function allToolNames(): string[] {
   const tools: AgentToolDefinition[] = assembleMaestroTools(stubDeps(), {
-    confirmBeforeSend: true,
     webSearchEnabled: true,
     canNavigate: true,
+    // Slack is off at launch; build it here so its keys are checked too.
+    slackEnabled: true,
   });
   return tools.map((t) => t.name);
 }
