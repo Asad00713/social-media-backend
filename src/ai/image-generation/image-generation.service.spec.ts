@@ -327,7 +327,44 @@ describe('ImageGenerationService: credits', () => {
     });
     expect(h.charges[0].tokensUsed).toBe(
       IMAGE_GENERATION_COSTS.dev.base +
+        4 * IMAGE_GENERATION_COSTS.dev.perTile +
         2 * IMAGE_GENERATION_COSTS.dev.perReference,
+    );
+  });
+
+  it('a non-square dev image is charged its 6 tiles', async () => {
+    const h = harness({ enhanced: { model: 'dev', aspect: 'portrait' } });
+    await h.service.generate(base);
+    expect(h.charges[0]).toMatchObject({
+      operation: 'image_generation_dev',
+      tokensUsed: 1296,
+      tokensRequired: 1296,
+    });
+  });
+
+  it('the pre-enhancer check asks for the cheapest the request can become', async () => {
+    const auto = harness();
+    await auto.service.generate({ ...base, aspect: 'story' });
+    expect(auto.tokens.checkTokens).toHaveBeenCalledWith(
+      'ws-1',
+      'image_generation_klein',
+      300,
+    );
+
+    const high = harness({ enhanced: { model: 'dev' } });
+    await high.service.generate({ ...base, quality: 'high', aspect: 'story' });
+    expect(high.tokens.checkTokens).toHaveBeenCalledWith(
+      'ws-1',
+      'image_generation_dev',
+      1296,
+    );
+
+    const highNoAspect = harness({ enhanced: { model: 'dev' } });
+    await highNoAspect.service.generate({ ...base, quality: 'high' });
+    expect(highNoAspect.tokens.checkTokens).toHaveBeenCalledWith(
+      'ws-1',
+      'image_generation_dev',
+      870,
     );
   });
 

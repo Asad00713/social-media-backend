@@ -45,7 +45,7 @@ const METERED_OPERATIONS: ReadonlyArray<{
   {
     operation: 'image_generation_dev',
     worstCaseDollars: 0.047,
-    why: 'FLUX.2 dev, 4 output tiles x 28 steps x $0.00041, + the enhancer',
+    why: 'FLUX.2 dev, square: 4 output tiles x 28 steps x $0.00041, + the enhancer (6-tile sizes: image-generation.constants.spec)',
   },
 ];
 

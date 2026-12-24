@@ -118,6 +118,26 @@ export function chooseModel(
   return enhancerPick;
 }
 
+/** The model a request can at cheapest run on: 'high' is dev, else klein. */
+function floorModel(quality: ImageQuality | undefined): ImageModelKey {
+  return quality === 'high' ? 'dev' : 'klein';
+}
+
+/**
+ * The least this request can cost, known before the enhancer runs. For a
+ * forced dev with no aspect yet, square: the cheapest dev size.
+ */
+export function floorCost(
+  input: Pick<GenerateImageInput, 'quality' | 'aspect'>,
+  referenceCount: number,
+): number {
+  return imageGenerationCost(
+    floorModel(input.quality),
+    input.aspect ?? 'square',
+    referenceCount,
+  );
+}
+
 /**
  * Image generation, for anything that needs a picture made: Maestro's
  * generate_image today, composer image generation and video stills later.
@@ -212,12 +232,12 @@ export class ImageGenerationService {
       );
     }
 
-    // Refuse before any paid call: the cheapest image must be affordable,
-    // and the Library must have room for it.
+    // Refuse before any paid call: the cheapest image this request can
+    // become must be affordable, and the Library must have room for it.
     const floor = await this.tokens.checkTokens(
       input.workspaceId,
-      IMAGE_OPERATIONS.klein,
-      imageGenerationCost('klein', urls.length),
+      IMAGE_OPERATIONS[floorModel(input.quality)],
+      floorCost(input, urls.length),
     );
     if (!floor.hasAccess) {
       throw new GenerationRefusal(
@@ -232,7 +252,7 @@ export class ImageGenerationService {
     const model = chooseModel(input.quality, plan.model);
     const aspect = plan.aspect;
     const size = IMAGE_SIZES[aspect];
-    const cost = imageGenerationCost(model, references.length);
+    const cost = imageGenerationCost(model, aspect, references.length);
 
     // BYOK workspaces are billed too: a Maestro BYOK key pays for the agent's
     // Anthropic tokens only. Workers AI (and the enhancer) run on OUR

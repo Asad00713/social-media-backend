@@ -18,7 +18,18 @@ describe('GET /ai/costs', () => {
         write_channels: { base: 5, perChannel: 3 },
         fit_channels: { base: 3, perChannel: 3 },
       },
+      imageGeneration: {
+        klein: { base: 300, perTile: 0, perReference: 10 },
+        dev: { base: 18, perTile: 213, perReference: 110 },
+        tiles: { square: 4, portrait: 6, landscape: 6, story: 6 },
+        tilePx: 512,
+      },
     });
+  });
+
+  it('hands out a copy of the image prices too', () => {
+    controller.costs().imageGeneration.dev.perTile = 0;
+    expect(controller.costs().imageGeneration.dev.perTile).toBe(213);
   });
 
   it('reads the constants, so a price change needs no second edit', () => {

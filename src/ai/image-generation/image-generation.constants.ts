@@ -88,34 +88,54 @@ export const IMAGE_OPERATIONS: Record<ImageModelKey, string> = {
   dev: 'image_generation_dev',
 };
 
+/** Workers AI bills FLUX.2 dev per 512x512 tile. */
+export const BILLING_TILE_PX = 512;
+
 /**
- * Credits per image: a base plus a per-reference-image amount, priced at the
- * same ~$0.000054 per credit as every other operation (ai-token.service.ts).
- * The hidden prompt enhancer (one Haiku 5.5 call, ~$0.001) is in the base.
+ * The 512x512 tiles an output is billed as, rounded UP per side:
+ * ceil(width/512) x ceil(height/512). Cloudflare does not say whether it
+ * counts tiles by area or per side, so we price the larger reading and a
+ * non-square image can never be under-charged: square 4, the others 6.
+ */
+export function billedTiles(aspect: ImageAspect): number {
+  const { width, height } = IMAGE_SIZES[aspect];
+  return (
+    Math.ceil(width / BILLING_TILE_PX) * Math.ceil(height / BILLING_TILE_PX)
+  );
+}
+
+/**
+ * Credits per image: base + perTile x billed output tiles + perReference x
+ * reference images, priced at the same ~$0.000054 per credit as every other
+ * operation (ai-token.service.ts). The hidden prompt enhancer (one Haiku 5.5
+ * call, ~$0.001 -> ~18 credits) is in the base.
  *
  * Workers AI pricing (developers.cloudflare.com/workers-ai/platform/pricing):
  *  - klein 9B: $0.015 for the first MP (1024x1024), $0.002 per input image
- *    MP. Every size above is <= 1 MP: $0.015 + $0.001 enhancer = $0.016
- *    -> 300 credits. A reference (<= 511x511, ~0.26 MP) is ~$0.0005 -> 10.
+ *    MP. Every size above is <= 1 MP, so the size does not move the price:
+ *    $0.015 + $0.001 enhancer = $0.016 -> 300 credits flat (perTile 0). A
+ *    reference (<= 511x511, ~0.26 MP) is ~$0.0005 -> 10.
  *  - dev: $0.00041 per OUTPUT 512x512 tile per step and $0.00021 per INPUT
- *    tile per step. At 1024x1024 (4 tiles) and 28 steps: $0.0459 + $0.001
- *    enhancer = $0.047 -> 870 credits. A reference (one input tile) at 28
- *    steps is $0.0059 -> 110.
+ *    tile per step. One output tile at 28 steps is $0.01148 -> 213 credits;
+ *    square (4 tiles) 18 + 852 = 870, portrait/landscape/story (6 tiles)
+ *    18 + 1278 = 1296. A reference (one input tile) at 28 steps is $0.0059
+ *    -> 110.
  */
 export const IMAGE_GENERATION_COSTS: Record<
   ImageModelKey,
-  { base: number; perReference: number }
+  { base: number; perTile: number; perReference: number }
 > = {
-  klein: { base: 300, perReference: 10 },
-  dev: { base: 870, perReference: 110 },
+  klein: { base: 300, perTile: 0, perReference: 10 },
+  dev: { base: 18, perTile: 213, perReference: 110 },
 };
 
 /** What one image costs, in credits. */
 export function imageGenerationCost(
   model: ImageModelKey,
+  aspect: ImageAspect,
   referenceCount: number,
 ): number {
-  const { base, perReference } = IMAGE_GENERATION_COSTS[model];
+  const { base, perTile, perReference } = IMAGE_GENERATION_COSTS[model];
   const refs = Math.max(0, Math.min(MAX_REFERENCE_IMAGES, referenceCount));
-  return base + perReference * refs;
+  return base + perTile * billedTiles(aspect) + perReference * refs;
 }
