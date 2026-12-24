@@ -21,6 +21,18 @@ const HOSTNAME =
   /^(?=.{1,253}$)(?!-)[a-z0-9-]{1,63}(?<!-)(\.(?!-)[a-z0-9-]{1,63}(?<!-))+$/;
 
 const FAVICON_ENDPOINT = 'https://www.google.com/s2/favicons';
+/**
+ * Raster types only. An SVG is a document that can run script: served from
+ * our API origin and opened directly, it would execute there.
+ */
+const RASTER_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'image/x-icon',
+  'image/vnd.microsoft.icon',
+]);
 const ICON_SIZE = 64;
 const MAX_BYTES = 64 * 1024;
 const FETCH_TIMEOUT_MS = 3_000;
@@ -88,12 +100,15 @@ export class FaviconService {
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         redirect: 'follow',
       });
-      const contentType = res.headers.get('content-type') ?? '';
+      const contentType = (res.headers.get('content-type') ?? '')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
       const declared = Number(res.headers.get('content-length') ?? '0');
-      if (res.ok && contentType.startsWith('image/') && declared <= MAX_BYTES) {
+      if (res.ok && RASTER_TYPES.has(contentType) && declared <= MAX_BYTES) {
         const body = Buffer.from(await res.arrayBuffer());
         if (body.length > 0 && body.length <= MAX_BYTES) {
-          icon = { body, contentType: contentType.split(';')[0] };
+          icon = { body, contentType };
         }
       }
     } catch (error) {

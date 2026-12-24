@@ -28,6 +28,8 @@ export class FaviconController {
   ): Promise<void> {
     const icon = await this.favicons.get(domain);
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    // Defence in depth: even opened directly, the response can run nothing.
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
     if (!icon) {
       res.setHeader('Cache-Control', 'public, max-age=3600');
       res.status(404).end();

@@ -88,6 +88,17 @@ describe('FaviconService', () => {
     expect(await serviceWith(down).get('c.com')).toBeNull();
   });
 
+  it('refuses an SVG, which could run script on our origin', async () => {
+    const svg = jest.fn().mockResolvedValue(imageResponse(10, 'image/svg+xml'));
+    expect(await serviceWith(svg).get('svg.com')).toBeNull();
+    const upper = jest
+      .fn()
+      .mockResolvedValue(imageResponse(10, 'IMAGE/PNG; charset=binary'));
+    expect((await serviceWith(upper).get('png.com'))?.contentType).toBe(
+      'image/png',
+    );
+  });
+
   it('remembers a miss so a missing icon is not fetched on every render', async () => {
     const fetchImpl = jest.fn().mockRejectedValue(new Error('down'));
     const service = serviceWith(fetchImpl);
