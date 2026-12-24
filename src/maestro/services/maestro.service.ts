@@ -38,6 +38,10 @@ import { MaestroToolFeatures } from '../tools/tool-features.service';
 import { MaestroCollabServices } from '../tools/post-collab.shared';
 import { MaestroComposeDeps } from '../tools/compose.deps';
 import { postResultOf, type MaestroPostResult } from './post-results';
+import {
+  generatedImageOf,
+  type MaestroGeneratedImage,
+} from './generated-images';
 import { MaestroChannelAdminServices } from '../tools/channel-admin.shared';
 import {
   NO_LONGER_MEMBER_MESSAGE,
@@ -67,6 +71,7 @@ import { BrandKitService } from '../../brand-kit/brand-kit.service';
 import { HomeService } from '../../home/home.service';
 import { FirstWeekService } from '../../first-week/first-week.service';
 import { AiTokenService } from '../../ai/services/ai-token.service';
+import { ImageGenerationService } from '../../ai/image-generation/image-generation.service';
 import { InsightsService } from '../../insights/insights.service';
 import { AudienceService } from '../../insights/audience/audience.service';
 import { ReportsService } from '../../insights/reports/reports.service';
@@ -240,6 +245,18 @@ export interface HeadlessMediaItem {
 }
 
 /**
+ * A bridge turn's media: the pictures generate_image made first (they are
+ * what the person asked for), then any stock/web grid. Undefined when none.
+ */
+function withGenerated(
+  media: HeadlessMediaItem[] | undefined,
+  generated: HeadlessMediaItem[],
+): HeadlessMediaItem[] | undefined {
+  if (generated.length === 0) return media;
+  return [...generated, ...(media ?? [])];
+}
+
+/**
  * How a confirm card may be approved from a chat bridge.
  *  - 'typed-yes': the bridge may offer the options and send the pick back as an
  *    approval (`runHeadlessTurn({ approval })`).
@@ -330,6 +347,8 @@ export class MaestroService {
     private readonly accountTools: MaestroAccountToolServices,
     // Channels, connect links, Discord inbox, WhatsApp templates (one provider).
     private readonly channelAdmin: MaestroChannelAdminServices,
+    // generate_image: FLUX.2 on Workers AI + the hidden prompt enhancer.
+    private readonly imageGeneration: ImageGenerationService,
     // Optional so specs that build the service by hand keep compiling; in the
     // app it is always provided (MaestroModule), and without it no plan or
     // launch gate would be checked.
@@ -533,6 +552,7 @@ export class MaestroService {
     let question: HeadlessQuestionSet | undefined;
     let confirm: Omit<HeadlessConfirm, 'messageId'> | undefined;
     let media: HeadlessMediaItem[] | undefined;
+    const generatedMedia: HeadlessMediaItem[] = [];
     for await (const ev of this.streamMessage(
       {
         conversationId: params.conversationId,
@@ -557,6 +577,16 @@ export class MaestroService {
       } else if (ev.event === 'tool_result' && !ev.data.isError) {
         const data = this.parseToolPayload(ev.data.output);
         if (!data) continue;
+        // A made picture goes out as a real image on the bridge. Appended,
+        // not replacing: two generate_image calls send two pictures.
+        const generated = generatedImageOf(ev.data.tool, data);
+        if (generated?.ok && generated.image) {
+          generatedMedia.push({
+            url: generated.image.url,
+            title: generated.prompt,
+          });
+          continue;
+        }
         if (data.kind === 'question') {
           const qs = this.normalizeHeadlessQuestions(data);
           if (qs) {
@@ -579,7 +609,7 @@ export class MaestroService {
             (final || streamed).trim() ||
             "Sorry — I hit an error and couldn't finish that.",
           question,
-          media,
+          media: withGenerated(media, generatedMedia),
           // Never saved, so there is no message an approval could name.
           ...(confirm ? { confirm } : {}),
         };
@@ -588,7 +618,7 @@ export class MaestroService {
     return {
       text: (final || streamed).trim(),
       question,
-      media,
+      media: withGenerated(media, generatedMedia),
       ...(confirm ? { confirm: { ...confirm, messageId } } : {}),
     };
   }
@@ -692,6 +722,7 @@ export class MaestroService {
           workspaces: this.workspaceService,
           unsplash: this.unsplash,
           pexels: this.pexels,
+          imageGeneration: { images: this.imageGeneration },
           tavily: this.tavily,
           discord: this.discord,
           slack: this.slack,
@@ -1373,6 +1404,8 @@ export class MaestroService {
     // Post writes accumulate too, in order: the card a compose drew, then any
     // later write to that post in the same turn (see post-results.ts).
     const maestroPostResults: MaestroPostResult[] = [];
+    // generate_image results, in order, so the pictures survive a reload.
+    const maestroGeneratedImages: MaestroGeneratedImage[] = [];
     // Where this turn sent the user, if anywhere. Unlike refs this does NOT
     // accumulate: two navigations in one turn leave the user at the second,
     // so recording the first would point the record at a page they passed
@@ -1525,6 +1558,8 @@ export class MaestroService {
             // Outside the chain below: a post write is also a refs payload.
             const postResult = postResultOf(ev.name, data);
             if (postResult) maestroPostResults.push(postResult);
+            const generated = generatedImageOf(ev.name, data);
+            if (generated) maestroGeneratedImages.push(generated);
             if (data?.kind === 'media' && Array.isArray(data.items)) {
               maestroMedia = {
                 items: data.items,
@@ -1644,12 +1679,14 @@ export class MaestroService {
 
       const hasRefs = maestroRefs.length > 0;
       const hasPostResults = maestroPostResults.length > 0;
+      const hasGeneratedImages = maestroGeneratedImages.length > 0;
       const metadata =
         maestroMedia ||
         maestroQuestion ||
         maestroWeb ||
         hasRefs ||
         hasPostResults ||
+        hasGeneratedImages ||
         maestroNavigated
           ? {
               ...(maestroMedia ? { maestroMedia } : {}),
@@ -1664,6 +1701,8 @@ export class MaestroService {
               ...(maestroNavigated ? { maestroNavigated } : {}),
               // The post card, which is drawn from the tool result alone.
               ...(hasPostResults ? { maestroPostResults } : {}),
+              // The generated picture is drawn from the tool result alone too.
+              ...(hasGeneratedImages ? { maestroGeneratedImages } : {}),
             }
           : undefined;
 
@@ -1677,7 +1716,8 @@ export class MaestroService {
         maestroQuestion ||
         maestroWeb ||
         maestroNavigated ||
-        hasPostResults
+        hasPostResults ||
+        hasGeneratedImages
       ) {
         // Finish the row this turn opened, rather than inserting a second one.
         await this.conversations.updateMessage(rowId, {

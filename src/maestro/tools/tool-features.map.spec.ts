@@ -12,6 +12,7 @@ function stubDeps() {
     workspaces: s,
     unsplash: s,
     pexels: s,
+    imageGeneration: s,
     tavily: s,
     discord: s,
     slack: s,

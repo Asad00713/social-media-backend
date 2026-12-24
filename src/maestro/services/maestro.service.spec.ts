@@ -285,6 +285,7 @@ function makeHarness(
     stub, // collab
     stub, // accountTools (parity phase 5)
     stub, // channelAdmin
+    stub, // imageGeneration
   );
 
   jest

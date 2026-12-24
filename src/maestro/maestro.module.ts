@@ -8,6 +8,9 @@ import { QUEUES } from '../queue/queue.module';
 import { UsersModule } from '../users/users.module';
 import { WorkspaceModule } from '../workspace/workspace.module';
 import { AiModule } from '../ai/ai.module';
+// generate_image. Imports AiModule + MediaLibraryModule + BrandKitModule, none
+// of which imports Maestro, so no cycle.
+import { ImageGenerationModule } from '../ai/image-generation/image-generation.module';
 // PostsModule exports PostService (publish/list drafts). It owns the heavy
 // publish graph (BullMQ, publishers, channels) — import it rather than
 // re-providing those deps.
@@ -193,6 +196,7 @@ const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
     UsersModule,
     WorkspaceModule,
     AiModule,
+    ImageGenerationModule,
     PostsModule,
     InboxModule,
     // For the channel read tools. Unlike the stateless REST clients above,
