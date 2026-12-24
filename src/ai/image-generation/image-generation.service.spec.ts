@@ -1,5 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
 import sharp from 'sharp';
+import { toReferencePng } from '../../media/image-tools';
 import {
   AI_GENERATED_TAG,
   ImageGenerationService,
@@ -21,6 +22,7 @@ interface HarnessOpts {
   /** A credit balance every check is measured against. */
   balance?: number;
   kitColors?: string[];
+  kitLogoUrl?: string;
   providerError?: ImageProviderError;
   meterError?: Error;
 }
@@ -104,7 +106,10 @@ function harness(o: HarnessOpts = {}) {
   };
   const quota = { assertCanStore: jest.fn().mockResolvedValue(undefined) };
   const brandKit = {
-    get: jest.fn().mockResolvedValue({ colors: o.kitColors ?? [] }),
+    get: jest.fn().mockResolvedValue({
+      colors: o.kitColors ?? [],
+      logo: o.kitLogoUrl ? { mediaId: 'logo-1', url: o.kitLogoUrl } : null,
+    }),
   };
   const service = new ImageGenerationService(
     client as never,
@@ -465,5 +470,192 @@ describe('ImageGenerationService: credits', () => {
     expect((out as { message: string }).message).toContain('safety filter');
     expect(h.charges).toHaveLength(0);
     expect(h.ingest.ingestBuffer).not.toHaveBeenCalled();
+  });
+});
+
+describe('ImageGenerationService: branded post graphics', () => {
+  const OVERLAY = {
+    headline: 'EID SALE — 30% OFF',
+    subline: 'All week, in store & online',
+    cta: 'Shop now',
+  };
+  const branded: GenerateImageInput = {
+    ...base,
+    style: 'branded',
+    overlayText: OVERLAY,
+    aspect: 'portrait',
+  };
+
+  async function pngOf(color: string): Promise<Buffer> {
+    return sharp({
+      create: { width: 300, height: 120, channels: 3, background: color },
+    })
+      .png()
+      .toBuffer();
+  }
+
+  it('always runs on dev, even when the enhancer guessed klein or quality is standard', async () => {
+    const h = harness({ enhanced: { model: 'klein', aspect: 'portrait' } });
+    await h.service.generate({ ...branded, quality: 'standard' });
+    expect(h.client.generate).toHaveBeenCalledWith(
+      expect.objectContaining({ model: 'dev' }),
+    );
+    expect(h.charges[0]).toMatchObject({
+      operation: 'image_generation_dev',
+      tokensUsed: 1296,
+    });
+  });
+
+  it('hands the overlay text to the enhancer verbatim, with the brand colours', async () => {
+    const h = harness({ kitColors: ['#0b3d91', '#ffcc00'] });
+    await h.service.generate(branded);
+    expect(h.enhancer.enhance).toHaveBeenCalledWith(
+      expect.objectContaining({
+        style: 'branded',
+        overlayText: OVERLAY,
+        brandKit: { colors: ['#0b3d91', '#ffcc00'] },
+        logoReference: false,
+      }),
+    );
+  });
+
+  it('every overlay line reaches the model verbatim, even when the enhancer dropped it', async () => {
+    // The enhancer wrote the headline but lost the subline and the CTA.
+    const h = harness({
+      enhanced: { prompt: 'A bold poster reading "EID SALE — 30% OFF".' },
+    });
+    await h.service.generate(branded);
+    const sent = (
+      h.client.generate.mock.calls[0] as unknown as [{ prompt: string }]
+    )[0].prompt;
+    for (const line of Object.values(OVERLAY)) expect(sent).toContain(line);
+  });
+
+  it('a JSON prompt that lost a line gets it as a text field, still valid JSON', async () => {
+    const h = harness({
+      enhanced: { prompt: JSON.stringify({ scene: 'a sale poster' }) },
+    });
+    await h.service.generate(branded);
+    const sent = (
+      h.client.generate.mock.calls[0] as unknown as [{ prompt: string }]
+    )[0].prompt;
+    expect(JSON.parse(sent)).toEqual({
+      scene: 'a sale poster',
+      text: [OVERLAY.headline, OVERLAY.subline, OVERLAY.cta],
+    });
+  });
+
+  it.each([
+    ['headline', { headline: 'x'.repeat(81) }],
+    ['subline', { headline: 'Hi', subline: 'x'.repeat(141) }],
+    ['call to action', { headline: 'Hi', cta: 'x'.repeat(41) }],
+  ])('a %s over its cap is refused, never cut', async (label, overlayText) => {
+    const h = harness();
+    const out = await h.service.generate({ ...branded, overlayText });
+    expect(out).toMatchObject({ ok: false, code: 'invalid' });
+    expect((out as { message: string }).message).toContain(label);
+    expect(h.client.generate).not.toHaveBeenCalled();
+  });
+
+  it('includeLogo: the brand logo is input_image_0, priced as a reference', async () => {
+    const h = harness({
+      kitLogoUrl: 'https://media.example.com/logo.png',
+      enhanced: { aspect: 'portrait' },
+    });
+    const logo = await pngOf('#ff0000');
+    const product = await pngOf('#00ff00');
+    const fetched: string[] = [];
+    h.service.fetchReference = jest.fn((url: string) => {
+      fetched.push(url);
+      return Promise.resolve(
+        new Response(
+          new Uint8Array(url.endsWith('logo.png') ? logo : product),
+          { status: 200 },
+        ),
+      );
+    });
+    const out = await h.service.generate({
+      ...branded,
+      includeLogo: true,
+      referenceImageUrls: ['https://cdn.example.com/mug.png'],
+    });
+
+    expect(fetched).toEqual([
+      'https://media.example.com/logo.png',
+      'https://cdn.example.com/mug.png',
+    ]);
+    const { references } = (
+      h.client.generate.mock.calls[0] as unknown as [{ references: Buffer[] }]
+    )[0];
+    expect(references).toHaveLength(2);
+    expect(references[0].equals(await toReferencePng(logo, 511))).toBe(true);
+    expect(references[1].equals(await toReferencePng(product, 511))).toBe(true);
+    expect(h.enhancer.enhance).toHaveBeenCalledWith(
+      expect.objectContaining({ logoReference: true, referenceCount: 2 }),
+    );
+    expect(out).not.toHaveProperty('logoMissing');
+    expect(h.charges[0].tokensUsed).toBe(1296 + 2 * 110);
+  });
+
+  it('includeLogo with no logo in the kit: made anyway, logoMissing reported', async () => {
+    const h = harness();
+    const out = await h.service.generate({ ...branded, includeLogo: true });
+    expect(out).toMatchObject({ ok: true, logoMissing: true });
+    expect(
+      (
+        h.client.generate.mock.calls[0] as unknown as [{ references: Buffer[] }]
+      )[0].references,
+    ).toHaveLength(0);
+    expect(h.enhancer.enhance).toHaveBeenCalledWith(
+      expect.objectContaining({ logoReference: false }),
+    );
+  });
+
+  it('a logo that will not load is skipped silently and reported', async () => {
+    const h = harness({ kitLogoUrl: 'https://media.example.com/logo.png' });
+    h.service.fetchReference = jest.fn(() =>
+      Promise.resolve(new Response('nope', { status: 404 })),
+    );
+    const out = await h.service.generate({ ...branded, includeLogo: true });
+    expect(out).toMatchObject({ ok: true, logoMissing: true });
+  });
+
+  it('the logo takes a slot: four more references are refused', async () => {
+    const h = harness({ kitLogoUrl: 'https://media.example.com/logo.png' });
+    const out = await h.service.generate({
+      ...branded,
+      includeLogo: true,
+      referenceImageUrls: [1, 2, 3, 4].map((i) => `https://x.example/${i}.png`),
+    });
+    expect(out).toMatchObject({ ok: false, code: 'invalid' });
+  });
+
+  it('branded with dev unaffordable refuses: no klein fallback for text', async () => {
+    const h = harness({ balance: 500 });
+    const out = await h.service.generate(branded);
+    expect(out).toMatchObject({ ok: false, code: 'credits' });
+    expect(h.client.generate).not.toHaveBeenCalled();
+  });
+
+  it('simple is unchanged: no overlay, no logo, no style sent', async () => {
+    const h = harness({ kitLogoUrl: 'https://media.example.com/logo.png' });
+    await h.service.generate({
+      ...base,
+      overlayText: OVERLAY,
+      includeLogo: true,
+    });
+    const call = (
+      h.enhancer.enhance.mock.calls[0] as unknown as [Record<string, unknown>]
+    )[0];
+    expect(call).not.toHaveProperty('style');
+    expect(call).not.toHaveProperty('overlayText');
+    const sent = (
+      h.client.generate.mock.calls[0] as unknown as [
+        { prompt: string; model: string; references: Buffer[] },
+      ]
+    )[0];
+    expect(sent.prompt).toBe(ENHANCED);
+    expect(sent.model).toBe('klein');
+    expect(sent.references).toHaveLength(0);
   });
 });

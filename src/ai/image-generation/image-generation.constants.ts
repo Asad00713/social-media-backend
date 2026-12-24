@@ -139,3 +139,25 @@ export function imageGenerationCost(
   const refs = Math.max(0, Math.min(MAX_REFERENCE_IMAGES, referenceCount));
   return base + perTile * billedTiles(aspect) + perReference * refs;
 }
+
+/**
+ * simple: a picture. branded: a finished social post graphic — the person's
+ * exact text on it, the brand colours as its palette, optionally the logo.
+ * Branded always runs on dev: only dev renders text reliably.
+ */
+export const IMAGE_STYLES = ['simple', 'branded'] as const;
+export type ImageStyle = (typeof IMAGE_STYLES)[number];
+
+/**
+ * The most characters each line of a branded graphic's text may have. Short
+ * on purpose: a post graphic is read in a second, and every extra word is a
+ * word FLUX.2 can misspell.
+ */
+export const OVERLAY_LIMITS = { headline: 80, subline: 140, cta: 40 } as const;
+
+/** Text a branded graphic shows, rendered exactly as written. */
+export interface OverlayText {
+  headline: string;
+  subline?: string;
+  cta?: string;
+}

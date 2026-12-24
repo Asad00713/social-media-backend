@@ -4,6 +4,7 @@ import {
   ImagePromptEnhancer,
   enhancerUserMessage,
   userStatesColours,
+  withOverlayText,
 } from './image-prompt-enhancer';
 import { CLAUDE_FAST_MODEL } from '../claude-text.service';
 
@@ -188,5 +189,61 @@ describe('ImagePromptEnhancer.enhance', () => {
       model: 'klein',
       aspect: 'square',
     });
+  });
+});
+
+describe('branded graphics in the enhancer input', () => {
+  const OVERLAY = {
+    headline: 'EID SALE — 30% OFF',
+    subline: 'All week',
+    cta: 'Shop now',
+  };
+
+  it('lists every overlay line verbatim, in quotes, and names the logo slot', () => {
+    const msg = enhancerUserMessage({
+      prompt: 'eid sale post',
+      style: 'branded',
+      overlayText: OVERLAY,
+      referenceCount: 1,
+      logoReference: true,
+      brandKit: { colors: ['#0b3d91'] },
+    });
+    expect(msg).toContain('Style: branded post graphic');
+    expect(msg).toContain('- Headline: "EID SALE — 30% OFF"');
+    expect(msg).toContain('- Subline: "All week"');
+    expect(msg).toContain('- Call to action (button): "Shop now"');
+    expect(msg).toContain('image 0 is the brand logo');
+    expect(msg).toContain('Brand colours: #0b3d91');
+  });
+
+  it('a simple image carries no text or logo lines', () => {
+    const msg = enhancerUserMessage({
+      prompt: 'a football photo',
+      overlayText: OVERLAY,
+      logoReference: true,
+      referenceCount: 1,
+    });
+    expect(msg).toContain('Style: simple image');
+    expect(msg).not.toContain('EID SALE');
+    expect(msg).not.toContain('brand logo');
+  });
+
+  it('the system prompt carries the professional layout rules', () => {
+    expect(ENHANCER_SYSTEM_PROMPT).toContain('## Branded post graphics');
+    expect(ENHANCER_SYSTEM_PROMPT).toContain('character for character');
+    expect(ENHANCER_SYSTEM_PROMPT).toContain('safe margins');
+  });
+
+  it('withOverlayText leaves a prompt that already has every line alone', () => {
+    const prompt =
+      'Poster: "EID SALE — 30% OFF", "All week", button "Shop now".';
+    expect(withOverlayText(prompt, OVERLAY)).toBe(prompt);
+  });
+
+  it('withOverlayText appends only the missing lines to prose', () => {
+    const out = withOverlayText('A poster with "All week".', OVERLAY);
+    expect(out).toContain('"EID SALE — 30% OFF"');
+    expect(out).toContain('"Shop now"');
+    expect(out.match(/All week/g)).toHaveLength(1);
   });
 });
