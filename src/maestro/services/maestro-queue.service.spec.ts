@@ -1,6 +1,7 @@
 import {
   MAESTRO_QUEUE_LIMIT,
   MaestroQueueService,
+  messageQueueEnabled,
   QUEUE_SCRIPTS,
   type MaestroQueueRedis,
 } from './maestro-queue.service';
@@ -341,5 +342,14 @@ describe('MaestroQueueService', () => {
         jest.useRealTimers();
       }
     });
+  });
+});
+
+describe('messageQueueEnabled (kill switch)', () => {
+  it('is on unless MAESTRO_MESSAGE_QUEUE is "off"', () => {
+    expect(messageQueueEnabled({})).toBe(true);
+    expect(messageQueueEnabled({ MAESTRO_MESSAGE_QUEUE: 'on' })).toBe(true);
+    expect(messageQueueEnabled({ MAESTRO_MESSAGE_QUEUE: 'off' })).toBe(false);
+    expect(messageQueueEnabled({ MAESTRO_MESSAGE_QUEUE: ' OFF ' })).toBe(false);
   });
 });

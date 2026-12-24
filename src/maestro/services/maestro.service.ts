@@ -31,7 +31,10 @@ import {
   type AgentRuntimeKind,
 } from '../runtime/runtime-selector';
 import { MaestroKeyService } from './maestro-key.service';
-import { MaestroQueueService } from './maestro-queue.service';
+import {
+  MaestroQueueService,
+  messageQueueEnabled,
+} from './maestro-queue.service';
 import { assembleMaestroTools } from '../tools/assemble';
 import { MAESTRO_MODELS } from '../maestro-models';
 import { gateTools } from '../tools/capability-gate';
@@ -1678,6 +1681,7 @@ export class MaestroService {
       // Redis down leaves it closed and the turn runs exactly as before.
       if (
         this.messageQueue &&
+        messageQueueEnabled() &&
         !params.sourceChannel &&
         (await this.messageQueue.open(conversationId, turnId))
       ) {

@@ -364,3 +364,15 @@ export class MaestroQueueService {
     return out === 'ok' || out === 'ALREADY_TAKEN' ? out : 'NOT_FOUND';
   }
 }
+
+/**
+ * The mid-turn message queue's kill switch: `MAESTRO_MESSAGE_QUEUE=off` keeps
+ * every turn on the path it took before the queue existed (no queue opened, so
+ * the Agent SDK runtime keeps its plain string prompt instead of streaming
+ * input). Read per turn, so flipping the variable needs no code change.
+ */
+export function messageQueueEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return env.MAESTRO_MESSAGE_QUEUE?.trim().toLowerCase() !== 'off';
+}
