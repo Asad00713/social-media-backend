@@ -43,7 +43,9 @@ const RESTORE_MINUTES = Math.round(CHANNEL_RESTORE_WINDOW_MS / 60_000);
 /** Control characters, refused in a nickname as UpdateChannelSettingsDto does. */
 const CONTROL = /\p{Cc}/u;
 
-type Channel = Awaited<ReturnType<ChannelAdminDeps['channels']['getChannelById']>>;
+type Channel = Awaited<
+  ReturnType<ChannelAdminDeps['channels']['getChannelById']>
+>;
 
 /** The channel from the database, in THIS workspace — or "Channel not found". */
 async function loadChannel(
@@ -122,7 +124,9 @@ async function cardFor(
     }
     case 'restore':
       if (!isDisconnected(ch)) {
-        throw new Error(`${name} is not disconnected: there is nothing to undo.`);
+        throw new Error(
+          `${name} is not disconnected: there is nothing to undo.`,
+        );
       }
       return {
         summary: `Undo the disconnect of ${name}? It takes back one of your plan's channel slots, and its held posts are released (any that came due meanwhile go out now).`,
@@ -262,7 +266,9 @@ export function createChannelManageTools(
           .describe('reorder only: channel ids in their new order.'),
       },
       policy: (args) =>
-        POLICIES[args.action as Action] ?? POLICIES.delete_history,
+        Object.hasOwn(POLICIES, String(args.action))
+          ? POLICIES[args.action as Action]
+          : POLICIES.delete_history,
       handler: async (args, ctx) => {
         const action = args.action as Action;
         const { workspaceId, userId } = ctx;
@@ -334,15 +340,24 @@ export function createChannelManageTools(
           case 'resume': {
             const r = await d.pauses.resume(workspaceId, ch.id);
             return withReferences(
-              { ...base, channelId: String(ch.id), resumedPosts: r.resumedCount },
+              {
+                ...base,
+                channelId: String(ch.id),
+                resumedPosts: r.resumedCount,
+              },
               ref,
             );
           }
           case 'disconnect':
           case 'delete_history': {
-            const r = await d.disconnects.disconnect(workspaceId, ch.id, userId, {
-              deleteHistory: action === 'delete_history',
-            });
+            const r = await d.disconnects.disconnect(
+              workspaceId,
+              ch.id,
+              userId,
+              {
+                deleteHistory: action === 'delete_history',
+              },
+            );
             return {
               ...base,
               channelId: String(ch.id),

@@ -8,7 +8,11 @@ import { channelIdArg, type DiscordInboxDeps } from './channel-admin.shared';
 const DISCORD: ToolFeature = { launch: 'discord' };
 
 /** GET …/discord/:channelId/channels needs inbox:view. */
-const LIST: ToolPolicy = { access: 'inbox:view', risk: 'R0', features: [DISCORD] };
+const LIST: ToolPolicy = {
+  access: 'inbox:view',
+  risk: 'R0',
+  features: [DISCORD],
+};
 
 /** PATCH …/discord/:channelId/inbox-channels needs channels:manage; undone by another set. */
 const SET: ToolPolicy = {
@@ -74,12 +78,16 @@ export function createDiscordInboxTools(
           .int()
           .positive()
           .optional()
-          .describe('The connected Discord server (its channel id in Schedura).'),
+          .describe(
+            'The connected Discord server (its channel id in Schedura).',
+          ),
         channelIds: z
           .array(z.string().max(32))
           .max(DISCORD_INBOX_CHANNELS_MAX)
           .optional()
-          .describe('set only: the Discord text channel ids that feed the inbox.'),
+          .describe(
+            'set only: the Discord text channel ids that feed the inbox.',
+          ),
       },
       policy: (args) => (args.action === 'list' ? LIST : SET),
       handler: async (args, ctx) => {

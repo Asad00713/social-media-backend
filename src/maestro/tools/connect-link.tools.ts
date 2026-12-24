@@ -105,7 +105,10 @@ export function createConnectLinkTools(
 ): AgentToolDefinition[] {
   /** Email leaves the app, and a revoke cannot be undone: always a card. */
   const outward = (
-    confirm: (a: Record<string, unknown>, c: ToolContext) => Promise<ConfirmText>,
+    confirm: (
+      a: Record<string, unknown>,
+      c: ToolContext,
+    ) => Promise<ConfirmText>,
   ): ToolPolicy => ({
     access: 'channels:connect',
     risk: 'R2',
@@ -168,7 +171,10 @@ export function createConnectLinkTools(
           .optional()
           .describe('resend / revoke: the link id from list.'),
       },
-      policy: (args) => POLICIES[args.action as Action] ?? POLICIES.revoke,
+      policy: (args) =>
+        Object.hasOwn(POLICIES, String(args.action))
+          ? POLICIES[args.action as Action]
+          : POLICIES.revoke,
       handler: async (args, ctx) => {
         const action = args.action as Action;
         const { workspaceId, userId } = ctx;

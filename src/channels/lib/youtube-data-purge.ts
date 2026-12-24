@@ -53,10 +53,7 @@ export async function purgeYoutubeData(
   );
 
   try {
-    const accessToken = await d.channels.getAccessToken(
-      channelId,
-      workspaceId,
-    );
+    const accessToken = await d.channels.getAccessToken(channelId, workspaceId);
     await d.googleRevoke.revokeIfLastGoogleChannel(
       channelId,
       workspaceId,

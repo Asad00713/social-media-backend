@@ -24,9 +24,17 @@ import type { WhatsAppTemplateDeps } from './channel-admin.shared';
 /** The REST controller is behind the Inbox plan feature and the launch gate. */
 const FEATURES: ToolFeature[] = [{ plan: 'inbox:use' }, { launch: 'whatsapp' }];
 
-const READ: ToolPolicy = { access: 'inbox:view', risk: 'R0', features: FEATURES };
+const READ: ToolPolicy = {
+  access: 'inbox:view',
+  risk: 'R0',
+  features: FEATURES,
+};
 /** POST …/sync needs inbox:reply. Re-reads Meta; changes nothing there. */
-const SYNC: ToolPolicy = { access: 'inbox:reply', risk: 'R1', features: FEATURES };
+const SYNC: ToolPolicy = {
+  access: 'inbox:reply',
+  risk: 'R1',
+  features: FEATURES,
+};
 /** Drafts stay in Schedura until submitted: POST/PATCH …/drafts, channels:manage. */
 const DRAFT: ToolPolicy = {
   access: 'channels:manage',
@@ -77,7 +85,9 @@ function templateIdArg(args: Record<string, unknown>): string {
 }
 
 /** How a card names a template: "order_update (en_US)". */
-function describeTemplate(row: Pick<Row, 'name' | 'language' | 'title'>): string {
+function describeTemplate(
+  row: Pick<Row, 'name' | 'language' | 'title'>,
+): string {
   const name = row.name || row.title || 'Untitled draft';
   return `"${name}" (${row.language})`;
 }
@@ -94,8 +104,11 @@ async function explained<T>(run: () => Promise<T>): Promise<T> {
       const body = err.getResponse();
       const issues =
         typeof body === 'object' && body !== null
-          ? (body as { details?: { issues?: { path: string; message: string }[] } })
-              .details?.issues
+          ? (
+              body as {
+                details?: { issues?: { path: string; message: string }[] };
+              }
+            ).details?.issues
           : undefined;
       if (Array.isArray(issues) && issues.length > 0) {
         throw new Error(
@@ -119,12 +132,16 @@ async function wabaArg(
   const { accounts } = await d.templateReads.listAccounts(ctx.workspaceId);
   if (given) {
     if (!accounts.some((a) => a.wabaId === given)) {
-      throw new Error('No WhatsApp Business account with that id in this workspace.');
+      throw new Error(
+        'No WhatsApp Business account with that id in this workspace.',
+      );
     }
     return given;
   }
   if (accounts.length === 0) {
-    throw new Error('No WhatsApp Business account is connected to this workspace.');
+    throw new Error(
+      'No WhatsApp Business account is connected to this workspace.',
+    );
   }
   if (accounts.length > 1) {
     throw new Error(
@@ -148,7 +165,9 @@ function textVariables(
   samples: Record<string, string>,
 ): VariableSpec[] {
   return extractVariables(text, component).map((key) => {
-    const old = previous.find((v) => v.component === component && v.key === key);
+    const old = previous.find(
+      (v) => v.component === component && v.key === key,
+    );
     return {
       component,
       key,
@@ -393,12 +412,16 @@ export function createWhatsAppTemplateTools(
         templateId: z
           .string()
           .optional()
-          .describe('get, edit_draft, submit, delete, send_test: the template (language) id.'),
+          .describe(
+            'get, edit_draft, submit, delete, send_test: the template (language) id.',
+          ),
         wabaId: z
           .string()
           .max(64)
           .optional()
-          .describe('list / create_draft: the business account, when several are connected.'),
+          .describe(
+            'list / create_draft: the business account, when several are connected.',
+          ),
         status: z
           .array(z.enum(LIST_STATUS_FILTERS))
           .optional()
@@ -414,7 +437,9 @@ export function createWhatsAppTemplateTools(
           .string()
           .max(32)
           .optional()
-          .describe('create_draft / edit_draft: Meta language code, e.g. en_US.'),
+          .describe(
+            'create_draft / edit_draft: Meta language code, e.g. en_US.',
+          ),
         category: z
           .enum(['MARKETING', 'UTILITY'])
           .optional()
@@ -437,7 +462,9 @@ export function createWhatsAppTemplateTools(
           .int()
           .positive()
           .optional()
-          .describe('send_test only: the sending WhatsApp number (from accounts).'),
+          .describe(
+            'send_test only: the sending WhatsApp number (from accounts).',
+          ),
         variables: z
           .array(
             z.object({
@@ -455,7 +482,10 @@ export function createWhatsAppTemplateTools(
           .optional()
           .describe('Set by the server — do not pass.'),
       },
-      policy: (args) => POLICIES[args.action as Action] ?? DELETE,
+      policy: (args) =>
+        Object.hasOwn(POLICIES, String(args.action))
+          ? POLICIES[args.action as Action]
+          : DELETE,
       handler: async (args, ctx) => {
         const action = args.action as Action;
         const { workspaceId, userId } = ctx;
@@ -463,7 +493,8 @@ export function createWhatsAppTemplateTools(
 
         switch (action) {
           case 'accounts': {
-            const { accounts } = await d.templateReads.listAccounts(workspaceId);
+            const { accounts } =
+              await d.templateReads.listAccounts(workspaceId);
             return {
               ...base,
               accounts: accounts.map((a) => ({
@@ -484,7 +515,9 @@ export function createWhatsAppTemplateTools(
             const list = await d.templateReads.listGroups(
               workspaceId,
               {
-                ...(strArg(args, 'wabaId') ? { wabaId: strArg(args, 'wabaId') } : {}),
+                ...(strArg(args, 'wabaId')
+                  ? { wabaId: strArg(args, 'wabaId') }
+                  : {}),
                 ...(status ? { status } : {}),
                 ...(q ? { q } : {}),
               },
@@ -521,7 +554,8 @@ export function createWhatsAppTemplateTools(
           }
           case 'create_draft': {
             const wabaId = await wabaArg(d, ctx, args);
-            const category = args.category === 'MARKETING' ? 'MARKETING' : 'UTILITY';
+            const category =
+              args.category === 'MARKETING' ? 'MARKETING' : 'UTILITY';
             const language = strArg(args, 'language');
             if (!language) throw new Error('Give the language, e.g. en_US.');
             const spec = withTexts(emptySpecFor(category, 'DEFAULT'), args);
@@ -544,7 +578,10 @@ export function createWhatsAppTemplateTools(
           }
           case 'edit_draft': {
             const id = templateIdArg(args);
-            const row = await d.templateReads.findRowInWorkspace(workspaceId, id);
+            const row = await d.templateReads.findRowInWorkspace(
+              workspaceId,
+              id,
+            );
             if (row.status !== 'DRAFT') {
               throw new Error(
                 `${describeTemplate(row)} is not a draft. Editing a template Meta holds is done in the template builder.`,
@@ -565,7 +602,9 @@ export function createWhatsAppTemplateTools(
             const saved = await explained(() =>
               d.templateDrafts.update(workspaceId, userId, id, {
                 draftVersion: row.draftVersion,
-                ...(typeof args.title === 'string' ? { title: args.title } : {}),
+                ...(typeof args.title === 'string'
+                  ? { title: args.title }
+                  : {}),
                 ...(typeof args.name === 'string' ? { name: args.name } : {}),
                 ...(typeof args.language === 'string'
                   ? { language: args.language }
@@ -573,11 +612,18 @@ export function createWhatsAppTemplateTools(
                 ...(spec ? { spec } : {}),
               }),
             );
-            return { ...base, templateId: id, draftVersion: saved.draftVersion };
+            return {
+              ...base,
+              templateId: id,
+              draftVersion: saved.draftVersion,
+            };
           }
           case 'submit': {
             const id = templateIdArg(args);
-            const row = await d.templateReads.findRowInWorkspace(workspaceId, id);
+            const row = await d.templateReads.findRowInWorkspace(
+              workspaceId,
+              id,
+            );
             // A card pinned the version the user saw; with no card (the
             // confirm setting off) the version as it stands now is submitted.
             const pinned = args[SEEN_VERSION];
@@ -585,7 +631,12 @@ export function createWhatsAppTemplateTools(
               throw new Error(TEMPLATE_DRAFT_CHANGED);
             }
             const r = await explained(() =>
-              d.templateWrites.submit(workspaceId, userId, id, row.draftVersion),
+              d.templateWrites.submit(
+                workspaceId,
+                userId,
+                id,
+                row.draftVersion,
+              ),
             );
             return r.httpStatus === 200
               ? { ...base, templateId: id, status: r.body.uiStatus }
@@ -607,7 +658,10 @@ export function createWhatsAppTemplateTools(
           }
           case 'send_test': {
             const id = templateIdArg(args);
-            const row = await d.templateReads.findRowInWorkspace(workspaceId, id);
+            const row = await d.templateReads.findRowInWorkspace(
+              workspaceId,
+              id,
+            );
             const number = await senderOf(row, args, ctx);
             const variables = Array.isArray(args.variables)
               ? (args.variables as {
@@ -623,7 +677,12 @@ export function createWhatsAppTemplateTools(
                 values: { variables },
               }),
             );
-            return { ...base, templateId: id, sent: true, messageId: r.messageId };
+            return {
+              ...base,
+              templateId: id,
+              sent: true,
+              messageId: r.messageId,
+            };
           }
           default:
             throw new Error(`Unknown action "${String(action)}".`);
