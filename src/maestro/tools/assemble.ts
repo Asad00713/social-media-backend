@@ -20,6 +20,16 @@ import {
   type ImageGenerationToolDeps,
 } from './image-generation.tools';
 import { createInteractionTools } from './interaction.tools';
+import {
+  createExportFileTools,
+  type ExportFileToolDeps,
+} from './export-file.tools';
+import { createShowChartTools } from './show-chart.tools';
+import { createPlatformRequirementsTools } from './platform-requirements.tools';
+import {
+  createViewMediaTools,
+  type ViewMediaToolDeps,
+} from './view-media.tools';
 import { createNavigateTools } from './navigate.tools';
 import { createWebTools } from './web.tools';
 import { createDiscordTools } from './discord.tools';
@@ -111,6 +121,10 @@ export interface MaestroToolDeps {
    * saying so, rather than vanishing.
    */
   imageGeneration: ImageGenerationToolDeps;
+  /** export_file: where the made CSV / Excel / PDF is stored (R2). */
+  exportFile: ExportFileToolDeps;
+  /** view_media: the workspace's Library items and posts it looks at. */
+  viewMedia: ViewMediaToolDeps;
   tavily: TavilyService;
   discord: DiscordService;
   slack: SlackService;
@@ -194,6 +208,12 @@ export function assembleMaestroTools(
     ...createUserTools(d.users, d.workspaces),
     ...createMediaTools(d.unsplash, d.pexels),
     ...createImageGenerationTools(d.imageGeneration),
+    // Rendering and our own rules: a file, a chart, platform limits, and a
+    // look at the workspace's own pictures.
+    ...createExportFileTools(d.exportFile),
+    ...createShowChartTools(),
+    ...createPlatformRequirementsTools(),
+    ...createViewMediaTools(d.viewMedia),
     ...(opts.webSearchEnabled ? createWebTools(d.tavily) : []),
     ...createDiscordTools(d.discord, d.inbox, LEGACY_CARDS),
     // Slack is not offered at launch: its tools are not even assembled.

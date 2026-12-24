@@ -587,6 +587,10 @@ export class CloudflareR2Service {
     key: string,
     buffer: Buffer,
     contentType: string,
+    options: {
+      /** e.g. `attachment; filename="report.xlsx"`: the browser downloads it. */
+      contentDisposition?: string;
+    } = {},
   ): Promise<{ key: string; publicUrl: string }> {
     const client = this.getClient();
     try {
@@ -596,6 +600,9 @@ export class CloudflareR2Service {
           Key: key,
           Body: buffer,
           ContentType: contentType,
+          ...(options.contentDisposition
+            ? { ContentDisposition: options.contentDisposition }
+            : {}),
         }),
       );
     } catch (err) {

@@ -17,7 +17,7 @@ import { countThreadsChars } from './text-length';
  * A carousel's items: "up to 20 images, videos, or a mix of the two"
  * (Threads API, Posts). The composer counts against the same 20.
  */
-const THREADS_MAX_MEDIA = 20;
+export const THREADS_MAX_MEDIA = 20;
 
 interface ThreadTweet {
   text: string;

@@ -44,6 +44,15 @@ import {
   type MaestroGeneratedImage,
   type MaestroGeneratedImageBatch,
 } from './generated-images';
+import {
+  maestroChartOf,
+  maestroFileOf,
+  mergeWebSources,
+  type MaestroChart,
+  type MaestroFile,
+  type MaestroWebSource,
+} from './maestro-artifacts';
+import { chartSummaryText } from '../tools/show-chart.tools';
 import { MaestroChannelAdminServices } from '../tools/channel-admin.shared';
 import {
   NO_LONGER_MEMBER_MESSAGE,
@@ -263,6 +272,11 @@ function withGenerated(
 ): HeadlessMediaItem[] | undefined {
   if (generated.length === 0) return media;
   return [...generated, ...(media ?? [])];
+}
+
+/** A bridge reply's text with the turn's chart summaries after it. */
+function withChartLines(text: string, charts: string[]): string {
+  return [text, ...charts].filter(Boolean).join('\n\n');
 }
 
 /**
@@ -562,6 +576,8 @@ export class MaestroService {
     let confirm: Omit<HeadlessConfirm, 'messageId'> | undefined;
     let media: HeadlessMediaItem[] | undefined;
     const generatedMedia: HeadlessMediaItem[] = [];
+    // A chart cannot be drawn on a chat bridge: its summary is sent as text.
+    const chartLines: string[] = [];
     for await (const ev of this.streamMessage(
       {
         conversationId: params.conversationId,
@@ -596,6 +612,18 @@ export class MaestroService {
           });
           continue;
         }
+        // A made file goes out as a document where the bridge can send one
+        // (the WhatsApp agent), else as its link.
+        const file = maestroFileOf(ev.data.tool, data);
+        if (file) {
+          generatedMedia.push({ url: file.url, title: file.name });
+          continue;
+        }
+        const chart = maestroChartOf(ev.data.tool, data);
+        if (chart) {
+          chartLines.push(chartSummaryText(chart));
+          continue;
+        }
         // A batch: every image that was made goes out, in order (the bridge's
         // own media cap sends the rest as links).
         const batch = generatedImageBatchOf(ev.data.tool, data);
@@ -626,7 +654,7 @@ export class MaestroService {
       } else if (ev.event === 'error') {
         return {
           text:
-            (final || streamed).trim() ||
+            withChartLines((final || streamed).trim(), chartLines) ||
             "Sorry — I hit an error and couldn't finish that.",
           question,
           media: withGenerated(media, generatedMedia),
@@ -636,7 +664,7 @@ export class MaestroService {
       }
     }
     return {
-      text: (final || streamed).trim(),
+      text: withChartLines((final || streamed).trim(), chartLines),
       question,
       media: withGenerated(media, generatedMedia),
       ...(confirm ? { confirm: { ...confirm, messageId } } : {}),
@@ -743,6 +771,8 @@ export class MaestroService {
           unsplash: this.unsplash,
           pexels: this.pexels,
           imageGeneration: { images: this.imageGeneration },
+          exportFile: { storage: this.r2 },
+          viewMedia: { items: this.libraryItems, posts: this.posts },
           tavily: this.tavily,
           discord: this.discord,
           slack: this.slack,
@@ -1295,6 +1325,20 @@ export class MaestroService {
           const note = `[Entities cited above — when you mention any of these again, cite it by its marker rather than writing the name as plain text: ${known}]`;
           content = content ? `${content}\n${note}` : note;
         }
+        // Files a past reply made (export_file): their URLs, so a later turn
+        // can send or attach one without exporting it again.
+        const files = (m.metadata as { maestroFiles?: MaestroFile[] } | null)
+          ?.maestroFiles;
+        if (m.role === 'assistant' && Array.isArray(files) && files.length) {
+          const list = files
+            .filter((f) => f && typeof f.url === 'string')
+            .map((f) => `${f.name} — ${f.url}`)
+            .join('; ');
+          if (list) {
+            const note = `[Files made above (URLs for tool use only, do not paste in replies): ${list}]`;
+            content = content ? `${content}\n${note}` : note;
+          }
+        }
         return { role: m.role as 'user' | 'assistant', content };
       });
 
@@ -1415,8 +1459,9 @@ export class MaestroService {
       tainted?: boolean;
       approval?: 'typed-yes' | 'web-only';
     } | null = null;
-    let maestroWeb: { title: string; url: string; content: string }[] | null =
-      null;
+    // Every web source of the turn, each URL once, with the citation number
+    // the reply cites it by (numbers continue across web_search calls).
+    let maestroWeb: MaestroWebSource[] | null = null;
     // References accumulate across tool calls (unlike media/questions, where a
     // later result replaces an earlier one): asking about two things in one
     // turn must leave every named entity clickable.
@@ -1428,6 +1473,10 @@ export class MaestroService {
     const maestroGeneratedImages: MaestroGeneratedImage[] = [];
     // generate_images results, one entry per call, in order.
     const maestroGeneratedImageBatches: MaestroGeneratedImageBatch[] = [];
+    // export_file and show_chart results, in order, so the download card and
+    // the chart survive a reload (see maestro-artifacts.ts).
+    const maestroFiles: MaestroFile[] = [];
+    const maestroCharts: MaestroChart[] = [];
     // Where this turn sent the user, if anywhere. Unlike refs this does NOT
     // accumulate: two navigations in one turn leave the user at the second,
     // so recording the first would point the record at a page they passed
@@ -1586,6 +1635,10 @@ export class MaestroService {
             if (generated) maestroGeneratedImages.push(generated);
             const batch = generatedImageBatchOf(ev.name, data);
             if (batch) maestroGeneratedImageBatches.push(batch);
+            const file = maestroFileOf(ev.name, data);
+            if (file) maestroFiles.push(file);
+            const chart = maestroChartOf(ev.name, data);
+            if (chart) maestroCharts.push(chart);
             if (data?.kind === 'media' && Array.isArray(data.items)) {
               maestroMedia = {
                 items: data.items,
@@ -1647,11 +1700,7 @@ export class MaestroService {
                 };
               }
               if (Array.isArray(data.results)) {
-                maestroWeb = data.results as {
-                  title: string;
-                  url: string;
-                  content: string;
-                }[];
+                maestroWeb = mergeWebSources(maestroWeb ?? [], data.results);
               }
             }
             yield {
@@ -1713,6 +1762,7 @@ export class MaestroService {
       const hasGeneratedImages =
         maestroGeneratedImages.length > 0 ||
         maestroGeneratedImageBatches.length > 0;
+      const hasArtifacts = maestroFiles.length > 0 || maestroCharts.length > 0;
       const metadata =
         maestroMedia ||
         maestroQuestion ||
@@ -1720,6 +1770,7 @@ export class MaestroService {
         hasRefs ||
         hasPostResults ||
         hasGeneratedImages ||
+        hasArtifacts ||
         maestroNavigated
           ? {
               ...(maestroMedia ? { maestroMedia } : {}),
@@ -1741,6 +1792,9 @@ export class MaestroService {
               ...(maestroGeneratedImageBatches.length
                 ? { maestroGeneratedImageBatches }
                 : {}),
+              // The download card and the chart, drawn from the result alone.
+              ...(maestroFiles.length ? { maestroFiles } : {}),
+              ...(maestroCharts.length ? { maestroCharts } : {}),
             }
           : undefined;
 
@@ -1755,7 +1809,8 @@ export class MaestroService {
         maestroWeb ||
         maestroNavigated ||
         hasPostResults ||
-        hasGeneratedImages
+        hasGeneratedImages ||
+        hasArtifacts
       ) {
         // Finish the row this turn opened, rather than inserting a second one.
         await this.conversations.updateMessage(rowId, {

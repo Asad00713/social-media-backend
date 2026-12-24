@@ -5,9 +5,12 @@ import {
   toQualifiedToolName,
 } from './build-mcp-server';
 import type { AgentToolDefinition, ToolContext } from '../maestro.types';
+import { ToolResultWithImages } from './run-tool';
 
 type Handler = (args: Record<string, unknown>) => Promise<{
-  content: { type: 'text'; text: string }[];
+  // `text` on every block for the specs' convenience; an image block has
+  // `data` / `mimeType` instead.
+  content: { type: string; text: string; data?: string; mimeType?: string }[];
   isError?: boolean;
 }>;
 
@@ -147,6 +150,29 @@ describe('buildMcpServer', () => {
       expect(JSON.parse(result.content[0].text)).toEqual({
         error: 'Tool failed',
       });
+    });
+
+    it('a result with pictures: MCP image content after the JSON text', async () => {
+      const b64 = Buffer.from('jpeg').toString('base64');
+      const look = def('view_media', () =>
+        Promise.resolve(
+          new ToolResultWithImages({ kind: 'media_view', ok: true }, [
+            { mediaType: 'image/jpeg', data: b64 },
+          ]),
+        ),
+      );
+      const { sdk, handlers } = makeSdk();
+      buildMcpServer(sdk, [look], { userId: 'u', workspaceId: 'ws' });
+
+      const result = await handlers.get('view_media')!({});
+
+      expect(result.content).toEqual([
+        {
+          type: 'text',
+          text: JSON.stringify({ kind: 'media_view', ok: true }),
+        },
+        { type: 'image', data: b64, mimeType: 'image/jpeg' },
+      ]);
     });
 
     it('registers every tool it is given', () => {

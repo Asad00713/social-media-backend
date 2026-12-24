@@ -142,6 +142,58 @@ describe('WhatsAppAgentTransport.replier().sendMedia', () => {
     });
   });
 
+  it.each([
+    ['application/pdf', 'dec.pdf'],
+    [
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'dec.xlsx',
+    ],
+  ])(
+    'an exported %s goes as a document named after the file',
+    async (mime, name) => {
+      const { transport, api } = build(() =>
+        Promise.resolve(
+          new Response('f', { headers: { 'content-type': mime } }),
+        ),
+      );
+      const replier = transport.replier(ctx);
+      await replier.sendMedia([
+        { url: `https://cdn.test/maestro-exports/ws/id/${name}`, title: name },
+      ]);
+      expect(api.uploadMedia).toHaveBeenCalledWith(
+        'k',
+        Buffer.from('f'),
+        mime,
+        name,
+      );
+      expect(api.sendMedia).toHaveBeenCalledWith('k', 'user:1', 'document', {
+        id: 'media-1',
+        caption: name,
+        filename: name,
+      });
+      expect(api.sendText).not.toHaveBeenCalled();
+    },
+  );
+
+  it('an exported CSV (not a WhatsApp document type) goes as its link', async () => {
+    const { transport, api } = build(() =>
+      Promise.resolve(
+        new Response('a,b', { headers: { 'content-type': 'text/csv' } }),
+      ),
+    );
+    const replier = transport.replier(ctx);
+    await replier.sendMedia([
+      {
+        url: 'https://cdn.test/maestro-exports/ws/id/dec.csv',
+        title: 'dec.csv',
+      },
+    ]);
+    expect(api.uploadMedia).not.toHaveBeenCalled();
+    expect((api.sendText.mock.calls[0] as unknown[])[2]).toBe(
+      'https://cdn.test/maestro-exports/ws/id/dec.csv',
+    );
+  });
+
   it('a full upload window never delays the reply: the file goes as a link', async () => {
     const { transport, api, limiter } = build();
     for (let i = 0; i < 12; i++) await limiter.tryMedia('row-1', 'post');
