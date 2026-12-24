@@ -3,6 +3,13 @@ import { confirmCard } from './confirm';
 import { REDACTED, redactSecrets, redactSecretsDeep } from './redact-secrets';
 import { runTool } from './run-tool';
 
+/** Telegram's documentation example token, split so no scanner reads it as a leak. */
+const FAKE_TELEGRAM_TOKEN_SECRET = [
+  'AAHdqTcvCH1vGWJxfSeof',
+  'SAs0K5PALDsaw',
+].join('');
+const FAKE_TELEGRAM_TOKEN = `123456789:${FAKE_TELEGRAM_TOKEN_SECRET}`;
+
 const CTX = { userId: 'u1', workspaceId: 'ws1' };
 
 describe('redactSecrets', () => {
@@ -31,8 +38,10 @@ describe('redactSecrets', () => {
     ['hook whsec_abcdefghijklmn', 'whsec_abcdefghijklmn'],
     ['slack xoxb-1234567890-abcdefghij', 'xoxb-1234567890-abcdefghij'],
     [
-      'bot 123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw',
-      'AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw',
+      // Built at run time: a literal bot token in source trips GitHub's
+      // secret scanner, even this one (Telegram's own documentation example).
+      `bot ${FAKE_TELEGRAM_TOKEN}`,
+      FAKE_TELEGRAM_TOKEN_SECRET,
     ],
     [
       'Authorization: Bearer abcdefghijklmnopqrstuvwxyz',
