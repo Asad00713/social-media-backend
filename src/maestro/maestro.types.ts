@@ -43,6 +43,20 @@ export interface ToolContext {
      */
     startedAt?: string;
   };
+  /**
+   * Streams a running tool's progress to the client as a `tool_progress`
+   * SSE event (see runtime/tool-progress.ts). Present only on a live web
+   * turn: absent on the approval path and ignored on the bridges, so a tool
+   * must work without it (call it as `ctx.emitProgress?.(...)`). After the
+   * turn has ended it does nothing.
+   */
+  emitProgress?: (data: ToolProgressData) => void;
+}
+
+/** What a tool streams while it runs: its name plus its own payload. */
+export interface ToolProgressData {
+  tool: string;
+  [key: string]: unknown;
 }
 
 /**
@@ -168,7 +182,9 @@ export type AgentEvent =
       type: 'done';
       usage: { inputTokens: number; outputTokens: number; costUsd: number };
     }
-  | { type: 'error'; message: string };
+  | { type: 'error'; message: string }
+  /** A running tool's progress (ToolContext.emitProgress), merged in by the service. */
+  | { type: 'tool_progress'; data: ToolProgressData };
 
 /** A tool result as Anthropic models it: a list of content blocks. */
 export type ToolResultContent = { type: 'text'; text: string }[];

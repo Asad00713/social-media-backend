@@ -5,7 +5,7 @@ import {
   type WorkspaceRole,
 } from '../../workspace-members/role-capabilities';
 import { MaestroService } from './maestro.service';
-import type { AgentEvent } from '../maestro.types';
+import type { AgentEvent, ToolContext } from '../maestro.types';
 
 /**
  * The whole frontend activity row is built on the order and shape of the
@@ -114,16 +114,20 @@ function makeHarness(
      * no longer in the workspace at all; default is a member.
      */
     role?: 'viewer' | 'removed' | 'admin' | 'owner';
+    /** A runtime of the test's own, given the run input (tools emit on its ctx). */
+    script?: (input: { ctx: ToolContext }) => AsyncIterable<AgentEvent>;
   } = {},
 ): Harness {
   const runInputs: RunInputSeen[] = [];
   const runtime = {
     run: (input: RunInputSeen) => (
       runInputs.push(input),
-      // eslint-disable-next-line @typescript-eslint/require-await -- scripted events, nothing to await
-      (async function* () {
-        for (const ev of events) yield ev;
-      })()
+      opts.script
+        ? opts.script(input as unknown as { ctx: ToolContext })
+        : // eslint-disable-next-line @typescript-eslint/require-await -- scripted events, nothing to await
+          (async function* () {
+            for (const ev of events) yield ev;
+          })()
     ),
   };
   // The service picks its runtime through the selector now (SDK or Messages
@@ -744,6 +748,82 @@ describe('MaestroService.streamMessage', () => {
         { prompt: 'another one', ok: false, message: 'Not enough credits.' },
       ]);
       expect(JSON.stringify(meta)).not.toContain('SECRET PIPELINE PROMPT');
+    });
+
+    it('a running tool streams tool_progress over SSE, in order, and nothing after the turn', async () => {
+      let late: ToolContext['emitProgress'];
+      const h = makeHarness([], {
+        async *script({ ctx }) {
+          yield {
+            type: 'tool_call',
+            id: 'c1',
+            name: 'generate_images',
+            input: {},
+          } as AgentEvent;
+          // The tool runs: the runtime is paused, the tool emits.
+          ctx.emitProgress?.({
+            tool: 'generate_images',
+            items: [{ index: 0, status: 'queued' }],
+          });
+          await new Promise((r) => setTimeout(r, 5));
+          ctx.emitProgress?.({
+            tool: 'generate_images',
+            items: [{ index: 0, status: 'done' }],
+          });
+          late = ctx.emitProgress;
+          yield postResult('generate_images', {
+            kind: 'generated_images',
+            ok: true,
+            items: [
+              {
+                index: 0,
+                prompt: 'a',
+                ok: true,
+                image: { url: 'https://c/1.png' },
+              },
+            ],
+          });
+          yield* textDeltas('Made it.');
+          yield DONE_EVENT;
+        },
+      });
+
+      const events = await run(h);
+      late?.({ tool: 'generate_images', items: [] });
+
+      expect(names(events).filter((n) => n.startsWith('tool_'))).toEqual([
+        'tool_executing',
+        'tool_progress',
+        'tool_progress',
+        'tool_result',
+      ]);
+      const progress = events.filter((e) => e.event === 'tool_progress');
+      expect(progress.map((e) => e.data)).toEqual([
+        { tool: 'generate_images', items: [{ index: 0, status: 'queued' }] },
+        { tool: 'generate_images', items: [{ index: 0, status: 'done' }] },
+      ]);
+      // Live only: the progress is not stored; the final batch is.
+      const meta = savedMeta<Record<string, unknown>>(h);
+      expect(JSON.stringify(meta)).not.toContain('queued');
+      expect(meta?.maestroGeneratedImageBatches).toEqual([
+        {
+          items: [
+            {
+              index: 0,
+              prompt: 'a',
+              ok: true,
+              image: {
+                url: 'https://c/1.png',
+                width: 0,
+                height: 0,
+                libraryItemId: '',
+                model: '',
+                aspect: '',
+              },
+            },
+          ],
+        },
+      ]);
     });
 
     it('stores a confirm card with its gate flags, so a reload reads the same', async () => {
@@ -1942,6 +2022,67 @@ describe('MaestroService.runHeadlessTurn (bridge)', () => {
       { url: 'https://cdn.example.com/one.png', title: 'a red bicycle' },
       { url: 'https://cdn.example.com/two.png', title: 'a red bicycle' },
       { url: 'https://stock.example.com/s.jpg', title: undefined },
+    ]);
+  });
+
+  it('a batch sends every made image as media, and ignores progress', async () => {
+    const h = makeHarness([DONE_EVENT]);
+    const img = (url: string) => ({
+      url,
+      width: 1,
+      height: 1,
+      libraryItemId: 'l',
+      model: 'flux-2-klein-9b',
+      aspect: 'square',
+    });
+    scripted(h, [
+      {
+        event: 'tool_progress',
+        data: { tool: 'generate_images', items: [] },
+      },
+      {
+        event: 'tool_result',
+        data: {
+          tool: 'generate_images',
+          output: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                kind: 'generated_images',
+                ok: true,
+                items: [
+                  {
+                    index: 0,
+                    prompt: 'a lioness',
+                    ok: true,
+                    image: img('https://c/0.png'),
+                  },
+                  { index: 1, prompt: 'a husky', ok: false, message: 'busy' },
+                  {
+                    index: 2,
+                    prompt: 'a summit',
+                    ok: true,
+                    image: img('https://c/2.png'),
+                  },
+                ],
+              }),
+            },
+          ],
+          isError: false,
+        },
+      },
+      complete('m-1'),
+    ]);
+
+    const result = await h.service.runHeadlessTurn({
+      conversationId: CONVERSATION_ID,
+      userId: USER_ID,
+      message: 'three covers',
+    });
+
+    expect(result.media).toEqual([
+      { url: 'https://c/0.png', title: 'a lioness' },
+      { url: 'https://c/2.png', title: 'a summit' },
     ]);
   });
 

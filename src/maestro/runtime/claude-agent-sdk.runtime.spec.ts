@@ -2,6 +2,7 @@ import {
   ClaudeAgentSdkRuntime,
   __setSdkLoaderForTests,
 } from './claude-agent-sdk.runtime';
+import { withToolProgress } from './tool-progress';
 import type { AgentEvent, AgentRunInput } from '../maestro.types';
 
 /**
@@ -95,6 +96,77 @@ describe('ClaudeAgentSdkRuntime', () => {
     // Re-plant the loader: the adapter caches the resolved SDK, and a reset
     // between tests would otherwise be the only thing to clear it.
     __setSdkLoaderForTests(fakeSdk);
+  });
+
+  describe('tool progress', () => {
+    it('a tool the SDK is running streams progress through the MCP handler', async () => {
+      // The real SDK calls the in-process MCP tool while its own message
+      // stream waits; this script does the same with the handler it was given.
+      const sdkWithHandlers = () =>
+        Promise.resolve({
+          query: (...args: unknown[]) => mockQuery(...args) as unknown,
+          tool: (
+            name: string,
+            _d: string,
+            _s: unknown,
+            handler: (a: Record<string, unknown>) => Promise<unknown>,
+          ) => ({ name, handler }),
+          createSdkMcpServer: (opts: unknown) => opts,
+        } as never);
+      __setSdkLoaderForTests(sdkWithHandlers);
+      mockQuery.mockImplementation(
+        (params: {
+          options: {
+            mcpServers: Record<
+              string,
+              { tools: Array<{ handler: (a: object) => Promise<unknown> }> }
+            >;
+          };
+        }) => ({
+          async *[Symbol.asyncIterator]() {
+            yield assistantToolUse('call-1', 'mcp__maestro__generate_images');
+            await params.options.mcpServers.maestro.tools[0].handler({});
+            yield userToolResult('call-1');
+          },
+        }),
+      );
+      const run: AgentRunInput = {
+        ...INPUT,
+        ctx: { userId: 'u1', workspaceId: 'ws-1' },
+        tools: [
+          {
+            name: 'generate_images',
+            description: 'd',
+            inputSchema: {},
+            handler: async (_args, ctx) => {
+              ctx.emitProgress?.({ tool: 'generate_images', n: 1 });
+              await new Promise((r) => setTimeout(r, 5));
+              ctx.emitProgress?.({ tool: 'generate_images', n: 2 });
+              return { ok: true };
+            },
+          },
+        ],
+      };
+
+      const events: AgentEvent[] = [];
+      for await (const ev of withToolProgress(
+        new ClaudeAgentSdkRuntime().run(run),
+        run.ctx,
+      )) {
+        events.push(ev);
+      }
+
+      expect(events.map((e) => e.type)).toEqual([
+        'tool_call',
+        'tool_progress',
+        'tool_progress',
+        'tool_result',
+      ]);
+      expect(events[1]).toEqual({
+        type: 'tool_progress',
+        data: { tool: 'generate_images', n: 1 },
+      });
+    });
   });
 
   describe('tool_result events', () => {
@@ -258,9 +330,9 @@ describe('ClaudeAgentSdkRuntime', () => {
 
       const events = await collect();
 
-      expect(events.findIndex((e) => e.type === 'usage')).toBeGreaterThanOrEqual(
-        0,
-      );
+      expect(
+        events.findIndex((e) => e.type === 'usage'),
+      ).toBeGreaterThanOrEqual(0);
       expect(events.some((e) => e.type === 'done')).toBe(false);
     });
 

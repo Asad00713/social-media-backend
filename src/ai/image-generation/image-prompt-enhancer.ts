@@ -44,6 +44,11 @@ export interface EnhanceInput {
   overlayText?: OverlayText;
   /** Branded only: image 0 is the brand logo, to be placed small in a corner. */
   logoReference?: boolean;
+  /**
+   * Set when the same request is made several times in one batch: this is
+   * take `index` of `total` (1-based), and each must differ.
+   */
+  variation?: { index: number; total: number };
 }
 
 export interface EnhancedPrompt {
@@ -161,6 +166,9 @@ When the message says the style is a branded post graphic, you are designing a f
 - Logo: when the message says image 0 is the logo, place the logo from image 0 small in one corner (top-left or bottom-right), unchanged, clear of the text.
 - Fit the composition to the aspect: tall layouts stack text top and bottom; wide layouts put text on one side and the visual on the other.
 
+## Variations
+When the message says this is variation k of n, the same request is being made n times and every take must look clearly different: vary the composition, viewpoint, setting, lighting or treatment (within the person's intent and every rule above), so no two takes look alike. Keep any text to render exactly the same.
+
 ## Output
 Reply with one JSON object only: {"prompt": "...", "model": "klein" | "dev", "aspect": "square" | "portrait" | "landscape" | "story", "reason": "one short line on the model choice"}.`;
 
@@ -189,6 +197,11 @@ export function enhancerUserMessage(input: EnhanceInput): string {
     }`,
     `Brand colours: ${brandLine}`,
   ];
+  if (input.variation && input.variation.total > 1) {
+    lines.push(
+      `Variation: ${input.variation.index} of ${input.variation.total} of the same request. Make this take clearly different from the others.`,
+    );
+  }
   if (branded) {
     const text = overlayLines(input.overlayText);
     lines.push(

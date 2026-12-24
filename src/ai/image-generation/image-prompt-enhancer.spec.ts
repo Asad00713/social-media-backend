@@ -247,3 +247,20 @@ describe('branded graphics in the enhancer input', () => {
     expect(out.match(/All week/g)).toHaveLength(1);
   });
 });
+
+describe('variations in the enhancer input', () => {
+  it('names the take, so each one differs', () => {
+    const msg = enhancerUserMessage({
+      prompt: 'a red bicycle',
+      variation: { index: 2, total: 4 },
+    });
+    expect(msg).toContain('Variation: 2 of 4 of the same request');
+    expect(ENHANCER_SYSTEM_PROMPT).toContain('## Variations');
+  });
+
+  it('says nothing about variations for a single take', () => {
+    expect(enhancerUserMessage({ prompt: 'a red bicycle' })).not.toContain(
+      'Variation',
+    );
+  });
+});

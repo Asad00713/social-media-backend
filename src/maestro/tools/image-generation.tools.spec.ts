@@ -20,6 +20,28 @@ function tool(result: unknown) {
   return { t, generate };
 }
 
+function batchTool(
+  result: unknown,
+  snapshots: unknown[][] = [],
+): {
+  t: ReturnType<typeof createImageGenerationTools>[number];
+  generateBatch: jest.Mock<
+    Promise<unknown>,
+    [unknown, ((items: unknown[]) => void)?]
+  >;
+} {
+  const generateBatch = jest.fn(
+    (_b: unknown, onProgress?: (items: unknown[]) => void) => {
+      for (const s of snapshots) onProgress?.(s);
+      return Promise.resolve(result);
+    },
+  );
+  const t = createImageGenerationTools({
+    images: { generateBatch } as never,
+  }).find((x) => x.name === 'generate_images')!;
+  return { t, generateBatch };
+}
+
 describe('generate_image', () => {
   it('is an R1 posts:draft write: it only adds a Library item, no card', () => {
     const { t } = tool({ ok: true, image: IMAGE });
@@ -169,5 +191,141 @@ describe('generate_image', () => {
     expect(ok({ headline: 'Hi', subline: 'x'.repeat(141) })).toBe(false);
     expect(ok({ headline: 'Hi', cta: 'x'.repeat(41) })).toBe(false);
     expect(ok({ headline: '' })).toBe(false);
+  });
+});
+
+describe('generate_images', () => {
+  const IMG = { ...IMAGE, hidden: 'HIDDEN PROMPT' };
+
+  it('is an R1 posts:draft write', () => {
+    const { t } = batchTool({ ok: true, items: [] });
+    expect(policyFor(t.policy!, {})).toEqual({
+      access: 'posts:draft',
+      risk: 'R1',
+    });
+  });
+
+  it('passes one item per image with its own settings, and the shared purpose', async () => {
+    const { t, generateBatch } = batchTool({ ok: true, items: [] });
+    await t.handler(
+      {
+        purpose: 'Instagram post',
+        items: [
+          { prompt: 'a lioness', aspect: 'portrait' },
+          {
+            prompt: 'sale',
+            style: 'branded',
+            overlayText: { headline: 'SALE' },
+            includeLogo: true,
+          },
+        ],
+      },
+      ctx,
+    );
+    expect(generateBatch.mock.calls[0][0]).toEqual({
+      workspaceId: 'ws-1',
+      userId: 'u-1',
+      purpose: 'Instagram post',
+      items: [
+        {
+          prompt: 'a lioness',
+          aspect: 'portrait',
+          quality: 'auto',
+          exactPrompt: false,
+        },
+        {
+          prompt: 'sale',
+          quality: 'auto',
+          exactPrompt: false,
+          style: 'branded',
+          overlayText: { headline: 'SALE' },
+          includeLogo: true,
+        },
+      ],
+    });
+  });
+
+  it('streams each snapshot as tool_progress data, field by field', async () => {
+    const emitProgress = jest.fn();
+    const { t } = batchTool({ ok: true, items: [] }, [
+      [{ index: 0, prompt: 'a', status: 'queued' }],
+      [{ index: 0, prompt: 'a', status: 'done', image: IMG }],
+    ]);
+    await t.handler({ items: [{ prompt: 'a' }] }, { ...ctx, emitProgress });
+    expect(emitProgress.mock.calls).toEqual([
+      [
+        {
+          tool: 'generate_images',
+          items: [{ index: 0, prompt: 'a', status: 'queued' }],
+        },
+      ],
+      [
+        {
+          tool: 'generate_images',
+          items: [{ index: 0, prompt: 'a', status: 'done', image: IMAGE }],
+        },
+      ],
+    ]);
+  });
+
+  it('works without a progress channel (approval path, bridges)', async () => {
+    const { t } = batchTool({ ok: true, items: [] }, [
+      [{ index: 0, prompt: 'a', status: 'queued' }],
+    ]);
+    await expect(t.handler({ items: [{ prompt: 'a' }] }, ctx)).resolves.toEqual(
+      {
+        kind: 'generated_images',
+        ok: true,
+        items: [],
+      },
+    );
+  });
+
+  it('returns every item, and nothing the service added', async () => {
+    const { t } = batchTool({
+      ok: true,
+      items: [
+        { index: 0, prompt: 'a', ok: true, image: IMG, logoMissing: true },
+        { index: 1, prompt: 'b', ok: false, message: 'busy' },
+      ],
+    });
+    const out = await t.handler(
+      { items: [{ prompt: 'a' }, { prompt: 'b' }] },
+      ctx,
+    );
+    expect(out).toEqual({
+      kind: 'generated_images',
+      ok: true,
+      items: [
+        { index: 0, prompt: 'a', ok: true, image: IMAGE, logoMissing: true },
+        { index: 1, prompt: 'b', ok: false, message: 'busy' },
+      ],
+    });
+    expect(JSON.stringify(out)).not.toContain('HIDDEN');
+  });
+
+  it('a refused batch is ok:false with no items', async () => {
+    const { t } = batchTool({
+      ok: false,
+      message: 'You have credits for 1 of 3 images',
+    });
+    expect(await t.handler({ items: [{ prompt: 'a' }] }, ctx)).toEqual({
+      kind: 'generated_images',
+      ok: false,
+      message: 'You have credits for 1 of 3 images',
+      items: [],
+    });
+  });
+
+  it('takes 1 to 4 items', () => {
+    const { t } = batchTool({ ok: true, items: [] });
+    const schema = z.object(t.inputSchema as Record<string, z.ZodTypeAny>);
+    const n = (k: number) =>
+      schema.safeParse({
+        items: Array.from({ length: k }, () => ({ prompt: 'x' })),
+      }).success;
+    expect(n(0)).toBe(false);
+    expect(n(4)).toBe(true);
+    expect(n(5)).toBe(false);
   });
 });

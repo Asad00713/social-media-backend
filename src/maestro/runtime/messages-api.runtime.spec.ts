@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { MessagesApiRuntime } from './messages-api.runtime';
+import { withToolProgress } from './tool-progress';
 import { MAESTRO_API_RUNTIME_KEY_ENV } from '../auth/agent-auth';
 import type {
   AgentEvent,
@@ -173,6 +174,51 @@ describe('MessagesApiRuntime', () => {
         'usage',
         'done',
       ]);
+    });
+
+    it('a running tool streams progress between its call and its result', async () => {
+      mockStream
+        .mockReturnValueOnce(
+          scriptReply({
+            content: [
+              { type: 'tool_use', id: 't-1', name: 'list_posts', input: {} },
+            ],
+          }),
+        )
+        .mockReturnValueOnce(
+          scriptReply({ content: [{ type: 'text', text: 'Done.' }] }),
+        );
+      const run = input({
+        tools: [
+          tool({
+            handler: async (_args, ctx) => {
+              ctx.emitProgress?.({ tool: 'list_posts', step: 1 });
+              await new Promise((r) => setTimeout(r, 5));
+              ctx.emitProgress?.({ tool: 'list_posts', step: 2 });
+              return { posts: [] };
+            },
+          }),
+        ],
+      });
+
+      const events: AgentEvent[] = [];
+      for await (const ev of withToolProgress(
+        new MessagesApiRuntime().run(run),
+        run.ctx,
+      )) {
+        events.push(ev);
+      }
+
+      expect(events.map((e) => e.type)).toEqual([
+        'usage',
+        'tool_call',
+        'tool_progress',
+        'tool_progress',
+        'tool_result',
+        'usage',
+        'done',
+      ]);
+      expect(run.ctx.emitProgress).toBeUndefined();
     });
 
     it('errors rather than calling out with no key', async () => {
@@ -543,7 +589,7 @@ describe('MessagesApiRuntime', () => {
           systemPrompt: [
             'Static product knowledge.',
             'Tone: warm.',
-            "Today is 2026-10-01.",
+            'Today is 2026-10-01.',
           ],
         }),
       );
