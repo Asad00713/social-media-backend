@@ -1188,3 +1188,44 @@ describe('HomeService.setWeeklyPostGoal', () => {
     ).rejects.toBeInstanceOf(NotFoundException);
   });
 });
+
+describe('HomeService channelFilter (Maestro drops Threads)', () => {
+  const CHANNELS = [
+    { id: 1, platform: 'instagram' },
+    { id: 2, platform: 'threads' },
+  ];
+  const keep = (platform: string) => platform !== 'threads';
+
+  it('getSummary reads and reports only the channels the filter keeps', async () => {
+    const { db } = fakeDb([CHANNELS, [], [], [{ weeklyPostGoal: 5 }]]);
+    const repo = fakePosts();
+    const s = await new HomeService(db as any, repo as any).getSummary(
+      'ws1',
+      NOW,
+      { channelFilter: keep },
+    );
+    expect(repo.publishedPosts).toHaveBeenCalledWith(
+      'ws1',
+      [1],
+      expect.any(String),
+      expect.any(String),
+    );
+    expect(s.channels.map((c) => c.channelId)).toEqual([1]);
+  });
+
+  it('getSummary without a filter still reads every channel', async () => {
+    const { db } = fakeDb([CHANNELS, [], [], [{ weeklyPostGoal: 5 }]]);
+    const repo = fakePosts();
+    await new HomeService(db as any, repo as any).getSummary('ws1', NOW);
+    expect(repo.publishedPosts.mock.calls[0][1]).toEqual([1, 2]);
+  });
+
+  it('getPulse applies the same filter', async () => {
+    const { db } = fakeDb([CHANNELS, []]);
+    const repo = fakePosts();
+    await new HomeService(db as any, repo as any).getPulse('ws1', 7, NOW, {
+      channelFilter: keep,
+    });
+    expect(repo.publishedPosts.mock.calls[0][1]).toEqual([1]);
+  });
+});

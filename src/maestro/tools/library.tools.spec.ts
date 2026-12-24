@@ -565,4 +565,112 @@ describe('library tools', () => {
       expect(search.description).toMatch(/read-only/i);
     });
   });
+
+  describe('search filters (Phase 3)', () => {
+    const FOLDER = '33333333-3333-4333-8333-333333333333';
+
+    it('passes the media-only filters to the item list', async () => {
+      const calls: Call[] = [];
+      const tools = createLibraryTools(fakeDeps({ items: [] }, calls));
+
+      await tool(tools, 'search_library').handler(
+        {
+          kind: 'image',
+          folderId: FOLDER,
+          tags: ['launch', ''],
+          ratio: '4:5',
+          neverUsed: true,
+          addedSince: '2026-12-01',
+          sort: 'most_used',
+        },
+        CTX,
+      );
+
+      expect(calls[0].service).toBe('items');
+      expect(calls[0].workspaceId).toBe('ws-1');
+      expect(calls[0].query).toMatchObject({
+        type: 'image',
+        categoryId: FOLDER,
+        tags: ['launch'],
+        ratio: '4:5',
+        neverUsed: true,
+        addedSince: '2026-12-01',
+        sort: 'most_used',
+      });
+    });
+
+    it('does not send media-only filters to the other lists', async () => {
+      const calls: Call[] = [];
+      const tools = createLibraryTools(fakeDeps({ templates: [] }, calls));
+
+      await tool(tools, 'search_library').handler(
+        { kind: 'template', folderId: FOLDER, ratio: '1:1', neverUsed: true },
+        CTX,
+      );
+
+      expect(calls[0].service).toBe('templates');
+      expect(calls[0].query.categoryId).toBe(FOLDER);
+      expect(calls[0].query).not.toHaveProperty('ratio');
+      expect(calls[0].query).not.toHaveProperty('neverUsed');
+    });
+
+    it('maps recently_used to most_used for links, which have no such sort', async () => {
+      const calls: Call[] = [];
+      const tools = createLibraryTools(fakeDeps({ links: [] }, calls));
+
+      await tool(tools, 'search_library').handler(
+        { kind: 'link', sort: 'recently_used' },
+        CTX,
+      );
+
+      expect(calls[0].query.sort).toBe('most_used');
+    });
+
+    it('get_library_item reports where media is used, from ctx.workspaceId', async () => {
+      const deps = fakeDeps({
+        items: [{ id: 'm1', name: 'Logo', type: 'image' }],
+      });
+      const getUsage = jest.fn(() =>
+        Promise.resolve({
+          items: [
+            {
+              kind: 'post',
+              id: 'p1',
+              campaignId: null,
+              title: 'A',
+              platform: 'x',
+              date: 'd',
+              status: 'scheduled',
+            },
+            {
+              kind: 'post',
+              id: 'p2',
+              campaignId: null,
+              title: 'B',
+              platform: 'x',
+              date: 'd',
+              status: 'published',
+            },
+          ],
+          total: 2,
+        }),
+      );
+      const tools = createLibraryTools({
+        ...deps,
+        usage: { getUsage },
+      } as unknown as LibraryDeps);
+
+      const res = dataOf<{
+        usage: { total: number; scheduledOrDraft: number };
+      }>(
+        await tool(tools, 'get_library_item').handler(
+          { id: 'm1', kind: 'media' },
+          CTX,
+        ),
+      );
+
+      expect(getUsage).toHaveBeenCalledWith('ws-1', 'm1');
+      expect(res.usage).toMatchObject({ total: 2, scheduledOrDraft: 1 });
+    });
+  });
 });

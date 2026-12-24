@@ -41,5 +41,7 @@ import { FirstWeekTriggerModule } from './first-week-trigger.module';
     FirstWeekStockImageService,
     FirstWeekProcessor,
   ],
+  // Maestro's first_week tool reads the checklist state.
+  exports: [FirstWeekService],
 })
 export class FirstWeekModule {}

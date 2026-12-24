@@ -32,6 +32,14 @@ import { DripModule } from '../drips/drip.module';
 // plainly (nothing in billing imports Maestro's chain), so no cycle.
 import { BillingModule } from '../billing/billing.module';
 import { MaestroToolFeatures } from './tools/tool-features.service';
+// Library, brand, home, insights and reports tools (parity phase 3). None of
+// these modules imports Maestro's chain, so plain imports, no forwardRef.
+import { MediaSourcesModule } from '../media-sources/media-sources.module';
+import { BrandVoiceModule } from '../brand-voice/brand-voice.module';
+import { BrandKitModule } from '../brand-kit/brand-kit.module';
+import { HomeModule } from '../home/home.module';
+import { FirstWeekModule } from '../first-week/first-week.module';
+import { InsightsModule } from '../insights/insights.module';
 import { MaestroController } from './maestro.controller';
 import { MaestroLaunch, MaestroLaunchGuard } from './maestro-launch';
 import { MaestroService } from './services/maestro.service';
@@ -172,6 +180,12 @@ const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
     WorkspaceMembersModule,
     DripModule,
     BillingModule,
+    MediaSourcesModule,
+    BrandVoiceModule,
+    BrandKitModule,
+    HomeModule,
+    FirstWeekModule,
+    InsightsModule,
     BullModule.registerQueue({ name: QUEUES.MAESTRO_BRIDGE }),
   ],
   controllers: [MaestroController],

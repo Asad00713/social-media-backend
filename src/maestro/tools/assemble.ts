@@ -28,6 +28,18 @@ import { createCampaignTools } from './campaign.tools';
 import { createLibraryTools, type LibraryDeps } from './library.tools';
 import { createInboxTools } from './inbox.tools';
 import { createPlannerTools } from './planner.tools';
+import {
+  createLibraryManageTools,
+  type LibraryManageDeps,
+} from './library-manage.tools';
+import {
+  createCloudImportTools,
+  type CloudImportDeps,
+} from './cloud-import.tools';
+import { createBrandTools, type BrandToolDeps } from './brand.tools';
+import { createHomeTools, type HomeToolDeps } from './home.tools';
+import { createInsightsTools, type InsightsToolDeps } from './insights.tools';
+import { createReportsTools, type ReportsToolDeps } from './reports.tools';
 
 /** Every service the Maestro tool factories close over. */
 export interface MaestroToolDeps {
@@ -47,6 +59,13 @@ export interface MaestroToolDeps {
   scheduledMessages: ScheduledMessagesService;
   drips: DripService;
   library: LibraryDeps;
+  // Parity phase 3: library writes, cloud import, brand, home, insights, reports.
+  libraryManage: LibraryManageDeps;
+  cloudImport: CloudImportDeps;
+  brand: BrandToolDeps;
+  home: HomeToolDeps;
+  insights: InsightsToolDeps;
+  reports: ReportsToolDeps;
 }
 
 export interface MaestroToolOptions {
@@ -114,5 +133,12 @@ export function assembleMaestroTools(
     ...createInteractionTools(),
     // Only where there is a page to navigate: the bridges are plain chat.
     ...(opts.canNavigate ? createNavigateTools() : []),
+    // Parity phase 3.
+    ...createLibraryManageTools(d.libraryManage),
+    ...createCloudImportTools(d.cloudImport),
+    ...createBrandTools(d.brand),
+    ...createHomeTools(d.home),
+    ...createInsightsTools(d.insights),
+    ...createReportsTools(d.reports),
   ];
 }

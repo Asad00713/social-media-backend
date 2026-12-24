@@ -267,6 +267,21 @@ function makeHarness(
     stub, // drips
     roles,
     access,
+    // parity phase 3: library, cloud import, brand, home, insights, reports
+    stub, // libraryIngest
+    stub, // libraryUsage
+    stub, // libraryBin
+    stub, // mediaSources
+    stub, // brandVoice
+    stub, // brandKit
+    stub, // home
+    stub, // firstWeek
+    stub, // aiTokens
+    stub, // insights
+    stub, // audience
+    stub, // reports
+    stub, // insightsChannels
+    stub, // subscriptions
   );
 
   jest

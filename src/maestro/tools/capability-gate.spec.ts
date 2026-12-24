@@ -48,6 +48,12 @@ function stubDeps() {
       links: s,
       categories: s,
     },
+    libraryManage: s,
+    cloudImport: s,
+    brand: s,
+    home: s,
+    insights: s,
+    reports: s,
   };
 }
 
