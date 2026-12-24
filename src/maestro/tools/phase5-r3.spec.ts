@@ -134,9 +134,7 @@ describe('phase 5 policies', () => {
     const bad = rows
       .filter(([, , p]) => p.risk === 'R2')
       .filter(
-        ([, , p]) =>
-          typeof (p.confirmAsync ?? p.confirm) !== 'function' ||
-          p.bridge !== 'web-only',
+        ([, , p]) => typeof p.confirm !== 'function' || p.bridge !== 'web-only',
       )
       .map(([t, a]) => `${t}.${a}`);
     expect(bad).toEqual([]);

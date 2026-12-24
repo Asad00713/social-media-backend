@@ -154,7 +154,7 @@ describe('billing policy', () => {
         alwaysConfirm: true,
         bridge: 'web-only',
       });
-      expect(typeof (policy.confirmAsync ?? policy.confirm)).toBe('function');
+      expect(typeof policy.confirm).toBe('function');
     },
   );
 

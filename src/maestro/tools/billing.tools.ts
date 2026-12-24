@@ -218,13 +218,13 @@ export function billingPolicy(
       case 'preview_plan_change':
         return { access: 'billing:manage', risk: 'R0' };
       case 'change_plan':
-        return { ...ALWAYS, confirmAsync: cards.changePlan };
+        return { ...ALWAYS, confirm: cards.changePlan };
       case 'cancel':
-        return { ...ALWAYS, confirmAsync: cards.cancel };
+        return { ...ALWAYS, confirm: cards.cancel };
       case 'resume':
-        return { ...ALWAYS, confirmAsync: cards.resume };
+        return { ...ALWAYS, confirm: cards.resume };
       case 'remove_addon':
-        return { ...ALWAYS, confirmAsync: cards.removeAddon };
+        return { ...ALWAYS, confirm: cards.removeAddon };
       case 'update_billing_details':
         return { ...ALWAYS, confirm: cards.updateBillingDetails };
       case 'upgrade':

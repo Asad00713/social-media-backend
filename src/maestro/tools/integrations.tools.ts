@@ -113,7 +113,7 @@ export function integrationsPolicy(
           risk: 'R2',
           alwaysConfirm: true,
           bridge: 'web-only',
-          confirmAsync: async (a, ctx) => {
+          confirm: async (a, ctx) => {
             const row = await findIntegration(deps, ctx, a.integrationId);
             const what = CALENDAR_PLATFORMS.has(row.platform)
               ? 'Scheduled posts stop appearing in that calendar.'

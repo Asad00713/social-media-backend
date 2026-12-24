@@ -158,9 +158,7 @@ describe('team_manage policy', () => {
         alwaysConfirm: true,
         bridge: 'web-only',
       });
-      expect(typeof (p(action).confirmAsync ?? p(action).confirm)).toBe(
-        'function',
-      );
+      expect(typeof p(action).confirm).toBe('function');
     },
   );
 

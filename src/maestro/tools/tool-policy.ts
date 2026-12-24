@@ -84,23 +84,14 @@ export interface ToolPolicy {
    * its own card (legacy tools) via `confirmCard(...)`.
    *
    * May be async, to name the thing from the database (a post's caption, its
-   * author) rather than from the model's words. A throw refuses the action
-   * before any card is shown — e.g. an id from another workspace.
+   * author, a plan-change price, the member being removed) rather than from
+   * the model's words. A throw refuses the action before any card is shown —
+   * e.g. an id from another workspace.
    */
   confirm?: (
     args: Record<string, unknown>,
     ctx: ToolContext,
   ) => ConfirmText | Promise<ConfirmText>;
-  /**
-   * The same, read from the service first: a card that states a price, a
-   * date or a person's name reads it from the server (a plan-change preview,
-   * the member being removed) rather than from the model's args. A throw
-   * refuses the action with no card. Takes precedence over `confirm`.
-   */
-  confirmAsync?: (
-    args: Record<string, unknown>,
-    ctx: ToolContext,
-  ) => Promise<ConfirmText>;
   /**
    * The result carries content written by someone outside the workspace
    * (inbox messages, comments, web pages). Running it marks the turn tainted:
