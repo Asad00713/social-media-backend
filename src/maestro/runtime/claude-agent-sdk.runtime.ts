@@ -1,3 +1,4 @@
+import { attachmentNote, isContentBlockAttachment } from './attachment-content';
 import { Injectable, Logger } from '@nestjs/common';
 import {
   fetchPublicMedia,
@@ -283,7 +284,11 @@ export class ClaudeAgentSdkRuntime implements AgentRuntime {
     if (input.userMessage && input.userMessage.trim()) {
       content.push({ type: 'text', text: input.userMessage });
     }
-    for (const att of input.attachments ?? []) {
+    // Only images and PDFs become blocks; a video/audio/other file is never
+    // fetched -- the note below names it instead (see attachment-content.ts).
+    for (const att of (input.attachments ?? []).filter(
+      isContentBlockAttachment,
+    )) {
       const data = await this.fetchBase64(att.url);
       if (att.kind === 'pdf') {
         content.push({
@@ -300,16 +305,8 @@ export class ClaudeAgentSdkRuntime implements AgentRuntime {
     // The model SEES the images/PDFs (above) but not their URLs. Surface the
     // URLs as a text note so it can FORWARD an attachment to a send/post tool
     // when asked (e.g. "post the image I attached to #general").
-    const atts = input.attachments ?? [];
-    if (atts.length > 0) {
-      const list = atts
-        .map((a, i) => `${i + 1}. ${a.name} (${a.kind}) — ${a.url}`)
-        .join('\n');
-      content.push({
-        type: 'text',
-        text: `[Attached files — for TOOL USE ONLY; never paste these URLs in your reply. If asked to send/post an attached file, pass its URL to the relevant tool:\n${list}]`,
-      });
-    }
+    const note = attachmentNote(input.attachments ?? []);
+    if (note) content.push({ type: 'text', text: note });
     // Never yield an empty content array.
     if (content.length === 0) {
       content.push({ type: 'text', text: input.userMessage || '' });

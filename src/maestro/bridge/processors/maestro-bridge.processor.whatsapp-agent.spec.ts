@@ -13,7 +13,7 @@ import {
 import { WhatsAppAgentApiClient } from '../whatsapp-agent/agent-api.client';
 import { AgentSendLimiter } from '../whatsapp-agent/agent-send-limiter';
 import {
-  WA_AGENT_TEXT_ONLY_REPLY,
+  WA_AGENT_UNSUPPORTED_REPLY,
   WhatsAppAgentTransport,
 } from '../whatsapp-agent/whatsapp-agent.transport';
 import type { WhatsAppAgentJobData } from '../whatsapp-agent/agent-poller.supervisor';
@@ -303,12 +303,13 @@ describe('MaestroBridgeProcessor: WhatsApp agent transport', () => {
     expect(t.maestro.runHeadlessTurn).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['image', 'audio', 'video', 'document', 'sticker', 'unsupported'])(
-    'v1 is text only: a %s gets the fixed line and no turn',
+  // Media types are covered in maestro-bridge.processor.whatsapp-agent-media.spec.ts.
+  it.each(['location', 'unsupported'])(
+    'a %s message gets the fixed line and no turn',
     async (type) => {
       const t = build({ status: 'active' });
       await t.processor.process(job(mediaJob(type)));
-      expect(sent()).toEqual([WA_AGENT_TEXT_ONLY_REPLY]);
+      expect(sent()).toEqual([WA_AGENT_UNSUPPORTED_REPLY]);
       expect(t.maestro.runHeadlessTurn).not.toHaveBeenCalled();
       expect(t.maestro.createConversation).not.toHaveBeenCalled();
     },

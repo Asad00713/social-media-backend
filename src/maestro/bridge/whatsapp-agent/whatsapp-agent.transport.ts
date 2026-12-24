@@ -1,11 +1,23 @@
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
+import { fetchPublicMedia } from '../../../common/net/public-fetch';
 import { decrypt } from '../../../common/utils/encryption.util';
 import { UsersService } from '../../../users/users.service';
 import type { MaestroChannelLink } from '../../../drizzle/schema/maestro-links.schema';
 import type { MaestroWhatsAppAgent } from '../../../drizzle/schema/maestro-whatsapp-agents.schema';
 import { BridgeLinkService } from '../services/bridge-link.service';
-import { AgentApiError, WhatsAppAgentApiClient } from './agent-api.client';
-import { AgentSendLimiter } from './agent-send-limiter';
+import {
+  AGENT_MEDIA_MAX_BYTES,
+  AgentApiError,
+  WhatsAppAgentApiClient,
+  type AgentMediaType,
+} from './agent-api.client';
+import { AgentSendLimiter, WA_AGENT_LIMITER } from './agent-send-limiter';
+import {
+  WhatsAppAgentMediaService,
+  bareMime,
+  type InboundMedia,
+  type MediaIngestResult,
+} from './agent-media.service';
 import type { WhatsAppAgentJobData } from './agent-poller.supervisor';
 import {
   WhatsAppAgentRepository,
@@ -16,16 +28,27 @@ import {
 export const WA_AGENT_MAX_TEXT = 4096;
 
 /**
- * v1 is TEXT ONLY: every other inbound type (image, audio/voice, video,
- * document, sticker, ...) gets this one line and no Maestro turn.
- *
- * TODO(whatsapp-agent media): pass every file type to the AI and let it
- * decide whether to accept or reject it -- GET /media/<id>, fetch the url with
- * the same bearer (manual §4), store it, and hand it to the turn as an
- * attachment. Until then nothing but text reaches Maestro.
+ * The one line a message we cannot open gets (a type the manual may add
+ * later, or a media object with no id). Text, image, audio (voice notes
+ * included), video, document and sticker all reach Maestro; reactions are
+ * logged and dropped by the processor.
  */
-export const WA_AGENT_TEXT_ONLY_REPLY =
-  'For now I can only read text messages — please type your request.';
+export const WA_AGENT_UNSUPPORTED_REPLY =
+  "I can't open that kind of message — send me text, a photo, a file or a voice note.";
+
+/**
+ * Real media per reply: each is an upload + a send, and both count against
+ * WhatsApp's 12/min (§6). The rest go as one text message of links.
+ */
+export const WA_AGENT_MAX_MEDIA_PER_REPLY = 3;
+
+/** What WhatsApp plays inline when we send it (§4 Accepted media types). */
+const OUTBOUND_MEDIA_TYPE: Record<string, AgentMediaType> = {
+  'image/jpeg': 'image',
+  'image/png': 'image',
+  'video/mp4': 'video',
+  'video/3gpp': 'video',
+};
 
 /** WhatsApp lets a typing indicator live 25 s; refresh a little before. */
 const TYPING_REFRESH_MS = 20_000;
@@ -37,6 +60,13 @@ const MAX_RESENDS = 3;
 export interface AgentReplier {
   sendText(text: string): Promise<void>;
   sendChoices(prompt: string, labels: string[]): Promise<void>;
+  /**
+   * The turn's media (search results, a generated image ...) as real
+   * WhatsApp image/video messages with the title as caption -- up to
+   * WA_AGENT_MAX_MEDIA_PER_REPLY; the rest, and any that cannot be sent
+   * (wrong type, too big, upload failed), as one message of links.
+   */
+  sendMedia(items: Array<{ url: string; title?: string }>): Promise<void>;
 }
 
 export interface AgentContext {
@@ -52,7 +82,7 @@ export interface TypingHandle {
   stop(): void;
 }
 
-export const WA_AGENT_LIMITER = 'WA_AGENT_LIMITER';
+export { WA_AGENT_LIMITER };
 
 /**
  * Split a reply at 4096, preferring a paragraph break, then a sentence or
@@ -94,6 +124,12 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  * agent, retried only when WhatsApp says the message was NOT sent), and show
  * the read receipt + typing indicator.
  *
+ * Media both ways (manual §4): an inbound file is fetched, checked and
+ * stored by `WhatsAppAgentMediaService` (`ingestMedia`); an outbound one is
+ * re-fetched through the SSRF guard, uploaded (POST /media) and sent as an
+ * image/video message (`replier().sendMedia`). Every API call takes a slot
+ * of its own §6 window first.
+ *
  * A send never throws. The processor's job has `attempts: 2`, and a throw
  * after a turn started would rerun the turn and answer twice -- the same
  * "never rethrow after a send started" rule `answerComingSoon` follows. A
@@ -104,6 +140,13 @@ export class WhatsAppAgentTransport {
   private readonly logger = new Logger(WhatsAppAgentTransport.name);
   /** Overridable in specs so retry backoff does not take seconds. */
   backoffMs = (attempt: number) => 2000 * 2 ** attempt;
+  /**
+   * Fetch an outbound media url: the SSRF-guarded fetch the runtimes use for
+   * attachments (public hosts only, each redirect re-checked, body capped).
+   * Overridable in specs, whose media server is on localhost.
+   */
+  fetchMedia = (url: string, maxBytes: number): Promise<Response> =>
+    fetchPublicMedia(url, { maxBytes });
 
   constructor(
     private readonly repo: WhatsAppAgentRepository,
@@ -111,7 +154,25 @@ export class WhatsAppAgentTransport {
     @Inject(WA_AGENT_LIMITER) private readonly limiter: AgentSendLimiter,
     private readonly links: BridgeLinkService,
     private readonly users: UsersService,
+    // Last and @Optional so the positional specs keep building; MaestroModule
+    // always provides it (pinned by whatsapp-agent-wiring.spec.ts).
+    @Optional() private readonly media?: WhatsAppAgentMediaService,
   ) {}
+
+  /**
+   * An inbound file, ready for a turn (or the line to send instead). Never
+   * throws.
+   */
+  async ingestMedia(
+    ctx: AgentContext,
+    media: InboundMedia,
+  ): Promise<MediaIngestResult> {
+    if (!this.media) {
+      this.logger.error('whatsapp-agent media but no media service wired');
+      return { status: 'refused', reply: WA_AGENT_UNSUPPORTED_REPLY };
+    }
+    return this.media.ingest(ctx, media);
+  }
 
   /**
    * The connection behind a job, or null to drop it (row gone, broken or
@@ -181,7 +242,14 @@ export class WhatsAppAgentTransport {
       for (const chunk of splitForWhatsApp(text)) {
         typing?.stop();
         await this.limiter
-          .send(ctx.row.id, () => this.sendOnce(ctx, chunk))
+          .send(ctx.row.id, () =>
+            this.sendOnce(() => {
+              const previewUrl = /https?:\/\//i.test(chunk);
+              return this.api.sendText(ctx.apiKey, ctx.to, chunk, {
+                previewUrl,
+              });
+            }),
+          )
           .catch((err) => this.logSendFailure(ctx, err));
       }
     };
@@ -191,7 +259,96 @@ export class WhatsAppAgentTransport {
         const list = labels.map((l, i) => `${i + 1}. ${l}`).join('\n');
         await send(`${prompt}\n\n${list}\n\nReply with the number.`);
       },
+      sendMedia: async (items) => {
+        const links: string[] = [];
+        let sent = 0;
+        for (const item of items) {
+          if (sent < WA_AGENT_MAX_MEDIA_PER_REPLY) {
+            const outcome = await this.sendOneMedia(ctx, item, typing);
+            if (outcome !== 'fallback') {
+              sent += 1;
+              continue;
+            }
+          }
+          links.push(item.url);
+        }
+        if (links.length) await send(links.join('\n'));
+      },
     };
+  }
+
+  /**
+   * One outbound file as a real WhatsApp message: fetch (SSRF-guarded) ->
+   * POST /media -> POST /messages with the caption. 'fallback' = nothing was
+   * sent, so the caller sends the link instead. An upload slot is only taken
+   * if free NOW: waiting for one would hold the reply back.
+   */
+  private async sendOneMedia(
+    ctx: AgentContext,
+    item: { url: string; title?: string },
+    typing?: TypingHandle,
+  ): Promise<'sent' | 'unknown' | 'fallback'> {
+    let type: AgentMediaType | undefined;
+    let buffer: Buffer;
+    let mime: string;
+    try {
+      const res = await this.fetchMedia(item.url, AGENT_MEDIA_MAX_BYTES.video);
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => undefined);
+        return 'fallback';
+      }
+      mime = bareMime(res.headers.get('content-type'));
+      type = OUTBOUND_MEDIA_TYPE[mime];
+      if (!type) {
+        await res.body?.cancel().catch(() => undefined);
+        return 'fallback';
+      }
+      buffer = Buffer.from(await res.arrayBuffer());
+    } catch (err) {
+      this.logger.warn(
+        `agent ${ctx.row.id}: outbound media fetch failed: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      return 'fallback';
+    }
+    if (buffer.length === 0 || buffer.length > AGENT_MEDIA_MAX_BYTES[type]) {
+      return 'fallback';
+    }
+    if (!(await this.limiter.tryMedia(ctx.row.id, 'post'))) return 'fallback';
+    let mediaId: string;
+    try {
+      ({ id: mediaId } = await this.api.uploadMedia(
+        ctx.apiKey,
+        buffer,
+        mime,
+        outboundFilename(item.url, mime),
+      ));
+    } catch (err) {
+      this.logSendFailure(ctx, err);
+      return 'fallback';
+    }
+    typing?.stop();
+    const mediaType = type;
+    try {
+      await this.limiter.send(ctx.row.id, () =>
+        this.sendOnce(() =>
+          this.api.sendMedia(ctx.apiKey, ctx.to, mediaType, {
+            id: mediaId,
+            caption: item.title,
+          }),
+        ),
+      );
+      return 'sent';
+    } catch (err) {
+      this.logSendFailure(ctx, err);
+      // A 500 or a lost connection may still have delivered it: sending the
+      // link as well could show the user the same thing twice.
+      const unknown =
+        err instanceof AgentApiError &&
+        (err.http === 500 || err.kind !== 'api');
+      return unknown ? 'unknown' : 'fallback';
+    }
   }
 
   /**
@@ -200,11 +357,10 @@ export class WhatsAppAgentTransport {
    * final; a 500, a timeout or a dropped connection leave it UNKNOWN whether
    * it was delivered, so it is never resent (a resend could duplicate it).
    */
-  private async sendOnce(ctx: AgentContext, chunk: string): Promise<void> {
-    const previewUrl = /https?:\/\//i.test(chunk);
+  private async sendOnce(post: () => Promise<unknown>): Promise<void> {
     for (let attempt = 0; ; attempt++) {
       try {
-        await this.api.sendText(ctx.apiKey, ctx.to, chunk, { previewUrl });
+        await post();
         return;
       } catch (err) {
         const retryable =
@@ -234,4 +390,19 @@ export class WhatsAppAgentTransport {
       }`,
     );
   }
+}
+
+/** A filename WhatsApp shows for an outbound file: the url's last segment. */
+function outboundFilename(url: string, mime: string): string {
+  const ext =
+    mime === 'image/png' ? '.png' : mime.startsWith('video/') ? '.mp4' : '.jpg';
+  try {
+    const last = decodeURIComponent(
+      new URL(url).pathname.split('/').pop() ?? '',
+    );
+    if (/^[\w.\- ]{1,100}\.[a-z0-9]{2,5}$/i.test(last)) return last;
+  } catch {
+    // fall through
+  }
+  return `media${ext}`;
 }
