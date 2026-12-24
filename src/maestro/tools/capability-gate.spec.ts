@@ -690,6 +690,29 @@ describe('gateTools: server-built cards', () => {
     );
   });
 
+  it("stores the tool's pin next to the card time, and drops both from an unreleased call", async () => {
+    const tool = fakeTool('inbox_reply', {
+      ...r2(async () => ({
+        summary: 'Send?',
+        yesLabel: 'Yes',
+        pin: { seen: 'v1' },
+      })),
+      pinKeys: ['seen'],
+    });
+    const [gated] = gateTools([tool], deps());
+    const card = (await gated.handler(
+      { text: 'hi', seen: 'model', [CARD_RAISED_AT]: '2000-01-01' },
+      ctx(),
+    )) as ConfirmCard;
+
+    expect(card.pendingAction?.args).toEqual({
+      text: 'hi',
+      seen: 'v1',
+      [CARD_RAISED_AT]: expect.any(String),
+    });
+    expect(card.pendingAction?.args[CARD_RAISED_AT]).not.toBe('2000-01-01');
+  });
+
   it('drops a card time the model passed itself', async () => {
     const tool = fakeTool(
       'inbox_reply',

@@ -132,19 +132,22 @@ export interface GateDeps {
 
 const logger = new Logger('MaestroCapabilityGate');
 
-/**
- * The model's arguments, minus any attempt to approve its own action. The
- * card time is the server's: kept only on the approved run, where it was
- * read back from the card the server stamped.
- */
+/** The model's arguments, minus any attempt to approve its own action. */
 function withoutConfirmed(
   args: Record<string, unknown>,
-  approved: boolean,
 ): Record<string, unknown> {
   const rest = { ...args };
   delete rest.confirmed;
-  if (!approved) delete rest[CARD_RAISED_AT];
   return rest;
+}
+
+/**
+ * Server-only keys: the policy's pinKeys plus the card time every card
+ * carries. They arrive only on a released call, from the card's stored
+ * pending action; anything else passing them is the model.
+ */
+function pinKeysOf(policy: ToolPolicy): string[] {
+  return [...(policy.pinKeys ?? []), CARD_RAISED_AT];
 }
 
 function markTainted(ctx: ToolContext): void {
@@ -209,11 +212,15 @@ async function assertAccess(
  *  1. no policy → refused (deny by default);
  *  2. a capability → the same role check as the REST route;
  *  3. plan / launch features → the injected checker;
- *  4. a model-supplied `confirmed` is dropped — only the server releases;
+ *  4. a model-supplied `confirmed` is dropped — only the server releases —
+ *     and so are the server's pin keys (pinKeys + cardRaisedAt) unless the
+ *     call is released;
  *  5. R2 → a card, unless the server approved it (`ctx.approved`) or the
  *     user turned confirmation off for an action that is not alwaysConfirm.
  *     A released call reaches the handler with `confirmed: true`, so legacy
- *     handlers' own `isConfirmed()` checks pass;
+ *     handlers' own `isConfirmed()` checks pass. A server-built card
+ *     (`policy.confirm`) stores the args plus its pin plus `cardRaisedAt`
+ *     as the pending action the approval re-runs;
  *  6. a `taints` tool marks the turn, and every later card carries a warning.
  *
  * Refusals are thrown as ordinary Errors: runTool turns them into an error
@@ -239,12 +246,10 @@ export function gateTools(
             `${tool.name} is not available: it has no safety policy, so Maestro will not run it.`,
           );
         }
-        const args = withoutConfirmed(rawArgs, ctx.approved === true);
+        const args = withoutConfirmed(rawArgs);
         const policy = policyFor(declared, args);
-        // Server-only keys arrive only on a released call, from the card's
-        // stored pending action. Anything else passing them is the model.
         if (ctx.approved !== true) {
-          for (const key of policy.pinKeys ?? []) delete args[key];
+          for (const key of pinKeysOf(policy)) delete args[key];
         }
 
         await assertAccess(deps, tool.name, policy, ctx);
@@ -272,31 +277,21 @@ export function gateTools(
                 policy,
                 ctx,
               ) as ConfirmCard;
-              if (text.pin) {
-                const allowed = new Set(policy.pinKeys ?? []);
-                const stray = Object.keys(text.pin).filter(
-                  (k) => !allowed.has(k),
+              const pin = { ...text.pin };
+              const allowed = new Set(pinKeysOf(policy));
+              const stray = Object.keys(pin).filter((k) => !allowed.has(k));
+              if (stray.length) {
+                throw new Error(
+                  `${tool.name} pinned keys its policy does not declare (${stray.join(', ')}), so Maestro will not run it.`,
                 );
-                if (stray.length) {
-                  throw new Error(
-                    `${tool.name} pinned keys its policy does not declare (${stray.join(', ')}), so Maestro will not run it.`,
-                  );
-                }
               }
+              // Every server-built card names when it was raised.
+              pin[CARD_RAISED_AT] = new Date().toISOString();
               // Stamped here, not by runTool: the stored args must carry the
-              // pin and the server's card time (see CARD_RAISED_AT), and
-              // stampPendingAction leaves a stamped card be. The compose
-              // tools' re-run args are replaced by `pin` in the next commit.
-              const base = text.args
-                ? withoutConfirmed(text.args, true)
-                : args;
+              // pin, and stampPendingAction leaves a stamped card be.
               card.pendingAction = {
                 tool: tool.name,
-                args: {
-                  ...base,
-                  ...text.pin,
-                  [CARD_RAISED_AT]: new Date().toISOString(),
-                },
+                args: { ...args, ...pin },
                 yesLabel: text.yesLabel,
               };
               return card;

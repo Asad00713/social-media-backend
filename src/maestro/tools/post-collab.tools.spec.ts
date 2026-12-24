@@ -812,7 +812,13 @@ describe('pinned versions (approve / reject)', () => {
     )) as ConfirmCard;
     expect(card.pendingAction).toEqual({
       tool: 'post_approval',
-      args: { action: 'approve', postId: 'p1', postVersion: SEEN_AT },
+      args: {
+        action: 'approve',
+        postId: 'p1',
+        postVersion: SEEN_AT,
+        // The gate pins the card time on every card it raises.
+        cardRaisedAt: expect.any(String),
+      },
       yesLabel: 'Yes, approve',
     });
   });

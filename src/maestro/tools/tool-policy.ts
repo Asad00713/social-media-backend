@@ -45,19 +45,14 @@ export interface ConfirmText {
   /** The affirmative button, e.g. "Yes, publish". */
   yesLabel: string;
   /**
-   * Facts the server read while building the card (e.g. the post's version),
-   * stored with the card's pending action and handed back to the handler on
-   * release, so it can refuse when the thing changed after the user saw it.
-   * Every key must be listed in the policy's `pinKeys`.
+   * Facts the server read while building the card (e.g. the post's version,
+   * or "tomorrow 09:00" resolved to the instant the card names), stored with
+   * the card's pending action and handed back to the handler on release, so
+   * it can refuse when the thing changed after the user saw it — or run at
+   * exactly what the card said. Every key must be listed in the policy's
+   * `pinKeys`; the gate adds `cardRaisedAt` (CARD_RAISED_AT) itself.
    */
   pin?: Record<string, unknown>;
-  /**
-   * The arguments the approval re-runs with, when they must differ from the
-   * call's: a relative time ("tomorrow 09:00", "the next queue slot")
-   * resolved to the instant the card names, so approving later cannot move
-   * it. Built by the server, never by the model. Absent: the call's own.
-   */
-  args?: Record<string, unknown>;
 }
 
 /**
@@ -107,6 +102,14 @@ export interface ToolPolicy {
    * the server has not released they are stripped, so the model cannot
    * pre-set them. They must also be in the tool's inputSchema (optional),
    * or the approval path's schema parse would drop them.
+   *
+   * `cardRaisedAt` is implicitly a pin key of every tool: the gate pins it
+   * on every card it raises and strips it from every unreleased call. A tool
+   * that reads it still declares it in its inputSchema (not in pinKeys).
+   *
+   * A tool whose policy is chosen per call must give the same pinKeys on
+   * every branch, R0/R1 included: a key stripped only on the R2 branch could
+   * be passed by the model on a call that is not R2.
    */
   pinKeys?: readonly string[];
 }
@@ -117,10 +120,11 @@ export type ToolDefinitionPolicy =
   | ((args: Record<string, unknown>) => ToolPolicy);
 
 /**
- * The moment a confirm card was raised, pinned by the SERVER into the card's
- * stored arguments, so the approved run can tell what changed since (e.g. a
- * teammate replying first). A value the model passes is dropped by the gate;
- * a tool that wants it declares this key in its input schema.
+ * The moment a confirm card was raised (ISO), pinned by the GATE into every
+ * card it raises, so the approved run can tell what changed since (e.g. a
+ * teammate replying first). An implicit pin key of every tool: a value on a
+ * call the server has not released is dropped. A tool that wants it declares
+ * this key in its input schema, or the approval path's parse drops it.
  */
 export const CARD_RAISED_AT = 'cardRaisedAt';
 

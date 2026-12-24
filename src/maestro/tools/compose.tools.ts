@@ -397,13 +397,43 @@ async function nextQueueSlot(
   return new Date(q.nextFree);
 }
 
+/**
+ * The pin keys (ConfirmText.pin): the instant(s) a card named, set only by
+ * the server. On the approved run they replace the call's own `when` /
+ * `channelTimes`, so approving later cannot move a relative time
+ * ("tomorrow 09:00", "the next queue slot"). The gate strips them from any
+ * call it has not released, on every policy branch (R1 included).
+ */
+const PINNED_WHEN = 'pinnedWhen';
+const PINNED_CHANNEL_TIMES = 'pinnedChannelTimes';
+const COMPOSE_PIN_KEYS = [PINNED_WHEN, PINNED_CHANNEL_TIMES] as const;
+const MANAGE_PIN_KEYS = [PINNED_WHEN] as const;
+const PINNED_HINT = 'Set by the server — do not pass.';
+
+/** The call's args, with the card's pinned instants in place of its words. */
+function withPinnedTimes(
+  args: Record<string, unknown>,
+  ctx: ToolContext,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...args };
+  delete out[PINNED_WHEN];
+  delete out[PINNED_CHANNEL_TIMES];
+  if (ctx.approved !== true) return out;
+  const times = args[PINNED_CHANNEL_TIMES];
+  const at = args[PINNED_WHEN];
+  if (Array.isArray(times) && times.length > 0) out.channelTimes = times;
+  else if (typeof at === 'string' && at) out.when = at;
+  return out;
+}
+
 /** Read and check one compose call — the card's text and the run share it. */
 async function planCompose(
-  args: Record<string, unknown>,
+  rawArgs: Record<string, unknown>,
   deps: ComposeToolDeps,
   ctx: ToolContext,
   now: Date = new Date(),
 ): Promise<ComposePlan> {
+  const args = withPinnedTimes(rawArgs, ctx);
   const givenId = str(args.draftId);
   if (givenId && !UUID_RE.test(givenId)) {
     refuse('draftId must be the id of an existing post (a UUID).');
@@ -604,24 +634,23 @@ function contentWords(plan: ComposePlan): string {
 }
 
 /**
- * The args an approval re-runs with: every time pinned to the instant the
- * card named. A new post's id is not pinned — it does not exist until the
- * run writes it, and an id the store cannot find is refused as "not found".
+ * The card's pin: every time resolved to the instant the card named. A new
+ * post's id is not pinned — it does not exist until the run writes it, and
+ * an id the store cannot find is refused as "not found".
  */
-function pinnedArgs(
-  args: Record<string, unknown>,
-  plan: ComposePlan,
-): Record<string, unknown> {
-  const out: Record<string, unknown> = { ...args };
+function pinnedTimes(plan: ComposePlan): Record<string, unknown> | undefined {
   if (plan.channelTimes) {
-    out.channelTimes = [...plan.channelTimes].map(([channelId, at]) => ({
-      channelId,
-      at: at.toISOString(),
-    }));
-  } else if (plan.intent === 'schedule' && plan.at) {
-    out.when = plan.at.toISOString();
+    return {
+      [PINNED_CHANNEL_TIMES]: [...plan.channelTimes].map(([channelId, at]) => ({
+        channelId,
+        at: at.toISOString(),
+      })),
+    };
   }
-  return out;
+  if (plan.intent === 'schedule' && plan.at) {
+    return { [PINNED_WHEN]: plan.at.toISOString() };
+  }
+  return undefined;
 }
 
 /** The server-built card for a compose call that sends. */
@@ -634,7 +663,7 @@ async function composeConfirm(
   const { stage } = await approvalStage(plan, deps, ctx);
   const names = channelNames(plan.channels);
   const body = contentWords(plan);
-  const pinned = pinnedArgs(args, plan);
+  const pin = pinnedTimes(plan);
   if (stage === 'ask') {
     const goes =
       plan.intent === 'now'
@@ -643,14 +672,14 @@ async function composeConfirm(
     return {
       summary: `This post needs approval before it can go out. Send it for approval (to ${names})? ${goes}${body}`,
       yesLabel: 'Yes, send for approval',
-      args: pinned,
+      pin,
     };
   }
   if (plan.intent === 'now') {
     return {
       summary: `Publish this post now to ${names}?${body}`,
       yesLabel: 'Yes, publish',
-      args: pinned,
+      pin,
     };
   }
   const summary = plan.channelTimes
@@ -659,7 +688,7 @@ async function composeConfirm(
   return {
     summary: `${summary}${repeatWords(plan.repeat)}${body}`,
     yesLabel: 'Yes, schedule',
-    args: pinned,
+    pin,
   };
 }
 
@@ -1068,11 +1097,12 @@ function channelIdsOf(post: PostRow): string[] {
 }
 
 async function planManage(
-  args: Record<string, unknown>,
+  rawArgs: Record<string, unknown>,
   deps: ComposeToolDeps,
   ctx: ToolContext,
   now: Date = new Date(),
 ): Promise<ManagePlan> {
+  const args = withPinnedTimes(rawArgs, ctx);
   const action = actionOf(args);
   if (!action) refuse(`action must be one of ${MANAGE_ACTIONS.join(', ')}.`);
   const postId = str(args.postId) ?? '';
@@ -1156,19 +1186,19 @@ async function manageConfirm(
   const when = plan.at
     ? `${localLabel(plan.at.toISOString(), plan.timeZone)} (${plan.timeZone})`
     : '';
-  const pinned = plan.at ? { ...args, when: plan.at.toISOString() } : args;
+  const pin = plan.at ? { [PINNED_WHEN]: plan.at.toISOString() } : undefined;
   switch (plan.action) {
     case 'schedule':
       return {
         summary: `Schedule this draft to ${to} for ${when}?${body}`,
         yesLabel: 'Yes, schedule',
-        args: pinned,
+        pin,
       };
     case 'reschedule':
       return {
         summary: `Move this post (to ${to}) to ${when}?${body}`,
         yesLabel: 'Yes, reschedule',
-        args: pinned,
+        pin,
       };
     case 'retry':
       return {
@@ -1548,7 +1578,15 @@ export function createComposeTools(
           })
           .optional()
           .describe('Repeat a scheduled post (needs a single time).'),
+        // In the schema so the approval path's parse keeps the pin.
+        [PINNED_WHEN]: z.string().optional().describe(PINNED_HINT),
+        [PINNED_CHANNEL_TIMES]: z
+          .array(z.object({ channelId: z.string(), at: z.string() }))
+          .optional()
+          .describe(PINNED_HINT),
       },
+      // pinKeys on both branches, so a pinned time is stripped from a
+      // draft save too (it would otherwise turn it into a schedule).
       policy: (args) =>
         composeSends(args)
           ? {
@@ -1557,10 +1595,11 @@ export function createComposeTools(
               // Owner: publishing follows the user's confirm setting; a typed
               // "yes" on a bridge may release it.
               bridge: 'typed-yes',
+              pinKeys: COMPOSE_PIN_KEYS,
               confirm: (a, ctx) =>
                 confirming(() => composeConfirm(a, ctx, deps)),
             }
-          : { access: 'posts:draft', risk: 'R1' },
+          : { access: 'posts:draft', risk: 'R1', pinKeys: COMPOSE_PIN_KEYS },
       handler: (args, ctx) => guarded(() => runCompose(args, ctx, deps)),
     },
 
@@ -1582,9 +1621,15 @@ export function createComposeTools(
           .boolean()
           .optional()
           .describe('mark_ready only: false clears the flag.'),
+        // In the schema so the approval path's parse keeps the pin.
+        [PINNED_WHEN]: z.string().optional().describe(PINNED_HINT),
       },
       policy: (args) => {
-        const p = managePolicy(args);
+        // pinKeys on every action, so a pinned time is stripped everywhere.
+        const p: ToolPolicy = {
+          ...managePolicy(args),
+          pinKeys: MANAGE_PIN_KEYS,
+        };
         return p.risk === 'R2'
           ? {
               ...p,

@@ -314,6 +314,37 @@ describe('compose_post policy', () => {
       composeSends({ channelTimes: [{ channelId: '12', at: AT_WALL }] }),
     ).toBe(true);
   });
+
+  it('declares its pinned times on every branch, and keeps them in the schema', () => {
+    const [compose, manage] = createComposeTools(
+      makeDeps() as unknown as ComposeToolDeps,
+    );
+    for (const args of [{}, { when: AT_WALL }]) {
+      expect(policyFor(compose.policy!, args).pinKeys).toEqual([
+        'pinnedWhen',
+        'pinnedChannelTimes',
+      ]);
+    }
+    for (const action of ['reschedule', 'duplicate']) {
+      expect(policyFor(manage.policy!, { action }).pinKeys).toEqual([
+        'pinnedWhen',
+      ]);
+    }
+    expect(compose.inputSchema).toHaveProperty('pinnedWhen');
+    expect(compose.inputSchema).toHaveProperty('pinnedChannelTimes');
+    expect(manage.inputSchema).toHaveProperty('pinnedWhen');
+  });
+
+  it('a pinned time the model passes on a draft save is dropped: still a draft', async () => {
+    const deps = makeDeps();
+    const result = await gated(deps)('compose_post').handler(
+      { channelIds: ['12'], text: 'x', pinnedWhen: AT_ISO },
+      ctx(),
+    );
+    expect(isConfirmCard(result)).toBe(false);
+    expect(deps.drafts.upsert).toHaveBeenCalledTimes(1);
+    expect(deps.scheduling.schedule).not.toHaveBeenCalled();
+  });
 });
 
 describe('compose_post: save a draft', () => {
@@ -514,10 +545,10 @@ describe('compose_post: schedule', () => {
     expect(q).toContain('1 media file attached.');
     expect(card.questions[0].options[0]).toBe('Yes, schedule');
     expect(card.approval).toBe('typed-yes');
-    // The approval re-runs at the instant the card named.
+    // The approval re-runs at the instant the card named (the card's pin).
     expect(card.pendingAction).toMatchObject({
       tool: 'compose_post',
-      args: { when: AT_ISO },
+      args: { when: AT_WALL, pinnedWhen: AT_ISO },
       yesLabel: 'Yes, schedule',
     });
     expect(card.pendingAction!.args.confirmed).toBeUndefined();
@@ -537,7 +568,7 @@ describe('compose_post: schedule', () => {
       { channelIds: ['12'], text: 'x', when: 'tomorrow 09:00' },
       ctx(),
     )) as ConfirmCard;
-    const pinned = card.pendingAction!.args.when as string;
+    const pinned = card.pendingAction!.args.pinnedWhen as string;
     expect(pinned).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
     expect(new Date(pinned).getTime()).toBeGreaterThan(Date.now());
   });
