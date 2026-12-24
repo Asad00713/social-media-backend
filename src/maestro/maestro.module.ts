@@ -128,6 +128,8 @@ import { MaestroCollabServices } from './tools/post-collab.shared';
 import { AnalyticsModule } from '../channels/analytics/analytics.module';
 import { WhatsAppTemplatesModule } from '../whatsapp-templates/whatsapp-templates.module';
 import { MaestroChannelAdminServices } from './tools/channel-admin.shared';
+import { MaestroQueueController } from './maestro-queue.controller';
+import { MaestroQueueService } from './services/maestro-queue.service';
 
 /**
  * Its own Redis client for the poll leases and the send limiter, like
@@ -234,13 +236,16 @@ const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
     // whatsapp_template_send.
     WhatsAppTemplatesModule,
   ],
-  controllers: [MaestroController],
+  controllers: [MaestroController, MaestroQueueController],
   providers: [
     // The launch switch (MAESTRO_ENABLED + MAESTRO_TESTER_EMAILS) -- read by
     // the controller guard and the bridge processor. See maestro-launch.ts.
     MaestroLaunch,
     MaestroLaunchGuard,
     MaestroService,
+    // Messages typed while a turn runs. On the shared REDIS_CLIENT that
+    // AnalyticsModule exports (and closes on shutdown).
+    MaestroQueueService,
     // Plan + launch gates for tools (SubscriptionLookupService from
     // BillingModule, WhatsAppLaunch from ChannelsModule).
     MaestroToolFeatures,

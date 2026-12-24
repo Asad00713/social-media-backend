@@ -15,6 +15,7 @@ import type {
 } from '../maestro.types';
 import { runTool } from '../tools/run-tool';
 import { MAESTRO_API_RUNTIME_KEY_ENV } from '../auth/agent-auth';
+import { isQuestionOutput, queuedMessageText } from './queued-messages';
 
 /**
  * Messages-API adapter for the `AgentRuntime` port.
@@ -137,6 +138,9 @@ export class MessagesApiRuntime implements AgentRuntime {
     let inputTokens = 0;
     let outputTokens = 0;
     const maxTurns = input.maxTurns ?? 8;
+    // Tool calls so far this turn: a queued message picked up after them is
+    // placed by the index of the last one (`queued_message_taken.at`).
+    let toolCalls = 0;
 
     try {
       for (let turn = 0; turn < maxTurns; turn++) {
@@ -216,6 +220,8 @@ export class MessagesApiRuntime implements AgentRuntime {
         messages.push({ role: 'assistant', content: reply.content });
 
         const results: Anthropic.ToolResultBlockParam[] = [];
+        // A question card in this round ends the turn (see queued-messages.ts).
+        let roundAsked = false;
         for (const use of toolUses) {
           yield {
             type: 'tool_call',
@@ -223,6 +229,7 @@ export class MessagesApiRuntime implements AgentRuntime {
             name: use.name,
             input: use.input,
           };
+          toolCalls++;
 
           const def = toolsByName.get(use.name);
           const outcome = def
@@ -247,6 +254,10 @@ export class MessagesApiRuntime implements AgentRuntime {
             isError: outcome.isError,
           };
 
+          if (!outcome.isError && isQuestionOutput(outcome.text)) {
+            roundAsked = true;
+          }
+
           // Pictures a tool returned (view_media) go to the model as image
           // blocks after the JSON; the event above carries the text only.
           const images = outcome.images ?? [];
@@ -270,7 +281,34 @@ export class MessagesApiRuntime implements AgentRuntime {
           });
         }
 
-        messages.push({ role: 'user', content: results });
+        // Mid-turn pickup: what the user typed while these tools ran goes to
+        // the model in the SAME user message as their results, after them
+        // (the API wants tool_result blocks first), so the next call sees it.
+        //
+        // Only when there IS a next call: on the last allowed round nothing
+        // would read it, and taking it would lose it. Never on a round that
+        // asked a question: the turn is waiting on that answer.
+        const content: Array<
+          Anthropic.ToolResultBlockParam | Anthropic.TextBlockParam
+        > = [...results];
+        if (
+          input.queue &&
+          !roundAsked &&
+          turn + 1 < maxTurns &&
+          !input.abortController?.signal.aborted
+        ) {
+          for (const item of await input.queue.take()) {
+            content.push({ type: 'text', text: queuedMessageText(item.text) });
+            yield {
+              type: 'queued_message_taken',
+              id: item.id,
+              text: item.text,
+              at: toolCalls - 1,
+            };
+          }
+        }
+
+        messages.push({ role: 'user', content });
       }
 
       // Ran out of turns with tools still pending. Report what it cost rather

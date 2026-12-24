@@ -10,6 +10,8 @@ import {
   ArrayMaxSize,
   Min,
   MaxLength,
+  IsUUID,
+  Matches,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import {
@@ -165,9 +167,12 @@ export class MaestroPageContextDto {
   entity?: MaestroPageEntityDto;
 }
 
+/** The longest message Maestro takes, typed or queued. */
+export const MAESTRO_MESSAGE_MAX_LENGTH = 8000;
+
 export class SendMaestroMessageDto {
   @IsString()
-  @MaxLength(8000)
+  @MaxLength(MAESTRO_MESSAGE_MAX_LENGTH)
   message!: string;
 
   /** Optional model override; falls back to the service default when omitted. */
@@ -248,4 +253,34 @@ export class MaestroWorkspaceDto {
 export class SetMaestroToneDto {
   @IsIn(MAESTRO_TONES)
   tone!: MaestroTone;
+}
+
+/**
+ * The text of a queued message: the same cap as a typed one. Unlike a typed
+ * message it may not be blank — a typed one can be blank because it carries
+ * files, and a queued one never does.
+ */
+class QueuedTextDto {
+  @IsString()
+  @MaxLength(MAESTRO_MESSAGE_MAX_LENGTH)
+  @Matches(/\S/, { message: 'text must not be empty' })
+  text!: string;
+}
+
+/** Body for POST /maestro/conversations/:id/queue. */
+export class EnqueueMaestroMessageDto extends QueuedTextDto {
+  /** Made by the client, so it can match the server's events to its queue. */
+  @IsUUID()
+  id!: string;
+}
+
+/** Body for PATCH /maestro/conversations/:id/queue/:itemId. */
+export class UpdateQueuedMaestroMessageDto extends QueuedTextDto {}
+
+/** Body for PUT /maestro/conversations/:id/queue/order. */
+export class ReorderMaestroQueueDto {
+  @IsArray()
+  @ArrayMaxSize(50)
+  @IsUUID(undefined, { each: true })
+  ids!: string[];
 }

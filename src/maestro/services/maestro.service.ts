@@ -31,6 +31,10 @@ import {
   type AgentRuntimeKind,
 } from '../runtime/runtime-selector';
 import { MaestroKeyService } from './maestro-key.service';
+import {
+  MaestroQueueService,
+  messageQueueEnabled,
+} from './maestro-queue.service';
 import { assembleMaestroTools } from '../tools/assemble';
 import { MAESTRO_MODELS } from '../maestro-models';
 import { gateTools } from '../tools/capability-gate';
@@ -109,6 +113,7 @@ import type {
   ConversationTurn,
   MaestroAttachment,
   MaestroVoiceNote,
+  QueuedUserMessage,
   ToolContext,
   ToolProgressData,
 } from '../maestro.types';
@@ -211,6 +216,15 @@ export type MaestroSseEvent =
    * carries the same id, and never arrives on an abort.
    */
   | { event: 'message_start'; data: { messageId: string } }
+  /**
+   * A message the user queued while this turn ran reached the model, mid-turn.
+   * `at` is the 0-based index of the last tool call before it (counted over
+   * this turn's `tool_executing` events), so the client can place it there.
+   */
+  | {
+      event: 'queued_message_taken';
+      data: { id: string; text: string; at: number };
+    }
   | { event: 'message_complete'; data: { content: string; messageId: string } }
   | { event: 'followups'; data: { suggestions: string[] } }
   | { event: 'title'; data: { title: string } }
@@ -219,9 +233,52 @@ export type MaestroSseEvent =
       data: {
         usage: { inputTokens: number; outputTokens: number; costUsd: number };
         budget: MaestroBudget;
+        /**
+         * Queued messages the turn never reached, in order. Gone from the
+         * server; the client puts them back in its own queue and sends the
+         * first as a normal message. Always present, often empty.
+         */
+        queue: QueuedUserMessage[];
       };
     }
-  | { event: 'error'; data: { message: string } };
+  /**
+   * `queue` is present when the turn had opened its queue: what was still
+   * waiting, handed back as on `done`. A turn refused before it started has
+   * no queue and no such field.
+   */
+  | {
+      event: 'error';
+      data: { message: string; queue?: QueuedUserMessage[] };
+    };
+
+/** A taken queued message, as stored on the assistant row's metadata. */
+export interface MaestroInjectedMessage {
+  id: string;
+  text: string;
+  at: number;
+}
+
+/**
+ * The `maestroInjectedMessages` of a stored row, read defensively: metadata
+ * is JSONB anyone's old code may have written, so anything malformed is
+ * skipped rather than trusted.
+ */
+export function injectedMessagesOf(
+  metadata: unknown,
+): MaestroInjectedMessage[] {
+  const raw = (metadata as { maestroInjectedMessages?: unknown } | null)
+    ?.maestroInjectedMessages;
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((item: unknown) => {
+    const m = item as Partial<MaestroInjectedMessage> | null;
+    return m &&
+      typeof m.id === 'string' &&
+      typeof m.text === 'string' &&
+      typeof m.at === 'number'
+      ? [{ id: m.id, text: m.text, at: m.at }]
+      : [];
+  });
+}
 
 /** AI budget snapshot (in credits) surfaced to the UI meter. */
 export interface MaestroBudget {
@@ -380,6 +437,9 @@ export class MaestroService {
     @Optional() private readonly compose?: MaestroComposeDeps,
     // Optional for the same reason; MaestroModule always provides it.
     @Optional() private readonly inboxActions?: MaestroInboxActionServices,
+    // The mid-turn message queue (Redis). Optional for the same reason; when
+    // absent a turn simply runs without one.
+    @Optional() private readonly messageQueue?: MaestroQueueService,
   ) {}
 
   /**
@@ -1032,6 +1092,8 @@ export class MaestroService {
         data: {
           usage: EMPTY_USAGE,
           budget: await this.getUsage(ctx.workspaceId),
+          // No model ran, so no queue was opened.
+          queue: [],
         },
       };
       return;
@@ -1085,6 +1147,7 @@ export class MaestroService {
       data: {
         usage: EMPTY_USAGE,
         budget: await this.getUsage(ctx.workspaceId),
+        queue: [],
       },
     };
   }
@@ -1279,6 +1342,10 @@ export class MaestroService {
       .filter((m) => {
         if (m.role !== 'user' && m.role !== 'assistant') return false;
         if (m.content) return true;
+        // A reply with no text still carries what the user added mid-turn.
+        if (m.role === 'assistant' && injectedMessagesOf(m.metadata).length) {
+          return true;
+        }
         // Keep an image/file-only user turn (empty text) so its attachment URLs
         // still reach later turns.
         const atts = (m.metadata as { maestroAttachments?: unknown[] } | null)
@@ -1324,6 +1391,17 @@ export class MaestroService {
             .join('; ');
           const note = `[Entities cited above — when you mention any of these again, cite it by its marker rather than writing the name as plain text: ${known}]`;
           content = content ? `${content}\n${note}` : note;
+        }
+
+        // What the user typed while this reply was being written. The model
+        // saw it then; without restating it a later turn would not know the
+        // user ever said it (it lives only on this row's metadata).
+        const injected =
+          m.role === 'assistant' ? injectedMessagesOf(m.metadata) : [];
+        if (injected.length > 0) {
+          const said = injected.map((i) => JSON.stringify(i.text)).join('; ');
+          const note = `[While this reply was being written, the user also said: ${said}]`;
+          content = content ? `${note}\n${content}` : note;
         }
         // Files a past reply made (export_file): their URLs, so a later turn
         // can send or attach one without exporting it again.
@@ -1483,6 +1561,29 @@ export class MaestroService {
     // through rather than the one they are on.
     let maestroNavigated: { destination: string; reason?: string } | null =
       null;
+    // Queued messages the model took mid-turn, in order; stored so a reload
+    // shows them where they landed.
+    const maestroInjectedMessages: MaestroInjectedMessage[] = [];
+    // Taken off the queue by the runtime but never shown to the model; they
+    // go back to the client ahead of whatever is still in Redis.
+    let unconsumedQueue: QueuedUserMessage[] = [];
+    // The turn id the queue was opened under, while it is open. Cleared by
+    // `closeQueue`, so the queue is handed back exactly once.
+    let queueTurnId: string | null = null;
+    /**
+     * End the queue: everything still waiting, removed from Redis and the
+     * turn marker cleared in one step. Idempotent — the `finally` calls it
+     * again for a turn that ended any other way.
+     */
+    const closeQueue = async (): Promise<QueuedUserMessage[]> => {
+      const openId = queueTurnId;
+      const fromRuntime = unconsumedQueue;
+      queueTurnId = null;
+      unconsumedQueue = [];
+      if (!openId || !this.messageQueue) return fromRuntime;
+      const left = await this.messageQueue.finish(conversationId, openId);
+      return [...fromRuntime, ...left];
+    };
 
     // What the assistant has written so far, and whether it has been saved.
     // Both exist for the `finally` below: a stopped turn is torn down at a
@@ -1575,6 +1676,27 @@ export class MaestroService {
         model,
       );
       turnId = turnRow.id;
+
+      // Open the turn's message queue (web only: the bridges do not queue).
+      // Redis down leaves it closed and the turn runs exactly as before.
+      if (
+        this.messageQueue &&
+        messageQueueEnabled() &&
+        !params.sourceChannel &&
+        (await this.messageQueue.open(conversationId, turnId))
+      ) {
+        const queue = this.messageQueue;
+        const openId = turnId;
+        queueTurnId = openId;
+        input.queue = {
+          // A question card ends the turn; nothing is taken after one.
+          take: () =>
+            maestroQuestion || queueTurnId !== openId
+              ? Promise.resolve([])
+              : queue.take(conversationId, openId),
+        };
+      }
+
       yield { event: 'message_start', data: { messageId: turnId } };
 
       // Merged with the progress a running tool streams (generate_images);
@@ -1719,9 +1841,26 @@ export class MaestroService {
           case 'done':
             usage = ev.usage;
             break;
-          case 'error':
-            yield { event: 'error', data: { message: ev.message } };
+          case 'error': {
+            const queue = await closeQueue();
+            yield {
+              event: 'error',
+              data: {
+                message: ev.message,
+                ...(input.queue ? { queue } : {}),
+              },
+            };
             return;
+          }
+          case 'queued_message_taken': {
+            const taken = { id: ev.id, text: ev.text, at: ev.at };
+            maestroInjectedMessages.push(taken);
+            yield { event: 'queued_message_taken', data: taken };
+            break;
+          }
+          case 'queued_messages_unconsumed':
+            unconsumedQueue = [...unconsumedQueue, ...ev.items];
+            break;
           // A running tool's progress, passed on as it is; not stored (the
           // tool's final result is).
           case 'tool_progress':
@@ -1729,6 +1868,11 @@ export class MaestroService {
             break;
         }
       }
+
+      // The model is done reading: nothing queued from here on can reach
+      // it, so the queue closes now rather than after the save below, and a
+      // message typed meanwhile is refused (NO_ACTIVE_TURN) and sent normally.
+      const leftoverQueue = await closeQueue();
 
       // Flush any held-back display text when no marker was ever seen.
       if (markerIdx === -1 && raw.length > emittedLen) {
@@ -1762,6 +1906,7 @@ export class MaestroService {
       const hasGeneratedImages =
         maestroGeneratedImages.length > 0 ||
         maestroGeneratedImageBatches.length > 0;
+      const hasInjected = maestroInjectedMessages.length > 0;
       const hasArtifacts = maestroFiles.length > 0 || maestroCharts.length > 0;
       const metadata =
         maestroMedia ||
@@ -1771,7 +1916,8 @@ export class MaestroService {
         hasPostResults ||
         hasGeneratedImages ||
         hasArtifacts ||
-        maestroNavigated
+        maestroNavigated ||
+        hasInjected
           ? {
               ...(maestroMedia ? { maestroMedia } : {}),
               ...(maestroQuestion ? { maestroQuestion } : {}),
@@ -1795,6 +1941,9 @@ export class MaestroService {
               // The download card and the chart, drawn from the result alone.
               ...(maestroFiles.length ? { maestroFiles } : {}),
               ...(maestroCharts.length ? { maestroCharts } : {}),
+              // What the user added mid-turn: on reload it shows where the
+              // model picked it up, and later turns replay it (history).
+              ...(hasInjected ? { maestroInjectedMessages } : {}),
             }
           : undefined;
 
@@ -1810,7 +1959,9 @@ export class MaestroService {
         maestroNavigated ||
         hasPostResults ||
         hasGeneratedImages ||
-        hasArtifacts
+        hasArtifacts ||
+        // The user's own words must survive even a reply with nothing else.
+        hasInjected
       ) {
         // Finish the row this turn opened, rather than inserting a second one.
         await this.conversations.updateMessage(rowId, {
@@ -1858,17 +2009,30 @@ export class MaestroService {
       }
 
       const budget = await this.getUsage(ctx.workspaceId);
-      yield { event: 'done', data: { usage, budget } };
+      yield { event: 'done', data: { usage, budget, queue: leftoverQueue } };
     } catch (err) {
       if (signal.aborted) return;
       this.logger.error(`streamMessage failed: ${err}`);
+      const hadQueue = Boolean(input.queue);
+      const queue = await closeQueue().catch(() => []);
       yield {
         event: 'error',
         data: {
           message: err instanceof Error ? err.message : 'Maestro failed',
+          ...(hadQueue ? { queue } : {}),
         },
       };
     } finally {
+      // A stopped turn (or one that died without reaching the paths above)
+      // still closes its queue, so nothing waits in Redis for a turn that is
+      // gone. Nothing can be sent back here — the client stopped reading —
+      // and it does not need to be: it kept its own copies.
+      try {
+        await closeQueue();
+      } catch (err) {
+        this.logger.error(`failed to close message queue: ${err}`);
+      }
+
       // A STOPPED turn still keeps what it wrote.
       //
       // When the user presses Stop the controller breaks out of its
@@ -1896,10 +2060,14 @@ export class MaestroService {
         const openRowId = turnId;
         const rescued = partialText.trim();
         try {
-          if (rescued) {
+          if (rescued || maestroInjectedMessages.length > 0) {
             await this.conversations.updateMessage(openRowId, {
-              content: rescued,
+              content: rescued || null,
               metadata: {
+                // What the user added before the Stop is theirs to keep.
+                ...(maestroInjectedMessages.length
+                  ? { maestroInjectedMessages }
+                  : {}),
                 // Kept alongside the status: the frontend and the stopped
                 // strip both read this flag, and old rows only have it.
                 ...(signal.aborted ? { maestroStopped: true } : {}),
