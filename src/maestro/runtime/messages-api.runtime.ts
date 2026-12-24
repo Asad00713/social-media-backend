@@ -247,10 +247,25 @@ export class MessagesApiRuntime implements AgentRuntime {
             isError: outcome.isError,
           };
 
+          // Pictures a tool returned (view_media) go to the model as image
+          // blocks after the JSON; the event above carries the text only.
+          const images = outcome.images ?? [];
           results.push({
             type: 'tool_result',
             tool_use_id: use.id,
-            content: outcome.text,
+            content: images.length
+              ? [
+                  { type: 'text', text: outcome.text },
+                  ...images.map((img) => ({
+                    type: 'image' as const,
+                    source: {
+                      type: 'base64' as const,
+                      media_type: img.mediaType,
+                      data: img.data,
+                    },
+                  })),
+                ]
+              : outcome.text,
             ...(outcome.isError ? { is_error: true } : {}),
           });
         }

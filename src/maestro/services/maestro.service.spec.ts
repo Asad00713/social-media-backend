@@ -70,6 +70,7 @@ interface RunInputSeen {
     turn?: { tainted: boolean };
   };
   tools?: { name: string }[];
+  history?: { role: string; content: string }[];
 }
 
 interface Harness {
@@ -748,6 +749,115 @@ describe('MaestroService.streamMessage', () => {
         { prompt: 'another one', ok: false, message: 'Not enough credits.' },
       ]);
       expect(JSON.stringify(meta)).not.toContain('SECRET PIPELINE PROMPT');
+    });
+
+    it('keeps every export_file and show_chart result, so the card and the chart survive a reload', async () => {
+      const file = {
+        name: 'december.xlsx',
+        format: 'xlsx',
+        mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        size: 6400,
+        url: 'https://cdn.example.com/maestro-exports/ws/id/december.xlsx',
+        rows: 31,
+      };
+      const chart = {
+        type: 'kpi',
+        title: 'This week',
+        kpis: [{ label: 'Followers', value: 1200 }],
+      };
+      const h = makeHarness([
+        postResult('export_file', { kind: 'file', ok: true, file }),
+        postResult('export_file', {
+          kind: 'file',
+          ok: false,
+          message: 'Too many rows',
+        }),
+        postResult('show_chart', { kind: 'chart', ok: true, chart }),
+        postResult('show_chart', {
+          kind: 'chart',
+          ok: false,
+          message: 'needs kpis',
+        }),
+        // A lookalike from another tool is not stored.
+        postResult('search_media', { kind: 'file', ok: true, file }),
+        DONE_EVENT,
+      ]);
+
+      await run(h);
+
+      const meta = savedMeta<{
+        maestroFiles: unknown[];
+        maestroCharts: unknown[];
+      }>(h);
+      expect(meta?.maestroFiles).toEqual([file]);
+      expect(meta?.maestroCharts).toEqual([chart]);
+    });
+
+    it('keeps every web source of the turn with its citation, each URL once', async () => {
+      const src = (url: string, citation: number) => ({
+        title: url,
+        url,
+        content: 'c',
+        citation,
+      });
+      const h = makeHarness([
+        postResult('web_search', {
+          kind: 'web',
+          query: 'a',
+          results: [src('https://a', 1), src('https://b', 2)],
+          images: [],
+        }),
+        postResult('web_search', {
+          kind: 'web',
+          query: 'b',
+          results: [src('https://c', 3), src('https://a', 1)],
+          images: [],
+        }),
+        ...textDeltas('Fact [1], other [3].'),
+        DONE_EVENT,
+      ]);
+
+      await run(h);
+
+      const meta = savedMeta<{
+        maestroWeb: { url: string; citation: number }[];
+      }>(h);
+      expect(meta?.maestroWeb.map((w) => [w.url, w.citation])).toEqual([
+        ['https://a', 1],
+        ['https://b', 2],
+        ['https://c', 3],
+      ]);
+    });
+
+    it("restates a past reply's files to the model, so it can send one later", async () => {
+      const h = makeHarness([DONE_EVENT], {
+        messages: [
+          {
+            role: 'assistant',
+            content: 'Here is your file.',
+            metadata: {
+              maestroFiles: [
+                {
+                  name: 'dec.pdf',
+                  format: 'pdf',
+                  mime: 'application/pdf',
+                  size: 1,
+                  url: 'https://cdn.example.com/maestro-exports/ws/id/dec.pdf',
+                  rows: 3,
+                },
+              ],
+            },
+          },
+          { role: 'user', content: 'current', metadata: null },
+        ],
+      });
+
+      await run(h);
+
+      const past = h.runInputs[0].history?.find((t) => t.role === 'assistant');
+      expect(past?.content).toContain(
+        'dec.pdf — https://cdn.example.com/maestro-exports/ws/id/dec.pdf',
+      );
     });
 
     it('a running tool streams tool_progress over SSE, in order, and nothing after the turn', async () => {
@@ -2023,6 +2133,64 @@ describe('MaestroService.runHeadlessTurn (bridge)', () => {
       { url: 'https://cdn.example.com/two.png', title: 'a red bicycle' },
       { url: 'https://stock.example.com/s.jpg', title: undefined },
     ]);
+  });
+
+  it('a made file goes out as media (a document on WhatsApp), a chart as a text summary', async () => {
+    const h = makeHarness([DONE_EVENT]);
+    const result = (tool: string, payload: unknown) => ({
+      event: 'tool_result',
+      data: {
+        tool,
+        output: [{ type: 'text', text: JSON.stringify(payload) }],
+        isError: false,
+      },
+    });
+    scripted(h, [
+      result('export_file', {
+        kind: 'file',
+        ok: true,
+        file: {
+          name: 'dec.pdf',
+          format: 'pdf',
+          mime: 'application/pdf',
+          size: 10,
+          url: 'https://cdn.example.com/maestro-exports/ws/id/dec.pdf',
+          rows: 2,
+        },
+      }),
+      result('show_chart', {
+        kind: 'chart',
+        ok: true,
+        chart: {
+          type: 'bar',
+          title: 'Reach by channel',
+          xKey: 'c',
+          series: [{ key: 'r', label: 'Reach' }],
+          data: [
+            { c: 'IG', r: 10 },
+            { c: 'LI', r: 30 },
+          ],
+        },
+      }),
+      {
+        event: 'message_complete',
+        data: { content: 'Done.', messageId: 'm-1' },
+      },
+    ]);
+
+    const out = await h.service.runHeadlessTurn({
+      conversationId: CONVERSATION_ID,
+      userId: USER_ID,
+      message: 'export it',
+    });
+
+    expect(out.media).toEqual([
+      {
+        url: 'https://cdn.example.com/maestro-exports/ws/id/dec.pdf',
+        title: 'dec.pdf',
+      },
+    ]);
+    expect(out.text).toBe('Done.\n\nReach by channel\nLI: 30\nIG: 10');
   });
 
   it('a batch sends every made image as media, and ignores progress', async () => {

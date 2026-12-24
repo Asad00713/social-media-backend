@@ -31,8 +31,18 @@ export function buildMcpServer(
         // Shared with the Messages-API runtime: both must stamp confirm cards
         // and turn a throw into a readable result the same way.
         const outcome = await runTool(def, args, ctx);
+        // MCP image content (`{ type: 'image', data, mimeType }`): the SDK
+        // hands it to the model as an image block of the tool_result. Only
+        // view_media returns pictures; the runtime keeps them out of events.
         return {
-          content: [{ type: 'text' as const, text: outcome.text }],
+          content: [
+            { type: 'text' as const, text: outcome.text },
+            ...(outcome.images ?? []).map((img) => ({
+              type: 'image' as const,
+              data: img.data,
+              mimeType: img.mediaType,
+            })),
+          ],
           ...(outcome.isError ? { isError: true } : {}),
         };
       },
