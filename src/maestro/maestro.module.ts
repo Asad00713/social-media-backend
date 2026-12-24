@@ -32,6 +32,8 @@ import { DripModule } from '../drips/drip.module';
 // plainly (nothing in billing imports Maestro's chain), so no cycle.
 import { BillingModule } from '../billing/billing.module';
 import { MaestroToolFeatures } from './tools/tool-features.service';
+import { MaestroInboxActionServices } from './tools/inbox-actions.deps';
+import { WhatsAppTemplatesModule } from '../whatsapp-templates/whatsapp-templates.module';
 import { MaestroController } from './maestro.controller';
 import { MaestroLaunch, MaestroLaunchGuard } from './maestro-launch';
 import { MaestroService } from './services/maestro.service';
@@ -172,6 +174,8 @@ const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
     WorkspaceMembersModule,
     DripModule,
     BillingModule,
+    // The template picker behind whatsapp_template_send.
+    WhatsAppTemplatesModule,
     BullModule.registerQueue({ name: QUEUES.MAESTRO_BRIDGE }),
   ],
   controllers: [MaestroController],
@@ -184,6 +188,8 @@ const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
     // Plan + launch gates for tools (SubscriptionLookupService from
     // BillingModule, WhatsAppLaunch from ChannelsModule).
     MaestroToolFeatures,
+    // The inbox / contacts / WhatsApp action tools' services, in one provider.
+    MaestroInboxActionServices,
     MentionSearchService,
     MaestroKeyService,
     StrandedTurnSweeperService,

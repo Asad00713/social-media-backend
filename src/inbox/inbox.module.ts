@@ -51,6 +51,7 @@ import { WhatsAppNewMessageController } from './whatsapp-new-message/whatsapp-ne
 import { WhatsAppNewMessageService } from './whatsapp-new-message/whatsapp-new-message.service';
 import { InboxContactsController } from './contacts/inbox-contacts.controller';
 import { ContactsService } from './contacts/contacts.service';
+import { CommentActionsService } from './conversations/services/comment-actions.service';
 import { ContactsReadService } from './contacts/contacts-read.service';
 import { ContactImportsService } from './contacts/contact-imports.service';
 import { KnownPeopleSyncService } from './contacts/known-people-sync.service';
@@ -214,6 +215,12 @@ import { BillingModule } from '../billing/billing.module';
     ScheduledMessagesService,
     SlackBackfillService,
     ...CONVERSATION_API_EXPORTS,
+    // Maestro's inbox action tools call the same services as these routes.
+    InboxSettingsService,
+    CommentActionsService,
+    WhatsAppNewMessageService,
+    ContactsService,
+    ContactsReadService,
   ],
 })
 export class InboxModule {}

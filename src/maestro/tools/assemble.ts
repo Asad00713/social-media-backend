@@ -28,6 +28,11 @@ import { createCampaignTools } from './campaign.tools';
 import { createLibraryTools, type LibraryDeps } from './library.tools';
 import { createInboxTools } from './inbox.tools';
 import { createPlannerTools } from './planner.tools';
+import type { InboxActionDeps } from './inbox-actions.deps';
+import { createInboxManageTools } from './inbox-manage.tools';
+import { createInboxReplyTools } from './inbox-reply.tools';
+import { createContactsTools } from './contacts.tools';
+import { createWhatsAppOutreachTools } from './whatsapp-outreach.tools';
 
 /** Every service the Maestro tool factories close over. */
 export interface MaestroToolDeps {
@@ -47,6 +52,11 @@ export interface MaestroToolDeps {
   scheduledMessages: ScheduledMessagesService;
   drips: DripService;
   library: LibraryDeps;
+  /**
+   * The inbox / contacts / WhatsApp action services. Optional only so specs
+   * that build MaestroService by hand keep compiling; the app always has it.
+   */
+  inboxActions?: InboxActionDeps;
 }
 
 export interface MaestroToolOptions {
@@ -104,6 +114,14 @@ export function assembleMaestroTools(
     ...createCampaignTools(d.campaigns),
     ...createLibraryTools(d.library),
     ...createInboxTools(d.conversations),
+    ...(d.inboxActions
+      ? [
+          ...createInboxManageTools(d.inboxActions),
+          ...createInboxReplyTools(d.inboxActions),
+          ...createContactsTools(d.inboxActions),
+          ...createWhatsAppOutreachTools(d.inboxActions),
+        ]
+      : []),
     ...createPlannerTools({
       posts: d.posts,
       scheduledMessages: d.scheduledMessages,

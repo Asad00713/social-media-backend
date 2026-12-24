@@ -32,4 +32,7 @@ export const CONVERSATION_API_EXPORTS: Provider[] = [
   ConversationListService,
   ConversationDetailService,
   ConversationPresenter,
+  ConversationMutationsService,
+  InboxNotesService,
+  SavedRepliesService,
 ];
