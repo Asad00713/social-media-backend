@@ -1,0 +1,73 @@
+import { and, asc, eq, sql } from 'drizzle-orm';
+import type { DbType } from '../drizzle/db';
+import { campaigns } from '../drizzle/schema/campaigns.schema';
+import {
+  whatsappCampaignMessages,
+  whatsappCampaigns,
+} from '../drizzle/schema/whatsapp-campaigns.schema';
+import { whatsappMessageTemplates } from '../drizzle/schema/whatsapp-templates.schema';
+import type { Tx } from './audience.queries';
+import { campaignError } from './campaign-errors';
+
+/** A WhatsApp campaign of this workspace, or 404. */
+export async function loadCampaign(
+  db: DbType | Tx,
+  workspaceId: string,
+  id: string,
+) {
+  const [row] = await db
+    .select({ campaign: campaigns, wa: whatsappCampaigns })
+    .from(campaigns)
+    .innerJoin(
+      whatsappCampaigns,
+      eq(whatsappCampaigns.campaignId, campaigns.id),
+    )
+    .where(and(eq(campaigns.id, id), eq(campaigns.workspaceId, workspaceId)))
+    .limit(1);
+  if (!row) throw campaignError('CAMPAIGN_NOT_FOUND');
+  return row;
+}
+
+export type LoadedCampaign = Awaited<ReturnType<typeof loadCampaign>>;
+
+/**
+ * The campaign for a change: locked until the transaction ends, so two tabs
+ * can't interleave, and refused once it is no longer a draft.
+ */
+export async function lockDraft(
+  tx: Tx,
+  workspaceId: string,
+  id: string,
+): Promise<LoadedCampaign> {
+  await tx.execute(sql`
+    SELECT 1 FROM campaigns
+     WHERE id = ${id}::uuid AND workspace_id = ${workspaceId}::uuid
+       FOR UPDATE`);
+  const row = await loadCampaign(tx, workspaceId, id);
+  if (row.campaign.status !== 'draft')
+    throw campaignError('CAMPAIGN_NOT_DRAFT');
+  return row;
+}
+
+export async function touch(tx: Tx, id: string): Promise<void> {
+  await tx
+    .update(campaigns)
+    .set({ updatedAt: new Date() })
+    .where(eq(campaigns.id, id));
+}
+
+/** The campaign's messages in order, each with its template when it has one. */
+export function loadMessages(db: DbType | Tx, campaignId: string) {
+  return db
+    .select({
+      message: whatsappCampaignMessages,
+      template: whatsappMessageTemplates,
+    })
+    .from(whatsappCampaignMessages)
+    .leftJoin(
+      whatsappMessageTemplates,
+      eq(whatsappMessageTemplates.id, whatsappCampaignMessages.templateId),
+    )
+    .where(eq(whatsappCampaignMessages.campaignId, campaignId))
+    .orderBy(asc(whatsappCampaignMessages.position));
+}

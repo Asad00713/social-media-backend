@@ -1,6 +1,6 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
-import { and, eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray, ne } from 'drizzle-orm';
 import { db } from '../drizzle/db';
 import { campaigns } from '../drizzle/schema/campaigns.schema';
 import { workspace } from '../drizzle/schema/workspace.schema';
@@ -270,6 +270,8 @@ export class EvergreenScoringService {
         and(
           eq(campaigns.id, campaignId),
           eq(campaigns.workspaceId, workspaceId),
+          // A WhatsApp campaign has no posts to recycle.
+          ne(campaigns.type, 'whatsapp'),
         ),
       );
     if (!row) {

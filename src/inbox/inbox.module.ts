@@ -213,6 +213,7 @@ import { BillingModule } from '../billing/billing.module';
     InboxDispatcher,
     ScheduledMessagesService,
     SlackBackfillService,
+    WhatsAppNewMessageService,
     ...CONVERSATION_API_EXPORTS,
   ],
 })

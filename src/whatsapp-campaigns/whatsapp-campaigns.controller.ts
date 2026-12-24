@@ -1,0 +1,221 @@
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  HttpCode,
+  Param,
+  ParseUUIDPipe,
+  Patch,
+  Post,
+  Put,
+  Query,
+  Res,
+  UseFilters,
+  UseGuards,
+} from '@nestjs/common';
+import type { Response } from 'express';
+import { CurrentUser } from '../auth/decorators/current-user.decorator';
+import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { PlanFeatureGuard } from '../billing/plan/plan-feature.guard';
+import { RequiresFeature } from '../billing/plan/requires-feature.decorator';
+import { CampaignsLaunchGuard } from '../campaigns/campaigns-launch';
+import { WhatsAppLaunchGuard } from '../channels/whatsapp-launch';
+import { TemplateValidationFilter } from '../whatsapp-templates/whatsapp-template-errors';
+import { RequireCapability } from '../workspace-members/require-capability.decorator';
+import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
+import { CampaignAudienceService } from './campaign-audience.service';
+import {
+  CreateWhatsAppCampaignDto,
+  UpdateWhatsAppCampaignDto,
+} from './dto/campaign.dto';
+import { SetMessageDto, toMessageRules } from './dto/message.dto';
+import {
+  ChangeListsDto,
+  ConfirmOptInDto,
+  CountListsDto,
+  PeopleQueryDto,
+} from './dto/people.dto';
+import type {
+  CampaignPeopleDto,
+  CampaignSummaryDto,
+  EarlierCampaignDto,
+  UsedFileDto,
+  WhatsAppCampaignDto,
+} from './types/campaign-api.types';
+import { WhatsAppCampaignsService } from './whatsapp-campaigns.service';
+
+interface AuthUser {
+  userId: string;
+}
+
+/**
+ * WhatsApp campaigns: preparing one. Both tester gates must be open for the
+ * person. Static paths come before `:id`. The people search carries a name or
+ * a phone in its query; `redactSensitivePath` keeps it out of the logs.
+ */
+@Controller('whatsapp-campaigns/workspaces/:workspaceId')
+@UseGuards(
+  JwtAuthGuard,
+  CampaignsLaunchGuard,
+  WhatsAppLaunchGuard,
+  WorkspaceRoleGuard,
+  PlanFeatureGuard,
+)
+@RequiresFeature('inbox:use')
+@UseFilters(TemplateValidationFilter)
+export class WhatsAppCampaignsController {
+  constructor(
+    private readonly campaigns: WhatsAppCampaignsService,
+    private readonly audience: CampaignAudienceService,
+  ) {}
+
+  @Post()
+  @RequireCapability('posts:draft')
+  create(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @CurrentUser() user: AuthUser,
+    @Body() dto: CreateWhatsAppCampaignDto,
+  ): Promise<WhatsAppCampaignDto> {
+    return this.campaigns.create(workspaceId, user.userId, dto);
+  }
+
+  /** Files imported before, to choose again. */
+  @Get('files')
+  @RequireCapability('posts:view')
+  files(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+  ): Promise<UsedFileDto[]> {
+    return this.audience.files(workspaceId);
+  }
+
+  /** Earlier campaigns, with how many people each group holds. */
+  @Get('earlier')
+  @RequireCapability('posts:view')
+  earlier(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+  ): Promise<EarlierCampaignDto[]> {
+    return this.audience.earlier(workspaceId);
+  }
+
+  @Get(':id')
+  @RequireCapability('posts:view')
+  get(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+  ): Promise<WhatsAppCampaignDto> {
+    return this.campaigns.get(workspaceId, id);
+  }
+
+  @Patch(':id')
+  @RequireCapability('posts:draft')
+  update(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateWhatsAppCampaignDto,
+  ): Promise<WhatsAppCampaignDto> {
+    return this.campaigns.update(workspaceId, id, dto);
+  }
+
+  @Delete(':id')
+  @HttpCode(204)
+  @RequireCapability('posts:draft')
+  remove(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+  ): Promise<void> {
+    return this.campaigns.remove(workspaceId, id);
+  }
+
+  @Post(':id/duplicate')
+  @RequireCapability('posts:draft')
+  duplicate(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: AuthUser,
+  ): Promise<WhatsAppCampaignDto> {
+    return this.campaigns.duplicate(workspaceId, user.userId, id);
+  }
+
+  @Put(':id/message')
+  @RequireCapability('posts:draft')
+  setMessage(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: SetMessageDto,
+  ): Promise<WhatsAppCampaignDto> {
+    return this.campaigns.setMessage(workspaceId, id, {
+      templateId: dto.templateId,
+      rules: toMessageRules(dto.rules),
+    });
+  }
+
+  @Patch(':id/lists')
+  @RequireCapability('posts:draft')
+  changeLists(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: ChangeListsDto,
+  ): Promise<CampaignSummaryDto> {
+    return this.audience.changeLists(workspaceId, id, dto);
+  }
+
+  /** How many people a choice holds, before it is added. */
+  @Post(':id/lists/count')
+  @HttpCode(200)
+  @RequireCapability('posts:draft')
+  countLists(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: CountListsDto,
+  ): Promise<{ people: number }> {
+    return this.audience.count(workspaceId, id, dto.lists);
+  }
+
+  /** People, who is left out and why, cost, and the days it takes. */
+  @Get(':id/summary')
+  @RequireCapability('posts:view')
+  summary(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+  ): Promise<CampaignSummaryDto> {
+    return this.audience.summary(workspaceId, id);
+  }
+
+  @Get(':id/people')
+  @RequireCapability('posts:view')
+  people(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Query() query: PeopleQueryDto,
+  ): Promise<CampaignPeopleDto> {
+    return this.audience.people(workspaceId, id, query);
+  }
+
+  @Get(':id/people/left-out.csv')
+  @RequireCapability('contacts:manage')
+  async leftOutCsv(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<string> {
+    const { fileName, body } = await this.audience.leftOutCsv(workspaceId, id);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    res.setHeader('Cache-Control', 'no-store');
+    return body;
+  }
+
+  /** "I confirm these 96 people agreed to get WhatsApp messages." */
+  @Post(':id/opt-in')
+  @HttpCode(200)
+  @RequireCapability('posts:draft')
+  confirmOptIn(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: AuthUser,
+    @Body() dto: ConfirmOptInDto,
+  ): Promise<CampaignSummaryDto> {
+    return this.audience.confirmOptIn(workspaceId, user.userId, id, dto.token);
+  }
+}

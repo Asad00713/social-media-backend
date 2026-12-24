@@ -1,5 +1,5 @@
 import { BadRequestException } from '@nestjs/common';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, ne } from 'drizzle-orm';
 import type { DbType } from '../../../drizzle/db';
 import { campaigns } from '../../../drizzle/schema/campaigns.schema';
 
@@ -130,7 +130,12 @@ export async function assertCampaignInWorkspace(
     .select({ id: campaigns.id })
     .from(campaigns)
     .where(
-      and(eq(campaigns.id, campaignId), eq(campaigns.workspaceId, workspaceId)),
+      and(
+        eq(campaigns.id, campaignId),
+        eq(campaigns.workspaceId, workspaceId),
+        // A WhatsApp campaign sends messages; it holds no posts.
+        ne(campaigns.type, 'whatsapp'),
+      ),
     )
     .limit(1);
   if (rows.length === 0) {

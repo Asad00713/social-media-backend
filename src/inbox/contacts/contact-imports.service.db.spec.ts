@@ -17,6 +17,7 @@ const MIGRATIONS = [
   '0114_whatsapp_contact_consents.sql',
   '0116_contacts.sql',
   '0117_contact_suppressions.sql',
+  '0120_whatsapp_campaigns.sql',
 ];
 
 const asType = <T>(impl: object): T => impl as unknown as T;
@@ -232,6 +233,37 @@ describeInboxDb('ContactImportsService (real Postgres)', () => {
         name: 'Ali',
         email: 'a@x.co',
       });
+    }, MIGRATIONS));
+
+  it('remembers the contacts of a file, by phone first and then by email', () =>
+    withInboxDb(async (db, client) => {
+      const { workspaceId, ownerId } = await seedWorkspace(client);
+      const other = await seedWorkspace(client);
+      await seedContact(client, other.workspaceId, { phone: PHONE_A });
+      const a = await seedContact(client, workspaceId, { phone: PHONE_A });
+      const b = await seedContact(client, workspaceId, { email: 'B@x.co' });
+      const { svc } = build(db, client);
+      const imp = await svc.create(workspaceId, ownerId, plain);
+      const add = (rows: { phone?: string; email?: string }[]) =>
+        svc.addRows(workspaceId, ownerId, imp.id, { rows });
+      const members = async () =>
+        (
+          await client.query<{ contact_id: string }>(
+            `SELECT contact_id FROM contact_import_members WHERE import_id = $1`,
+            [imp.id],
+          )
+        ).rows.map((r) => r.contact_id);
+
+      // The phone is A's and the email is B's: the row is A, not B.
+      await add([{ phone: PHONE_A, email: 'b@x.co' }]);
+      expect(await members()).toEqual([a]);
+
+      await add([{ email: 'b@X.co' }, { phone: PHONE_C }, { phone: PHONE_C }]);
+      const c = await client.query<{ id: string }>(
+        `SELECT id FROM contacts WHERE workspace_id = $1 AND phone_e164 = $2`,
+        [workspaceId, PHONE_C],
+      );
+      expect((await members()).sort()).toEqual([a, b, c.rows[0].id].sort());
     }, MIGRATIONS));
 
   it('source follows the import', () =>

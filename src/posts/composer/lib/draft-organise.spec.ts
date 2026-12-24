@@ -136,7 +136,7 @@ describe('resolveOrganise', () => {
       (where.mock.calls[0] as unknown as [SQL])[0],
     );
     expect(q.sql).toContain('"campaigns"."workspace_id" = $2');
-    expect(q.params).toEqual([C2, 'w1']);
+    expect(q.params).toEqual([C2, 'w1', 'whatsapp']);
   });
 
   it('does not query for an unchanged link', async () => {

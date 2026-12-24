@@ -1,13 +1,13 @@
 import type {
   Campaign,
-  CampaignScheduleJson,
+  PostsScheduleJson,
   CampaignSlotContent,
 } from '../../drizzle/schema/campaigns.schema';
 import { cadenceOf, computeSpan } from './campaign-span';
 
 const NOW = new Date('2026-06-15T00:00:00.000Z');
 
-const bulk = (over: Partial<CampaignScheduleJson> = {}): CampaignScheduleJson =>
+const bulk = (over: Partial<PostsScheduleJson> = {}): PostsScheduleJson =>
   ({
     type: 'bulk',
     startDate: '2026-07-01',
@@ -17,10 +17,14 @@ const bulk = (over: Partial<CampaignScheduleJson> = {}): CampaignScheduleJson =>
     blackoutDates: [],
     skipWeekends: false,
     ...over,
-  }) as CampaignScheduleJson;
+  }) as PostsScheduleJson;
 
-const campaign = (schedule: CampaignScheduleJson): Campaign =>
-  ({ id: 'c1', schedule, type: schedule.type }) as unknown as Campaign;
+const campaign = (
+  schedule: PostsScheduleJson,
+): Campaign & { schedule: PostsScheduleJson } =>
+  ({ id: 'c1', schedule, type: schedule.type }) as unknown as Campaign & {
+    schedule: PostsScheduleJson;
+  };
 
 type Slot = Pick<
   CampaignSlotContent,
@@ -39,7 +43,7 @@ const slot = (
 });
 
 const span = (
-  schedule: CampaignScheduleJson,
+  schedule: PostsScheduleJson,
   slots: Slot[],
   workspaceTz = 'UTC',
   skippedDates: string[] = [],
@@ -106,7 +110,7 @@ describe('computeSpan', () => {
       times: ['09:00'],
       timezone: 'UTC',
       blackoutDates: [],
-    } as CampaignScheduleJson;
+    } as PostsScheduleJson;
     expect(span(drip, [slot('2026-07-01', '09:00')]).endDate).toBeNull();
     expect(span(drip, []).endDate).toBeNull();
     const evergreen = {
@@ -117,7 +121,7 @@ describe('computeSpan', () => {
       timezone: 'UTC',
       blackoutDates: [],
       loop: true,
-    } as CampaignScheduleJson;
+    } as PostsScheduleJson;
     expect(span(evergreen, [slot('2026-07-01', '09:00')]).endDate).toBeNull();
   });
 
@@ -129,7 +133,7 @@ describe('computeSpan', () => {
       times: ['09:00'],
       timezone: 'UTC',
       blackoutDates: [],
-    } as unknown as CampaignScheduleJson;
+    } as unknown as PostsScheduleJson;
     expect(span(legacy, [])).toMatchObject({
       startDate: '2026-07-01',
       endDate: null,
@@ -176,7 +180,7 @@ describe('cadenceOf', () => {
       times,
       timezone: 'UTC',
       blackoutDates: [],
-    }) as CampaignScheduleJson;
+    }) as PostsScheduleJson;
 
   it('bulk: skipWeekends is weekdays, otherwise daily, one time', () => {
     expect(cadenceOf(bulk({ skipWeekends: true }))).toEqual({

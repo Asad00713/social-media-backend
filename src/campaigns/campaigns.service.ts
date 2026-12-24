@@ -14,8 +14,10 @@ import {
   CAMPAIGN_STATUSES,
   type Campaign,
   type CampaignDay,
+  isPostsSchedule,
   type CampaignSlotContent,
   type CampaignScheduleJson,
+  type PostsScheduleJson,
   type CampaignSyncJson,
   type ChannelDayContentJson,
 } from '../drizzle/schema/campaigns.schema';
@@ -50,6 +52,10 @@ import {
   QueueLimitReachedError,
 } from './campaign-publishing.service';
 import { EvergreenService, type EvergreenCampaignDto } from './evergreen.service';
+import {
+  loadCampaignBriefs,
+  type WhatsAppCampaignBriefDto,
+} from '../whatsapp-campaigns/campaign-brief';
 import { ApprovalPolicyService } from '../posts/composer/services/approval-policy.service';
 
 // ==========================================================================
@@ -129,11 +135,18 @@ export interface CampaignDto {
   slotContent: CampaignSlotContentDto;
   metrics: CampaignMetricsDto;
   sync: CampaignSyncJson;
+  /** Only on a WhatsApp campaign: what its row in the list says. */
+  whatsapp: WhatsAppCampaignBriefDto | null;
   createdAt: string;
   updatedAt: string;
   launchedAt: string | null;
   nextRunAt: string | null;
 }
+
+/** A campaign made of posts: what every write below works on. */
+type PostsCampaignDto = Omit<CampaignDto, 'schedule'> & {
+  schedule: PostsScheduleJson;
+};
 
 export interface CampaignListFilters {
   status?: string;
@@ -356,6 +369,7 @@ export class CampaignsService {
     // TODO(phase-2): honor schedule.timezone — currently uses server-local
     // time; correct only on a UTC server. Display-only in Phase 1.
     if (!ACTIVE_NEXT_RUN_STATUSES.has(status)) return null;
+    if (!isPostsSchedule(schedule)) return null;
 
     const now = new Date();
     const blackout = new Set(schedule.blackoutDates ?? []);
@@ -575,13 +589,23 @@ export class CampaignsService {
         .where(eq(campaignSlotContent.campaignId, row.id)),
     ]);
 
-    return this.toDto(row, days, slots);
+    const briefs = await this.whatsAppBriefs([row]);
+    return this.toDto(row, days, slots, briefs.get(row.id));
+  }
+
+  /** One query, and only when the list holds a WhatsApp campaign. */
+  private async whatsAppBriefs(
+    rows: Pick<Campaign, 'id' | 'type'>[],
+  ): Promise<Map<string, WhatsAppCampaignBriefDto>> {
+    const ids = rows.filter((r) => r.type === 'whatsapp').map((r) => r.id);
+    return ids.length > 0 ? loadCampaignBriefs(db, ids) : new Map();
   }
 
   private toDto(
     row: Campaign,
     days: CampaignDay[],
     slots: CampaignSlotContent[],
+    whatsapp: WhatsAppCampaignBriefDto | null = null,
   ): CampaignDto {
     const slotContent: CampaignSlotContentDto = {};
     const sync = readSync(row.sync);
@@ -630,6 +654,7 @@ export class CampaignsService {
       slotContent,
       metrics,
       sync,
+      whatsapp,
       createdAt: row.createdAt.toISOString(),
       updatedAt: row.updatedAt.toISOString(),
       launchedAt: row.launchedAt ? row.launchedAt.toISOString() : null,
@@ -670,7 +695,7 @@ export class CampaignsService {
 
     const campaignIds = filteredRows.map((r) => r.id);
 
-    const [days, slots] = await Promise.all([
+    const [days, slots, briefs] = await Promise.all([
       db
         .select()
         .from(campaignDays)
@@ -679,6 +704,7 @@ export class CampaignsService {
         .select()
         .from(campaignSlotContent)
         .where(inArray(campaignSlotContent.campaignId, campaignIds)),
+      this.whatsAppBriefs(filteredRows),
     ]);
 
     const daysByCampaign = this.groupBy(days, (d) => d.campaignId);
@@ -689,6 +715,7 @@ export class CampaignsService {
         row,
         daysByCampaign.get(row.id) ?? [],
         slotsByCampaign.get(row.id) ?? [],
+        briefs.get(row.id),
       ),
     );
   }
@@ -726,6 +753,7 @@ export class CampaignsService {
         and(
           eq(campaigns.workspaceId, workspaceId),
           ne(campaigns.status, 'draft'),
+          ne(campaigns.type, 'whatsapp'),
           // 2 days of slack: zones differ by up to 26h (UTC-12 vs UTC+14), so a
           // slot's local date can shift by up to 2 days against the schedule.
           sql`${campaigns.schedule}->>'startDate' <= ${addDays(windowEnd, 2)}`,
@@ -770,11 +798,12 @@ export class CampaignsService {
     const slotsBy = groupByCampaign(slots);
 
     const spans: CampaignSpanDto[] = [];
-    for (const campaign of candidates) {
+    for (const { schedule, ...campaign } of candidates) {
+      if (!isPostsSchedule(schedule)) continue;
       const campaignDaysRows = daysBy.get(campaign.id) ?? [];
       const campaignSlots = slotsBy.get(campaign.id) ?? [];
       const span = computeSpan({
-        campaign,
+        campaign: { schedule },
         slots: campaignSlots,
         skippedDates: new Set(
           campaignDaysRows.filter((d) => d.skip).map((d) => d.date),
@@ -794,12 +823,12 @@ export class CampaignsService {
         status: campaign.status as CampaignSpanDto['status'],
         startDate: span.startDate,
         endDate: span.endDate,
-        timezone: campaign.schedule.timezone,
+        timezone: schedule.timezone,
         channelIds: (campaign.channelIds as string[] | null) ?? [],
         postsPlanned: metrics.postsPlanned,
         postsPublished: metrics.postsPublished,
         nextPostAt: span.nextPostAt,
-        cadence: cadenceOf(campaign.schedule),
+        cadence: cadenceOf(schedule),
       });
     }
     return spans.sort(
@@ -832,6 +861,21 @@ export class CampaignsService {
     }
 
     return this.assembleFromRow(row);
+  }
+
+  /**
+   * The campaign for a write. A WhatsApp campaign has no days, slots or posts
+   * and its own routes, so every route here refuses it before touching a row.
+   */
+  private async postsCampaign(
+    workspaceId: string,
+    id: string,
+  ): Promise<PostsCampaignDto> {
+    const { schedule, ...campaign } = await this.getOne(workspaceId, id);
+    if (schedule && !isPostsSchedule(schedule)) {
+      throw new ConflictException('This is a WhatsApp campaign.');
+    }
+    return { ...campaign, schedule };
   }
 
   async statusCounts(workspaceId: string): Promise<CampaignStatusCounts> {
@@ -912,7 +956,7 @@ export class CampaignsService {
         })
         .returning();
       await this.insertSlots(
-        row,
+        { id: row.id, schedule },
         dates.flatMap((date) =>
           channelIds.map((channelId) => ({
             date,
@@ -1061,7 +1105,7 @@ export class CampaignsService {
    *  by `computeNextRun`) and are NOT consulted on the publish path — each
    *  materialized slot carries its own `time` column, which the launch/resume
    *  flows and `CampaignStatusSyncListener` key off of. */
-  private resolveDefaultTime(schedule: CampaignScheduleJson): string {
+  private resolveDefaultTime(schedule: PostsScheduleJson): string {
     return schedule.type === 'bulk'
       ? schedule.defaultTime
       : (schedule.times[0] ?? '09:00');
@@ -1081,7 +1125,7 @@ export class CampaignsService {
     id: string,
     patch: UpdateCampaignDto,
   ): Promise<CampaignDto> {
-    const existing = await this.getOne(workspaceId, id);
+    const existing = await this.postsCampaign(workspaceId, id);
 
     const updates: Partial<Campaign> = {
       updatedAt: new Date(),
@@ -1119,7 +1163,7 @@ export class CampaignsService {
 
   /** The bulk schedule with the patch on it; null when nothing changes. */
   private patchedSchedule(
-    existing: CampaignDto,
+    existing: PostsCampaignDto,
     patch: UpdateCampaignDto,
   ): BulkSchedule | null {
     if (existing.schedule.type !== 'bulk') return null;
@@ -1153,7 +1197,7 @@ export class CampaignsService {
   /** Days the new dates leave out lose their empty posts. A written post there
    *  stops the change: it would vanish from the builder unseen. */
   private async clearDaysOutside(
-    existing: CampaignDto,
+    existing: PostsCampaignDto,
     schedule: BulkSchedule,
   ): Promise<void> {
     const { startDate, endDate } = schedule;
@@ -1236,11 +1280,13 @@ export class CampaignsService {
     await this.fillSyncedDays(id, dates);
     const [row] = await db.select().from(campaigns).where(eq(campaigns.id, id));
     if (!row || row.type !== 'bulk' || row.status === 'active') return;
+    const { schedule } = row;
+    if (!isPostsSchedule(schedule)) return;
     const taken = new Set(
       (await this.loadSlots(id)).map((s) => `${s.date}|${s.channelId}`),
     );
     await this.insertSlots(
-      row,
+      { id, schedule },
       dates.flatMap((date) =>
         (row.channelIds ?? [])
           .filter((channelId) => !taken.has(`${date}|${channelId}`))
@@ -1254,7 +1300,7 @@ export class CampaignsService {
   }
 
   async remove(workspaceId: string, id: string): Promise<void> {
-    await this.getOne(workspaceId, id);
+    await this.postsCampaign(workspaceId, id);
     await db.delete(campaigns).where(eq(campaigns.id, id));
   }
 
@@ -1336,7 +1382,7 @@ export class CampaignsService {
     id: string,
     actorId: string,
   ): Promise<CampaignDto | EvergreenCampaignDto> {
-    const campaign = await this.getOne(workspaceId, id); // 404 if wrong workspace
+    const campaign = await this.postsCampaign(workspaceId, id); // 404 if wrong workspace
     // Every type, evergreen included, before anything is written.
     await this.assertMayActivate(workspaceId, actorId);
 
@@ -1500,7 +1546,7 @@ export class CampaignsService {
     workspaceId: string,
     id: string,
   ): Promise<CampaignDto | EvergreenCampaignDto> {
-    const campaign = await this.getOne(workspaceId, id); // 404 if wrong workspace
+    const campaign = await this.postsCampaign(workspaceId, id); // 404 if wrong workspace
 
     if (campaign.type === 'evergreen') {
       return this.evergreen.pause(workspaceId, id);
@@ -1555,7 +1601,7 @@ export class CampaignsService {
     id: string,
     actorId: string,
   ): Promise<CampaignDto | EvergreenCampaignDto> {
-    const campaign = await this.getOne(workspaceId, id); // 404 if wrong workspace
+    const campaign = await this.postsCampaign(workspaceId, id); // 404 if wrong workspace
     // Resume re-materializes pending slots: an activation like launch.
     await this.assertMayActivate(workspaceId, actorId);
 
@@ -1638,7 +1684,7 @@ export class CampaignsService {
     userId: string,
     id: string,
   ): Promise<CampaignDto> {
-    const source = await this.getOne(workspaceId, id);
+    const source = await this.postsCampaign(workspaceId, id);
 
     const [copyRow] = await db
       .insert(campaigns)
@@ -1709,7 +1755,7 @@ export class CampaignsService {
   }
 
   async addDay(workspaceId: string, id: string, date: string): Promise<CampaignDto> {
-    const campaign = await this.getOne(workspaceId, id);
+    const campaign = await this.postsCampaign(workspaceId, id);
     const isNew = await this.openDay(campaign, date);
     await this.ensureDayRow(id, date);
     if (isNew) await this.fillNewDays(id, [date]);
@@ -1725,7 +1771,7 @@ export class CampaignsService {
     date: string,
     target: string,
   ): Promise<CampaignDto> {
-    const campaign = await this.getOne(workspaceId, id);
+    const campaign = await this.postsCampaign(workspaceId, id);
     if (campaign.status === 'active') {
       throw new ConflictException('Pause the campaign to add a day.');
     }
@@ -1757,7 +1803,7 @@ export class CampaignsService {
   }
 
   /** Makes `date` a day the campaign posts on. True when it was not one. */
-  private async openDay(campaign: CampaignDto, date: string): Promise<boolean> {
+  private async openDay(campaign: PostsCampaignDto, date: string): Promise<boolean> {
     const { schedule } = campaign;
     if (schedule.type !== 'bulk') return false;
     if (postingDates(schedule).includes(date)) return false;
@@ -1786,7 +1832,7 @@ export class CampaignsService {
   }
 
   async removeDay(workspaceId: string, id: string, date: string): Promise<CampaignDto> {
-    const campaign = await this.getOne(workspaceId, id);
+    const campaign = await this.postsCampaign(workspaceId, id);
     // Its queued posts would go out with nothing left here to stop them.
     if (campaign.status === 'active') {
       throw new ConflictException('Pause the campaign to remove a day.');
@@ -1832,7 +1878,7 @@ export class CampaignsService {
     date: string,
     skip: boolean,
   ): Promise<CampaignDto> {
-    await this.getOne(workspaceId, id);
+    await this.postsCampaign(workspaceId, id);
     await this.ensureDayRow(id, date);
     await db
       .update(campaignDays)
@@ -1859,7 +1905,7 @@ export class CampaignsService {
     id: string,
     dto: AddEventDto,
   ): Promise<CampaignDto> {
-    const campaign = await this.getOne(workspaceId, id);
+    const campaign = await this.postsCampaign(workspaceId, id);
 
     const [camp] = await db
       .select({ status: campaigns.status })
@@ -1959,7 +2005,7 @@ export class CampaignsService {
     dto: UpdateEventDto,
     actorId: string,
   ): Promise<CampaignDto> {
-    const campaign = await this.getOne(workspaceId, id);
+    const campaign = await this.postsCampaign(workspaceId, id);
 
     const [slot] = await db
       .select()
@@ -2101,7 +2147,7 @@ export class CampaignsService {
    * at `time`, or marks it skipped when it can no longer go out.
    */
   private async scheduleSlotAgain(
-    campaign: Pick<CampaignDto, 'id' | 'workspaceId' | 'schedule'>,
+    campaign: Pick<PostsCampaignDto, 'id' | 'workspaceId' | 'schedule'>,
     slot: Pick<CampaignSlotContent, 'id' | 'date' | 'channelId'>,
     time: string,
     content: ChannelDayContentJson,
@@ -2177,7 +2223,7 @@ export class CampaignsService {
 
   /** The other days an edit of `slot` also lands on. */
   private async findSyncedSiblings(
-    campaign: CampaignDto,
+    campaign: PostsCampaignDto,
     slot: CampaignSlotContent,
     next: ChannelDayContentJson,
     openStatuses: string[],
@@ -2194,7 +2240,7 @@ export class CampaignsService {
   }
 
   private async writeSiblings(
-    campaign: CampaignDto,
+    campaign: PostsCampaignDto,
     siblings: { slot: CampaignSlotContent; content: ChannelDayContentJson }[],
   ): Promise<void> {
     const isQueued = (s: CampaignSlotContent) => s.slotStatus === 'scheduled';
@@ -2231,7 +2277,7 @@ export class CampaignsService {
   }
 
   private async insertSlots(
-    campaign: Pick<CampaignDto, 'id' | 'schedule'>,
+    campaign: Pick<PostsCampaignDto, 'id' | 'schedule'>,
     slots: NewSlot[],
     writer: Pick<DbType, 'insert'> = db,
   ): Promise<void> {
@@ -2267,12 +2313,14 @@ export class CampaignsService {
     if (!row || row.status === 'active') return;
     const sync = readSync(row.sync);
     if (sync.mode === 'off') return;
+    const { schedule } = row;
+    if (!isPostsSchedule(schedule)) return;
     const slots = await this.loadSlots(id);
     await this.insertSlots(
-      row,
+      { id, schedule },
       missingSlots({
         sync,
-        schedule: row.schedule,
+        schedule,
         slots,
         dates,
         now: new Date(),
@@ -2291,7 +2339,7 @@ export class CampaignsService {
     id: string,
     dto: SetSyncDto,
   ): Promise<CampaignDto> {
-    const campaign = await this.getOne(workspaceId, id);
+    const campaign = await this.postsCampaign(workspaceId, id);
     if (campaign.type !== 'bulk') {
       throw new BadRequestException('Only simple campaigns can be synced.');
     }
@@ -2373,7 +2421,7 @@ export class CampaignsService {
     dto: SetEventOwnDto,
     actorId: string,
   ): Promise<CampaignDto> {
-    const campaign = await this.getOne(workspaceId, id);
+    const campaign = await this.postsCampaign(workspaceId, id);
     const sync = readSync(campaign.sync);
     const slot = await this.loadSlotOrThrow(id, dto.date, dto.channelId);
     if (!isChannelSynced(sync, dto.channelId)) {
@@ -2409,7 +2457,7 @@ export class CampaignsService {
     id: string,
     dto: RemoveEventDto,
   ): Promise<CampaignDto> {
-    await this.getOne(workspaceId, id);
+    await this.postsCampaign(workspaceId, id);
 
     const [slot] = await db
       .select()
@@ -2496,7 +2544,7 @@ export class CampaignsService {
 
   /** A synced AI draft moves with its other days, as a written one does. */
   private async writeAiContent(
-    campaign: CampaignDto,
+    campaign: PostsCampaignDto,
     slot: CampaignSlotContent,
     content: ChannelDayContentJson,
   ): Promise<void> {
@@ -2520,7 +2568,7 @@ export class CampaignsService {
     date: string,
     channelId: string,
   ): Promise<CampaignDto> {
-    const campaign = await this.getOne(workspaceId, id);
+    const campaign = await this.postsCampaign(workspaceId, id);
     const slot = await this.loadSlotOrThrow(id, date, channelId);
 
     const aiConfig = campaign.aiConfig as AiAutopilotConfigJson | null;
@@ -2551,7 +2599,7 @@ export class CampaignsService {
     date: string,
     channelId: string,
   ): Promise<CampaignDto> {
-    const campaign = await this.getOne(workspaceId, id);
+    const campaign = await this.postsCampaign(workspaceId, id);
     const slot = await this.loadSlotOrThrow(id, date, channelId);
 
     await this.writeAiContent(campaign, slot, { ...slot.content, aiSubState: 'approved' });
@@ -2570,7 +2618,7 @@ export class CampaignsService {
     date: string,
     channelId: string,
   ): Promise<CampaignDto> {
-    const campaign = await this.getOne(workspaceId, id);
+    const campaign = await this.postsCampaign(workspaceId, id);
     const slot = await this.loadSlotOrThrow(id, date, channelId);
 
     await this.writeAiContent(campaign, slot, { ...slot.content, aiSubState: 'skipped' });
