@@ -36,7 +36,44 @@ export const NAVIGATION_DESTINATIONS = [
   'settings-calendar',
   'settings-tags',
   'settings-saved-replies',
+  // Parity phase 5: the pages Maestro hands the user to for what it never
+  // does itself (R3), and the settings pages that were missing. Frontend
+  // routes (destinations.ts, Phase 7):
+  //   settings-security        /settings/security
+  //   settings-change-email    /settings/profile?email=…
+  //   settings-delete-account  /settings/profile?delete=…
+  //   settings-leave-workspace /settings/profile?leave=…
+  //   settings-brand-voice     /settings/brand-voice
+  //   settings-integrations    /settings/integrations
+  //   settings-billing-details /settings/billing?edit=billing-details
+  //   settings-cancel-plan     /settings/billing?cancel=plan
+  //   workspaces               /workspaces (create, delete, transfer)
+  //   workspace-delete         /workspaces?delete=<workspace>
+  //   approvals                /approvals
+  //   maestro-settings         Maestro panel → Settings
+  //   maestro-key              Maestro panel → Settings → own Anthropic key
+  //   maestro-bridges          Maestro panel → Settings → Telegram / WhatsApp
+  //   whats-new                the What's new sheet
+  //   system-status            /status
+  'settings-security',
+  'settings-change-email',
+  'settings-delete-account',
+  'settings-leave-workspace',
+  'settings-brand-voice',
+  'settings-integrations',
+  'settings-billing-details',
+  'settings-cancel-plan',
+  'workspaces',
+  'workspace-delete',
+  'approvals',
+  'maestro-settings',
+  'maestro-key',
+  'maestro-bridges',
+  'whats-new',
+  'system-status',
 ] as const;
+
+export type NavigationDestination = (typeof NAVIGATION_DESTINATIONS)[number];
 
 /** What each destination is for, so the model picks by intent, not by name. */
 const DESTINATION_HELP = [
@@ -51,16 +88,32 @@ const DESTINATION_HELP = [
   'drafts — saved drafts',
   'channels — connected social accounts',
   'connect-channel — connect a new social account',
-  'settings-profile — THEIR OWN name, avatar/profile picture, password',
+  'settings-profile — THEIR OWN name and avatar/profile picture (password is in settings-security)',
   'settings-preferences — personal app preferences',
   'settings-notifications — what they get notified about',
   'settings-general — workspace name, timezone, defaults',
   'settings-team — members and invitations',
   'settings-billing — payment method, invoices, current plan',
-  'settings-plans — compare and change plan',
+  'settings-plans — compare plans and upgrade (the upgrade and checkout dialog)',
   'settings-calendar — calendar connections (Google/Outlook)',
   'settings-tags — hashtag groups',
   'settings-saved-replies — canned inbox replies',
+  'settings-security — password, two-step sign-in, sign-in methods, signed-in devices',
+  'settings-change-email — change the email they sign in with',
+  'settings-delete-account — permanently delete their own account',
+  'settings-leave-workspace — leave this workspace',
+  'settings-brand-voice — how AI captions should sound',
+  'settings-integrations — Google Drive, OneDrive, Dropbox, Google Photos, Canva',
+  'settings-billing-details — the name, address and tax ID on invoices',
+  'settings-cancel-plan — cancel the paid plan',
+  'workspaces — all their workspaces: create, delete, transfer ownership',
+  'workspace-delete — permanently delete this workspace',
+  'approvals — drafts waiting for approval',
+  'maestro-settings — Maestro reply style, model, web search, "ask before acting"',
+  'maestro-key — use their own Anthropic API key for Maestro',
+  'maestro-bridges — talk to Maestro on Telegram or WhatsApp',
+  'whats-new — what changed in Schedura lately',
+  'system-status — whether Schedura and the platforms are up',
 ].join('\n  ');
 
 export function createNavigateTools(): AgentToolDefinition[] {

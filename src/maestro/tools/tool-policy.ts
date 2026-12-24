@@ -73,8 +73,15 @@ export interface ToolPolicy {
   /**
    * Server-built card text for an R2 action. When absent, the handler builds
    * its own card (legacy tools) via `confirmCard(...)`.
+   *
+   * May be async: a card that states a price or a date reads it from the
+   * service (a plan-change preview, the member being removed) rather than
+   * trusting the model's args. A throw refuses the action with no card.
    */
-  confirm?: (args: Record<string, unknown>, ctx: ToolContext) => ConfirmText;
+  confirm?: (
+    args: Record<string, unknown>,
+    ctx: ToolContext,
+  ) => ConfirmText | Promise<ConfirmText>;
   /**
    * The result carries content written by someone outside the workspace
    * (inbox messages, comments, web pages). Running it marks the turn tainted:

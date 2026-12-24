@@ -78,3 +78,44 @@ describe('navigate_to', () => {
     expect(NAVIGATION_DESTINATIONS).toContain('settings-profile');
   });
 });
+
+/**
+ * Parity phase 5: Maestro never pays, changes sign-in security, deletes the
+ * account or a workspace, transfers ownership, sets a key or links a bridge
+ * (R3). It only opens the screen — so every one of those screens must be a
+ * destination, or the handoff has nowhere to go.
+ */
+describe('navigate_to: R3 handoff destinations', () => {
+  it.each([
+    'settings-plans',
+    'settings-security',
+    'settings-change-email',
+    'settings-delete-account',
+    'settings-billing-details',
+    'workspaces',
+    'workspace-delete',
+    'maestro-settings',
+    'maestro-key',
+    'maestro-bridges',
+    'settings-integrations',
+    'whats-new',
+  ])('offers %s', (destination) => {
+    expect(NAVIGATION_DESTINATIONS).toContain(destination);
+  });
+
+  it('describes every destination, so the model can pick it by intent', () => {
+    const tool = createNavigateTools()[0];
+    for (const d of NAVIGATION_DESTINATIONS) {
+      expect([d, tool.description.includes(`${d} —`)]).toEqual([d, true]);
+    }
+  });
+
+  it('opens a new destination like any other', async () => {
+    const tool = createNavigateTools()[0];
+    const out = (await tool.handler(
+      { destination: 'maestro-key' },
+      { userId: 'u1', workspaceId: 'ws1' },
+    )) as Record<string, unknown>;
+    expect(out).toMatchObject({ ok: true, destination: 'maestro-key' });
+  });
+});
