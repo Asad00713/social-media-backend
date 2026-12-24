@@ -61,6 +61,13 @@ export interface GenerateOptions extends CompleteOptions {
   maxRetries?: number;
   /** Structured outputs: the reply is JSON matching this schema. */
   jsonSchema?: Record<string, unknown>;
+  /**
+   * Sends `thinking: { type: 'disabled' }`. For replies of a few tokens,
+   * where thinking (counted against `max_tokens`) would leave no room for the
+   * text. Haiku 5.5 accepts it at effort `high` or below; Sonnet and Opus 5.5+
+   * reject it, so never set it with those.
+   */
+  disableThinking?: boolean;
 }
 
 /** A reply with what it cost, for `ai_usage_log`. */
@@ -128,6 +135,9 @@ export class ClaudeTextService {
         max_tokens: opts.maxTokens ?? 4096,
         system,
         messages: [{ role: 'user', content: user }],
+        ...(opts.disableThinking
+          ? { thinking: { type: 'disabled' as const } }
+          : {}),
       },
       opts,
     );

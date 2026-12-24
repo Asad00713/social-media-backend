@@ -133,6 +133,14 @@ describe('ClaudeTextService', () => {
       expect(create.mock.calls[0][1]).toEqual({ timeout: 2500, maxRetries: 0 });
     });
 
+    it('turns thinking off only when asked (a few-token reply has no room for it)', async () => {
+      create.mockResolvedValue(reply('x'));
+      await service().generate('S', 'U', { disableThinking: true });
+      expect(create.mock.calls[0][0].thinking).toEqual({ type: 'disabled' });
+      await service().generate('S', 'U', { disableThinking: false });
+      expect(create.mock.calls[1][0]).not.toHaveProperty('thinking');
+    });
+
     it('lets a timed call keep one retry when asked (a 429 or 529 is worth one)', async () => {
       create.mockResolvedValue(reply('x'));
       await service().generate('S', 'U', { timeoutMs: 40_000, maxRetries: 1 });
