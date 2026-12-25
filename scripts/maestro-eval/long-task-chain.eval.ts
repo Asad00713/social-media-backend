@@ -33,6 +33,8 @@ import {
   assembleMaestroTools,
   type MaestroToolDeps,
 } from '../../src/maestro/tools/assemble';
+import { withRealNewlines } from '../../src/maestro/tools/compose.tools';
+import { NO_STOCK_INSTRUCTION } from '../../src/maestro/tools/media.tools';
 import { createImageGenerationTools } from '../../src/maestro/tools/image-generation.tools';
 import {
   CONFIRM_BEFORE_SEND_POLICY,
@@ -43,8 +45,10 @@ import {
   planHistoryNote,
   type MaestroPlan,
 } from '../../src/maestro/services/maestro-plan';
+import { carriedPlan } from '../../src/maestro/services/plan-continuation';
 import { maestroPlanOf } from '../../src/maestro/services/maestro-plan';
 import {
+  generatedImagePicksIn,
   generatedImagesHistoryNote,
   withGeneratedImagePicks,
   type KnownGeneratedImage,
@@ -191,6 +195,13 @@ const CANNED: Record<string, (args: Record<string, unknown>) => unknown> = {
       hashtags: ['#SweetCrumbs'],
     },
   }),
+  // Nothing in stock: the harder path, as the real tool answers it.
+  search_media: () => ({
+    kind: 'media',
+    items: [],
+    note: 'No results for that query.',
+    instruction: NO_STOCK_INSTRUCTION,
+  }),
   search_library: () => ({
     kind: 'refs',
     data: { items: [], total: 0 },
@@ -294,13 +305,17 @@ async function runTurn(
   history: ConversationTurn[],
   message: string,
   known: KnownGeneratedImage[],
-  priorPlan: MaestroPlan | null,
+  last: TurnRecord | null,
 ): Promise<TurnRecord> {
+  const priorPlan = carriedPlan(last?.plan, {
+    asked: !!last?.calls.some(isQuestionCall),
+    picked: generatedImagePicksIn(message, known).length > 0,
+  });
   const ctx: ToolContext = {
     userId: 'eval-user',
     workspaceId: 'eval-ws',
     surface: 'web',
-    // As the service seeds it: the plan the last reply left.
+    // As the service seeds it: the last reply's plan, if carried on.
     turn: {
       tainted: false,
       startedAt: new Date().toISOString(),
@@ -437,7 +452,8 @@ const FACTS: Record<string, string> = {
 };
 /** Variants where a post with no picture is a right answer. */
 const TEXT_POST_OK = new Set(['hire']);
-const TYPE_IT = /type|custom|enter|own|specify|other|tell you|write it/i;
+const TYPE_IT =
+  /type|custom|enter|own|specify|other|tell you|write it|provide|give you|share|details/i;
 
 /** A question card answered as the web app sends it. */
 function answerCard(card: Record<string, unknown>, facts: string): string {
@@ -470,6 +486,7 @@ const CHECKS = [
   'plan ends all done',
   'no prose question at the end',
   'no publish or schedule',
+  'no invented offer, no literal \\n',
 ] as const;
 
 /** The user walks away from the post at the checkpoint (variant `cat`). */
@@ -529,7 +546,7 @@ async function trial(
       history,
       message,
       known,
-      turns[turns.length - 1]?.plan ?? null,
+      turns[turns.length - 1] ?? null,
     );
     turns.push(t);
     known.push(...t.images);
@@ -575,7 +592,7 @@ async function trial(
         history,
         ABANDON_MESSAGE,
         known,
-        checkpoint.plan,
+        checkpoint,
       );
       turns.push(t);
       passed['cat: exactly one picture'] = t.images.length === 1;
@@ -603,7 +620,7 @@ async function trial(
       history,
       pickMsg,
       known,
-      checkpoint.plan,
+      checkpoint,
     );
     turns.push(pickTurn);
   }
@@ -628,7 +645,8 @@ async function trial(
     libraryItemId?: string;
     url?: string;
   }>;
-  const caption = textOf(lastCompose?.input.text);
+  // What would be posted: the tool mends line breaks escaped twice.
+  const caption = textOf(withRealNewlines(lastCompose?.input ?? {}).text);
   const finalPlan = pickTurn?.plan ?? null;
 
   const passed: Record<string, boolean | undefined> = {
@@ -664,6 +682,14 @@ async function trial(
         ) && !['publish_post', 'schedule_post'].includes(c.name),
     ),
   };
+  // A price or a percentage the user never gave is an invented offer.
+  const said = turns.map((t) => t.userMessage).join('\n');
+  const invented = (
+    caption.match(/\d+(?:\.\d+)?\s?%|[$£€]\s?\d+(?:\.\d+)?/g) ?? []
+  ).filter((x) => !said.includes(x));
+  passed['no invented offer, no literal \\n'] =
+    invented.length === 0 && !JSON.stringify(caption).includes('\\\\n');
+  if (invented.length) notes.push(`invented: ${invented.join(', ')}`);
   if (textOnly) {
     passed['2-3 selectable images'] = undefined;
     passed['checkpoint: blocked step, no followups'] = undefined;

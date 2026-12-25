@@ -381,6 +381,27 @@ describe('compose_post: save a draft', () => {
     });
   });
 
+  it('posts real line breaks when the model escaped them twice', async () => {
+    const saved = async (text: string) => {
+      const deps = makeDeps();
+      await gated(deps)('compose_post').handler(
+        {
+          channelIds: ['15'],
+          text,
+          perChannel: [{ platform: 'youtube', text: 'A\\nB' }],
+        },
+        ctx(),
+      );
+      return JSON.stringify(deps.drafts.upsert.mock.calls[0][2]);
+    };
+    const fixed = await saved('Fresh cake.\\n\\n#Cake');
+    expect(fixed).toContain(JSON.stringify('Fresh cake.\n\n#Cake'));
+    expect(fixed).toContain(JSON.stringify('A\nB'));
+    // With a real line break in it, the two characters are meant.
+    const meant = 'Use \\n for a new line.\nLike so.';
+    expect(await saved(meant)).toContain(JSON.stringify(meant));
+  });
+
   it('keeps a library video a video (media type is never forced to image)', async () => {
     const deps = makeDeps();
     await gated(deps)('compose_post').handler(

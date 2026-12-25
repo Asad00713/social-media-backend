@@ -446,8 +446,14 @@ describe('selectable: a checkpoint pick', () => {
     const batch = await batchTool({
       ok: true,
       items: [{ index: 0, prompt: 'a', ok: true, image: IMAGE }],
-    }).t.handler({ items: [{ prompt: 'a' }] }, running);
+    }).t.handler({ items: [{ prompt: 'a' }, { prompt: 'a' }] }, running);
     expect(batch).toMatchObject({ selectable: true });
+    // A "batch" of one is one option, so no choice: turned away unspent.
+    const lone = batchTool({ ok: true, items: [] });
+    expect(await lone.t.handler({ items: [{ prompt: 'a' }] }, running)).toEqual(
+      { ok: false, refused: true, message: ONE_PICTURE_REFUSAL },
+    );
+    expect(lone.generateBatch).not.toHaveBeenCalled();
 
     // The last reply left the task open and this turn drew no plan: a
     // picture is still asked to be 2-3 options (the task may be carried on
@@ -475,7 +481,7 @@ describe('selectable: a checkpoint pick', () => {
     const cats = await batchTool({
       ok: true,
       items: [{ index: 0, prompt: 'a', ok: true, image: IMAGE }],
-    }).t.handler({ items: [{ prompt: 'a' }] }, open);
+    }).t.handler({ items: [{ prompt: 'a' }, { prompt: 'b' }] }, open);
     expect(cats).not.toHaveProperty('selectable');
 
     // No plan anywhere: an ordinary picture, nothing refused.

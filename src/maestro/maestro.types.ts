@@ -61,10 +61,9 @@ export interface ToolContext {
     /** A pick-one picture grid was shown this turn (a checkpoint). */
     pickShown?: boolean;
     /**
-     * The plan the previous reply left, when it had one. Read only by
-     * generate_image's one-picture rule (isTaskOpen), which the model can
-     * step past with `standalone` when the user moved on; never a reason
-     * to nudge, refuse other tools or make pictures pickable.
+     * The plan the previous reply left, when this message carries it on (it
+     * answers that reply's question card or picks one of its pictures: see
+     * carriedPlan). Stands in for `plan` until the turn draws its own.
      */
     priorPlan?: MaestroPlan;
     /** The turn's latest tool call threw or returned `ok: false`. */

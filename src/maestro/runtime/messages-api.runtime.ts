@@ -16,7 +16,7 @@ import type {
 import { runTool } from '../tools/run-tool';
 import { MAESTRO_API_RUNTIME_KEY_ENV } from '../auth/agent-auth';
 import { isQuestionOutput, queuedMessageText } from './queued-messages';
-import { planContinuationReason } from '../services/plan-continuation';
+import { planNudger } from '../services/plan-continuation';
 
 /**
  * Messages-API adapter for the `AgentRuntime` port.
@@ -142,8 +142,8 @@ export class MessagesApiRuntime implements AgentRuntime {
     // Tool calls so far this turn: a queued message picked up after them is
     // placed by the index of the last one (`queued_message_taken.at`).
     let toolCalls = 0;
-    // At most one "finish your plan" nudge per turn.
-    let nudged = false;
+    // "Finish your plan": each kind of nudge once per turn.
+    const nextNudge = planNudger();
 
     try {
       for (let turn = 0; turn < maxTurns; turn++) {
@@ -207,17 +207,14 @@ export class MessagesApiRuntime implements AgentRuntime {
 
         if (toolUses.length === 0) {
           // Stopped with its own plan unfinished and nothing waiting on the
-          // user: sent back once to finish (plan-continuation.ts). Only when
+          // user: sent back to finish (plan-continuation.ts). Only when
           // a round is left to do it in; the nudge is a user message in the
           // model's transcript, never an event, so it is neither shown nor
           // stored.
-          const reason = nudged ? null : planContinuationReason(input.ctx.turn);
-          if (
-            reason &&
-            turn + 1 < maxTurns &&
-            !input.abortController?.signal.aborted
-          ) {
-            nudged = true;
+          const roundLeft =
+            turn + 1 < maxTurns && !input.abortController?.signal.aborted;
+          const reason = roundLeft ? nextNudge(input.ctx.turn) : null;
+          if (reason) {
             this.logger.log(`plan unfinished at stop; sent back once`);
             messages.push({ role: 'assistant', content: reply.content });
             messages.push({

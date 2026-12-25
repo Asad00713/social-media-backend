@@ -730,7 +730,7 @@ describe('ClaudeAgentSdkRuntime', () => {
       expect(String(decisions[0].reason)).toContain(
         '"Write caption", "Create post" are not done',
       );
-      // stop_hook_active, and then our own flag: never a second block.
+      // Given once: never a second block of the same kind.
       expect(decisions[1]).toEqual({});
       expect(decisions[2]).toEqual({});
 
@@ -767,23 +767,33 @@ describe('ClaudeAgentSdkRuntime', () => {
       expect(events.some((e) => e.type === 'continuation')).toBe(false);
     });
 
-    it('never blocks a stop the CLI marks stop_hook_active', async () => {
-      // The CLI's own loop guard: this stop already follows a block.
-      let decision: Record<string, unknown> | undefined;
+    it('a turn sent back to finish is sent back once more to mark its pick grid', async () => {
+      const turn: NonNullable<AgentRunInput['ctx']['turn']> = {
+        tainted: false,
+        plan: steps('active', 'pending', 'pending'),
+      };
+      const decisions: Array<Record<string, unknown>> = [];
       mockQuery.mockImplementation((params: HookParams) => ({
         async *[Symbol.asyncIterator]() {
-          decision = await params.options.hooks?.Stop?.[0]?.hooks[0](
-            stopInput(true),
-            undefined,
-            { signal: new AbortController().signal },
-          );
+          const hook = params.options.hooks?.Stop?.[0]?.hooks[0];
+          const signal = new AbortController().signal;
+          const stop = async (active: boolean) =>
+            decisions.push(
+              (await hook?.(stopInput(active), undefined, { signal })) ?? {},
+            );
+          await stop(false);
+          // It made the pictures, and ended with the plan "under way".
+          turn.awaitingUser = true;
+          turn.pickShown = true;
+          await stop(true);
+          await stop(true);
           yield RESULT;
         },
       }));
-      await collect(
-        withTurn({ tainted: false, plan: steps('done', 'pending', 'pending') }),
-      );
-      expect(decision).toEqual({});
+      await collect(withTurn(turn));
+      expect(String(decisions[0].reason)).toContain('is not finished');
+      expect(String(decisions[1].reason)).toContain('Waiting for your pick');
+      expect(decisions[2]).toEqual({});
     });
 
     it('lets a stopped turn end', async () => {

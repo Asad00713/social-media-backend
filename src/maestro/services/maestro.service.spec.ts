@@ -3065,12 +3065,24 @@ describe('MaestroService — plans, checkpoints and tool placement', () => {
       { role: 'user', content: 'current', metadata: null },
     ];
 
-    it('is seeded from the latest reply, for the one-picture rule', async () => {
+    it("is carried on when the message answers the reply's card", async () => {
+      const h = makeHarness([DONE_EVENT], {
+        messages: history({
+          maestroPlan: plan('blocked').plan,
+          maestroQuestion: { questions: [] },
+        }),
+      });
+      await run(h);
+      // The step waited for this answer, so it is under way again.
+      expect(h.runInputs[0].ctx?.turn?.priorPlan).toEqual(plan('active').plan);
+    });
+
+    it('is left alone by a new request at a pick grid', async () => {
       const h = makeHarness([DONE_EVENT], {
         messages: history({ maestroPlan: plan('blocked').plan }),
       });
       await run(h);
-      expect(h.runInputs[0].ctx?.turn?.priorPlan).toEqual(plan('blocked').plan);
+      expect(h.runInputs[0].ctx?.turn).not.toHaveProperty('priorPlan');
     });
 
     it('is absent when the latest reply drew no plan', async () => {

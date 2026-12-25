@@ -426,6 +426,36 @@ function withPinnedTimes(
   return out;
 }
 
+const LITERAL_NEWLINE = /\\r\\n|\\n/g;
+
+/**
+ * Text whose line breaks came as the two characters "\n". A small model
+ * sometimes escapes them twice (live: "…makes.\n\n#ChocolateCake"), and they
+ * would be posted as written. Left alone when it has a real line break too:
+ * then the characters are meant.
+ */
+function realNewlines(v: unknown): unknown {
+  return typeof v === 'string' && !v.includes('\n')
+    ? v.replace(LITERAL_NEWLINE, '\n')
+    : v;
+}
+
+/** The compose arguments with real line breaks in everything that is posted. */
+export function withRealNewlines(
+  args: Record<string, unknown>,
+): Record<string, unknown> {
+  const out = { ...args };
+  if ('text' in out) out.text = realNewlines(out.text);
+  if ('firstComment' in out) out.firstComment = realNewlines(out.firstComment);
+  if (Array.isArray(out.thread)) out.thread = out.thread.map(realNewlines);
+  if (Array.isArray(out.perChannel)) {
+    out.perChannel = (out.perChannel as unknown[]).map((p) =>
+      isRecord(p) && 'text' in p ? { ...p, text: realNewlines(p.text) } : p,
+    );
+  }
+  return out;
+}
+
 /** Read and check one compose call — the card's text and the run share it. */
 async function planCompose(
   rawArgs: Record<string, unknown>,
@@ -665,7 +695,7 @@ async function composeConfirm(
   ctx: ToolContext,
   deps: ComposeToolDeps,
 ): Promise<ConfirmText> {
-  const plan = await planCompose(args, deps, ctx);
+  const plan = await planCompose(withRealNewlines(args), deps, ctx);
   const { stage } = await approvalStage(plan, deps, ctx);
   const names = channelNames(plan.channels);
   const body = contentWords(plan);
@@ -878,10 +908,11 @@ function previewOf(plan: ComposePlan, body: ComposedBody) {
 }
 
 async function runCompose(
-  args: Record<string, unknown>,
+  rawArgs: Record<string, unknown>,
   ctx: ToolContext,
   deps: ComposeToolDeps,
 ): Promise<unknown> {
+  const args = withRealNewlines(rawArgs);
   const plan = await planCompose(args, deps, ctx);
   const body = await composeBody(args, plan, deps, ctx);
   const preview = previewOf(plan, body);
@@ -1470,7 +1501,7 @@ export function createComposeTools(
           .string()
           .optional()
           .describe(
-            'The caption shared by every channel, exactly as posted — hashtags included, at the end: only what is in here is posted, not what you wrote in your reply. {a|b} spintax is resolved the way the composer resolves it. On an edit, omit to keep.',
+            'The caption shared by every channel, exactly as posted — hashtags included, at the end: only what is in here is posted, not what you wrote in your reply. Never invent a fact in it: a price, discount, date, deadline, stock level, ingredient or award goes in only if the user, the brand kit or a tool result gave it. Not told the discount? Write "our summer sale is on", never "up to 50% off". {a|b} spintax is resolved the way the composer resolves it. On an edit, omit to keep.',
           ),
         title: z
           .string()

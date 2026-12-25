@@ -15,7 +15,7 @@ import type {
   TurnMessageQueue,
 } from '../maestro.types';
 import { isQuestionOutput, queuedMessageText } from './queued-messages';
-import { planContinuationReason } from '../services/plan-continuation';
+import { planNudger } from '../services/plan-continuation';
 import type { ToolOutcome } from '../tools/run-tool';
 import {
   buildMcpServer,
@@ -287,31 +287,29 @@ export class ClaudeAgentSdkRuntime implements AgentRuntime {
       }
     }
 
-    // "Finish your plan", at most once per turn (plan-continuation.ts).
+    // "Finish your plan" (plan-continuation.ts).
     //
     // The CLI fires Stop when the model ends its turn, before the `result`
     // message. `decision: 'block'` keeps the turn going with `reason` as the
     // model's next input — the documented way to keep an agent working
-    // (code.claude.com/docs/en/hooks, Stop decision control). The CLI's own
-    // `stop_hook_active` guard and our flag together cap it at one round, so
-    // it can never loop. The hook runs in this process while the stream
+    // (code.claude.com/docs/en/hooks, Stop decision control). planNudger
+    // gives each of its two nudges once, so it can never loop (the CLI's
+    // `stop_hook_active` only says a stop follows a block, and would also
+    // refuse the second kind). The hook runs in this process while the stream
     // waits, so the `continuation` event is queued and flushed on the next
     // message. The reason reaches the model only: it is not a streamed user
     // message, so nothing here shows or stores it.
-    let nudged = false;
+    const nextNudge = planNudger();
     const pendingEvents: AgentEvent[] = [];
     const stopHook: SdkHookCallback = (hookInput) => {
       if (
         hookInput.hook_event_name !== 'Stop' ||
-        hookInput.stop_hook_active ||
-        nudged ||
         input.abortController?.signal.aborted
       ) {
         return Promise.resolve({});
       }
-      const reason = planContinuationReason(input.ctx.turn);
+      const reason = nextNudge(input.ctx.turn);
       if (!reason) return Promise.resolve({});
-      nudged = true;
       this.logger.log(`plan unfinished at stop; sent back once`);
       pendingEvents.push({ type: 'continuation' });
       return Promise.resolve({ decision: 'block', reason });

@@ -1,5 +1,6 @@
 import {
   FINISH_INSTRUCTION,
+  carriedPlan,
   checkpointRefusal,
   isAwaitingUserResult,
   isLongTaskRunning,
@@ -383,7 +384,7 @@ describe('isTaskOpen', () => {
     expect(isTaskOpen(undefined)).toBe(false);
   });
 
-  it('a prior plan alone never refuses other tools or nudges', () => {
+  it('a carried plan refuses no other tool, and is not nudged past a card', () => {
     const turn = {
       priorPlan: plan('done', 'blocked', 'pending'),
       awaitingUser: true,
@@ -429,5 +430,38 @@ describe('withFinishInstruction', () => {
     expect(withFinishInstruction(undefined, draft)).toBe(draft);
     expect(withFinishInstruction({}, draft)).toBe(draft);
     expect(withFinishInstruction({ plan: plan('done') }, draft)).toBe(draft);
+  });
+});
+
+describe('carriedPlan', () => {
+  const waiting = plan('done', 'blocked', 'pending');
+
+  it('is under way again when the user answers or picks', () => {
+    const on = plan('done', 'active', 'pending');
+    expect(carriedPlan(waiting, { asked: true, picked: false })).toEqual(on);
+    expect(carriedPlan(waiting, { asked: false, picked: true })).toEqual(on);
+  });
+
+  it('is null for a new request, a finished plan, or none', () => {
+    expect(carriedPlan(waiting, { asked: false, picked: false })).toBeNull();
+    expect(
+      carriedPlan(plan('done', 'skipped'), { asked: true, picked: true }),
+    ).toBeNull();
+    expect(carriedPlan(null, { asked: true, picked: true })).toBeNull();
+  });
+
+  it('holds a turn that never ticked it: sent back, and told how to end', () => {
+    // Live: the pick turn saved the draft and stopped, the card still
+    // "Waiting for your pick".
+    const priorPlan = plan('done', 'active', 'pending');
+    expect(planContinuationReason({ priorPlan })).toContain('"Write caption"');
+    const draft = { kind: 'post', ok: true, action: 'drafted' };
+    expect(withFinishInstruction({ priorPlan }, draft)).toHaveProperty(
+      'instruction',
+    );
+    // The turn's own plan wins once it is drawn.
+    expect(
+      planContinuationReason({ priorPlan, plan: plan('done', 'done') }),
+    ).toBeNull();
   });
 });

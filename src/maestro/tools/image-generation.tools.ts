@@ -100,7 +100,9 @@ export type GeneratedImagesToolResult =
       ok: false;
       message: string;
       items: [];
-    };
+    }
+  /** Turned away before generating (ONE_PICTURE_REFUSAL); nothing spent. */
+  | { ok: false; refused: true; message: string };
 
 const POLICY: ToolPolicy = { access: 'posts:draft', risk: 'R1' };
 
@@ -369,6 +371,10 @@ export function createImageGenerationTools(
               )
               .map(itemFromArgs)
           : [];
+        // One option is no choice (live, Haiku passed a single item here).
+        if (isTaskOpen(ctx.turn) && items.length === 1) {
+          return { ok: false, refused: true, message: ONE_PICTURE_REFUSAL };
+        }
         const purpose = textArg(args.purpose);
         const result = await deps.images.generateBatch(
           {

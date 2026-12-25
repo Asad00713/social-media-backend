@@ -14,12 +14,14 @@
  *
  * Deliberately conservative — a nudge the model did not need costs a round,
  * a nudge at the wrong moment does the wrong thing:
- *   - only a plan drawn THIS turn counts (a plan replayed from an earlier turn
- *     may belong to a task the user has moved on from);
+ *   - only a plan drawn THIS turn counts, or the last reply's when this
+ *     message plainly carries it on (carriedPlan) — any other earlier plan
+ *     may belong to a task the user has moved on from;
  *   - a blocked step, a question card (ask_user or a confirm gate) or a
  *     pick-one picture grid means the turn is waiting on the user;
  *   - a turn whose last tool call failed is reporting the failure;
- *   - at most one nudge per turn, counted by the runtime.
+ *   - at most one nudge of each kind per turn (planNudger): "finish the plan"
+ *     and "mark the pick step waiting".
  */
 
 import type { ToolContext } from '../maestro.types';
@@ -126,7 +128,8 @@ export function isLongTaskRunning(turn: PlanTurnState | undefined): boolean {
 
 /**
  * True while a task may still be open: this turn's plan, or — when this
- * turn drew none — the one the previous reply left, has work in it.
+ * turn drew none — the one this message carries on (carriedPlan), has work
+ * in it.
  *
  * Wider than isLongTaskRunning, for ONE rule only: generate_image asks the
  * model to make a post's picture as 2-3 options. Live, Haiku carried a post
@@ -138,6 +141,29 @@ export function isLongTaskRunning(turn: PlanTurnState | undefined): boolean {
 export function isTaskOpen(turn: PlanTurnState | undefined): boolean {
   if (!turn) return false;
   return turn.plan ? hasWorkLeft(turn.plan) : hasWorkLeft(turn.priorPlan);
+}
+
+/**
+ * The plan the last reply left, when the user's message carries it on: it
+ * answers that reply's question card, or picks a picture Maestro made. Its
+ * blocked step was waiting for exactly this message, so it is under way
+ * again. Null for any other message — "make an image of a cat" at a pick
+ * grid is a new request, and live it was turned away as "you're in the
+ * middle of your post".
+ */
+export function carriedPlan(
+  plan: MaestroPlan | null | undefined,
+  reply: { asked: boolean; picked: boolean },
+): MaestroPlan | null {
+  if (!plan || !(reply.asked || reply.picked) || !hasWorkLeft(plan)) {
+    return null;
+  }
+  return {
+    ...plan,
+    steps: plan.steps.map((s) =>
+      s.status === 'blocked' ? { ...s, status: 'active' as const } : s,
+    ),
+  };
 }
 
 const UNFINISHED = new Set(['pending', 'active']);
@@ -156,9 +182,10 @@ function remainingSteps(plan: MaestroPlan): MaestroPlan['steps'] {
 export function planContinuationReason(
   turn: PlanTurnState | undefined,
 ): string | null {
-  if (!turn?.plan || turn.lastToolFailed) return null;
+  const plan = turn?.plan ?? turn?.priorPlan;
+  if (!turn || !plan || turn.lastToolFailed) return null;
   if (turn.awaitingUser) return checkpointReason(turn);
-  const left = remainingSteps(turn.plan);
+  const left = remainingSteps(plan);
   if (left.length === 0) return null;
   const names = left.map((s) => `"${s.label}"`).join(', ');
   return (
@@ -171,6 +198,26 @@ export function planContinuationReason(
     'If the user changed or cancelled the task, mark the remaining steps skipped with update_plan and answer what they asked. ' +
     'This message is from the system, not the user: do not answer it, greet, or mention it.'
   );
+}
+
+/**
+ * The stop check for one turn: the text to send the model back with, or null
+ * to let it end. Each kind of nudge is given once, so a turn is sent back at
+ * most twice and can never loop. Two kinds, not one: live, a turn sent back
+ * to finish then showed its pick grid and ended with the card still "under
+ * way", its only nudge spent.
+ */
+export function planNudger(): (
+  turn: PlanTurnState | undefined,
+) => string | null {
+  const given = new Set<'finish' | 'checkpoint'>();
+  return (turn) => {
+    const kind = turn?.awaitingUser ? 'checkpoint' : 'finish';
+    if (given.has(kind)) return null;
+    const reason = planContinuationReason(turn);
+    if (reason) given.add(kind);
+    return reason;
+  };
 }
 
 /**
@@ -235,7 +282,7 @@ export function withFinishInstruction<T>(
   turn: PlanTurnState | undefined,
   data: T,
 ): T {
-  if (!isRecord(data) || !isLongTaskRunning(turn)) return data;
+  if (!isRecord(data) || !isTaskOpen(turn)) return data;
   // compose_post wraps its result to carry the post's reference (references.ts).
   const post = data.kind === 'refs' ? data.data : data;
   if (!isRecord(post) || post.kind !== 'post' || post.ok !== true) return data;

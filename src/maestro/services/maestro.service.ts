@@ -55,11 +55,13 @@ import {
   type MaestroPlan,
 } from './maestro-plan';
 import {
+  generatedImagePicksIn,
   generatedImagesHistoryNote,
   generatedImagesOf,
   withGeneratedImagePicks,
   type KnownGeneratedImage,
 } from './generated-image-picks';
+import { carriedPlan } from './plan-continuation';
 import { flushEnd, storedToolTextOffsets } from './tool-text-offsets';
 import {
   generatedImageBatchOf,
@@ -1412,12 +1414,20 @@ export class MaestroService {
     const knownImages: KnownGeneratedImage[] = recent
       .filter((m) => m.role === 'assistant')
       .flatMap((m) => generatedImagesOf(m.metadata));
-    // The plan the last reply left: a turn that carries the task on without
-    // ticking it still gets the one-picture rule (plan-continuation.ts,
-    // isTaskOpen). generate_image's `standalone` steps past it when the user
-    // moved on.
+    // The plan the last reply left, when this message carries it on: a turn
+    // that does so without ticking it is still held to it
+    // (plan-continuation.ts, carriedPlan).
     const lastReply = [...recent].reverse().find((m) => m.role === 'assistant');
-    const priorPlan = lastReply ? storedPlanOf(lastReply.metadata) : null;
+    const priorPlan = carriedPlan(
+      lastReply ? storedPlanOf(lastReply.metadata) : null,
+      {
+        asked: Boolean(
+          (lastReply?.metadata as { maestroQuestion?: unknown } | null)
+            ?.maestroQuestion,
+        ),
+        picked: generatedImagePicksIn(message, knownImages).length > 0,
+      },
+    );
     if (priorPlan && ctx.turn) ctx.turn.priorPlan = priorPlan;
     const history: ConversationTurn[] = recent
       .filter((m) => {
