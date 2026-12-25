@@ -22,7 +22,13 @@ describe('long tasks in the system prompt', () => {
   );
 
   it('starts a long task with a 3-7 step update_plan, kept up to date', () => {
-    expect(s).toMatch(/Start with update_plan: 3-7 short steps/);
+    expect(s).toMatch(
+      /Start with update_plan on the FIRST turn of the task, before any other tool and before ask_user — even when you first need details only the user has .*: 3-7 short steps/,
+    );
+    // The image pick is a step of its own, so the checkpoint has one to block.
+    expect(s).toMatch(
+      /Pick an image, Write caption \+ hashtags, Create the post/,
+    );
     expect(s).toMatch(
       /Every call sends the WHOLE plan, and at most one step is active/,
     );
@@ -50,6 +56,42 @@ describe('long tasks in the system prompt', () => {
     expect(s).toMatch(/generate_images with 2-3 items and selectable: true/);
     expect(s).toMatch(/search_media with selectable: true/);
     expect(s).toMatch(/ask_user with the options/);
+  });
+
+  it('offers 2-3 pictures for a post, one only when exactly one was asked for', () => {
+    expect(s).toMatch(/An image for a post is 2-3 options/);
+    expect(s).toMatch(
+      /generate_image with selectable: true only when they asked for exactly one picture/,
+    );
+  });
+
+  it('never makes the caption a checkpoint unless the user asked to choose', () => {
+    expect(s).not.toMatch(/which caption option/);
+    expect(s).not.toMatch(/Captions, times or anything else/);
+    expect(s).toMatch(/between captions only when they asked to choose one/);
+    expect(s).toMatch(/The caption is NOT a checkpoint/);
+    expect(s).toMatch(
+      /After the pick, in the SAME turn: write the caption and hashtags, call compose_post/,
+    );
+    expect(s).toMatch(
+      /Never end a long task with a question about the caption: the post card has Edit/,
+    );
+  });
+
+  it('blocks a step it cannot do, and never retries a failed tool', () => {
+    expect(s).toMatch(
+      /A step you cannot do .* mark it blocked with a note saying why, tell the user in one line, and end/,
+    );
+    expect(s).toMatch(/Never retry a failed tool on your own/);
+  });
+
+  it('inside a long task, an image result and a branded graphic go on to the draft', () => {
+    expect(prompt).toMatch(
+      /or to make a variation; inside a long task, follow its plan instead/,
+    );
+    expect(prompt).toMatch(
+      /Inside a long task, go straight on to the caption and the draft/,
+    );
   });
 
   it('resumes on the next turn and finishes with the post card', () => {

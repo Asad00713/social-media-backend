@@ -55,11 +55,13 @@ import {
   type MaestroPlan,
 } from './maestro-plan';
 import {
+  generatedImagePicksIn,
   generatedImagesHistoryNote,
   generatedImagesOf,
   withGeneratedImagePicks,
   type KnownGeneratedImage,
 } from './generated-image-picks';
+import { carriedPlan } from './plan-continuation';
 import { flushEnd, storedToolTextOffsets } from './tool-text-offsets';
 import {
   generatedImageBatchOf,
@@ -1412,6 +1414,21 @@ export class MaestroService {
     const knownImages: KnownGeneratedImage[] = recent
       .filter((m) => m.role === 'assistant')
       .flatMap((m) => generatedImagesOf(m.metadata));
+    // The plan the last reply left, when this message carries it on: a turn
+    // that does so without ticking it is still held to it
+    // (plan-continuation.ts, carriedPlan).
+    const lastReply = [...recent].reverse().find((m) => m.role === 'assistant');
+    const priorPlan = carriedPlan(
+      lastReply ? storedPlanOf(lastReply.metadata) : null,
+      {
+        asked: Boolean(
+          (lastReply?.metadata as { maestroQuestion?: unknown } | null)
+            ?.maestroQuestion,
+        ),
+        picked: generatedImagePicksIn(message, knownImages).length > 0,
+      },
+    );
+    if (priorPlan && ctx.turn) ctx.turn.priorPlan = priorPlan;
     const history: ConversationTurn[] = recent
       .filter((m) => {
         if (m.role !== 'user' && m.role !== 'assistant') return false;
@@ -2013,6 +2030,19 @@ export class MaestroService {
           case 'queued_messages_unconsumed':
             unconsumedQueue = [...unconsumedQueue, ...ev.items];
             break;
+          // The model stopped with its plan unfinished and was sent back to
+          // finish it (plan-continuation.ts). What it wrote so far was not
+          // its last word: a follow-ups line in it was premature (it was
+          // held back, never shown), and what comes next is a new paragraph.
+          case 'continuation':
+            if (markerIdx !== -1) {
+              raw = raw.slice(0, markerIdx);
+              markerIdx = -1;
+              emittedLen = Math.min(emittedLen, raw.length);
+            }
+            if (raw.trim() && !raw.endsWith('\n\n')) raw += '\n\n';
+            partialText = raw;
+            break;
           // A running tool's progress, passed on as it is; not stored (the
           // tool's final result is).
           case 'tool_progress':
@@ -2037,8 +2067,11 @@ export class MaestroService {
       const shownText = markerIdx === -1 ? raw : raw.slice(0, markerIdx);
       const displayText = shownText.trim();
       const hasToolCalls = maestroToolCalls.length > 0;
+      // None while the turn waits on the user (a question card or a pick
+      // grid): the card is the next step, and a small model writes the line
+      // there anyway.
       const followups =
-        markerIdx === -1
+        markerIdx === -1 || ctx.turn?.awaitingUser
           ? []
           : raw
               .slice(markerIdx + FOLLOWUPS_MARKER.length)

@@ -32,6 +32,16 @@ describe('image generation policy', () => {
     expect(section).toContain('includeLogo');
   });
 
+  it('a picture for a post is always a 2-3 option pick, simple or branded', () => {
+    expect(section).toContain(
+      'For a post, the picture is a CHECKPOINT either way: 2-3 options in ONE generate_images call with selectable: true',
+    );
+    expect(section).toContain('never one picture you then post yourself');
+    expect(section).toContain(
+      'Simple → generate_image as usual (for a post: generate_images, 2-3 items)',
+    );
+  });
+
   it('after a branded graphic, offers the caption and the post, never schedules', () => {
     expect(section).toContain('offer to write the caption and create the post');
     expect(section).toContain('never schedule or publish on your own');

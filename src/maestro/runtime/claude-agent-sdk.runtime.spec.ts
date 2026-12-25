@@ -637,4 +637,178 @@ describe('ClaudeAgentSdkRuntime', () => {
       expect(params.options.extraArgs).toBeUndefined();
     });
   });
+
+  /**
+   * The Stop hook (plan-continuation.ts): a turn that stops with its own plan
+   * unfinished and nothing waiting on the user is sent back once.
+   */
+  describe('finishing the plan it drew (Stop hook)', () => {
+    type StopHook = (
+      input: Record<string, unknown>,
+      toolUseId: string | undefined,
+      opts: { signal: AbortSignal },
+    ) => Promise<Record<string, unknown>>;
+    interface HookParams {
+      options: { hooks?: { Stop?: Array<{ hooks: StopHook[] }> } };
+    }
+    const RESULT = {
+      type: 'result',
+      subtype: 'success',
+      usage: { input_tokens: 1, output_tokens: 1 },
+      total_cost_usd: 0,
+    };
+    const textEvent = (text: string) => ({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_delta',
+        delta: { type: 'text_delta', text },
+      },
+    });
+    const stopInput = (active: boolean) => ({
+      hook_event_name: 'Stop',
+      session_id: 's',
+      transcript_path: '',
+      cwd: '',
+      stop_hook_active: active,
+    });
+    const steps = (
+      ...statuses: Array<'pending' | 'active' | 'done' | 'blocked' | 'skipped'>
+    ) => ({
+      steps: statuses.map((status, i) => ({
+        id: `s${i}`,
+        label: ['Create image', 'Write caption', 'Create post'][i],
+        status,
+      })),
+    });
+
+    /**
+     * A CLI that, like the real one, asks the Stop hook when the model ends
+     * and keeps going while it blocks: three stops, the 2nd with
+     * `stop_hook_active` (as the CLI sets it after a block), the 3rd without.
+     */
+    function scriptStops(decisions: Array<Record<string, unknown>>) {
+      mockQuery.mockImplementation((params: HookParams) => ({
+        async *[Symbol.asyncIterator]() {
+          const hook = params.options.hooks?.Stop?.[0]?.hooks[0];
+          const signal = new AbortController().signal;
+          yield textEvent('Caption... Would you like changes?');
+          const first =
+            (await hook?.(stopInput(false), undefined, {
+              signal,
+            })) ?? {};
+          decisions.push(first);
+          if (first.decision !== 'block') {
+            yield RESULT;
+            return;
+          }
+          yield textEvent('Saved the draft.');
+          decisions.push(
+            (await hook?.(stopInput(true), undefined, { signal })) ?? {},
+          );
+          decisions.push(
+            (await hook?.(stopInput(false), undefined, { signal })) ?? {},
+          );
+          yield RESULT;
+        },
+      }));
+    }
+
+    const withTurn = (turn: NonNullable<AgentRunInput['ctx']['turn']>) => ({
+      ...INPUT,
+      ctx: { userId: 'u1', workspaceId: 'ws-1', turn },
+    });
+
+    it('blocks the first stop of an unfinished plan, once, then lets it end', async () => {
+      const decisions: Array<Record<string, unknown>> = [];
+      scriptStops(decisions);
+
+      const events = await collect(
+        withTurn({ tainted: false, plan: steps('done', 'pending', 'pending') }),
+      );
+
+      expect(decisions[0]).toMatchObject({ decision: 'block' });
+      expect(String(decisions[0].reason)).toContain(
+        '"Write caption", "Create post" are not done',
+      );
+      // Given once: never a second block of the same kind.
+      expect(decisions[1]).toEqual({});
+      expect(decisions[2]).toEqual({});
+
+      const types = events.map((e) =>
+        e.type === 'text_delta' ? `text:${e.text}` : e.type,
+      );
+      expect(types.filter((t) => t === 'continuation')).toHaveLength(1);
+      // Flushed before the text that finishes the task.
+      expect(types.indexOf('continuation')).toBeLessThan(
+        types.indexOf('text:Saved the draft.'),
+      );
+      expect(types[types.length - 1]).toBe('done');
+      // The reason reaches the model only.
+      expect(JSON.stringify(events)).not.toContain('Your plan is not finished');
+    });
+
+    it.each([
+      ['a blocked step', { plan: steps('done', 'blocked', 'pending') }],
+      [
+        'a question card or pick grid',
+        { plan: steps('active', 'pending', 'pending'), awaitingUser: true },
+      ],
+      ['a finished plan', { plan: steps('done', 'done', 'skipped') }],
+      ['no plan this turn', {}],
+      [
+        'a failed last tool',
+        { plan: steps('active', 'pending', 'pending'), lastToolFailed: true },
+      ],
+    ])('lets the turn end with %s', async (_label, state) => {
+      const decisions: Array<Record<string, unknown>> = [];
+      scriptStops(decisions);
+      const events = await collect(withTurn({ tainted: false, ...state }));
+      expect(decisions).toEqual([{}]);
+      expect(events.some((e) => e.type === 'continuation')).toBe(false);
+    });
+
+    it('a turn sent back to finish is sent back once more to mark its pick grid', async () => {
+      const turn: NonNullable<AgentRunInput['ctx']['turn']> = {
+        tainted: false,
+        plan: steps('active', 'pending', 'pending'),
+      };
+      const decisions: Array<Record<string, unknown>> = [];
+      mockQuery.mockImplementation((params: HookParams) => ({
+        async *[Symbol.asyncIterator]() {
+          const hook = params.options.hooks?.Stop?.[0]?.hooks[0];
+          const signal = new AbortController().signal;
+          const stop = async (active: boolean) =>
+            decisions.push(
+              (await hook?.(stopInput(active), undefined, { signal })) ?? {},
+            );
+          await stop(false);
+          // It made the pictures, and ended with the plan "under way".
+          turn.awaitingUser = true;
+          turn.pickShown = true;
+          await stop(true);
+          await stop(true);
+          yield RESULT;
+        },
+      }));
+      await collect(withTurn(turn));
+      expect(String(decisions[0].reason)).toContain('is not finished');
+      expect(String(decisions[1].reason)).toContain('Waiting for your pick');
+      expect(decisions[2]).toEqual({});
+    });
+
+    it('lets a stopped turn end', async () => {
+      const decisions: Array<Record<string, unknown>> = [];
+      scriptStops(decisions);
+      const abortController = new AbortController();
+      abortController.abort();
+      await collect({
+        ...withTurn({
+          tainted: false,
+          plan: steps('done', 'pending', 'pending'),
+        }),
+        abortController,
+      });
+      expect(decisions).toEqual([{}]);
+    });
+  });
 });

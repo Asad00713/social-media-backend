@@ -2,6 +2,11 @@ import { Logger } from '@nestjs/common';
 import type { AgentToolDefinition, ToolContext } from '../maestro.types';
 import { stampPendingAction } from './confirm';
 import { redactSecrets, redactSecretsDeep } from './redact-secrets';
+import {
+  checkpointRefusal,
+  recordToolOutcome,
+  withFinishInstruction,
+} from '../services/plan-continuation';
 
 /**
  * Running one tool, the same way for every runtime.
@@ -98,6 +103,13 @@ export async function runTool(
   // The model's own arguments, before anything defaults them — this is
   // the line that says whether a wrong answer came from a wrong question.
   toolLogger.debug(`${def.name} args=${JSON.stringify(args)}`);
+  // A long task waiting on the user runs nothing but update_plan
+  // (plan-continuation.ts). Not recorded: the turn's state is unchanged.
+  const refusal = checkpointRefusal(ctx.turn, def.name);
+  if (refusal) {
+    toolLogger.debug(`${def.name} -> refused at a checkpoint`);
+    return { text: JSON.stringify(refusal), isError: false };
+  }
   try {
     const raw = await def.handler(args, ctx);
     // Pictures ride beside the JSON, never inside it (redaction would walk
@@ -111,13 +123,17 @@ export async function runTool(
       args,
     );
     toolLogger.debug(`${def.name} -> ${outcomeOf(data)}`);
+    // The plan, a pending question and a failure, for the check that runs
+    // when the model stops (plan-continuation.ts).
+    recordToolOutcome(ctx, def.name, data, false);
     return {
-      text: JSON.stringify(data),
+      text: JSON.stringify(withFinishInstruction(ctx.turn, data)),
       isError: false,
       ...(withImages?.images.length ? { images: [...withImages.images] } : {}),
     };
   } catch (err) {
     toolLogger.warn(`${def.name} failed: ${String(err)}`);
+    recordToolOutcome(ctx, def.name, null, true);
     return {
       text: JSON.stringify({
         // A provider error can quote its request URL, token and all.

@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import type { AgentToolDefinition } from '../maestro.types';
+import type { AgentToolDefinition, ToolContext } from '../maestro.types';
+import { isLongTaskRunning, isTaskOpen } from '../services/plan-continuation';
 import type { ToolPolicy } from './tool-policy';
 import type {
   BatchImageItem,
@@ -57,8 +58,12 @@ export type GeneratedImageToolResult =
       logoMissing?: true;
       /** A checkpoint: the chat offers "Use this" on the picture. */
       selectable?: true;
+      /** At a checkpoint: what the model does now (PICK_INSTRUCTION). */
+      instruction?: string;
     }
-  | { kind: 'generated_image'; ok: false; message: string; prompt: string };
+  | { kind: 'generated_image'; ok: false; message: string; prompt: string }
+  /** Turned away before generating (ONE_PICTURE_REFUSAL); nothing spent. */
+  | { ok: false; refused: true; message: string };
 
 /** One image of a `tool_progress` snapshot. `index` is 0-based. */
 export interface ImageProgressItem {
@@ -87,13 +92,17 @@ export type GeneratedImagesToolResult =
       items: GeneratedImagesItem[];
       /** A checkpoint: the chat offers "Use this" on each picture. */
       selectable?: true;
+      /** At a checkpoint: what the model does now (PICK_INSTRUCTION). */
+      instruction?: string;
     }
   | {
       kind: 'generated_images';
       ok: false;
       message: string;
       items: [];
-    };
+    }
+  /** Turned away before generating (ONE_PICTURE_REFUSAL); nothing spent. */
+  | { ok: false; refused: true; message: string };
 
 const POLICY: ToolPolicy = { access: 'posts:draft', risk: 'R1' };
 
@@ -174,12 +183,36 @@ const SELECTABLE = z
   .boolean()
   .optional()
   .describe(
-    'True at a CHECKPOINT, when the user should choose the picture before you go on (e.g. a long task like "make me an Instagram post"): the chat shows a "Use this" button on each picture, and their pick comes back as their next message. Then end your turn and wait; never pick for them. Omit when they just asked for a picture.',
+    'True at a CHECKPOINT, when the user should choose the picture before you go on — ALWAYS for a picture that will go in a post (e.g. "make me an Instagram post"): the chat shows a "Use this" button on each picture, and their pick comes back as their next message. Then end your turn and wait; never pick for them, and never compose the post before they pick. Omit when they just asked for a picture.',
   );
 
 /** True when the model asked for a pickable result. */
 function selectableArg(args: Record<string, unknown>): boolean {
   return args.selectable === true;
+}
+
+/**
+ * Carried by a pickable result: what the model does now. Said in the result
+ * because that is where a small model reads it at the moment it matters (a
+ * confirm card works the same way): live, Haiku ended checkpoints with
+ * "Does this work, or shall I try another?" and left the plan unblocked.
+ */
+export const PICK_INSTRUCTION =
+  'The user picks now: the chat shows a "Use this" button on each picture. If a plan is running, call update_plan with the pick step blocked (note "Waiting for your pick"). Then end your turn with one short line. Do not ask a question, do not describe the pictures, and add no __FOLLOWUPS__ line.';
+
+/** Why generate_image is turned away while a long task runs. */
+export const ONE_PICTURE_REFUSAL =
+  "Not made, nothing spent: a task in your plan is still open, and a picture for it is 2-3 options the user picks from. Call generate_images now with 2-3 items (the same prompt is fine: each comes out different) and selectable: true. Only if this picture is NOT for that task (the user moved on to something else), or the user's own words asked for exactly one picture, call generate_image again with standalone: true.";
+
+/**
+ * The fields a pickable result adds. Pickable when the model asked, and
+ * always while a long task runs: a picture made for a post is the user's
+ * choice (live, Haiku made one picture and posted it unseen).
+ */
+function pickFields(args: Record<string, unknown>, ctx: ToolContext) {
+  return selectableArg(args) || isLongTaskRunning(ctx.turn)
+    ? { selectable: true as const, instruction: PICK_INSTRUCTION }
+    : {};
 }
 
 const PURPOSE = z
@@ -242,6 +275,7 @@ export function createImageGenerationTools(
       description:
         'Create a NEW picture with AI (one image per call) and save it to the ' +
         'workspace Library. Use it when the user wants an image made, drawn or designed — not for stock photos (search_media) or for their own saved files (search_library).\n\n' +
+        'For a POST (a plan is running), do not use this: use generate_images with 2-3 items and selectable: true so the user picks one — unless they asked for exactly one picture (then this, with standalone: true and selectable: true).\n\n' +
         "Pass the user's request AS THEY SAID IT in `prompt` — do NOT rewrite, " +
         'expand or embellish it, and do not add style, lighting or camera words of ' +
         'your own: the server already turns a short request into a detailed one. ' +
@@ -249,7 +283,8 @@ export function createImageGenerationTools(
         '(e.g. "make it for our Eid sale" after they gave the discount earlier).\n\n' +
         'The image is drawn in the chat by the app — never paste its URL or markdown. ' +
         'Afterwards, offer to use it in a post: compose_post with media ' +
-        '[{ libraryItemId }].\n\n' +
+        '[{ libraryItemId }]. In a long task (a plan is running), do not offer: ' +
+        'once the user has picked, write the caption and save the draft yourself.\n\n' +
         "style 'branded' makes a finished post graphic: the overlayText lines are " +
         'printed on it exactly as given, in the brand colours, with the brand logo ' +
         'when includeLogo is true. Use it only after the user chose a branded ' +
@@ -258,11 +293,26 @@ export function createImageGenerationTools(
         ...IMAGE_ITEM_SHAPE,
         purpose: PURPOSE,
         selectable: SELECTABLE,
+        standalone: z
+          .boolean()
+          .optional()
+          .describe(
+            "Only after this tool said a task is still open: true when this picture is NOT for that task (the user moved on, e.g. 'now make an image of a cat'), or the user's own words asked for exactly one picture.",
+          ),
       },
       policy: POLICY,
       handler: async (args, ctx): Promise<GeneratedImageToolResult> => {
         const item = itemFromArgs(args);
         const prompt = item.prompt;
+        // While a task is open, a picture for it is 2-3 options the user
+        // picks from. One picture is right when it is not for that task, or
+        // they asked for exactly one: the model says so with `standalone`.
+        // Turned away before anything is spent (live, Haiku made one
+        // picture and posted it unseen).
+        if (isTaskOpen(ctx.turn) && args.standalone !== true) {
+          // No `kind`: nothing for the chat to draw, and not stored.
+          return { ok: false, refused: true, message: ONE_PICTURE_REFUSAL };
+        }
         const purpose = textArg(args.purpose);
         const result = await deps.images.generate({
           workspaceId: ctx.workspaceId,
@@ -285,7 +335,7 @@ export function createImageGenerationTools(
           image: pictureOf(result.image),
           prompt,
           ...(result.logoMissing ? { logoMissing: true as const } : {}),
-          ...(selectableArg(args) ? { selectable: true as const } : {}),
+          ...pickFields(args, ctx),
         };
       },
     },
@@ -321,6 +371,10 @@ export function createImageGenerationTools(
               )
               .map(itemFromArgs)
           : [];
+        // One option is no choice (live, Haiku passed a single item here).
+        if (isTaskOpen(ctx.turn) && items.length === 1) {
+          return { ok: false, refused: true, message: ONE_PICTURE_REFUSAL };
+        }
         const purpose = textArg(args.purpose);
         const result = await deps.images.generateBatch(
           {
@@ -356,7 +410,7 @@ export function createImageGenerationTools(
             ...(item.message ? { message: item.message } : {}),
             ...(item.logoMissing ? { logoMissing: true as const } : {}),
           })),
-          ...(selectableArg(args) ? { selectable: true as const } : {}),
+          ...pickFields(args, ctx),
         };
       },
     },

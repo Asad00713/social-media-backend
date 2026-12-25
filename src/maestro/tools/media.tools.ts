@@ -9,6 +9,11 @@ import type {
   UnsplashPhoto,
 } from '../../channels/services/unsplash.service';
 import type { AgentToolDefinition } from '../maestro.types';
+import { isTaskOpen } from '../services/plan-continuation';
+
+/** No stock photo for a post under way: what the model does instead. */
+export const NO_STOCK_INSTRUCTION =
+  'Do not search again and do not ask the user for a photo. Unless they asked for stock or their own photo only, make the pictures now: generate_images with 2-3 items and selectable: true.';
 
 /** Unified media item the chat UI renders (images + videos, any source). */
 export interface MaestroMediaItem {
@@ -62,8 +67,7 @@ function mapPexelsPhoto(p: PexelsPhoto): MaestroMediaItem {
 }
 
 function mapPexelsVideo(v: PexelsVideo): MaestroMediaItem {
-  const file =
-    v.videoFiles.find((f) => f.quality === 'hd') || v.videoFiles[0];
+  const file = v.videoFiles.find((f) => f.quality === 'hd') || v.videoFiles[0];
   return {
     id: `pexels-vid-${v.id}`,
     type: 'video',
@@ -129,9 +133,11 @@ export function createMediaTools(
         maxSelect: z
           .number()
           .optional()
-          .describe('Max images selectable (when selectable). Omit = no limit.'),
+          .describe(
+            'Max images selectable (when selectable). Omit = no limit.',
+          ),
       },
-      handler: async (args) => {
+      handler: async (args, ctx) => {
         const query = String(args.query || '').trim();
         const type = (['image', 'video', 'any'] as const).includes(
           args.type as 'image' | 'video' | 'any',
@@ -221,6 +227,9 @@ export function createMediaTools(
                 note: failed.length
                   ? `No media found (sources unavailable: ${failed.join(', ')}).`
                   : 'No results for that query.',
+                ...(isTaskOpen(ctx.turn)
+                  ? { instruction: NO_STOCK_INSTRUCTION }
+                  : {}),
               }
             : {}),
         };

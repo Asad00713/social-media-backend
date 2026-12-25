@@ -4,6 +4,7 @@ import { withToolProgress } from './tool-progress';
 import { queuedMessageText, STEERED_MESSAGE_PREAMBLE } from './queued-messages';
 import { MAESTRO_API_RUNTIME_KEY_ENV } from '../auth/agent-auth';
 import { ToolResultWithImages } from '../tools/run-tool';
+import { createPlanTools } from '../tools/plan.tools';
 import type {
   AgentEvent,
   AgentRunInput,
@@ -903,6 +904,261 @@ describe('MessagesApiRuntime', () => {
       const queue = queueOf([{ id: 'q-1', text: 'x' }]);
       await collect(input({ queue }));
       expect(queue.take).not.toHaveBeenCalled();
+    });
+  });
+
+  /**
+   * A turn that stops with its own plan unfinished is sent back ONCE to
+   * finish it (plan-continuation.ts). Production: Haiku drew a 3-step plan
+   * for an Instagram post, wrote the caption in prose and asked "Would you
+   * like me to adjust the tone?" — no post card.
+   */
+  describe('finishing the plan it drew', () => {
+    const planTool = createPlanTools()[0];
+    const askUser = tool({
+      name: 'ask_user',
+      handler: () =>
+        Promise.resolve({
+          kind: 'question',
+          shown: true,
+          questions: [
+            {
+              header: 'Image',
+              question: 'Photo or create?',
+              options: ['Use my photo', 'Create one'],
+              multiSelect: false,
+            },
+          ],
+        }),
+    });
+    const steps = (...statuses: string[]) =>
+      statuses.map((status, i) => ({
+        id: `s${i}`,
+        label: ['Create image', 'Write caption', 'Create post'][i],
+        status,
+      }));
+    const planCall = (...statuses: string[]) =>
+      scriptReply({
+        content: [
+          {
+            type: 'tool_use',
+            id: 'p-1',
+            name: 'update_plan',
+            input: { steps: steps(...statuses) },
+          },
+        ],
+      });
+    const prose = (text: string) =>
+      scriptReply({
+        deltas: [{ type: 'text_delta', text }],
+        content: [{ type: 'text', text }],
+      });
+    const run = (over: Partial<AgentRunInput> = {}) =>
+      collect(
+        input({
+          ctx: { userId: 'u-1', workspaceId: 'w-1', turn: { tainted: false } },
+          tools: [planTool, askUser, tool()],
+          ...over,
+        }),
+      );
+
+    it('sends an unfinished plan back once, then lets it stop', async () => {
+      mockStream
+        .mockReturnValueOnce(planCall('done', 'pending', 'pending'))
+        .mockReturnValueOnce(prose('Caption... Would you like changes?'))
+        // Still unfinished after the nudge: it is NOT sent back again.
+        .mockReturnValueOnce(prose('Done.'));
+
+      const events = await run();
+
+      expect(mockStream).toHaveBeenCalledTimes(3);
+      expect(events.filter((e) => e.type === 'continuation')).toHaveLength(1);
+      expect(events[events.length - 1].type).toBe('done');
+
+      // The nudge reaches the model as a user message after its reply...
+      const third = messagesOfCall(2);
+      const nudge = third[third.length - 1] as {
+        role: string;
+        content: Array<{ type: string; text: string }>;
+      };
+      expect(nudge.role).toBe('user');
+      expect(nudge.content[0].text).toContain(
+        '"Write caption", "Create post" are not done',
+      );
+      expect(third[third.length - 2]).toMatchObject({ role: 'assistant' });
+      // ...and never reaches the user: no event carries it.
+      expect(JSON.stringify(events)).not.toContain('Your plan is not finished');
+    });
+
+    it('the continuation event comes before the text that finishes the task', async () => {
+      mockStream
+        .mockReturnValueOnce(planCall('done', 'pending', 'pending'))
+        .mockReturnValueOnce(prose('Want changes?'))
+        .mockReturnValueOnce(prose('Saved the draft.'));
+
+      const types = (await run()).map((e) =>
+        e.type === 'text_delta' ? `text:${e.text}` : e.type,
+      );
+      expect(types.indexOf('continuation')).toBeGreaterThan(
+        types.indexOf('text:Want changes?'),
+      );
+      expect(types.indexOf('text:Saved the draft.')).toBeGreaterThan(
+        types.indexOf('continuation'),
+      );
+    });
+
+    it('does not send back a plan waiting at a checkpoint (a blocked step)', async () => {
+      mockStream
+        .mockReturnValueOnce(planCall('done', 'blocked', 'pending'))
+        .mockReturnValueOnce(prose('Pick one.'));
+      const events = await run();
+      expect(mockStream).toHaveBeenCalledTimes(2);
+      expect(events.some((e) => e.type === 'continuation')).toBe(false);
+    });
+
+    it('does not send back a turn that asked the user (ask_user / confirm card)', async () => {
+      mockStream
+        .mockReturnValueOnce(planCall('active', 'pending', 'pending'))
+        .mockReturnValueOnce(
+          scriptReply({
+            content: [
+              { type: 'tool_use', id: 'a-1', name: 'ask_user', input: {} },
+            ],
+          }),
+        )
+        .mockReturnValueOnce(prose(''));
+      const events = await run();
+      expect(mockStream).toHaveBeenCalledTimes(3);
+      expect(events.some((e) => e.type === 'continuation')).toBe(false);
+    });
+
+    it('a pick grid with the plan not blocked: sent back once to block the step', async () => {
+      const grid = tool({
+        name: 'generate_images',
+        handler: () =>
+          Promise.resolve({
+            kind: 'generated_images',
+            ok: true,
+            selectable: true,
+            items: [{ index: 0, prompt: 'cake', ok: true }],
+          }),
+      });
+      mockStream
+        .mockReturnValueOnce(planCall('done', 'active', 'pending'))
+        .mockReturnValueOnce(
+          scriptReply({
+            content: [
+              {
+                type: 'tool_use',
+                id: 'g-1',
+                name: 'generate_images',
+                input: {},
+              },
+            ],
+          }),
+        )
+        .mockReturnValueOnce(prose('Pick one.'))
+        .mockReturnValueOnce(planCall('done', 'blocked', 'pending'))
+        .mockReturnValueOnce(prose(''));
+
+      const events = await run({ tools: [planTool, grid] });
+
+      expect(mockStream).toHaveBeenCalledTimes(5);
+      expect(events.filter((e) => e.type === 'continuation')).toHaveLength(1);
+      // The nudge is in the transcript the model read next (the array is
+      // shared across calls, so look it up rather than by position).
+      expect(JSON.stringify(messagesOfCall(3))).toContain(
+        '\\"Write caption\\" blocked with the note \\"Waiting for your pick\\"',
+      );
+    });
+
+    it('after a question in a long task, a further tool is turned away, unrun', async () => {
+      const compose = jest.fn(() =>
+        Promise.resolve({ kind: 'post', ok: true }),
+      );
+      mockStream
+        .mockReturnValueOnce(planCall('active', 'pending', 'pending'))
+        .mockReturnValueOnce(
+          scriptReply({
+            content: [
+              { type: 'tool_use', id: 'a-1', name: 'ask_user', input: {} },
+              { type: 'tool_use', id: 'c-1', name: 'list_posts', input: {} },
+            ],
+          }),
+        )
+        .mockReturnValueOnce(prose(''));
+
+      const events = await run({
+        tools: [planTool, askUser, tool({ handler: compose })],
+      });
+
+      expect(compose).not.toHaveBeenCalled();
+      const refused = events.find(
+        (e) => e.type === 'tool_result' && e.id === 'c-1',
+      );
+      expect(textOf(refused)).toContain('"refused":true');
+      expect(textOf(refused)).toContain('you asked the user a question');
+    });
+
+    it('does not send back a finished plan', async () => {
+      mockStream
+        .mockReturnValueOnce(planCall('done', 'done', 'done'))
+        .mockReturnValueOnce(prose('All set.'));
+      await run();
+      expect(mockStream).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not send back a turn that drew no plan', async () => {
+      mockStream.mockReturnValueOnce(prose('Two posts.'));
+      await run();
+      expect(mockStream).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not send back a turn whose last tool failed', async () => {
+      const failing = tool({
+        name: 'generate_image',
+        handler: () => Promise.reject(new Error('provider down')),
+      });
+      mockStream
+        .mockReturnValueOnce(planCall('active', 'pending', 'pending'))
+        .mockReturnValueOnce(
+          scriptReply({
+            content: [
+              {
+                type: 'tool_use',
+                id: 'g-1',
+                name: 'generate_image',
+                input: {},
+              },
+            ],
+          }),
+        )
+        .mockReturnValueOnce(prose('The image failed.'));
+      await run({ tools: [planTool, failing] });
+      expect(mockStream).toHaveBeenCalledTimes(3);
+    });
+
+    it('does not send back on the last allowed round', async () => {
+      mockStream
+        .mockReturnValueOnce(planCall('done', 'pending', 'pending'))
+        .mockReturnValueOnce(prose('Caption...'));
+      const events = await run({ maxTurns: 2 });
+      expect(mockStream).toHaveBeenCalledTimes(2);
+      // No round left for the model to read a nudge in, so none is sent.
+      expect(events.some((e) => e.type === 'continuation')).toBe(false);
+      expect(events[events.length - 1].type).toBe('done');
+    });
+
+    it('does not send back a stopped turn', async () => {
+      const abortController = new AbortController();
+      mockStream
+        .mockReturnValueOnce(planCall('done', 'pending', 'pending'))
+        .mockImplementationOnce(() => {
+          abortController.abort();
+          return prose('Caption...');
+        });
+      await run({ abortController });
+      expect(mockStream).toHaveBeenCalledTimes(2);
     });
   });
 });

@@ -316,7 +316,8 @@ export function createPlatformRequirementsTools(): AgentToolDefinition[] {
         'limits the app itself checks when the post is sent. Call it BEFORE ' +
         "writing or checking a post against a platform's limits, instead of " +
         'web_search. hashtags.max is refused above; keptMax is the most the ' +
-        'platform keeps; recommendedMax is our writing norm. Read-only.',
+        'platform keeps; recommendedMax is our writing norm. Read-only. ' +
+        'In a long task (e.g. "make me an Instagram post"), call update_plan first, then this.',
       inputSchema: {
         platform: z
           .enum(

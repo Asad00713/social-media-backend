@@ -348,6 +348,21 @@ describe('compose_post policy', () => {
 });
 
 describe('compose_post: save a draft', () => {
+  it('says a draft is the default, and a date in the news is no posting time', () => {
+    const shape = gated(makeDeps())('compose_post').inputSchema as Record<
+      string,
+      { description?: string; safeParse: (v: unknown) => { success: boolean } }
+    >;
+    expect(shape.when.description).toContain(
+      'Leave out unless the user asked to schedule or publish',
+    );
+    expect(shape.text.description).toContain('Never invent a fact');
+    for (const freq of ['daily', 'weekly', 'monthly']) {
+      const repeat = { freq, interval: 1, ends: { type: 'never' } };
+      expect(shape.repeat.safeParse(repeat).success).toBe(true);
+    }
+  });
+
   it('saves with no card, through the composer draft store, even with confirmation on', async () => {
     const deps = makeDeps();
     const result = await gated(
@@ -379,6 +394,27 @@ describe('compose_post: save a draft', () => {
       ok: true,
       action: 'drafted',
     });
+  });
+
+  it('posts real line breaks when the model escaped them twice', async () => {
+    const saved = async (text: string) => {
+      const deps = makeDeps();
+      await gated(deps)('compose_post').handler(
+        {
+          channelIds: ['15'],
+          text,
+          perChannel: [{ platform: 'youtube', text: 'A\\nB' }],
+        },
+        ctx(),
+      );
+      return JSON.stringify(deps.drafts.upsert.mock.calls[0][2]);
+    };
+    const fixed = await saved('Fresh cake.\\n\\n#Cake');
+    expect(fixed).toContain(JSON.stringify('Fresh cake.\n\n#Cake'));
+    expect(fixed).toContain(JSON.stringify('A\nB'));
+    // With a real line break in it, the two characters are meant.
+    const meant = 'Use \\n for a new line.\nLike so.';
+    expect(await saved(meant)).toContain(JSON.stringify(meant));
   });
 
   it('keeps a library video a video (media type is never forced to image)', async () => {

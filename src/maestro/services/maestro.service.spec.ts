@@ -72,7 +72,7 @@ interface RunInputSeen {
     email?: string;
     surface?: string;
     approved?: boolean;
-    turn?: { tainted: boolean };
+    turn?: { tainted: boolean; priorPlan?: unknown };
   };
   tools?: { name: string }[];
   history?: { role: string; content: string }[];
@@ -602,6 +602,51 @@ describe('MaestroService.streamMessage', () => {
       const events = await run(h);
 
       expect(names(events)).not.toContain('followups');
+    });
+
+    it('a continuation drops a premature follow-ups line and starts a new paragraph', async () => {
+      // The model stopped with its plan unfinished, follow-ups and all, and
+      // was sent back to finish (plan-continuation.ts). Its first stop was
+      // not its last word: the post it then made must be visible, and the
+      // follow-ups are the ones it ends on.
+      const h = makeHarness([
+        ...textDeltas('Here is your caption.__FOLLOWUPS__ Use this | Redo'),
+        { type: 'continuation' } as AgentEvent,
+        ...textDeltas('Saved it as a draft.__FOLLOWUPS__ Schedule it | Edit'),
+        DONE_EVENT,
+      ]);
+
+      const events = await run(h);
+
+      expect(streamedText(events)).toBe(
+        'Here is your caption.\n\nSaved it as a draft.',
+      );
+      expect(
+        events.find((e) => e.event === 'followups')?.data.suggestions,
+      ).toEqual(['Schedule it', 'Edit']);
+      expect(
+        events.find((e) => e.event === 'message_complete')?.data.content,
+      ).toBe('Here is your caption.\n\nSaved it as a draft.');
+    });
+
+    it.each([
+      ['waits on the user', true],
+      ['does not wait', false],
+    ])('a turn that %s: follow-ups', async (_name, waiting) => {
+      // At a pick grid or a question card the card is the next step.
+      const h = makeHarness([], {
+        // eslint-disable-next-line @typescript-eslint/require-await -- scripted events, nothing to await
+        script: async function* (input) {
+          if (waiting) input.ctx.turn!.awaitingUser = true;
+          yield* textDeltas('Pick one.__FOLLOWUPS__ Pick the first | Redo');
+          yield DONE_EVENT;
+        },
+      });
+
+      const events = await run(h);
+
+      expect(streamedText(events)).toBe('Pick one.');
+      expect(names(events).includes('followups')).toBe(!waiting);
     });
 
     it('persists only the display text, never the marker line', async () => {
@@ -3010,6 +3055,40 @@ describe('MaestroService — plans, checkpoints and tool placement', () => {
       const reply = h.runInputs[0].history?.find((t) => t.role === 'assistant');
       expect(reply?.content).toContain('image "Pick an image" blocked');
       expect(reply?.content).toContain('call update_plan with the whole plan');
+    });
+  });
+
+  describe('the plan the last reply left, on the turn', () => {
+    const history = (metadata: unknown) => [
+      { role: 'user', content: 'make me an Instagram post', metadata: null },
+      { role: 'assistant', content: 'Pick one.', metadata },
+      { role: 'user', content: 'current', metadata: null },
+    ];
+
+    it("is carried on when the message answers the reply's card", async () => {
+      const h = makeHarness([DONE_EVENT], {
+        messages: history({
+          maestroPlan: plan('blocked').plan,
+          maestroQuestion: { questions: [] },
+        }),
+      });
+      await run(h);
+      // The step waited for this answer, so it is under way again.
+      expect(h.runInputs[0].ctx?.turn?.priorPlan).toEqual(plan('active').plan);
+    });
+
+    it('is left alone by a new request at a pick grid', async () => {
+      const h = makeHarness([DONE_EVENT], {
+        messages: history({ maestroPlan: plan('blocked').plan }),
+      });
+      await run(h);
+      expect(h.runInputs[0].ctx?.turn).not.toHaveProperty('priorPlan');
+    });
+
+    it('is absent when the latest reply drew no plan', async () => {
+      const h = makeHarness([DONE_EVENT], { messages: history(null) });
+      await run(h);
+      expect(h.runInputs[0].ctx?.turn).not.toHaveProperty('priorPlan');
     });
   });
 
