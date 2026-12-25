@@ -348,6 +348,21 @@ describe('compose_post policy', () => {
 });
 
 describe('compose_post: save a draft', () => {
+  it('says a draft is the default, and a date in the news is no posting time', () => {
+    const shape = gated(makeDeps())('compose_post').inputSchema as Record<
+      string,
+      { description?: string; safeParse: (v: unknown) => { success: boolean } }
+    >;
+    expect(shape.when.description).toContain(
+      'Leave out unless the user asked to schedule or publish',
+    );
+    expect(shape.text.description).toContain('Never invent a fact');
+    for (const freq of ['daily', 'weekly', 'monthly']) {
+      const repeat = { freq, interval: 1, ends: { type: 'never' } };
+      expect(shape.repeat.safeParse(repeat).success).toBe(true);
+    }
+  });
+
   it('saves with no card, through the composer draft store, even with confirmation on', async () => {
     const deps = makeDeps();
     const result = await gated(

@@ -1501,7 +1501,7 @@ export function createComposeTools(
           .string()
           .optional()
           .describe(
-            'The caption shared by every channel, exactly as posted — hashtags included, at the end: only what is in here is posted, not what you wrote in your reply. Never invent a fact in it: a price, discount, date, deadline, stock level, ingredient or award goes in only if the user, the brand kit or a tool result gave it. Not told the discount? Write "our summer sale is on", never "up to 50% off". {a|b} spintax is resolved the way the composer resolves it. On an edit, omit to keep.',
+            'The caption shared by every channel, exactly as posted — hashtags included, at the end: only what is in here is posted, not what you wrote in your reply. Never invent a fact in it: a price, discount, date, deadline, stock level, ingredient, award, or a person\'s experience or results goes in only if the user, the brand kit or a tool result gave it. Not told the discount? Write "our summer sale is on", never "up to 50% off". {a|b} spintax is resolved the way the composer resolves it. On an edit, omit to keep.',
           ),
         title: z
           .string()
@@ -1592,7 +1592,7 @@ export function createComposeTools(
           .string()
           .optional()
           .describe(
-            `"draft" (default), "now", "queue", "keep", or a time. ${TIME_DESCRIPTION}`,
+            `"draft" (default), "now", "queue", "keep", or a time. Leave out unless the user asked to schedule or publish: a date in the news itself ("she starts Monday", "the sale ends Friday") is content, not a posting time. ${TIME_DESCRIPTION}`,
           ),
         channelTimes: z
           .array(z.object({ channelId: z.string(), at: z.string() }))
