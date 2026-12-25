@@ -7,6 +7,7 @@ import {
   IsObject,
   isISO8601,
   ValidateBy,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 import { cleanText } from '../lib/clean-text';
@@ -31,6 +32,9 @@ export const IsInstant = () =>
         '$property must be a date and time with a zone, like 2027-01-05T10:00:00Z',
     },
   });
+
+/** Absent is fine, null is not: these columns can't be cleared. */
+export const IfSent = () => ValidateIf((_o, value) => value !== undefined);
 
 /** One nested object. `ValidateNested` alone lets `[]` and a missing one by. */
 export const IsNested = () =>

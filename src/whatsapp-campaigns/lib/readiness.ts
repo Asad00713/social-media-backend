@@ -66,31 +66,69 @@ export type ReadyProblem =
   | 'time_passed'
   | 'offer_ended';
 
-export interface ReadyInput {
-  channelId: number | null;
+export interface ReadyMessage {
   template: WhatsAppMessageTemplate | null;
   rules: MessageRules;
+  /** How long after the campaign's own moment it goes, at the earliest. */
+  afterMs: number;
+}
+
+const DAY_MS = 86_400_000;
+
+/** The messages from position `from` on, each with its own moment. */
+export function readyMessages(
+  messages: {
+    message: { position: number; rules: MessageRules; gapDays: number | null };
+    template: WhatsAppMessageTemplate | null;
+  }[],
+  from = 1,
+): ReadyMessage[] {
+  let afterMs = 0;
+  return messages
+    .filter(({ message }) => message.position >= from)
+    .map(({ message, template }, i) => {
+      if (i > 0) afterMs += (message.gapDays ?? 0) * DAY_MS;
+      return { template, rules: message.rules, afterMs };
+    });
+}
+
+export interface ReadyInput {
+  channelId: number | null;
+  /** Those that still have someone to go to. */
+  messages: ReadyMessage[];
   people: number;
   timeZone: string;
   /** Left out once the campaign has started: its time no longer matters. */
-  when?: { sendMode: WaSendMode | null; startAt: Date | null };
+  when?: {
+    sendMode: WaSendMode | null;
+    startAt: Date | null;
+    /** A repeat's first time; null when its end comes before it. */
+    repeat: { isSet: boolean; firstAt: Date | null };
+  };
 }
 
 export function readyProblems(i: ReadyInput, now: Date): ReadyProblem[] {
   const problems: ReadyProblem[] = [];
   if (i.channelId === null) problems.push('number');
-  if (!i.template) problems.push('message');
-  else {
-    const state = templateStateOf(i.template);
-    if (state !== 'ok' && state !== 'review') problems.push('template');
-    if (messageIssues(i.template, i.rules).length > 0) problems.push('blanks');
+  if (i.messages.some((m) => !m.template)) problems.push('message');
+  const chosen = i.messages.flatMap(({ template, rules }) =>
+    template ? [{ template, rules }] : [],
+  );
+  const isBad = (t: WhatsAppMessageTemplate) =>
+    !['ok', 'review'].includes(templateStateOf(t));
+  if (chosen.some((m) => isBad(m.template))) problems.push('template');
+  if (chosen.some((m) => messageIssues(m.template, m.rules).length > 0)) {
+    problems.push('blanks');
   }
   if (i.people === 0) problems.push('people');
   let goesAt = now;
   if (i.when) {
-    const { sendMode, startAt } = i.when;
-    // Repeats come with Part 2.
-    if (sendMode !== 'now' && !(sendMode === 'later' && startAt)) {
+    const { sendMode, startAt, repeat } = i.when;
+    if (sendMode === 'repeat') {
+      if (!repeat.isSet) problems.push('time');
+      else if (!repeat.firstAt) problems.push('time_passed');
+      else goesAt = repeat.firstAt;
+    } else if (sendMode !== 'now' && !(sendMode === 'later' && startAt)) {
       problems.push('time');
     } else if (sendMode === 'later' && startAt! <= now) {
       problems.push('time_passed');
@@ -98,6 +136,8 @@ export function readyProblems(i: ReadyInput, now: Date): ReadyProblem[] {
       goesAt = startAt!;
     }
   }
-  if (hasOfferEnded(i.rules, goesAt, i.timeZone)) problems.push('offer_ended');
+  const hasEnded = (m: ReadyMessage) =>
+    hasOfferEnded(m.rules, new Date(goesAt.getTime() + m.afterMs), i.timeZone);
+  if (i.messages.some(hasEnded)) problems.push('offer_ended');
   return problems;
 }

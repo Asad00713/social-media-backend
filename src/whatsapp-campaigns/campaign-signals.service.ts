@@ -177,7 +177,11 @@ export class CampaignSignalsService {
     if (outcome.kind === 'pause') {
       await this.runs.pause(
         person.campaignId,
-        { reason: outcome.reason, code: outcome.code },
+        {
+          reason: outcome.reason,
+          code: outcome.code,
+          messageId: person.messageId,
+        },
         now,
       );
     }

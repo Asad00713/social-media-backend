@@ -12,9 +12,12 @@ import type {
   AudienceKind,
   AudienceMode,
   EarlierGroup,
+  QuietHours,
+  Repeat,
 } from '../drizzle/schema/whatsapp-campaigns.schema';
 import type { AudiencePerson } from './lib/audience';
-import { planDays } from './lib/day-plan';
+import { openStart, planDays } from './lib/day-plan';
+import { repeatTimes } from './lib/repeat-times';
 import type {
   CampaignListDto,
   EarlierCampaignDto,
@@ -322,6 +325,18 @@ export const sharedAccounts = (wabaId: string): SQL => sql`
     FROM whatsapp_accounts me JOIN whatsapp_accounts a ON a.limit_key = me.limit_key
    WHERE me.waba_id = ${wabaId}`;
 
+/**
+ * Whose turn it is on a full day: a repeat's, then people who haven't heard
+ * from the campaign yet, then follow-ups.
+ */
+export type Turn = 0 | 1 | 2;
+
+/** `w` and `m` name a campaign and one of its messages in the statement. */
+export const turnOf = (w: string, m: string): SQL =>
+  sql.raw(
+    `(CASE WHEN ${w}.send_mode = 'repeat' THEN 0 WHEN ${m}.position = 1 THEN 1 ELSE 2 END)`,
+  );
+
 /** Different people messaged by these accounts in the 24 hours before `at`. */
 export async function countUsed(
   db: Db,
@@ -341,7 +356,7 @@ export interface LimitUse {
   /** People other campaigns have planned, by day. */
   others: Record<string, number>;
   usedBefore: number;
-  /** This workspace's campaigns among them. */
+  /** This workspace's campaigns among them; of a repeat, one time's people. */
   sharing: LimitSharer[];
 }
 
@@ -349,14 +364,16 @@ export interface LimitSharer {
   campaignId: string;
   name: string;
   people: number;
+  isRepeat: boolean;
   /** Its people by the day they are expected to go. */
   days: Record<string, number>;
 }
 
 /**
  * What already uses the daily limit when this campaign starts: people of
- * campaigns that are sending, campaigns scheduled to start before it, and
- * people messaged in the 24 hours before. The limit belongs to the business at
+ * campaigns that are sending, campaigns scheduled to start before it, every
+ * coming time of a repeat, and people messaged in the 24 hours before. Whoever
+ * comes after "turn" is left out: they make room. The limit belongs to the business at
  * Meta, so other workspaces that share it count too; only totals of theirs
  * leave this function.
  */
@@ -370,6 +387,7 @@ export async function loadLimitUse(
     /** Null = unlimited. */
     perDay: number | null;
     timeZone: string;
+    turn: Turn;
   },
 ): Promise<LimitUse> {
   const res = await db.execute<{
@@ -379,28 +397,53 @@ export async function loadLimitUse(
     day: string | null;
     start_at: Date | string | null;
     people: number;
+    repeat: Repeat | null;
+    repeat_from: string | null;
+    quiet_hours: QuietHours | null;
+    gone: number[] | null;
   }>(sql`
     SELECT c.id, c.name, c.workspace_id = ${i.workspaceId}::uuid AS is_mine,
            r.planned_on::text AS day, NULL::timestamptz AS start_at,
-           count(*)::int AS people
+           count(*)::int AS people, NULL::jsonb AS repeat,
+           NULL::text AS repeat_from, NULL::jsonb AS quiet_hours,
+           NULL::jsonb AS gone
       FROM whatsapp_campaigns w
       JOIN campaigns c ON c.id = w.campaign_id AND c.status = 'active'
       JOIN workspace ws ON ws.id = c.workspace_id AND ws.deleted_at IS NULL
       JOIN whatsapp_campaign_recipients r ON r.campaign_id = c.id
        AND r.state IN ('waiting', 'claimed', 'checking')
        AND r.planned_on IS NOT NULL
+      JOIN whatsapp_campaign_messages m ON m.id = r.message_id
      WHERE w.waba_id IN (${sharedAccounts(i.wabaId)})
-       AND c.id <> ${i.campaignId}::uuid
+       AND c.id <> ${i.campaignId}::uuid AND ${turnOf('w', 'm')} <= ${i.turn}::int
      GROUP BY c.id, r.planned_on
     UNION ALL
     SELECT c.id, c.name, c.workspace_id = ${i.workspaceId}::uuid, NULL,
-           w.start_at, w.planned_people
+           w.start_at, w.planned_people, NULL, NULL, NULL, NULL
       FROM whatsapp_campaigns w
       JOIN campaigns c ON c.id = w.campaign_id AND c.status = 'scheduled'
       JOIN workspace ws ON ws.id = c.workspace_id AND ws.deleted_at IS NULL
      WHERE w.waba_id IN (${sharedAccounts(i.wabaId)})
        AND c.id <> ${i.campaignId}::uuid AND w.planned_people > 0
+       AND w.send_mode IS DISTINCT FROM 'repeat' AND ${i.turn}::int >= 1
        AND w.start_at <= ${i.startAt.toISOString()}::timestamptz
+    UNION ALL
+    SELECT c.id, c.name, c.workspace_id = ${i.workspaceId}::uuid, NULL, NULL,
+           w.planned_people, w.repeat, w.repeat_from::text, w.quiet_hours,
+           (SELECT jsonb_agg(x.number) FROM whatsapp_campaign_runs x
+             WHERE x.campaign_id = c.id
+               AND (x.started_at IS NOT NULL OR x.skipped_at IS NOT NULL))
+      FROM whatsapp_campaigns w
+      JOIN campaigns c ON c.id = w.campaign_id AND c.status IN ('scheduled', 'active')
+      JOIN workspace ws ON ws.id = c.workspace_id AND ws.deleted_at IS NULL
+     WHERE w.waba_id IN (${sharedAccounts(i.wabaId)})
+       AND c.id <> ${i.campaignId}::uuid AND w.planned_people > 0
+       AND w.send_mode = 'repeat' AND w.repeat_from IS NOT NULL AND w.stopped_at IS NULL
+       -- Two repeats on one day: the one that began first goes first.
+       AND (${i.turn}::int > 0
+            OR (coalesce(w.locked_at, w.start_at), c.id) < (
+              SELECT coalesce(me.locked_at, me.start_at, 'infinity'), me.campaign_id
+                FROM whatsapp_campaigns me WHERE me.campaign_id = ${i.campaignId}::uuid))
      ORDER BY start_at NULLS FIRST, day
   `);
   const others: Record<string, number> = {};
@@ -411,9 +454,10 @@ export async function loadLimitUse(
       campaignId: r.id,
       name: r.name,
       people: 0,
+      isRepeat: r.repeat !== null,
       days: {},
     };
-    sharer.people += people;
+    if (!r.repeat || sharer.people === 0) sharer.people += people;
     if (r.is_mine) sharing.set(r.id, sharer);
     const take = (day: string, n: number) => {
       others[day] = (others[day] ?? 0) + n;
@@ -423,17 +467,28 @@ export async function loadLimitUse(
       take(r.day, people);
       continue;
     }
-    const { days } = planDays({
-      people,
-      perDay: i.perDay,
-      startAt: new Date(r.start_at!),
-      timeZone: i.timeZone,
-      quietHours: { enabled: false, from: '00:00', to: '00:00' },
-      others,
-      usedBefore: 0,
-      offerEnd: { on: null, at: null },
-    });
-    for (const d of days) take(d.date, d.people);
+    const gone = new Set(r.gone ?? []);
+    const starts =
+      r.repeat && r.repeat_from
+        ? repeatTimes(r.repeat, r.repeat_from, i.timeZone)
+            .filter((t) => !gone.has(t.number))
+            .map((t) =>
+              r.quiet_hours ? openStart(t.at, i.timeZone, r.quiet_hours) : t.at,
+            )
+        : [new Date(r.start_at!)];
+    for (const startAt of starts) {
+      const { days } = planDays({
+        people,
+        perDay: i.perDay,
+        startAt,
+        timeZone: i.timeZone,
+        quietHours: { enabled: false, from: '00:00', to: '00:00' },
+        others,
+        usedBefore: 0,
+        offerEnd: { on: null, at: null },
+      });
+      for (const d of days) take(d.date, d.people);
+    }
   }
   return {
     others,

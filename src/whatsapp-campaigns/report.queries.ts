@@ -1,5 +1,5 @@
-// What a campaign's report reads. Counts are of people: a campaign sends each
-// one message.
+// What a campaign's report reads. Counts are of messages, one per person; a
+// follow-up or the next time of a repeat is another one.
 
 import { sql, type SQL } from 'drizzle-orm';
 import type { DbType } from '../drizzle/db';
@@ -26,6 +26,19 @@ export interface PeopleCounts {
   stoppedOffers: number;
 }
 
+/** A campaign, one of its messages, or one time of a repeat. */
+export interface Scope {
+  id: string;
+  messageId?: string;
+  runId?: string;
+}
+
+/** A filter on `whatsapp_campaign_recipients r`. */
+const inScope = ({ id, messageId, runId }: Scope): SQL => sql`
+  r.campaign_id = ${id}::uuid
+  ${messageId ? sql`AND r.message_id = ${messageId}::uuid` : sql``}
+  ${runId ? sql`AND r.run_id = ${runId}::uuid` : sql``}`;
+
 /** Each is a filter on `whatsapp_campaign_recipients r`. */
 const IS_REACHED = sql`r.state IN ('sent', 'delivered', 'read')`;
 const IS_DELIVERED = sql`(r.state IN ('delivered', 'read') OR r.replied_at IS NOT NULL)`;
@@ -40,14 +53,20 @@ export const isReplyWaiting: SQL = sql`
        AND ic.status = 'open' AND NOT ic.last_from_me
        AND ic.reply_window_closes_at > now()))`;
 
-export async function loadCounts(
+export interface Counts extends PeopleCounts {
+  repliesWaiting: number;
+  /** Different people Meta took a message for. */
+  peopleReached: number;
+}
+
+async function countBy(
   db: DbType,
-  campaignIds: string[],
-): Promise<Map<string, PeopleCounts & { repliesWaiting: number }>> {
-  const res = await db.execute<
-    Record<keyof PeopleCounts | 'repliesWaiting', number> & { id: string }
-  >(sql`
-    SELECT r.campaign_id AS id, count(*)::int AS total,
+  by: SQL,
+  where: SQL,
+): Promise<Map<string, Counts>> {
+  const res = await db.execute<Record<keyof Counts, number> & { id: string }>(
+    sql`
+    SELECT ${by} AS id, count(*)::int AS total,
            (count(*) FILTER (WHERE r.state IN ('waiting', 'claimed', 'checking', 'held')))::int AS waiting,
            (count(*) FILTER (WHERE r.state = 'held'))::int AS held,
            (count(*) FILTER (WHERE ${IS_REACHED}))::int AS reached,
@@ -57,32 +76,68 @@ export async function loadCounts(
            (count(*) FILTER (WHERE r.state = 'failed'))::int AS failed,
            (count(*) FILTER (WHERE r.state = 'skipped'))::int AS skipped,
            (count(*) FILTER (WHERE r.stopped_at IS NOT NULL))::int AS "stoppedOffers",
-           (count(*) FILTER (WHERE ${isReplyWaiting}))::int AS "repliesWaiting"
+           -- One chat, however many of the messages were answered in it.
+           (count(DISTINCT r.thread_key) FILTER (WHERE ${isReplyWaiting}))::int AS "repliesWaiting",
+           (count(DISTINCT r.phone_e164) FILTER (WHERE ${IS_REACHED}))::int AS "peopleReached"
       FROM whatsapp_campaign_recipients r
-     WHERE r.campaign_id IN
-           (SELECT jsonb_array_elements_text(${JSON.stringify(campaignIds)}::jsonb)::uuid)
-     GROUP BY r.campaign_id`);
+     WHERE ${where}
+     GROUP BY 1`,
+  );
   return new Map(
     res.rows.map(({ id, ...n }) => [
       id,
       Object.fromEntries(
         Object.entries(n).map(([k, v]) => [k, Number(v)]),
-      ) as unknown as PeopleCounts & { repliesWaiting: number },
+      ) as unknown as Counts,
     ]),
   );
 }
 
+/** `lastTime`: of a repeating campaign only the last one that started. */
+export const loadCounts = (
+  db: DbType,
+  campaignIds: string[],
+  i: { lastTime: boolean } = { lastTime: false },
+): Promise<Map<string, Counts>> =>
+  countBy(
+    db,
+    sql`r.campaign_id`,
+    sql`r.campaign_id IN
+          (SELECT jsonb_array_elements_text(${JSON.stringify(campaignIds)}::jsonb)::uuid)
+        ${
+          i.lastTime
+            ? sql`AND NOT EXISTS (
+                SELECT 1 FROM whatsapp_campaign_runs x
+                  JOIN whatsapp_campaign_runs y
+                    ON y.campaign_id = x.campaign_id AND y.started_at > x.started_at
+                 WHERE x.id = r.run_id)`
+            : sql``
+        }`,
+  );
+
+export const loadCountsByRun = (db: DbType, id: string) =>
+  countBy(db, sql`r.run_id`, inScope({ id }));
+
+export const loadCountsByMessage = (db: DbType, scope: Scope) =>
+  countBy(db, sql`r.message_id`, inScope(scope));
+
+export const loadScopeCounts = async (
+  db: DbType,
+  scope: Scope,
+): Promise<Counts | null> =>
+  (await countBy(db, sql`r.campaign_id`, inScope(scope))).get(scope.id) ?? null;
+
 /** When the first of the waiting replies can no longer be answered freely. */
 export async function firstReplyCloses(
   db: DbType,
-  id: string,
+  scope: Scope,
 ): Promise<string | null> {
   const res = await db.execute<{ at: Date | string | null }>(sql`
     SELECT min(ic.reply_window_closes_at) AS at
       FROM whatsapp_campaign_recipients r
       JOIN inbox_conversations ic
         ON ic.workspace_id = r.workspace_id AND ic.thread_key = r.thread_key
-     WHERE r.campaign_id = ${id}::uuid AND ${isReplyWaiting}`);
+     WHERE ${inScope(scope)} AND ${isReplyWaiting}`);
   const at = res.rows[0]?.at;
   return at ? new Date(at).toISOString() : null;
 }
@@ -93,11 +148,13 @@ export interface ReportDay {
   sent: number;
   /** Still to go, on the day they are expected. */
   waiting: number;
+  /** Of those waiting, how many are follow-ups. */
+  followUps: number;
 }
 
 export async function loadDays(
   db: DbType,
-  id: string,
+  scope: Scope,
   timeZone: string,
 ): Promise<ReportDay[]> {
   const res = await db.execute<{
@@ -107,32 +164,33 @@ export async function loadDays(
   }>(sql`
     SELECT day::text AS day, sum(sent)::int AS sent, sum(waiting)::int AS waiting
       FROM (
-        SELECT (sent_at AT TIME ZONE ${timeZone})::date AS day, 1 AS sent, 0 AS waiting
-          FROM whatsapp_campaign_recipients
-         WHERE campaign_id = ${id}::uuid AND sent_at IS NOT NULL
+        SELECT (r.sent_at AT TIME ZONE ${timeZone})::date AS day, 1 AS sent, 0 AS waiting
+          FROM whatsapp_campaign_recipients r
+         WHERE ${inScope(scope)} AND r.sent_at IS NOT NULL
         UNION ALL
-        SELECT planned_on, 0, 1 FROM whatsapp_campaign_recipients
-         WHERE campaign_id = ${id}::uuid AND state = 'waiting' AND planned_on IS NOT NULL
+        SELECT r.planned_on, 0, 1 FROM whatsapp_campaign_recipients r
+         WHERE ${inScope(scope)} AND r.state = 'waiting' AND r.planned_on IS NOT NULL
       ) d
      GROUP BY day ORDER BY day`);
   return res.rows.map((r) => ({
     date: r.day,
     sent: Number(r.sent),
     waiting: Number(r.waiting),
+    followUps: 0,
   }));
 }
 
 /** 24 numbers: how many read it in each hour of the day. */
 export async function loadReadHours(
   db: DbType,
-  id: string,
+  scope: Scope,
   timeZone: string,
 ): Promise<number[]> {
   const res = await db.execute<{ hour: number; n: number }>(sql`
-    SELECT extract(hour FROM read_at AT TIME ZONE ${timeZone})::int AS hour,
+    SELECT extract(hour FROM r.read_at AT TIME ZONE ${timeZone})::int AS hour,
            count(*)::int AS n
-      FROM whatsapp_campaign_recipients
-     WHERE campaign_id = ${id}::uuid AND read_at IS NOT NULL
+      FROM whatsapp_campaign_recipients r
+     WHERE ${inScope(scope)} AND r.read_at IS NOT NULL
      GROUP BY 1`);
   const hours = Array.from({ length: 24 }, () => 0);
   for (const r of res.rows) hours[Number(r.hour)] = Number(r.n);
@@ -141,7 +199,7 @@ export async function loadReadHours(
 
 export async function loadFailed(
   db: DbType,
-  id: string,
+  scope: Scope,
   now: Date,
 ): Promise<FailedGroup[]> {
   const restedBy = new Date(now.getTime() - META_LIMIT_REST_MS).toISOString();
@@ -154,8 +212,8 @@ export async function loadFailed(
     SELECT coalesce(reason, 'other') AS reason, count(*)::int AS people,
            max(coalesce(failed_at, claimed_at, created_at)) AS last,
            count(*) FILTER (WHERE failed_at > ${restedBy}::timestamptz)::int AS resting
-      FROM whatsapp_campaign_recipients
-     WHERE campaign_id = ${id}::uuid AND state = 'failed'
+      FROM whatsapp_campaign_recipients r
+     WHERE ${inScope(scope)} AND r.state = 'failed'
      GROUP BY 1`);
   return res.rows.map((r) => ({
     reason: r.reason,
@@ -165,20 +223,64 @@ export async function loadFailed(
   }));
 }
 
-/** Who Meta bills for, by the kind of message they got. */
+export interface BilledMessage {
+  phone: string;
+  messageId: string;
+  category: 'MARKETING' | 'UTILITY';
+  /** The day it went: prices change with the quarter. */
+  day: string;
+}
+
+/** What Meta bills for. */
 export async function loadBilled(
   db: DbType,
-  id: string,
-): Promise<{ phone: string; category: 'MARKETING' | 'UTILITY' }[]> {
-  const res = await db.execute<{ phone: string; is_utility: boolean }>(sql`
-    SELECT r.phone_e164 AS phone, coalesce(t.category = 'UTILITY', false) AS is_utility
+  scope: Scope,
+  timeZone: string,
+): Promise<BilledMessage[]> {
+  const res = await db.execute<{
+    phone: string;
+    message_id: string;
+    is_utility: boolean;
+    day: string;
+  }>(sql`
+    SELECT r.phone_e164 AS phone, r.message_id,
+           coalesce(t.category = 'UTILITY', false) AS is_utility,
+           (coalesce(r.sent_at, r.delivered_at, r.replied_at, r.created_at)
+             AT TIME ZONE ${timeZone})::date::text AS day
       FROM whatsapp_campaign_recipients r
       LEFT JOIN whatsapp_message_templates t ON t.id = r.template_id
-     WHERE r.campaign_id = ${id}::uuid AND ${IS_DELIVERED}`);
+     WHERE ${inScope(scope)} AND ${IS_DELIVERED}`);
   return res.rows.map((r) => ({
     phone: r.phone,
+    messageId: r.message_id,
     category: r.is_utility ? 'UTILITY' : 'MARKETING',
+    day: r.day,
   }));
+}
+
+/** When each message went, first and last, by its id. */
+export async function loadSpans(
+  db: DbType,
+  scope: Scope,
+): Promise<Map<string, { first: string; last: string }>> {
+  const res = await db.execute<{
+    id: string;
+    first: Date | string;
+    last: Date | string;
+  }>(sql`
+    SELECT r.message_id AS id, min(r.sent_at) AS first, max(r.sent_at) AS last
+      FROM whatsapp_campaign_recipients r
+     WHERE ${inScope(scope)} AND r.sent_at IS NOT NULL
+     GROUP BY 1`);
+  return new Map(
+    res.rows.map((r) => [
+      r.id,
+      {
+        first: new Date(r.first).toISOString(),
+        last: new Date(r.last).toISOString(),
+      },
+    ]),
+  );
 }
 
 export interface CampaignEventDto {
@@ -255,19 +357,27 @@ const TABS: Record<ResultTab, SQL> = {
 
 const escapeLike = (v: string) => v.replace(/[\\%_]/g, '\\$&');
 
-function resultsWhere(id: string, tab: ResultTab, q: string | undefined): SQL {
+function resultsWhere(
+  scope: Scope,
+  tab: ResultTab,
+  q: string | undefined,
+): SQL {
   const term = (q ?? '').trim();
-  if (term === '') return sql`r.campaign_id = ${id}::uuid AND ${TABS[tab]}`;
+  if (term === '') return sql`${inScope(scope)} AND ${TABS[tab]}`;
   const digits = /[a-z]/i.test(term)
     ? ''
     : term.replace(/\D/g, '').replace(/^0+/, '');
-  return sql`r.campaign_id = ${id}::uuid AND ${TABS[tab]}
+  return sql`${inScope(scope)} AND ${TABS[tab]}
     AND (coalesce(p.name, r.name) ILIKE ${`%${escapeLike(term)}%`}
       ${digits ? sql`OR r.phone_e164 LIKE ${`%${digits}%`}` : sql``})`;
 }
 
 export interface ResultPerson {
   id: string;
+  /** Which of the campaign's messages this is about, 1 for the first. */
+  position: number;
+  /** Which time of a repeat; 1 in any other campaign. */
+  number: number;
   /** Null when the contact was deleted. */
   contactId: string | null;
   name: string | null;
@@ -294,10 +404,10 @@ export interface ResultPerson {
  */
 export async function loadResults(
   db: DbType,
-  id: string,
+  scope: Scope,
   i: { tab: ResultTab; q?: string; offset: number; limit: number; asOf: Date },
 ): Promise<{ items: ResultPerson[]; total: number }> {
-  const where = resultsWhere(id, i.tab, i.q);
+  const where = resultsWhere(scope, i.tab, i.q);
   type Row = Record<
     | 'sent_at'
     | 'delivered_at'
@@ -308,6 +418,8 @@ export async function loadResults(
     Date | string | null
   > & {
     id: string;
+    position: number;
+    number: number;
     contact_id: string | null;
     name: string | null;
     phone: string;
@@ -319,12 +431,14 @@ export async function loadResults(
   };
   const [rows, count] = await Promise.all([
     db.execute<Row>(sql`
-      SELECT r.id, r.contact_id, coalesce(p.name, r.name) AS name,
+      SELECT r.id, m.position, u.number, r.contact_id, coalesce(p.name, r.name) AS name,
              r.phone_e164 AS phone, r.state, r.reason, r.sent_at,
              CASE WHEN r.state = 'waiting' THEN r.planned_on::text END AS planned_on,
              r.delivered_at, r.read_at, r.replied_at, r.failed_at, r.stopped_at,
              ic.id AS conversation_id, a.text AS reply
         FROM whatsapp_campaign_recipients r
+        JOIN whatsapp_campaign_messages m ON m.id = r.message_id
+        JOIN whatsapp_campaign_runs u ON u.id = r.run_id
         LEFT JOIN contacts p ON p.id = r.contact_id
         LEFT JOIN inbox_conversations ic
           ON ic.workspace_id = r.workspace_id AND ic.thread_key = r.thread_key
@@ -336,7 +450,8 @@ export async function loadResults(
            ORDER BY x.platform_created_at LIMIT 1) a ON true
        WHERE ${where}
        ORDER BY CASE WHEN r.replied_at <= ${i.asOf.toISOString()}::timestamptz
-                     THEN r.replied_at END DESC NULLS LAST, r.send_order, r.id
+                     THEN r.replied_at END DESC NULLS LAST,
+                u.number DESC, m.position, r.send_order, r.id
        LIMIT ${i.limit}::int OFFSET ${i.offset}::int`),
     db.execute<{ n: number }>(sql`
       SELECT count(*)::int AS n FROM whatsapp_campaign_recipients r
@@ -349,6 +464,8 @@ export async function loadResults(
     total: Number(count.rows[0]?.n ?? 0),
     items: rows.rows.map((r) => ({
       id: r.id,
+      position: Number(r.position),
+      number: Number(r.number),
       contactId: r.contact_id,
       name: r.name,
       phone: r.phone,
@@ -369,50 +486,59 @@ export async function loadResults(
 
 export async function contactsOfTab(
   db: DbType,
-  id: string,
+  scope: Scope,
   tab: ResultTab,
 ): Promise<string[]> {
   const res = await db.execute<{ id: string }>(sql`
     SELECT DISTINCT p.id FROM whatsapp_campaign_recipients r
       JOIN contacts p ON p.id = r.contact_id
-     WHERE ${resultsWhere(id, tab, undefined)}`);
+     WHERE ${resultsWhere(scope, tab, undefined)}`);
   return res.rows.map((r) => r.id);
 }
 
-/**
- * The templates and days to read clicks for, or null when another campaign
- * used one of them then: Meta counts by template, not by campaign.
- */
-export async function clicksRange(
+export interface ClickedTemplate {
+  metaTemplateId: string;
+  /** The campaign's messages that used it. */
+  messageIds: string[];
+  from: Date;
+  to: Date;
+  /** Another campaign used it then: Meta counts by template, not by campaign. */
+  isShared: boolean;
+}
+
+/** The templates and days to read clicks for. */
+export async function clickedTemplates(
   db: DbType,
   id: string,
-): Promise<{ metaTemplateIds: string[]; from: Date; to: Date } | null> {
+): Promise<ClickedTemplate[]> {
   const res = await db.execute<{
-    ids: string[] | null;
-    from: Date | string | null;
-    to: Date | string | null;
+    meta_id: string;
+    message_ids: string[];
+    from: Date | string;
+    to: Date | string;
     is_shared: boolean;
   }>(sql`
     WITH mine AS (
-      SELECT template_id, min(sent_at) AS from_at, max(sent_at) AS to_at
+      SELECT template_id, min(sent_at) AS from_at, max(sent_at) AS to_at,
+             jsonb_agg(DISTINCT message_id) AS message_ids
         FROM whatsapp_campaign_recipients
        WHERE campaign_id = ${id}::uuid AND sent_at IS NOT NULL AND template_id IS NOT NULL
        GROUP BY template_id
     )
-    SELECT to_jsonb(array_agg(DISTINCT t.meta_template_id)
-             FILTER (WHERE t.meta_template_id IS NOT NULL)) AS ids,
-           min(m.from_at) AS from, max(m.to_at) + interval '7 days' AS to,
-           coalesce(bool_or(EXISTS (
+    SELECT t.meta_template_id AS meta_id, m.message_ids,
+           m.from_at AS from, m.to_at + interval '7 days' AS to,
+           EXISTS (
              SELECT 1 FROM whatsapp_campaign_recipients o
               WHERE o.template_id = m.template_id AND o.campaign_id <> ${id}::uuid
                 AND o.sent_at BETWEEN m.from_at - interval '7 days' AND m.to_at + interval '7 days'
-           )), false) AS is_shared
-      FROM mine m JOIN whatsapp_message_templates t ON t.id = m.template_id`);
-  const row = res.rows[0];
-  if (!row?.ids?.length || !row.from || !row.to || row.is_shared) return null;
-  return {
-    metaTemplateIds: row.ids,
-    from: new Date(row.from),
-    to: new Date(row.to),
-  };
+           ) AS is_shared
+      FROM mine m JOIN whatsapp_message_templates t ON t.id = m.template_id
+     WHERE t.meta_template_id IS NOT NULL`);
+  return res.rows.map((r) => ({
+    metaTemplateId: r.meta_id,
+    messageIds: r.message_ids,
+    from: new Date(r.from),
+    to: new Date(r.to),
+    isShared: r.is_shared,
+  }));
 }

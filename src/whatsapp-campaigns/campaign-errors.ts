@@ -67,6 +67,39 @@ const CAMPAIGN_ERRORS = {
   NOT_SCHEDULED: { status: 409, message: 'This campaign isn’t scheduled.' },
   NOT_RUNNING: { status: 409, message: 'This campaign isn’t sending.' },
   NOT_PAUSED: { status: 409, message: 'This campaign isn’t paused.' },
+  SENDS_REPEATEDLY: {
+    status: 409,
+    message: 'A repeating campaign goes at its own times.',
+  },
+  SERIES_OR_REPEAT: {
+    status: 409,
+    message:
+      'A campaign with a follow-up can’t repeat. Remove the follow-up, or turn the repeat off.',
+  },
+  MESSAGE_NOT_FOUND: {
+    status: 404,
+    message: 'That message is no longer in this campaign.',
+  },
+  FIRST_MESSAGE_STAYS: {
+    status: 409,
+    message: 'The first message can’t be removed. Choose another one instead.',
+  },
+  REPEAT_END: {
+    status: 422,
+    message: 'Choose an end within a year from today.',
+  },
+  TOO_MANY_MESSAGES: {
+    status: 409,
+    message: 'A campaign has at most 5 messages.',
+  },
+  TIME_NOT_FOUND: {
+    status: 404,
+    message: 'That time is no longer in this campaign.',
+  },
+  TIME_PASSED: {
+    status: 409,
+    message: 'That time has already passed or gone out.',
+  },
   NOTHING_TO_RETRY: {
     status: 409,
     message: 'There is nobody to try again right now.',

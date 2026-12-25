@@ -41,7 +41,33 @@ export type CampaignNews =
   | { kind: 'sent_back'; note: string }
   | { kind: 'paused'; reason: Exclude<PauseReason, 'user'> }
   | { kind: 'allowed_again' }
+  /** A repeat goes tomorrow. */
+  | {
+      kind: 'next_time';
+      at: Date;
+      timeZone: string;
+      people: number;
+      /** The date in it is over by then: unchanged, it can't go. */
+      hasOfferEnded: boolean;
+    }
+  | {
+      kind: 'skipped_time';
+      reason: 'missed' | 'nobody';
+      at: Date;
+      timeZone: string;
+    }
   | { kind: 'finished'; people: number };
+
+/** "Friday, Jan 16, 10:00 AM" on the workspace's clock. */
+const dayAndTime = (at: Date, timeZone: string): string =>
+  at.toLocaleString('en-US', {
+    timeZone,
+    weekday: 'long',
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
 
 function wordsOf(news: CampaignNews): {
   title: string;
@@ -83,6 +109,23 @@ function wordsOf(news: CampaignNews): {
       return {
         title: 'You can continue your campaign',
         message: 'Meta allows its message again.',
+        priority: 'high',
+      };
+    case 'next_time':
+      return {
+        title: 'Your campaign goes out again soon',
+        message: news.hasOfferEnded
+          ? `${dayAndTime(news.at, news.timeZone)}. The date in the message is over by then. Change it, or the campaign pauses.`
+          : `${dayAndTime(news.at, news.timeZone)}. If you change nothing, the last message goes again.`,
+        priority: 'medium',
+      };
+    case 'skipped_time':
+      return {
+        title: 'One message didn’t go out',
+        message:
+          news.reason === 'nobody'
+            ? `${dayAndTime(news.at, news.timeZone)}: nobody could get it. The next one goes as planned.`
+            : `${dayAndTime(news.at, news.timeZone)} had passed before it could go. The next one goes as planned.`,
         priority: 'high',
       };
     case 'finished':

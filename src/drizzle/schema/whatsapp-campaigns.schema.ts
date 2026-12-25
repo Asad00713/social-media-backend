@@ -22,7 +22,7 @@ import { workspace } from './workspace.schema';
 // Type-only: erased at build, so no runtime cycle.
 import type { MessageRules } from '../../whatsapp-campaigns/types/message-rules';
 
-// WhatsApp campaigns (migrations 0120 and 0121). The campaign's name, status and type
+// WhatsApp campaigns (migrations 0120, 0121 and 0123). The campaign's name, status and type
 // live in `campaigns`; the partial unique indexes and CHECKs are in the SQL.
 
 const at = (name: string) => timestamp(name, { withTimezone: true });
@@ -38,6 +38,24 @@ export interface QuietHours {
   from: string;
   to: string;
 }
+
+/** When a campaign repeats, on the clock of the workspace's zone. */
+export type Repeat = {
+  /** HH:mm */
+  time: string;
+  /** The last day it can go (yyyy-MM-dd). */
+  until: string;
+} & (
+  | { every: 'week' | 'two_weeks'; /** 0 = Sunday. */ weekday: number }
+  /** 29 to 31 fall on the last day of a shorter month. */
+  | { every: 'month'; monthDay: number }
+);
+
+/** Who gets a follow-up. Nobody who wrote back or asked to stop. */
+export type FollowUpGroup = 'no_reply' | 'read_no_reply';
+
+/** Why a time of a repeating campaign didn't go. */
+export type SkipReason = 'user' | 'missed' | 'nobody';
 
 /** Why a campaign is paused. All but `user` and `early_stop` come from Meta or a check. */
 export type PauseReason =
@@ -66,6 +84,9 @@ export const whatsappCampaigns = pgTable('whatsapp_campaigns', {
   wabaId: varchar('waba_id', { length: 64 }).notNull(),
   sendMode: text('send_mode').$type<WaSendMode>(),
   startAt: at('start_at'),
+  repeat: jsonb('repeat').$type<Repeat>(),
+  /** The first time's day: "every 2 weeks" counts from it. */
+  repeatFrom: date('repeat_from', { mode: 'string' }),
   quietHours: jsonb('quiet_hours')
     .$type<QuietHours>()
     .notNull()
@@ -82,11 +103,15 @@ export const whatsappCampaigns = pgTable('whatsapp_campaigns', {
   /** The list was made, just before the first message. */
   lockedAt: at('locked_at'),
   stoppedAt: at('stopped_at'),
+  /** "Try again" opened a finished one: turns before this are over. */
+  reopenedAt: at('reopened_at'),
   pausedAt: at('paused_at'),
   pauseReason: varchar('pause_reason', { length: 32 }).$type<PauseReason>(),
   pauseUntil: at('pause_until'),
   /** Meta's error code behind the pause. */
   pauseCode: integer('pause_code'),
+  /** The message it is about; null = the first one, or all of them. */
+  pauseMessageId: uuid('pause_message_id'),
   allowedAgainAt: at('allowed_again_at'),
   approval: text('approval').$type<'asked' | 'approved' | 'sent_back'>(),
   askedByUserId: userRef('asked_by_user_id'),
@@ -120,6 +145,10 @@ export const whatsappCampaignMessages = pgTable(
       .$type<MessageRules>()
       .notNull()
       .default({ blanks: [] }),
+    /** Days after the message before it; null on the first. */
+    gapDays: integer('gap_days'),
+    goesTo: text('goes_to').$type<FollowUpGroup>(),
+    clicks: integer('clicks'),
     /** What people got before the message was changed for the rest. */
     earlier: jsonb('earlier')
       .$type<{ rules: MessageRules; until: string }[]>()
@@ -168,6 +197,11 @@ export const whatsappCampaignRuns = pgTable(
     plannedAt: at('planned_at').notNull(),
     startedAt: at('started_at'),
     finishedAt: at('finished_at'),
+    /** What this time says; null on a coming one = the same as the last. */
+    rules: jsonb('rules').$type<MessageRules>(),
+    skippedAt: at('skipped_at'),
+    skipReason: text('skip_reason').$type<SkipReason>(),
+    remindedAt: at('reminded_at'),
     createdAt: at('created_at').notNull().defaultNow(),
   },
   (t) => ({ numberUq: unique().on(t.campaignId, t.number) }),
@@ -351,6 +385,7 @@ export const contactImportMembers = pgTable(
 export type WhatsAppCampaign = typeof whatsappCampaigns.$inferSelect;
 export type WhatsAppCampaignMessage =
   typeof whatsappCampaignMessages.$inferSelect;
+export type WhatsAppCampaignRun = typeof whatsappCampaignRuns.$inferSelect;
 export type WhatsAppCampaignSource =
   typeof whatsappCampaignSources.$inferSelect;
 export type WhatsAppCampaignRecipient =

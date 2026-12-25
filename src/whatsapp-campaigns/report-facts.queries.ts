@@ -90,6 +90,7 @@ export async function shareDays(
       startAt: new Date(i.now.getTime() + daysLeft * DAY_MS),
       perDay: await perDayOf(db, i.wabaId),
       timeZone: i.timeZone,
+      turn: 2,
     });
     const named: Record<string, number> = {};
     for (const s of use.sharing) {
@@ -132,9 +133,10 @@ export async function loadPauseFacts(
                 ORDER BY e.created_at DESC LIMIT 1)) AS pause,
              t.paused_until AS until
         FROM whatsapp_campaign_messages m
+        JOIN whatsapp_campaigns w ON w.campaign_id = m.campaign_id
         JOIN whatsapp_message_templates t ON t.id = m.template_id
        WHERE m.campaign_id = ${id}::uuid
-       ORDER BY m.position LIMIT 1`),
+       ORDER BY (m.id = w.pause_message_id) DESC NULLS LAST, m.position LIMIT 1`),
     db.execute<{ at: Date | string | null }>(sql`
       SELECT min(stopped_at) AS at FROM whatsapp_campaign_recipients
        WHERE campaign_id = ${id}::uuid`),

@@ -1,12 +1,15 @@
 // How a campaign is going, and how it went.
 
 import { Inject, Injectable, Logger } from '@nestjs/common';
-import { sql } from 'drizzle-orm';
+import { and, asc, eq, isNotNull, sql } from 'drizzle-orm';
 import { ChannelService } from '../channels/services/channel.service';
 import { WhatsAppService } from '../channels/services/whatsapp.service';
 import type { DbType } from '../drizzle/db';
 import { DRIZZLE } from '../drizzle/drizzle.module';
-import type { WhatsAppCampaign } from '../drizzle/schema/whatsapp-campaigns.schema';
+import {
+  whatsappCampaignRuns,
+  type WhatsAppCampaign,
+} from '../drizzle/schema/whatsapp-campaigns.schema';
 import { errName, guardedDb } from '../inbox/contacts/contact-errors';
 import { ContactsService } from '../inbox/contacts/contacts.service';
 import { toCsv } from '../inbox/contacts/lib/contacts-csv';
@@ -16,37 +19,52 @@ import {
 } from '../planner/lib/workspace-time';
 import { countUsed } from './audience.queries';
 import { campaignError } from './campaign-errors';
-import { loadCampaign } from './campaign.repository';
+import { loadCampaign, loadMessages } from './campaign.repository';
+import {
+  loadComing,
+  loadFollowUpPeople,
+  type ComingFollowUps,
+} from './follow-up.queries';
 import { openStart } from './lib/day-plan';
 import { costOf } from './lib/rate-card';
 import { costPer, notDelivered } from './lib/report';
 import {
-  clicksRange,
+  clickedTemplates,
   contactsOfTab,
   firstReplyCloses,
   limitFreeAt,
   loadBilled,
-  loadCounts,
+  loadCountsByMessage,
   loadDays,
   loadEvents,
   loadFailed,
   loadReadHours,
   loadResults,
-  type PeopleCounts,
+  loadScopeCounts,
+  loadSpans,
+  type BilledMessage,
+  type CampaignEventDto,
+  type Counts,
   type ResultPerson,
   type ResultTab,
 } from './report.queries';
+import { forecastDays } from './report-forecast';
 import { loadPauseFacts, shareDays } from './report-facts.queries';
 import { perDayOf } from './run.queries';
+import { timesToCome } from './times.queries';
 import type {
   CampaignReportDto,
   CampaignResultsDto,
 } from './types/campaign-api.types';
 
 const CLICKS_TTL = '30 minutes';
+/** Meta answers for the last 90 days. */
+const CLICKS_KEPT_MS = 89 * 86_400_000;
 const CSV_MAX = 10_000;
 
-const NOBODY: PeopleCounts & { repliesWaiting: number } = {
+const NO_COMING = new Map<number, ComingFollowUps>();
+
+const NOBODY: Counts = {
   total: 0,
   waiting: 0,
   held: 0,
@@ -58,6 +76,7 @@ const NOBODY: PeopleCounts & { repliesWaiting: number } = {
   skipped: 0,
   stoppedOffers: 0,
   repliesWaiting: 0,
+  peopleReached: 0,
 };
 
 const REASON_WORDS: Record<string, string> = {
@@ -77,6 +96,8 @@ const REASON_WORDS: Record<string, string> = {
   number_changed: 'Their number was changed',
   us_number: 'United States number',
   offer_ended: 'The offer had ended',
+  replied: 'Had already replied',
+  next_time: 'The next message came first',
 };
 
 const STATE_WORDS: Record<ResultPerson['state'], string> = {
@@ -102,33 +123,69 @@ export class CampaignReportService {
     private readonly contacts: ContactsService,
   ) {}
 
+  /** `runId`: one time of a repeating campaign. */
   report(
     workspaceId: string,
     id: string,
+    runId?: string,
     now: Date = new Date(),
   ): Promise<CampaignReportDto> {
     return this.guarded('report', workspaceId, async () => {
-      const { campaign, wa } = await loadCampaign(this.db, workspaceId, id);
+      const row = await loadCampaign(this.db, workspaceId, id);
+      const { campaign, wa } = row;
       const timeZone = await loadWorkspaceTimezone(this.db, workspaceId);
-      const [counts, closesAt, days, hours, failed, billed, events, nextAt] =
-        await Promise.all([
-          loadCounts(this.db, [id]).then((m) => m.get(id) ?? NOBODY),
-          firstReplyCloses(this.db, id),
-          loadDays(this.db, id, timeZone),
-          loadReadHours(this.db, id, timeZone),
-          loadFailed(this.db, id, now),
-          loadBilled(this.db, id),
-          loadEvents(this.db, id),
-          campaign.status === 'active'
-            ? this.nextAt(wa, timeZone, now)
-            : Promise.resolve(null),
-        ]);
+      const time = runId ? await this.timeOf(id, runId) : null;
+      const scope = { id, runId };
+      const isOpen =
+        campaign.status === 'active' || campaign.status === 'paused';
+      const [
+        counts,
+        messages,
+        byMessage,
+        spans,
+        closesAt,
+        sentDays,
+        hours,
+        failed,
+        billed,
+        events,
+        coming,
+        groups,
+        [next],
+      ] = await Promise.all([
+        loadScopeCounts(this.db, scope).then((c) => c ?? NOBODY),
+        loadMessages(this.db, id),
+        loadCountsByMessage(this.db, scope),
+        loadSpans(this.db, scope),
+        firstReplyCloses(this.db, scope),
+        loadDays(this.db, scope, timeZone),
+        loadReadHours(this.db, scope, timeZone),
+        loadFailed(this.db, scope, now),
+        loadBilled(this.db, scope, timeZone),
+        loadEvents(this.db, id),
+        isOpen ? loadComing(this.db, id, now, timeZone) : NO_COMING,
+        loadFollowUpPeople(this.db, id, now),
+        timesToCome(this.db, row, timeZone, now),
+      ]);
       void this.refreshClicks(workspaceId, id, wa);
 
-      const { repliesWaiting, ...people } = counts;
+      const { repliesWaiting, peopleReached, ...people } = counts;
       const today = localDateOf(now, timeZone);
+      const isSeries = messages.length > 1;
+      const days =
+        isSeries && isOpen && wa.lockedAt !== null
+          ? await forecastDays(this.db, {
+              row,
+              messages,
+              counts: byMessage,
+              coming,
+              days: sentDays,
+              timeZone,
+              now,
+            })
+          : sentDays;
       const pauseReason = campaign.status === 'paused' ? wa.pauseReason : null;
-      const [shared, pauseFacts] = await Promise.all([
+      const [shared, pauseFacts, nextAt] = await Promise.all([
         shareDays(this.db, {
           workspaceId,
           wabaId: wa.wabaId,
@@ -139,26 +196,32 @@ export class CampaignReportService {
           now,
         }),
         pauseReason ? loadPauseFacts(this.db, id) : Promise.resolve(null),
+        campaign.status === 'active'
+          ? this.nextAt(wa, people.waiting > 0, coming, timeZone, now)
+          : Promise.resolve(null),
       ]);
-      const on = localDateOf(wa.lockedAt ?? now, timeZone);
-      const usd = (['MARKETING', 'UTILITY'] as const).reduce(
-        (sum, category) =>
-          sum +
-          costOf(
-            billed.flatMap((b) => (b.category === category ? [b.phone] : [])),
-            category,
-            on,
-          ).usd,
-        0,
-      );
+      const usd = usdOf(billed);
+      // Meta counts by template, and every time of a repeat uses the same one.
+      const clicks = time ? null : wa.clicks;
       return {
         status: campaign.status,
-        startedAt: wa.lockedAt?.toISOString() ?? null,
-        stoppedAt: wa.stoppedAt?.toISOString() ?? null,
+        startedAt: (time ? time.startedAt : wa.lockedAt)?.toISOString() ?? null,
+        stoppedAt:
+          campaign.status === 'completed'
+            ? (wa.stoppedAt?.toISOString() ?? null)
+            : null,
+        time: time
+          ? {
+              id: time.id,
+              number: time.number,
+              plannedAt: time.plannedAt.toISOString(),
+            }
+          : null,
         pause:
           pauseReason && pauseFacts
             ? {
                 reason: pauseReason,
+                messageId: wa.pauseMessageId,
                 at: wa.pausedAt?.toISOString() ?? null,
                 until: wa.pauseUntil?.toISOString() ?? pauseFacts.until,
                 code: wa.pauseCode,
@@ -169,22 +232,70 @@ export class CampaignReportService {
               }
             : null,
         people,
+        peopleReached,
+        messages: messages.map(({ message: m }) => {
+          const own = byMessage.get(m.id) ?? NOBODY;
+          const cost = usdOf(billed.filter((b) => b.messageId === m.id));
+          const clicked = time ? null : isSeries ? m.clicks : wa.clicks;
+          return {
+            id: m.id,
+            position: m.position,
+            gapDays: m.gapDays,
+            goesTo: m.goesTo,
+            sent: own.reached,
+            delivered: own.delivered,
+            read: own.read,
+            replied: own.replied,
+            waiting: own.waiting,
+            failed: own.failed,
+            firstSentAt: spans.get(m.id)?.first ?? null,
+            lastSentAt: spans.get(m.id)?.last ?? null,
+            nextAt: coming.get(m.position)?.firstAt?.toISOString() ?? null,
+            clicks: clicked,
+            cost: {
+              usd: cost,
+              perReply: costPer(cost, own.replied),
+              perClick: costPer(cost, clicked),
+            },
+            group: groups.get(m.id) ?? null,
+          };
+        }),
         replies: { waiting: repliesWaiting, firstClosesAt: closesAt },
         days: shared.days,
         sharing: shared.sharing,
         today,
-        nextAt: people.waiting > 0 ? nextAt : null,
+        nextAt:
+          nextAt ??
+          (people.waiting === 0 && isOpenRepeat(campaign.status) && !time
+            ? (next?.plannedAt.toISOString() ?? null)
+            : null),
         notDelivered: notDelivered(failed, now),
         readByHour: hours,
-        clicks: wa.clicks,
+        clicks,
         cost: {
           usd,
           perReply: costPer(usd, people.replied),
-          perClick: costPer(usd, wa.clicks),
+          perClick: costPer(usd, clicks),
         },
-        events,
+        events: time ? eventsOf(events, time) : events,
       };
     });
+  }
+
+  private async timeOf(id: string, runId: string) {
+    const runs = await this.db
+      .select()
+      .from(whatsappCampaignRuns)
+      .where(
+        and(
+          eq(whatsappCampaignRuns.campaignId, id),
+          isNotNull(whatsappCampaignRuns.startedAt),
+        ),
+      )
+      .orderBy(asc(whatsappCampaignRuns.startedAt));
+    const at = runs.findIndex((r) => r.id === runId);
+    if (at < 0) throw campaignError('TIME_NOT_FOUND');
+    return { ...runs[at], endedAt: runs[at + 1]?.startedAt ?? null };
   }
 
   results(
@@ -196,12 +307,16 @@ export class CampaignReportService {
       offset: number;
       limit: number;
       asOf?: string;
+      messageId?: string;
+      runId?: string;
     },
   ): Promise<CampaignResultsDto> {
     return this.guarded('results', workspaceId, async () => {
       await loadCampaign(this.db, workspaceId, id);
       const asOf = q.asOf ? new Date(q.asOf) : new Date();
-      const page = await loadResults(this.db, id, { ...q, asOf });
+      const { messageId, runId } = q;
+      const scope = { id, messageId, runId };
+      const page = await loadResults(this.db, scope, { ...q, asOf });
       return { ...page, asOf: asOf.toISOString() };
     });
   }
@@ -209,14 +324,16 @@ export class CampaignReportService {
   resultsCsv(
     workspaceId: string,
     id: string,
-    tab: ResultTab,
-    q?: string,
+    q: { tab: ResultTab; q?: string; messageId?: string; runId?: string },
   ): Promise<{ fileName: string; body: string }> {
     return this.guarded('resultsCsv', workspaceId, async () => {
       await loadCampaign(this.db, workspaceId, id);
-      const { items } = await loadResults(this.db, id, {
+      const { tab, messageId, runId } = q;
+      const scope = { id, messageId, runId };
+      const isSeries = (await loadMessages(this.db, id)).length > 1;
+      const { items } = await loadResults(this.db, scope, {
         tab,
-        q,
+        q: q.q,
         offset: 0,
         limit: CSV_MAX,
         asOf: new Date(),
@@ -227,6 +344,7 @@ export class CampaignReportService {
           [
             'Name',
             'Phone',
+            ...(isSeries ? ['Message'] : []),
             'Status',
             'Reason',
             'Sent',
@@ -239,6 +357,7 @@ export class CampaignReportService {
           items.map((p) => [
             p.name,
             p.phone,
+            ...(isSeries ? [String(p.position)] : []),
             STATE_WORDS[p.state],
             p.reason ? (REASON_WORDS[p.reason] ?? 'Other') : null,
             p.sentAt,
@@ -257,27 +376,36 @@ export class CampaignReportService {
   tag(
     workspaceId: string,
     id: string,
-    i: { tab: ResultTab; tag: string },
+    i: { tab: ResultTab; tag: string; messageId?: string; runId?: string },
   ): Promise<{ updated: number; skipped: number }> {
     return this.guarded('tag', workspaceId, async () => {
       await loadCampaign(this.db, workspaceId, id);
-      const ids = await contactsOfTab(this.db, id, i.tab);
+      const { messageId, runId } = i;
+      const scope = { id, messageId, runId };
+      const ids = await contactsOfTab(this.db, scope, i.tab);
       if (ids.length === 0) throw campaignError('CHOOSE_CONTACTS');
       return this.contacts.bulkTags(workspaceId, ids, i.tag, 'add');
     });
   }
 
-  /** When the next messages go; null while they are going. */
+  /** When the next messages go; null while they are going, or none are left. */
   private async nextAt(
     wa: WhatsAppCampaign,
+    isWaiting: boolean,
+    coming: Map<number, ComingFollowUps>,
     timeZone: string,
     now: Date,
   ): Promise<string | null> {
+    const turns = [...coming.values()].flatMap((c) => c.firstAt ?? []);
+    if (!isWaiting && turns.length === 0) return null;
     const perDay = await perDayOf(this.db, wa.wabaId);
     const isFull =
       perDay !== null && (await countUsed(this.db, wa.wabaId, now)) >= perDay;
     const free = isFull ? await limitFreeAt(this.db, wa.wabaId, now) : null;
-    const at = free ?? now;
+    const turn = isWaiting
+      ? now
+      : new Date(Math.min(...turns.map((t) => t.getTime())));
+    const at = new Date(Math.max((free ?? now).getTime(), turn.getTime()));
     const isQuietOff = wa.quietOffUntil !== null && wa.quietOffUntil > at;
     const next = isQuietOff ? at : openStart(at, timeZone, wa.quietHours);
     return next > now ? next.toISOString() : null;
@@ -293,7 +421,8 @@ export class CampaignReportService {
     id: string,
     wa: WhatsAppCampaign,
   ): Promise<void> {
-    if (wa.lockedAt === null || wa.channelId === null) return;
+    const { channelId } = wa;
+    if (wa.lockedAt === null || channelId === null) return;
     try {
       // One reader at a time, on any server.
       const mine = await this.db.execute(sql`
@@ -301,27 +430,46 @@ export class CampaignReportService {
          WHERE campaign_id = ${id}::uuid
            AND (clicks_at IS NULL OR clicks_at < now() - ${CLICKS_TTL}::interval)`);
       if ((mine.rowCount ?? 0) === 0) return;
-      const range = await clicksRange(this.db, id);
-      if (!range || range.to < new Date()) return;
-      const token = await this.channels.getAccessToken(
-        wa.channelId,
-        workspaceId,
+      const templates = await clickedTemplates(this.db, id);
+      const now = new Date();
+      if (!templates.some((t) => t.to >= now)) return;
+      const token = await this.channels.getAccessToken(channelId, workspaceId);
+      const oldest = new Date(now.getTime() - CLICKS_KEPT_MS);
+      const read = await Promise.all(
+        templates.map(async (t) => {
+          // A part of the days would look like all of them.
+          const isKnowable = !t.isShared && t.from >= oldest;
+          const clicks = isKnowable
+            ? await this.whatsapp.getTemplateClicks(token, wa.wabaId, {
+                metaTemplateId: t.metaTemplateId,
+                from: t.from,
+                to: now,
+              })
+            : null;
+          return { ...t, clicks, isKnowable };
+        }),
       );
-      const to = new Date();
-      const found = await Promise.all(
-        range.metaTemplateIds.map((metaTemplateId) =>
-          this.whatsapp.getTemplateClicks(token, wa.wabaId, {
-            metaTemplateId,
-            from: range.from,
-            to,
-          }),
-        ),
-      );
-      const known = found.filter((n): n is number => n !== null);
-      if (known.length === 0) return;
+      if (read.every((t) => t.isKnowable && t.clicks === null)) return;
+      // Another campaign uses the message now: what was read before still holds.
+      if (read.some((t) => t.isShared)) return;
+      const isWhole = read.every((t) => t.isKnowable);
+      const total = read.reduce((sum, t) => sum + (t.clicks ?? 0), 0);
       await this.db.execute(sql`
-        UPDATE whatsapp_campaigns SET clicks = ${known.reduce((a, b) => a + b, 0)}::int
+        UPDATE whatsapp_campaigns SET clicks = ${isWhole ? total : null}::int
          WHERE campaign_id = ${id}::uuid`);
+      const ids = [...new Set(read.flatMap((t) => t.messageIds))];
+      for (const messageId of ids) {
+        const own = read.filter((t) => t.messageIds.includes(messageId));
+        const isOwn = own.every(
+          (t) => t.isKnowable && t.messageIds.length === 1,
+        );
+        const known = own.flatMap((t) => t.clicks ?? []);
+        const clicks =
+          isOwn && known.length > 0 ? known.reduce((a, b) => a + b, 0) : null;
+        await this.db.execute(sql`
+          UPDATE whatsapp_campaign_messages SET clicks = ${clicks}::int
+           WHERE id = ${messageId}::uuid`);
+      }
     } catch (err) {
       this.logger.warn(`Clicks of campaign ${id} not read (${errName(err)})`);
     }
@@ -335,3 +483,42 @@ export class CampaignReportService {
     return guardedDb(this.logger, `waCampaign.${what}`, workspaceId, fn);
   }
 }
+
+const isOpenRepeat = (status: string) =>
+  status === 'active' || status === 'scheduled';
+
+/** Each kind and day on the price card of that day. */
+function usdOf(billed: BilledMessage[]): number {
+  const groups = new Map<string, BilledMessage[]>();
+  for (const b of billed) {
+    const key = `${b.category}|${b.day}`;
+    const group = groups.get(key);
+    if (group) group.push(b);
+    else groups.set(key, [b]);
+  }
+  const usd = [...groups.values()].reduce(
+    (sum, g) =>
+      sum +
+      costOf(
+        g.map((b) => b.phone),
+        g[0].category,
+        g[0].day,
+      ).usd,
+    0,
+  );
+  return Math.round(usd * 10_000) / 10_000;
+}
+
+/** What happened from this time's start to the start of the next one. */
+const eventsOf = (
+  events: CampaignEventDto[],
+  time: { startedAt: Date | null; endedAt: Date | null },
+): CampaignEventDto[] => {
+  // The start itself is written a moment after its own clock.
+  const from = (time.startedAt?.getTime() ?? 0) - 1000;
+  const to = time.endedAt ? time.endedAt.getTime() - 1000 : Infinity;
+  return events.filter((e) => {
+    const at = Date.parse(e.at);
+    return at >= from && at < to;
+  });
+};

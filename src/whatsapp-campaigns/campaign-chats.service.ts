@@ -105,10 +105,11 @@ export class CampaignChatsService {
       campaign_id: string;
       workspace_id: string;
       template_id: string;
+      message_id: string;
       ids: string[];
     }>(sql`
-      SELECT campaign_id, workspace_id, template_id, to_jsonb(array_agg(id)) AS ids
-        FROM (SELECT r.id, r.campaign_id, r.workspace_id, r.template_id
+      SELECT campaign_id, workspace_id, template_id, message_id, to_jsonb(array_agg(id)) AS ids
+        FROM (SELECT r.id, r.campaign_id, r.workspace_id, r.template_id, r.message_id
                 FROM whatsapp_campaign_recipients r
                 JOIN whatsapp_campaigns w ON w.campaign_id = r.campaign_id
                  AND w.channel_id IS NOT NULL
@@ -117,7 +118,7 @@ export class CampaignChatsService {
                  AND r.sent_at < ${now.toISOString()}::timestamptz - interval '1 minute'
                  AND r.sent_at > ${now.toISOString()}::timestamptz - interval '2 days'
                ORDER BY r.sent_at LIMIT ${HEAL_BATCH}::int) missed
-       GROUP BY 1, 2, 3`);
+       GROUP BY 1, 2, 3, 4`);
     for (const g of res.rows) {
       const loaded = await loadCampaign(this.db, g.workspace_id, g.campaign_id);
       const channel = (
@@ -129,8 +130,10 @@ export class CampaignChatsService {
         .select()
         .from(whatsappMessageTemplates)
         .where(eq(whatsappMessageTemplates.id, g.template_id));
-      const [first] = await loadMessages(this.db, g.campaign_id);
-      if (!channel || !template || !first) continue;
+      const mine = (await loadMessages(this.db, g.campaign_id)).find(
+        (m) => m.message.id === g.message_id,
+      );
+      if (!channel || !template || !mine) continue;
       const rows = await this.db
         .select({ r: whatsappCampaignRecipients, email: contacts.email })
         .from(whatsappCampaignRecipients)
@@ -144,8 +147,8 @@ export class CampaignChatsService {
       for (const { r, email } of rows) {
         const claimedAt = (r.claimedAt ?? r.sentAt!).toISOString();
         const rules =
-          first.message.earlier.find((e) => claimedAt < e.until)?.rules ??
-          first.message.rules;
+          mine.message.earlier.find((e) => claimedAt < e.until)?.rules ??
+          mine.message.rules;
         byRules.set(rules, [
           ...(byRules.get(rules) ?? []),
           {

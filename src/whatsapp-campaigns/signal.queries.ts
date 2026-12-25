@@ -16,6 +16,7 @@ const digitsOrNull = (v: string): string | null => (/^\d+$/.test(v) ? v : null);
 export interface MatchedPerson {
   id: string;
   campaignId: string;
+  messageId: string;
   phone: string;
   state: RecipientState;
   attempts: number;
@@ -43,13 +44,14 @@ export async function matchReceipt(
   const res = await db.execute<{
     id: string;
     campaign_id: string;
+    message_id: string;
     phone: string;
     state: RecipientState;
     attempts: number;
     is_open: boolean;
     is_known: boolean;
   }>(sql`
-    SELECT r.id, r.campaign_id, r.phone_e164 AS phone, r.state, r.attempts,
+    SELECT r.id, r.campaign_id, r.message_id, r.phone_e164 AS phone, r.state, r.attempts,
            c.status IN ('active', 'paused') AS is_open,
            (r.meta_message_id IS NOT NULL OR r.id = ${tag}::uuid) AS is_known
       FROM whatsapp_campaign_recipients r
@@ -74,6 +76,7 @@ export async function matchReceipt(
   return {
     id: row.id,
     campaignId: row.campaign_id,
+    messageId: row.message_id,
     phone: row.phone,
     state: row.state,
     attempts: Number(row.attempts),
@@ -306,20 +309,31 @@ export async function askAboutStop(
 const EARLY_PEOPLE = 100;
 const EARLY_STOPS = 4;
 
-/** Many of the first people asked to stop, and nobody has looked at it yet. */
+/**
+ * Many of the first people asked to stop, and nobody has looked at it yet.
+ * Each message, and each time of a repeat, is looked at anew.
+ */
 export async function isStoppingEarly(
   db: DbType,
   campaignId: string,
 ): Promise<boolean> {
   const res = await db.execute<{ stops: number }>(sql`
+    WITH last AS (
+      SELECT r.run_id, r.message_id, min(r.sent_at) AS since
+        FROM whatsapp_campaign_recipients r
+       WHERE r.campaign_id = ${campaignId}::uuid AND r.sent_at IS NOT NULL
+       GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 1
+    )
     SELECT count(*) FILTER (WHERE f.stopped_at IS NOT NULL)::int AS stops
-      FROM (SELECT stopped_at FROM whatsapp_campaign_recipients
-             WHERE campaign_id = ${campaignId}::uuid AND sent_at IS NOT NULL
-             ORDER BY sent_at, id LIMIT ${EARLY_PEOPLE}::int) f
+      FROM (SELECT r.stopped_at FROM whatsapp_campaign_recipients r
+              JOIN last ON last.run_id = r.run_id AND last.message_id = r.message_id
+             WHERE r.sent_at IS NOT NULL
+             ORDER BY r.sent_at, r.id LIMIT ${EARLY_PEOPLE}::int) f
      WHERE EXISTS (SELECT 1 FROM whatsapp_campaign_recipients r
                     WHERE r.campaign_id = ${campaignId}::uuid AND r.state = 'waiting')
        AND NOT EXISTS (SELECT 1 FROM whatsapp_campaign_events e
                         WHERE e.campaign_id = ${campaignId}::uuid
-                          AND e.type = 'paused' AND e.data->>'reason' = 'early_stop')`);
+                          AND e.type = 'paused' AND e.data->>'reason' = 'early_stop'
+                          AND e.created_at >= (SELECT since FROM last))`);
   return Number(res.rows[0]?.stops ?? 0) >= EARLY_STOPS;
 }

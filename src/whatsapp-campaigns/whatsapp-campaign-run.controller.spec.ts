@@ -49,11 +49,12 @@ describe('WhatsAppCampaignRunController', () => {
         'takeBack',
         'report',
         'results',
+        'times',
       ].sort(),
     );
     expect(
       routes.filter((r) => roleCan('GUEST', capabilityOf(r))).sort(),
-    ).toEqual(['chatOffers', 'ready', 'report', 'results']);
+    ).toEqual(['chatOffers', 'ready', 'report', 'results', 'times']);
   });
 
   it('checks the bodies', async () => {
