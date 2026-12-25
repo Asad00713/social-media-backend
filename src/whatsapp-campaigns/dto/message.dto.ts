@@ -2,6 +2,7 @@
 // Only shapes and sizes are checked here: whether the values fit the template
 // is `messageIssues`, so a half-filled message can be saved.
 
+import { applyDecorators } from '@nestjs/common';
 import { Type } from 'class-transformer';
 import {
   ArrayMaxSize,
@@ -21,6 +22,7 @@ import {
   Min,
   ValidateIf,
 } from 'class-validator';
+import type { FollowUpGroup } from '../../drizzle/schema/whatsapp-campaigns.schema';
 import { cleanJson } from '../lib/clean-text';
 import type {
   BlankRule,
@@ -28,7 +30,7 @@ import type {
   MessageRules,
   ValueRule,
 } from '../types/message-rules';
-import { IsInstant, IsNested, IsNestedList } from './validators';
+import { IfSent, IsInstant, IsNested, IsNestedList } from './validators';
 
 const FIELDS: ContactField[] = ['first_name', 'full_name', 'email', 'phone'];
 
@@ -152,6 +154,38 @@ export class SetMessageDto {
   @IsNested()
   @Type(() => MessageRulesDto)
   rules!: MessageRulesDto;
+}
+
+const IsGapDays = () => applyDecorators(IfSent(), IsInt(), Min(1), Max(30));
+
+const IsGroup = () =>
+  applyDecorators(IfSent(), IsIn(['no_reply', 'read_no_reply']));
+
+export class SetFollowUpDto extends SetMessageDto {
+  /** Days after the person got the message before. */
+  @IsGapDays()
+  gapDays?: number;
+
+  @IsGroup()
+  goesTo?: FollowUpGroup;
+}
+
+/** Empty in a draft; a scheduled campaign takes only a finished one. */
+export class AddFollowUpDto {
+  @IfSent()
+  @IsUUID()
+  templateId?: string;
+
+  @IfSent()
+  @IsNested()
+  @Type(() => MessageRulesDto)
+  rules?: MessageRulesDto;
+
+  @IsGapDays()
+  gapDays?: number;
+
+  @IsGroup()
+  goesTo?: FollowUpGroup;
 }
 
 function toValueRule(r: ValueRuleDto): ValueRule {

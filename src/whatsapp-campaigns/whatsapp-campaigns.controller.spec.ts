@@ -7,7 +7,12 @@ import { CampaignsLaunchGuard } from '../campaigns/campaigns-launch';
 import { WhatsAppLaunchGuard } from '../channels/whatsapp-launch';
 import { WorkspaceRoleGuard } from '../workspace-members/workspace-role.guard';
 import { UpdateWhatsAppCampaignDto } from './dto/campaign.dto';
-import { SetMessageDto, toMessageRules } from './dto/message.dto';
+import {
+  AddFollowUpDto,
+  SetFollowUpDto,
+  SetMessageDto,
+  toMessageRules,
+} from './dto/message.dto';
 import {
   ChangeListsDto,
   ConfirmOptInDto,
@@ -73,7 +78,7 @@ describe('the bodies', () => {
         name: null,
         channelId: null,
         quietHours: null,
-        sendMode: 'repeat',
+        sendMode: 'daily',
         skipRecentDays: 0,
       }),
     ).toEqual([
@@ -211,6 +216,25 @@ describe('the bodies', () => {
       'remove',
     ]);
     expect(await problems(CountListsDto, { lists: [[]] })).toEqual(['lists']);
+  });
+
+  it('a follow-up always has a gap and a group', async () => {
+    const message = { templateId: ID, rules: { blanks: [] } };
+    expect(await problems(SetFollowUpDto, message)).toEqual([]);
+    expect(
+      await problems(SetFollowUpDto, {
+        ...message,
+        gapDays: null,
+        goesTo: null,
+      }),
+    ).toEqual(['gapDays', 'goesTo']);
+    expect(await problems(AddFollowUpDto, {})).toEqual([]);
+    expect(await problems(AddFollowUpDto, { ...message, gapDays: 31 })).toEqual(
+      ['gapDays'],
+    );
+    expect(
+      await problems(AddFollowUpDto, { templateId: null, rules: null }),
+    ).toEqual(['templateId', 'rules']);
   });
 
   it('opt-in: needs the tick and the token of the people shown', async () => {

@@ -24,25 +24,31 @@ import {
   loadCampaign,
   loadMessages,
   lockCampaign,
+  whenOf,
   type LoadedCampaign,
 } from './campaign.repository';
-import { isUsNumber } from './lib/audience';
+import { skipUs } from './follow-up.queries';
 import { openStart } from './lib/day-plan';
 import {
+  readyMessages,
   readyProblems,
   type ReadyInput,
   type ReadyProblem,
 } from './lib/readiness';
+import { firstRepeatTime } from './lib/repeat-times';
 import { META_LIMIT_REST_MS, RETRYABLE } from './lib/send-outcome';
+import { messagesOfTime, openMessages } from './ready-messages';
 import { markPaused, planWaiting, skipWaiting } from './run.queries';
+import { dropComingTimes, planNextTime } from './times.queries';
 import type { MessageRules } from './types/message-rules';
-import { usableTemplate } from './whatsapp-campaigns.service';
+import { forgetTimeRules, usableTemplate } from './whatsapp-campaigns.service';
 
 const NOT_PAUSED = {
   pausedAt: null,
   pauseReason: null,
   pauseUntil: null,
   pauseCode: null,
+  pauseMessageId: null,
   allowedAgainAt: null,
 };
 
@@ -125,6 +131,10 @@ export class CampaignLifecycleService {
             from === 'draft' ? 'CAMPAIGN_NOT_DRAFT' : 'NOT_SCHEDULED',
           );
         }
+        const isRepeat = row.wa.sendMode === 'repeat';
+        if (isRepeat && from === 'scheduled') {
+          throw campaignError('SENDS_REPEATEDLY');
+        }
         if (
           choice.updatedAt &&
           new Date(choice.updatedAt).getTime() !==
@@ -137,13 +147,12 @@ export class CampaignLifecycleService {
         const people = loaded.audience.getting.length;
         const when =
           from === 'scheduled'
-            ? { sendMode: 'now' as const, startAt: null }
-            : { sendMode: row.wa.sendMode, startAt: row.wa.startAt };
+            ? { ...whenOf(row.wa, now, timeZone), sendMode: 'now' as const }
+            : whenOf(row.wa, now, timeZone);
         assertReady(
           {
             channelId: row.wa.channelId,
-            template: loaded.template,
-            rules: loaded.rules,
+            messages: readyMessages(loaded.messages),
             people,
             timeZone,
             when,
@@ -153,9 +162,14 @@ export class CampaignLifecycleService {
         if (people !== choice.people) {
           throw campaignError('PEOPLE_CHANGED', { people });
         }
-        const asked = when.sendMode === 'later' ? when.startAt! : now;
+        const first = isRepeat
+          ? firstRepeatTime(row.wa.repeat, now, timeZone)
+          : null;
+        const asked =
+          first?.at ?? (when.sendMode === 'later' ? when.startAt! : now);
         const open = openStart(asked, timeZone, row.wa.quietHours);
-        const startAt = choice.startNow ? asked : open;
+        const startNow = !isRepeat && choice.startNow === true;
+        const startAt = startNow ? asked : open;
         const isLater = startAt > now;
         const isApproval = row.wa.approval === 'asked';
         await tx
@@ -163,9 +177,10 @@ export class CampaignLifecycleService {
           .set({
             sendMode: when.sendMode,
             startAt,
+            repeatFrom: first?.date ?? null,
             launchedByUserId: userId,
             plannedPeople: people,
-            quietOffUntil: choice.startNow && open > asked ? open : null,
+            quietOffUntil: startNow && open > asked ? open : null,
             // "Send now" keeps what was decided when it was scheduled.
             leaveOutLate:
               choice.leaveOutLate ??
@@ -189,6 +204,10 @@ export class CampaignLifecycleService {
             updatedAt: now,
           })
           .where(eq(campaigns.id, id));
+        if (first) {
+          const wa = { ...row.wa, repeatFrom: first.date };
+          await planNextTime(tx, wa, timeZone, now);
+        }
         if (isApproval) await recordEvent(tx, id, 'approved', {}, userId);
         await recordEvent(
           tx,
@@ -221,7 +240,8 @@ export class CampaignLifecycleService {
           .update(whatsappCampaigns)
           .set({
             ...NOT_PAUSED,
-            startAt: wa.sendMode === 'now' ? null : wa.startAt,
+            startAt: wa.sendMode === 'later' ? wa.startAt : null,
+            repeatFrom: null,
             launchedByUserId: null,
             plannedPeople: 0,
             quietOffUntil: null,
@@ -231,6 +251,9 @@ export class CampaignLifecycleService {
             updatedAt: new Date(),
           })
           .where(eq(whatsappCampaigns.campaignId, id));
+        // None of a repeat's times has started, or it would be locked.
+        await tx.execute(sql`
+          DELETE FROM whatsapp_campaign_runs WHERE campaign_id = ${id}::uuid`);
         await setStatus(tx, id, { status: 'draft', launchedAt: null });
         await recordEvent(tx, id, 'cancelled', {}, userId);
       },
@@ -253,48 +276,55 @@ export class CampaignLifecycleService {
     now: Date = new Date(),
   ): Promise<void> {
     return this.guarded('resume', workspaceId, async () => {
-      const { row, isLater } = await this.db.transaction(async (tx) => {
+      const { row, isLater, starts } = await this.db.transaction(async (tx) => {
         const row = await lockCampaign(tx, workspaceId, id);
         if (row.campaign.status !== 'paused') throw campaignError('NOT_PAUSED');
         const loaded = await this.audience.load(tx, workspaceId, id);
         const leaveOutLate = choice.leaveOutLate ?? row.wa.leaveOutLate;
         const timeZone = await loadWorkspaceTimezone(tx, workspaceId);
         const isStarted = row.wa.lockedAt !== null;
+        const isRepeat = row.wa.sendMode === 'repeat';
+        const next = isRepeat
+          ? (await planNextTime(tx, row.wa, timeZone, now)).next
+          : null;
+        if (isRepeat && !isStarted && !next) {
+          throw campaignError('START_PASSED');
+        }
+        const isAsked = !isStarted || row.wa.pauseReason === 'more_people';
         const people = loaded.audience.getting.length;
         assertReady(
           {
             channelId: row.wa.channelId,
-            template: loaded.template,
-            rules: loaded.rules,
+            messages: isStarted
+              ? await openMessages(tx, loaded, next, now)
+              : messagesOfTime(loaded.messages, next, now),
             // Once it has started its list no longer comes from the lists.
-            people: isStarted ? 1 : people,
+            people: isAsked ? people : 1,
             timeZone,
           },
           now,
           isStarted && leaveOutLate ? ['offer_ended'] : [],
         );
-        if (!isStarted && people !== choice.people) {
+        if (isAsked && people !== choice.people) {
           throw campaignError('PEOPLE_CHANGED', { people });
         }
         // A new time was chosen while it was paused: it keeps to it.
         const { sendMode, startAt, quietHours } = row.wa;
-        const isLater =
-          !isStarted &&
-          sendMode === 'later' &&
-          startAt !== null &&
-          startAt > now;
+        const goesAt =
+          next?.plannedAt ?? (sendMode === 'later' ? startAt : null);
+        const isLater = !isStarted && goesAt !== null && goesAt > now;
         await tx
           .update(whatsappCampaigns)
           .set({
             ...NOT_PAUSED,
             leaveOutLate,
+            ...(isAsked ? { plannedPeople: people } : {}),
             ...(isStarted
               ? {}
               : {
-                  plannedPeople: people,
                   launchedByUserId: userId,
                   startAt: isLater
-                    ? openStart(startAt, timeZone, quietHours)
+                    ? openStart(goesAt, timeZone, quietHours)
                     : now,
                 }),
             updatedAt: now,
@@ -306,11 +336,12 @@ export class CampaignLifecycleService {
         await setStatus(tx, id, { status: isLater ? 'scheduled' : 'active' });
         await recordEvent(tx, id, 'resumed', {}, userId);
         if (isStarted) await planWaiting(tx, row, timeZone, now);
-        return { row, isLater };
+        const isDue = next !== null && next.plannedAt <= now;
+        return { row, isLater, starts: !isStarted || isDue };
       });
       if (isLater) return;
-      if (row.wa.lockedAt === null) await this.begin(id, now);
-      else await this.wake(row);
+      if (starts) await this.begin(id, now);
+      if (row.wa.lockedAt !== null) await this.wake(row);
     });
   }
 
@@ -327,6 +358,7 @@ export class CampaignLifecycleService {
           throw campaignError('NOT_RUNNING');
         const now = new Date();
         const people = await skipWaiting(tx, id, 'campaign_stopped');
+        await dropComingTimes(tx, id);
         await tx
           .update(whatsappCampaigns)
           .set({ ...NOT_PAUSED, stoppedAt: now, updatedAt: now })
@@ -334,7 +366,8 @@ export class CampaignLifecycleService {
         await setStatus(tx, id, { status: 'completed' });
         await tx.execute(sql`
         UPDATE whatsapp_campaign_runs SET finished_at = ${now.toISOString()}::timestamptz
-         WHERE campaign_id = ${id}::uuid AND finished_at IS NULL`);
+         WHERE campaign_id = ${id}::uuid AND finished_at IS NULL
+           AND started_at IS NOT NULL`);
         await recordEvent(tx, id, 'stopped', { people }, userId);
       },
     );
@@ -364,7 +397,8 @@ export class CampaignLifecycleService {
           JOIN campaigns c ON c.id = w.campaign_id AND c.status = 'active'
          WHERE w.waba_id IN (${sharedAccounts(row.wa.wabaId)})
            AND w.locked_at IS NOT NULL
-         ORDER BY w.go_first_at DESC NULLS LAST, w.locked_at, c.id`);
+         ORDER BY w.go_first_at DESC NULLS LAST,
+                  (w.send_mode = 'repeat') IS TRUE DESC, w.locked_at, c.id`);
       await tx.execute(sql`
         UPDATE whatsapp_campaign_recipients SET planned_on = NULL
          WHERE state = 'waiting' AND campaign_id IN
@@ -380,12 +414,16 @@ export class CampaignLifecycleService {
     });
   }
 
-  /** Another message, or other values in it, for whoever is still waiting. */
+  /**
+   * Another message, or other values in it, for whoever hasn't got it yet: the
+   * paused one, unless `messageId` names another. In a repeat it also goes at
+   * the times to come.
+   */
   changeRest(
     workspaceId: string,
     userId: string,
     id: string,
-    i: { templateId: string; rules: MessageRules },
+    i: { messageId?: string; templateId: string; rules: MessageRules },
     now: Date = new Date(),
   ): Promise<void> {
     return this.change('changeRest', workspaceId, id, async (tx, row) => {
@@ -396,6 +434,13 @@ export class CampaignLifecycleService {
       ) {
         throw campaignError('NOT_RUNNING');
       }
+      const messages = await loadMessages(tx, id);
+      const wanted = i.messageId ?? row.wa.pauseMessageId;
+      const chosen = wanted
+        ? messages.find((m) => m.message.id === wanted)
+        : messages[0];
+      if (!chosen) throw campaignError('MESSAGE_NOT_FOUND');
+      const { message } = chosen;
       const template = await usableTemplate(
         tx,
         workspaceId,
@@ -406,31 +451,48 @@ export class CampaignLifecycleService {
       assertReady(
         {
           channelId: row.wa.channelId,
-          template,
-          rules: i.rules,
+          messages: [{ template, rules: i.rules, afterMs: 0 }],
           people: 1,
           timeZone: await loadWorkspaceTimezone(tx, workspaceId),
         },
         now,
       );
-      const [first] = await loadMessages(tx, id);
+      const isNewTemplate = message.templateId !== i.templateId;
       await tx
         .update(whatsappCampaignMessages)
         .set({
           templateId: i.templateId,
           rules: i.rules,
           earlier: [
-            ...first.message.earlier,
-            { rules: first.message.rules, until: now.toISOString() },
+            ...message.earlier,
+            { rules: message.rules, until: now.toISOString() },
           ],
           updatedAt: now,
         })
-        .where(eq(whatsappCampaignMessages.id, first.message.id));
-      if (template.category !== 'UTILITY') await this.leaveOutUs(tx, id);
-      const { pauseReason } = row.wa;
+        .where(eq(whatsappCampaignMessages.id, message.id));
+      if (isNewTemplate) {
+        await forgetTimeRules(tx, id);
+      }
+      if (row.wa.sendMode === 'repeat') {
+        // The time that is going out now says this from here on.
+        await tx.execute(sql`
+          UPDATE whatsapp_campaign_runs x SET rules = ${JSON.stringify(i.rules)}::jsonb
+           WHERE x.campaign_id = ${id}::uuid AND x.started_at IS NOT NULL
+             AND EXISTS (SELECT 1 FROM whatsapp_campaign_recipients r
+                          WHERE r.run_id = x.id AND r.state = 'waiting')`);
+      }
+      if (template.category !== 'UTILITY') {
+        const waiting = await tx.execute<{ id: string; phone: string }>(sql`
+          SELECT id, phone_e164 AS phone FROM whatsapp_campaign_recipients
+           WHERE message_id = ${message.id}::uuid AND state = 'waiting'
+             AND phone_e164 LIKE '+1%'`);
+        await skipUs(tx, waiting.rows);
+      }
+      const { pauseReason, pauseMessageId } = row.wa;
       if (
-        pauseReason === 'template_paused' ||
-        pauseReason === 'template_disabled'
+        (pauseReason === 'template_paused' ||
+          pauseReason === 'template_disabled') &&
+        message.id === (pauseMessageId ?? messages[0].message.id)
       ) {
         // It can go on because of this change, not because of Meta.
         await tx
@@ -440,7 +502,7 @@ export class CampaignLifecycleService {
       }
       const left = await tx.execute<{ n: number }>(sql`
         SELECT count(*)::int AS n FROM whatsapp_campaign_recipients
-         WHERE campaign_id = ${id}::uuid AND state = 'waiting'`);
+         WHERE message_id = ${message.id}::uuid AND state = 'waiting'`);
       await setStatus(tx, id, {});
       await recordEvent(
         tx,
@@ -448,25 +510,12 @@ export class CampaignLifecycleService {
         'changed',
         {
           people: Number(left.rows[0]?.n ?? 0),
-          isNewTemplate: first.message.templateId !== i.templateId,
+          isNewTemplate,
+          ...(message.position > 1 ? { position: message.position } : {}),
         },
         userId,
       );
     });
-  }
-
-  /** Meta delivers no marketing there, and the list was made for another kind. */
-  private async leaveOutUs(tx: Tx, id: string): Promise<void> {
-    const res = await tx.execute<{ id: string; phone: string }>(sql`
-      SELECT id, phone_e164 AS phone FROM whatsapp_campaign_recipients
-       WHERE campaign_id = ${id}::uuid AND state = 'waiting' AND phone_e164 LIKE '+1%'`);
-    const ids = res.rows.filter((r) => isUsNumber(r.phone)).map((r) => r.id);
-    if (ids.length === 0) return;
-    await tx.execute(sql`
-      UPDATE whatsapp_campaign_recipients
-         SET state = 'skipped', reason = 'us_number', next_try_at = NULL
-       WHERE state = 'waiting'
-         AND id IN (SELECT jsonb_array_elements_text(${JSON.stringify(ids)}::jsonb)::uuid)`);
   }
 
   /** Sends again to the people a second try can reach. */
@@ -481,39 +530,62 @@ export class CampaignLifecycleService {
         const row = await lockCampaign(tx, workspaceId, id);
         const { status } = row.campaign;
         if (row.wa.lockedAt === null) throw campaignError('NOT_RUNNING');
-        const [first] = await loadMessages(tx, id);
+        const messages = await loadMessages(tx, id);
         const timeZone = await loadWorkspaceTimezone(tx, workspaceId);
+        const canRetry = sql`
+          r.campaign_id = ${id}::uuid AND r.state = 'failed'
+          AND r.reason IN (SELECT jsonb_array_elements_text(${JSON.stringify(RETRYABLE)}::jsonb))
+          AND (r.reason <> 'meta_limit'
+            OR r.failed_at <= ${new Date(now.getTime() - META_LIMIT_REST_MS).toISOString()}::timestamptz)
+          -- Of a repeat, only its last time: older words are over.
+          AND r.run_id = (SELECT x.id FROM whatsapp_campaign_runs x
+                           WHERE x.campaign_id = ${id}::uuid AND x.started_at IS NOT NULL
+                           ORDER BY x.started_at DESC LIMIT 1)`;
+        const found = await tx.execute<{ id: string }>(sql`
+          SELECT DISTINCT r.message_id AS id FROM whatsapp_campaign_recipients r
+           WHERE ${canRetry}`);
+        const again = new Set(found.rows.map((r) => r.id));
+        if (again.size === 0) throw campaignError('NOTHING_TO_RETRY');
         assertReady(
           {
             channelId: row.wa.channelId,
-            template: first?.template ?? null,
-            rules: first?.message.rules ?? { blanks: [] },
+            messages: messages
+              .filter((m) => again.has(m.message.id))
+              .map((m) => ({
+                template: m.template,
+                rules: m.message.rules,
+                afterMs: 0,
+              })),
             people: 1,
             timeZone,
           },
           now,
         );
         const res = await tx.execute(sql`
-          UPDATE whatsapp_campaign_recipients
+          UPDATE whatsapp_campaign_recipients r
              SET state = 'waiting', reason = NULL, error_code = NULL,
                  attempts = 0, meta_message_id = NULL, thread_key = NULL,
                  claimed_at = NULL, sent_at = NULL, failed_at = NULL,
                  next_try_at = NULL, planned_on = NULL
-           WHERE campaign_id = ${id}::uuid AND state = 'failed'
-             AND reason IN (SELECT jsonb_array_elements_text(${JSON.stringify(RETRYABLE)}::jsonb))
-             AND (reason <> 'meta_limit'
-               OR failed_at <= ${new Date(now.getTime() - META_LIMIT_REST_MS).toISOString()}::timestamptz)`);
+           WHERE ${canRetry}`);
         const people = res.rowCount ?? 0;
-        if (people === 0) throw campaignError('NOTHING_TO_RETRY');
         if (status === 'completed') {
           await setStatus(tx, id, { status: 'active' });
+          // What was stopped stays so: no follow-ups, no more times. And of a
+          // finished series only the people tried again have a turn to come.
+          const isSingle =
+            messages.length === 1 && row.wa.sendMode !== 'repeat';
           await tx
             .update(whatsappCampaigns)
-            .set({ stoppedAt: null })
+            .set({ reopenedAt: now, ...(isSingle ? { stoppedAt: null } : {}) })
             .where(eq(whatsappCampaigns.campaignId, id));
+        }
+        if (status === 'completed' || row.wa.sendMode === 'repeat') {
           await tx.execute(sql`
-            UPDATE whatsapp_campaign_runs SET finished_at = NULL
-             WHERE campaign_id = ${id}::uuid`);
+            UPDATE whatsapp_campaign_runs x SET finished_at = NULL
+             WHERE x.campaign_id = ${id}::uuid
+               AND EXISTS (SELECT 1 FROM whatsapp_campaign_recipients r
+                            WHERE r.run_id = x.id AND r.state = 'waiting')`);
         }
         await recordEvent(tx, id, 'retried', { people }, userId);
         await planWaiting(tx, row, timeZone, now);

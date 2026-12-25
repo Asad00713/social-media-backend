@@ -33,9 +33,15 @@ import { CampaignAudienceService } from './campaign-audience.service';
 import type { Editor } from './campaign.repository';
 import {
   CreateWhatsAppCampaignDto,
+  toRepeat,
   UpdateWhatsAppCampaignDto,
 } from './dto/campaign.dto';
-import { SetMessageDto, toMessageRules } from './dto/message.dto';
+import {
+  AddFollowUpDto,
+  SetFollowUpDto,
+  SetMessageDto,
+  toMessageRules,
+} from './dto/message.dto';
 import {
   ChangeListsDto,
   ConfirmOptInDto,
@@ -132,7 +138,7 @@ export class WhatsAppCampaignsController {
     const saved = await this.campaigns.update(
       workspaceId,
       id,
-      dto,
+      { ...dto, repeat: dto.repeat && toRepeat(dto.repeat) },
       editorOf(role),
     );
     return dto.channelId !== undefined || dto.skipRecentDays !== undefined
@@ -175,6 +181,61 @@ export class WhatsAppCampaignsController {
       editorOf(role),
     );
     return this.recounted(workspaceId, saved);
+  }
+
+  /** A follow-up, for the people who don't reply. */
+  @Post(':id/messages')
+  @RequireCapability('posts:draft')
+  addMessage(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentWorkspaceRole() role: CallerRole,
+    @Body() dto: AddFollowUpDto,
+  ): Promise<WhatsAppCampaignDto> {
+    const { templateId, rules, gapDays, goesTo } = dto;
+    return this.campaigns.addMessage(workspaceId, id, editorOf(role), {
+      templateId,
+      rules: rules && toMessageRules(rules),
+      gapDays,
+      goesTo,
+    });
+  }
+
+  @Put(':id/messages/:messageId')
+  @RequireCapability('posts:draft')
+  async setFollowUp(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('messageId', ParseUUIDPipe) messageId: string,
+    @CurrentWorkspaceRole() role: CallerRole,
+    @Body() dto: SetFollowUpDto,
+  ): Promise<WhatsAppCampaignDto> {
+    const { templateId, gapDays, goesTo } = dto;
+    const rules = toMessageRules(dto.rules);
+    const saved = await this.campaigns.setMessage(
+      workspaceId,
+      id,
+      { messageId, templateId, rules, gapDays, goesTo },
+      editorOf(role),
+    );
+    return this.recounted(workspaceId, saved);
+  }
+
+  @Delete(':id/messages/:messageId')
+  @HttpCode(200)
+  @RequireCapability('posts:draft')
+  removeMessage(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('messageId', ParseUUIDPipe) messageId: string,
+    @CurrentWorkspaceRole() role: CallerRole,
+  ): Promise<WhatsAppCampaignDto> {
+    return this.campaigns.removeMessage(
+      workspaceId,
+      id,
+      messageId,
+      editorOf(role),
+    );
   }
 
   /** The number, the days and the kind of message decide who gets it. */

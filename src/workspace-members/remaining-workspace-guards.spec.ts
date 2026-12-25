@@ -1,4 +1,3 @@
-/* eslint-disable @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-explicit-any -- Reflect metadata reads */
 import 'reflect-metadata';
 import { REQUIRE_CAPABILITY } from './require-capability.decorator';
 import { WorkspaceRoleGuard } from './workspace-role.guard';
@@ -520,6 +519,9 @@ const EXPECTED: Array<
       remove: 'posts:draft',
       duplicate: 'posts:draft',
       setMessage: 'posts:draft',
+      addMessage: 'posts:draft',
+      setFollowUp: 'posts:draft',
+      removeMessage: 'posts:draft',
       changeLists: 'posts:draft',
       countLists: 'posts:draft',
       summary: 'posts:view',
@@ -530,7 +532,7 @@ const EXPECTED: Array<
   ],
 ];
 
-const WS_PARAM = /:(workspaceId|wsId|wid)/;
+const WS_PARAM = /:(workspaceId|wsId|wid)\b/;
 
 function routePath(ctrl: object, handler: (...a: any[]) => unknown): string {
   const base = Reflect.getMetadata('path', ctrl) as string | string[];

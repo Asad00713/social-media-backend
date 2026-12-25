@@ -17,12 +17,15 @@ import { CampaignAccountService } from './campaign-account.service';
 import { CampaignAudienceService } from './campaign-audience.service';
 import { campaignError } from './campaign-errors';
 import { hhmm, isQuiet } from './lib/day-plan';
+import { whenOf } from './campaign.repository';
 import { readyProblems, templateStateOf } from './lib/readiness';
 import {
   messageIssues,
   resolveValues,
   type MessagePerson,
 } from './lib/value-rules';
+import { messagesOfTime, openMessages } from './ready-messages';
+import { timesToCome } from './times.queries';
 import type { CampaignReadyDto } from './types/campaign-api.types';
 
 @Injectable()
@@ -44,31 +47,35 @@ export class CampaignReadyService {
     now: Date = new Date(),
   ): Promise<CampaignReadyDto> {
     return this.guarded('ready', workspaceId, async () => {
-      const [{ campaign, wa, template, rules, audience }, timeZone, admins] =
-        await Promise.all([
-          this.audience.load(this.db, workspaceId, id),
-          loadWorkspaceTimezone(this.db, workspaceId),
-          this.recipients.admins(workspaceId),
-        ]);
+      const [loaded, timeZone, admins] = await Promise.all([
+        this.audience.load(this.db, workspaceId, id),
+        loadWorkspaceTimezone(this.db, workspaceId),
+        this.recipients.admins(workspaceId),
+      ]);
+      const { campaign, wa, template, messages, audience } = loaded;
+      const [next = null] = await timesToCome(this.db, loaded, timeZone, now);
       const people = audience.getting.length;
       return {
         problems: readyProblems(
           {
             channelId: wa.channelId,
-            template,
-            rules,
+            messages:
+              wa.lockedAt === null
+                ? messagesOfTime(messages, next, now)
+                : await openMessages(this.db, loaded, next, now),
             people,
             timeZone,
             // Once launched its time was fine: it may be past while Meta still
             // reads the message, and it goes out by itself after that.
             when:
               campaign.status === 'draft'
-                ? { sendMode: wa.sendMode, startAt: wa.startAt }
+                ? whenOf(wa, now, timeZone)
                 : undefined,
           },
           now,
         ),
         people,
+        // A follow-up in review only holds itself up.
         isInReview: templateStateOf(template) === 'review',
         isQuietNow: isQuiet(hhmm(zonedClock(now, timeZone)), wa.quietHours),
         payment: await this.payment(workspaceId, wa.channelId, wa.wabaId),
@@ -82,14 +89,20 @@ export class CampaignReadyService {
     workspaceId: string,
     userId: string,
     id: string,
-    i: { to: string; contactId?: string },
+    i: { to: string; contactId?: string; messageId?: string },
   ): Promise<{ messageId: string }> {
     return this.guarded('test', workspaceId, async () => {
-      const { wa, template, rules, audience } = await this.audience.load(
+      const { wa, messages, audience } = await this.audience.load(
         this.db,
         workspaceId,
         id,
       );
+      const chosen = i.messageId
+        ? messages.find((m) => m.message.id === i.messageId)
+        : messages[0];
+      if (!chosen) throw campaignError('MESSAGE_NOT_FOUND');
+      const { template } = chosen;
+      const { rules } = chosen.message;
       if (wa.channelId === null) throw campaignError('NUMBER_NOT_FOUND');
       if (!template) {
         throw campaignError('NOT_READY', { problems: ['message'] });

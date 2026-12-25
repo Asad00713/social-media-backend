@@ -20,7 +20,9 @@ import {
   lockCampaign,
   touch,
   type LoadedCampaign,
+  whenOf,
 } from './campaign.repository';
+import { readyMessages } from './lib/readiness';
 
 @Injectable()
 export class CampaignApprovalService {
@@ -56,14 +58,14 @@ export class CampaignApprovalService {
         }
         if (wa.approval === 'asked') throw campaignError('AWAITING_APPROVAL');
         const loaded = await this.audience.load(tx, workspaceId, id);
+        const timeZone = await loadWorkspaceTimezone(tx, workspaceId);
         assertReady(
           {
             channelId: wa.channelId,
-            template: loaded.template,
-            rules: loaded.rules,
+            messages: readyMessages(loaded.messages),
             people: loaded.audience.getting.length,
-            timeZone: await loadWorkspaceTimezone(tx, workspaceId),
-            when: { sendMode: wa.sendMode, startAt: wa.startAt },
+            timeZone,
+            when: whenOf(wa, now, timeZone),
           },
           now,
         );

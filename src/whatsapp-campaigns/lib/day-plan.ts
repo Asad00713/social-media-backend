@@ -34,11 +34,27 @@ export interface DayPlanInput {
   /** Already messaged in the 24 hours before the start. */
   usedBefore: number;
   offerEnd: OfferEnd;
+  /**
+   * The messages after the first. The plan is the worst case: nobody replies.
+   * New people come first on a full day, so everyone hears it once before
+   * anyone hears it twice.
+   */
+  followUps?: PlannedFollowUp[];
+}
+
+export interface PlannedFollowUp {
+  gapDays: number;
+  offerEnd: OfferEnd;
+  /** While it runs: people who can still get it, by the day it is their turn. */
+  due?: Record<string, number>;
 }
 
 export interface PlannedDay {
   date: string;
+  /** All messages of the day, follow-ups included. */
   people: number;
+  /** Of those, how many are follow-ups. */
+  followUps: number;
   others: number;
   isAfterOffer: boolean;
 }
@@ -81,34 +97,76 @@ export function openStart(
 }
 
 export function planDays(input: DayPlanInput): DayPlan {
-  const { perDay, timeZone, others, offerEnd } = input;
+  const { perDay, timeZone, others } = input;
   const start = openStart(input.startAt, timeZone, input.quietHours);
   const clock = zonedClock(start, timeZone);
-  const isAfterOffer = (date: string, i: number): boolean => {
-    if (offerEnd.on !== null && date > offerEnd.on) return true;
-    if (offerEnd.at === null) return false;
-    const goesAt =
-      i === 0 ? start : wallClockToUtc(date, hhmm(clock), timeZone);
-    return goesAt >= offerEnd.at;
-  };
-  const days: PlannedDay[] = [];
+  const goesAt = (date: string, i: number) =>
+    i === 0 ? start : wallClockToUtc(date, hhmm(clock), timeZone);
+  const isOver = (end: OfferEnd, date: string, i: number): boolean =>
+    (end.on !== null && date > end.on) ||
+    (end.at !== null && goesAt(date, i) >= end.at);
 
-  let left = input.people;
+  const followUps = input.followUps ?? [];
+  const messages = [
+    {
+      gapDays: 0,
+      offerEnd: input.offerEnd,
+      due: { [clock.date]: input.people },
+    },
+    ...followUps.map((f) => ({ ...f, due: { ...f.due } })),
+  ];
+  // Who is past their day counts for the first one.
+  for (const m of messages) {
+    for (const [date, n] of Object.entries(m.due)) {
+      if (date >= clock.date) continue;
+      delete m.due[date];
+      m.due[clock.date] = (m.due[clock.date] ?? 0) + n;
+    }
+  }
+  const waiting = messages.map(() => 0);
+  let left = messages.reduce(
+    // Each person of a message can still get all the ones after it.
+    (sum, m, k) =>
+      sum +
+      Object.values(m.due).reduce((a, b) => a + b, 0) * (messages.length - k),
+    0,
+  );
+
+  const days: PlannedDay[] = [];
+  let afterOffer = 0;
   for (let i = 0; left > 0 && i < MAX_DAYS; i += 1) {
     const date = addDays(clock.date, i);
     const taken = others[date] ?? 0;
-    const room =
+    let room =
       perDay === null
-        ? left
+        ? Infinity
         : Math.max(0, perDay - taken - (i === 0 ? input.usedBefore : 0));
-    const people = Math.min(left, room);
-    left -= people;
-    days.push({
+    const day: PlannedDay = {
       date,
-      people,
+      people: 0,
+      followUps: 0,
       others: taken,
-      isAfterOffer: people > 0 && isAfterOffer(date, i),
+      isAfterOffer: false,
+    };
+    messages.forEach((m, k) => {
+      waiting[k] += m.due[date] ?? 0;
+      const people = Math.min(waiting[k], room);
+      if (people === 0) return;
+      waiting[k] -= people;
+      room -= people;
+      left -= people;
+      day.people += people;
+      if (k > 0) day.followUps += people;
+      if (isOver(m.offerEnd, date, i)) {
+        day.isAfterOffer = true;
+        afterOffer += people;
+      }
+      const next = messages[k + 1];
+      if (!next) return;
+      const on = addDays(date, next.gapDays);
+      next.due[on] = (next.due[on] ?? 0) + people;
     });
+    days.push(day);
   }
 
   return {
@@ -116,6 +174,6 @@ export function planDays(input: DayPlanInput): DayPlan {
     isMovedByQuietHours: start.getTime() !== input.startAt.getTime(),
     days,
     endsOn: days[days.length - 1]?.date ?? null,
-    afterOffer: days.reduce((n, d) => n + (d.isAfterOffer ? d.people : 0), 0),
+    afterOffer,
   };
 }

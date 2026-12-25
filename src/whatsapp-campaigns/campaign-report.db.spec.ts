@@ -44,7 +44,7 @@ describeInboxDb('What a campaign’s report tells (real Postgres)', () => {
       const report = await w.report.report(w.workspaceId, id);
       expect(report.people).toMatchObject({ waiting: 1, held: 1, reached: 3 });
       expect(report.days).toEqual([
-        { date: report.today, sent: 4, waiting: 0, others: 3 },
+        { date: report.today, sent: 4, waiting: 0, followUps: 0, others: 3 },
       ]);
       expect(report.sharing).toEqual([
         { campaignId: other, name: 'Offer', people: 3 },
@@ -63,7 +63,7 @@ describeInboxDb('What a campaign’s report tells (real Postgres)', () => {
       const id = await launch(w, 3);
       const report = await w.report.report(w.workspaceId, id);
       expect(report.days).toEqual([
-        { date: report.today, sent: 0, waiting: 3, others: 2 },
+        { date: report.today, sent: 0, waiting: 3, followUps: 0, others: 2 },
       ]);
       expect(report.sharing).toEqual([
         { campaignId: other, name: 'Offer', people: 2 },
@@ -137,12 +137,10 @@ describeInboxDb('What a campaign’s report tells (real Postgres)', () => {
       const fresh = await page(0, new Date(Date.now() + 5_000).toISOString());
       expect(fresh.items[0].id).toBe(last.id);
 
-      const { body } = await w.report.resultsCsv(
-        w.workspaceId,
-        id,
-        'all',
-        last.phone,
-      );
+      const { body } = await w.report.resultsCsv(w.workspaceId, id, {
+        tab: 'all',
+        q: last.phone,
+      });
       expect(body.trim().split('\r\n')).toHaveLength(2);
     }));
 

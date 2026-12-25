@@ -25,11 +25,13 @@ import type {
   CampaignNotifyService,
 } from '../campaign-notify.service';
 import { CampaignOffersService } from '../campaign-offers.service';
+import { CampaignReadyService } from '../campaign-ready.service';
 import { CampaignReportService } from '../campaign-report.service';
 import { CampaignRunService } from '../campaign-run.service';
 import { CampaignSenderService } from '../campaign-sender.service';
 import { CampaignSignalsService } from '../campaign-signals.service';
 import { CampaignTickService } from '../campaign-tick.service';
+import { CampaignTimesService } from '../campaign-times.service';
 import type { MessageRules } from '../types/message-rules';
 import {
   channelsOf,
@@ -66,6 +68,8 @@ export interface RunWorld extends World {
   approval: CampaignApprovalService;
   report: CampaignReportService;
   offers: CampaignOffersService;
+  times: CampaignTimesService;
+  ready: CampaignReadyService;
   accounts: CampaignAccountService;
   send: jest.Mock<ReturnType<Send>, Parameters<Send>>;
   news: { id: string; news: CampaignNews }[];
@@ -204,6 +208,14 @@ export function withRunWorld(
       ),
       report: new CampaignReportService(db, channels, s.whatsapp, silent()),
       offers: new CampaignOffersService(db, signals),
+      times: new CampaignTimesService(db),
+      ready: new CampaignReadyService(
+        db,
+        audience,
+        s.accounts,
+        new RecipientsService(db),
+        silent(),
+      ),
       drain: () => s.sender.run(base.channelId, () => false),
       people: async (id: string) =>
         (

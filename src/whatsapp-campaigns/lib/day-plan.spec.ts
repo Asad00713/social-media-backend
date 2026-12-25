@@ -102,3 +102,86 @@ describe('planDays', () => {
     });
   });
 });
+
+describe('planDays with follow-ups', () => {
+  const none = { on: null, at: null };
+  const plan = (over: Partial<DayPlanInput>) =>
+    planDays({ ...base, ...over }).days.map((d) => [d.people, d.followUps]);
+
+  it('shows the worst case of the design: 1,086 people, then 1,086 again', () => {
+    // Fri 25 and Fri 1 a repeat takes 118.
+    const p = planDays({
+      ...base,
+      people: 1086,
+      others: { '2026-12-25': 118, '2027-01-01': 118 },
+      followUps: [{ gapDays: 3, offerEnd: none }],
+    });
+    expect(p.days.map((d) => d.people)).toEqual([
+      250, 132, 250, 250, 250, 250, 250, 250, 132, 158,
+    ]);
+    expect(p.endsOn).toBe('2027-01-02');
+    expect(p.days.reduce((n, d) => n + d.followUps, 0)).toBe(1086);
+  });
+
+  it('new people go before follow-ups, and an empty day in between stays', () => {
+    expect(
+      plan({ people: 10, followUps: [{ gapDays: 2, offerEnd: none }] }),
+    ).toEqual([
+      [10, 0],
+      [0, 0],
+      [10, 10],
+    ]);
+    expect(
+      plan({
+        people: 30,
+        perDay: 10,
+        followUps: [{ gapDays: 1, offerEnd: none }],
+      }),
+    ).toEqual([
+      [10, 0],
+      [10, 0],
+      [10, 0],
+      [10, 10],
+      [10, 10],
+      [10, 10],
+    ]);
+  });
+
+  it('counts who would get the follow-up after its own offer ends', () => {
+    const p = planDays({
+      ...base,
+      people: 10,
+      followUps: [
+        { gapDays: 2, offerEnd: { on: '2026-12-25', at: null } },
+        { gapDays: 1, offerEnd: none },
+      ],
+    });
+    expect(p.afterOffer).toBe(10);
+    expect(p.days.map((d) => d.isAfterOffer)).toEqual([
+      false,
+      false,
+      true,
+      false,
+    ]);
+  });
+
+  it('plans what is left of a running one from the days people are due', () => {
+    expect(
+      plan({
+        people: 5,
+        followUps: [
+          {
+            gapDays: 3,
+            offerEnd: none,
+            due: { '2026-12-20': 2, '2026-12-25': 4 },
+          },
+        ],
+      }),
+    ).toEqual([
+      [7, 2],
+      [4, 4],
+      [0, 0],
+      [5, 5],
+    ]);
+  });
+});

@@ -7,7 +7,9 @@ import type { DbType } from '../drizzle/db';
 import type { PauseReason } from '../drizzle/schema/whatsapp-campaigns.schema';
 import { loadLimitUse, type Tx } from './audience.queries';
 import type { LoadedCampaign } from './campaign.repository';
+import { owesFollowUps } from './follow-up.queries';
 import { planDays } from './lib/day-plan';
+import { hasComingTimes } from './times.queries';
 
 type Db = DbType | Tx;
 
@@ -83,9 +85,11 @@ export async function planWaiting(
   timeZone: string,
   now: Date,
 ): Promise<void> {
-  const res = await db.execute<{ n: number }>(sql`
-    SELECT count(*)::int AS n FROM whatsapp_campaign_recipients
-     WHERE campaign_id = ${campaign.id}::uuid AND state = 'waiting'`);
+  const res = await db.execute<{ n: number; is_follow_up: boolean | null }>(sql`
+    SELECT count(*)::int AS n, bool_and(m.position > 1) AS is_follow_up
+      FROM whatsapp_campaign_recipients r
+      JOIN whatsapp_campaign_messages m ON m.id = r.message_id
+     WHERE r.campaign_id = ${campaign.id}::uuid AND r.state = 'waiting'`);
   const people = Number(res.rows[0]?.n ?? 0);
   if (people === 0) return;
   const perDay = await perDayOf(db, wa.wabaId);
@@ -96,6 +100,7 @@ export async function planWaiting(
     startAt: now,
     perDay,
     timeZone,
+    turn: wa.sendMode === 'repeat' ? 0 : res.rows[0]?.is_follow_up ? 2 : 1,
   });
   const isQuietOff = wa.quietOffUntil !== null && wa.quietOffUntil > now;
   const { days } = planDays({
@@ -119,20 +124,29 @@ export async function planWaiting(
   });
   await db.execute(sql`
     UPDATE whatsapp_campaign_recipients r SET planned_on = g.d
-      FROM (SELECT id, row_number() OVER (ORDER BY send_order, id) AS n
-              FROM whatsapp_campaign_recipients
-             WHERE campaign_id = ${campaign.id}::uuid AND state = 'waiting') w
+      FROM (SELECT x.id, row_number() OVER (ORDER BY m.position, x.send_order, x.id) AS n
+              FROM whatsapp_campaign_recipients x
+              JOIN whatsapp_campaign_messages m ON m.id = x.message_id
+             WHERE x.campaign_id = ${campaign.id}::uuid AND x.state = 'waiting') w
       JOIN jsonb_to_recordset(${JSON.stringify(ranges)}::jsonb)
            AS g(d date, a int, b int) ON w.n BETWEEN g.a AND g.b
      WHERE r.id = w.id AND r.planned_on IS DISTINCT FROM g.d
   `);
 }
 
+export interface PauseInput {
+  reason: PauseReason;
+  /** The message it is about, when it is about one. */
+  messageId?: string | null;
+  code?: number | null;
+  until?: Date | null;
+}
+
 /** Only a campaign that is going can be paused, and only once. */
 export async function markPaused(
   db: Db,
   id: string,
-  i: { reason: PauseReason; code?: number | null; until?: Date | null },
+  i: PauseInput,
   now: Date,
 ): Promise<boolean> {
   const res = await db.execute(sql`
@@ -144,6 +158,7 @@ export async function markPaused(
     UPDATE whatsapp_campaigns w
        SET paused_at = ${now.toISOString()}::timestamptz, pause_reason = ${i.reason},
            pause_code = ${i.code ?? null}::int,
+           pause_message_id = ${i.messageId ?? null}::uuid,
            pause_until = ${i.until?.toISOString() ?? null}::timestamptz,
            allowed_again_at = NULL
       FROM paused WHERE w.campaign_id = paused.id
@@ -152,21 +167,33 @@ export async function markPaused(
   return res.rows.length > 0;
 }
 
-/** Everyone still waiting is left out for good. */
+/** Message `m` still says what was read. Our clock counts in milliseconds. */
+export const isAsWritten = (i: { messageId: string; writtenAt: Date }): SQL =>
+  sql`(m.id = ${i.messageId}::uuid
+       AND date_trunc('milliseconds', m.updated_at) = ${i.writtenAt.toISOString()}::timestamptz)`;
+
+/** Everyone still waiting, for one message or for all, is left out for good. */
 export async function skipWaiting(
   db: Db,
   id: string,
-  reason: 'campaign_stopped' | 'offer_ended',
+  reason: 'campaign_stopped' | 'offer_ended' | 'next_time',
+  message: { messageId: string; writtenAt: Date } | null = null,
 ): Promise<number> {
+  const isMeant = message
+    ? sql`message_id IN (SELECT m.id FROM whatsapp_campaign_messages m
+                          WHERE ${isAsWritten(message)})`
+    : sql`true`;
   const res = await db.execute(sql`
     UPDATE whatsapp_campaign_recipients
        SET state = 'skipped', reason = ${reason}, next_try_at = NULL
-     WHERE campaign_id = ${id}::uuid AND state = 'waiting'`);
+     WHERE campaign_id = ${id}::uuid AND state = 'waiting'
+       AND ${isMeant}`);
   return res.rowCount ?? 0;
 }
 
 /**
- * Completes a campaign with nobody left to send to or to hear about. The last
+ * Completes a campaign with nobody left to send to or to hear about, no
+ * follow-up owed, and no time of a repeat to come. The last
  * messages get two minutes: Meta reports a refused payment or template then.
  */
 export async function markFinished(
@@ -177,9 +204,15 @@ export async function markFinished(
   const res = await db.execute<{ people: number }>(sql`
     WITH done AS (
       UPDATE campaigns c SET status = 'completed', updated_at = ${now.toISOString()}::timestamptz
-       WHERE c.id = ${id}::uuid AND c.status = 'active'
+       WHERE c.id = ${id}::uuid AND c.status IN ('active', 'scheduled')
+         -- A repeat ends without a first message when every time was skipped.
          AND EXISTS (SELECT 1 FROM whatsapp_campaigns w
-                      WHERE w.campaign_id = c.id AND w.locked_at IS NOT NULL)
+                      WHERE w.campaign_id = c.id
+                        AND ((c.status = 'active' AND w.locked_at IS NOT NULL)
+                          OR (w.send_mode = 'repeat' AND w.repeat_from IS NOT NULL))
+                        AND (w.send_mode IS DISTINCT FROM 'repeat' OR w.stopped_at IS NOT NULL
+                          OR NOT ${hasComingTimes(now)}))
+         AND NOT ${owesFollowUps(now)}
          AND NOT EXISTS (
            SELECT 1 FROM whatsapp_campaign_recipients r
             WHERE r.campaign_id = c.id
@@ -189,8 +222,9 @@ export async function markFinished(
     ), runs AS (
       UPDATE whatsapp_campaign_runs x SET finished_at = ${now.toISOString()}::timestamptz
         FROM done WHERE x.campaign_id = done.id AND x.finished_at IS NULL
+         AND x.skipped_at IS NULL
     )
-    SELECT (SELECT count(*)::int FROM whatsapp_campaign_recipients r
+    SELECT (SELECT count(DISTINCT r.phone_e164)::int FROM whatsapp_campaign_recipients r
              WHERE r.campaign_id = done.id AND r.state IN ('sent', 'delivered', 'read')) AS people
       FROM done
   `);
