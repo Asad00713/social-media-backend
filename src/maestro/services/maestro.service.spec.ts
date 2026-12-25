@@ -72,7 +72,7 @@ interface RunInputSeen {
     email?: string;
     surface?: string;
     approved?: boolean;
-    turn?: { tainted: boolean };
+    turn?: { tainted: boolean; priorPlan?: unknown };
   };
   tools?: { name: string }[];
   history?: { role: string; content: string }[];
@@ -3035,6 +3035,28 @@ describe('MaestroService — plans, checkpoints and tool placement', () => {
       const reply = h.runInputs[0].history?.find((t) => t.role === 'assistant');
       expect(reply?.content).toContain('image "Pick an image" blocked');
       expect(reply?.content).toContain('call update_plan with the whole plan');
+    });
+  });
+
+  describe('the plan the last reply left, on the turn', () => {
+    const history = (metadata: unknown) => [
+      { role: 'user', content: 'make me an Instagram post', metadata: null },
+      { role: 'assistant', content: 'Pick one.', metadata },
+      { role: 'user', content: 'current', metadata: null },
+    ];
+
+    it('is seeded from the latest reply, for the one-picture rule', async () => {
+      const h = makeHarness([DONE_EVENT], {
+        messages: history({ maestroPlan: plan('blocked').plan }),
+      });
+      await run(h);
+      expect(h.runInputs[0].ctx?.turn?.priorPlan).toEqual(plan('blocked').plan);
+    });
+
+    it('is absent when the latest reply drew no plan', async () => {
+      const h = makeHarness([DONE_EVENT], { messages: history(null) });
+      await run(h);
+      expect(h.runInputs[0].ctx?.turn).not.toHaveProperty('priorPlan');
     });
   });
 

@@ -3,6 +3,7 @@ import {
   isAwaitingUserResult,
   isLongTaskRunning,
   isPickGridResult,
+  isTaskOpen,
   planContinuationReason,
   recordToolOutcome,
   type PlanTurnState,
@@ -362,5 +363,31 @@ describe('checkpointRefusal', () => {
       false,
     );
     expect(c.turn!.lastToolFailed).toBe(false);
+  });
+});
+
+describe('isTaskOpen', () => {
+  it("this turn's plan decides when there is one", () => {
+    expect(isTaskOpen({ plan: plan('done', 'pending') })).toBe(true);
+    expect(
+      isTaskOpen({ plan: plan('done', 'done'), priorPlan: plan('active') }),
+    ).toBe(false);
+  });
+
+  it("otherwise the last reply's plan, blocked steps included", () => {
+    expect(isTaskOpen({ priorPlan: plan('done', 'blocked') })).toBe(true);
+    expect(isTaskOpen({ priorPlan: plan('done', 'skipped') })).toBe(false);
+    expect(isTaskOpen({})).toBe(false);
+    expect(isTaskOpen(undefined)).toBe(false);
+  });
+
+  it('a prior plan alone never refuses other tools or nudges', () => {
+    const turn = {
+      priorPlan: plan('done', 'blocked', 'pending'),
+      awaitingUser: true,
+    };
+    expect(checkpointRefusal(turn, 'compose_post')).toBeNull();
+    expect(planContinuationReason(turn)).toBeNull();
+    expect(isLongTaskRunning(turn)).toBe(false);
   });
 });

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { AgentToolDefinition, ToolContext } from '../maestro.types';
-import { isLongTaskRunning } from '../services/plan-continuation';
+import { isLongTaskRunning, isTaskOpen } from '../services/plan-continuation';
 import type { ToolPolicy } from './tool-policy';
 import type {
   BatchImageItem,
@@ -200,7 +200,7 @@ export const PICK_INSTRUCTION =
 
 /** Why generate_image is turned away while a long task runs. */
 export const ONE_PICTURE_REFUSAL =
-  'Not made, nothing spent: this picture is for the task in your plan, so the user picks it from 2-3 options. Call generate_images now with 2-3 items (the same prompt is fine: each comes out different) and selectable: true. Call generate_image again (with selectable: true) ONLY if the user\'s own words asked for exactly one picture.';
+  "Not made, nothing spent: a task in your plan is still open, and a picture for it is 2-3 options the user picks from. Call generate_images now with 2-3 items (the same prompt is fine: each comes out different) and selectable: true. Only if this picture is NOT for that task (the user moved on to something else), or the user's own words asked for exactly one picture, call generate_image again with standalone: true.";
 
 /**
  * The fields a pickable result adds. Pickable when the model asked, and
@@ -273,7 +273,7 @@ export function createImageGenerationTools(
       description:
         'Create a NEW picture with AI (one image per call) and save it to the ' +
         'workspace Library. Use it when the user wants an image made, drawn or designed — not for stock photos (search_media) or for their own saved files (search_library).\n\n' +
-        'For a POST (a plan is running), do not use this: use generate_images with 2-3 items and selectable: true so the user picks one — unless they asked for exactly one picture (then this, with selectable: true).\n\n' +
+        'For a POST (a plan is running), do not use this: use generate_images with 2-3 items and selectable: true so the user picks one — unless they asked for exactly one picture (then this, with standalone: true and selectable: true).\n\n' +
         "Pass the user's request AS THEY SAID IT in `prompt` — do NOT rewrite, " +
         'expand or embellish it, and do not add style, lighting or camera words of ' +
         'your own: the server already turns a short request into a detailed one. ' +
@@ -291,17 +291,23 @@ export function createImageGenerationTools(
         ...IMAGE_ITEM_SHAPE,
         purpose: PURPOSE,
         selectable: SELECTABLE,
+        standalone: z
+          .boolean()
+          .optional()
+          .describe(
+            "Only after this tool said a task is still open: true when this picture is NOT for that task (the user moved on, e.g. 'now make an image of a cat'), or the user's own words asked for exactly one picture.",
+          ),
       },
       policy: POLICY,
       handler: async (args, ctx): Promise<GeneratedImageToolResult> => {
         const item = itemFromArgs(args);
         const prompt = item.prompt;
-        // In a long task, a picture for the post is 2-3 options the user
-        // picks from. One picture is right only when they asked for exactly
-        // one, and then the model says so with selectable: true. Turned
-        // away before anything is spent (live, Haiku made one picture and
-        // posted it unseen).
-        if (isLongTaskRunning(ctx.turn) && !selectableArg(args)) {
+        // While a task is open, a picture for it is 2-3 options the user
+        // picks from. One picture is right when it is not for that task, or
+        // they asked for exactly one: the model says so with `standalone`.
+        // Turned away before anything is spent (live, Haiku made one
+        // picture and posted it unseen).
+        if (isTaskOpen(ctx.turn) && args.standalone !== true) {
           // No `kind`: nothing for the chat to draw, and not stored.
           return { ok: false, refused: true, message: ONE_PICTURE_REFUSAL };
         }

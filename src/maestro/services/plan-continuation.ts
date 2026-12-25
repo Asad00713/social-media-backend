@@ -28,7 +28,7 @@ import { maestroPlanOf, type MaestroPlan } from './maestro-plan';
 /** The per-turn state this check reads (see `ToolContext.turn`). */
 export type PlanTurnState = Pick<
   NonNullable<ToolContext['turn']>,
-  'plan' | 'awaitingUser' | 'lastToolFailed' | 'pickShown'
+  'plan' | 'awaitingUser' | 'lastToolFailed' | 'pickShown' | 'priorPlan'
 >;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -122,6 +122,22 @@ function hasWorkLeft(plan: MaestroPlan | undefined): boolean {
  */
 export function isLongTaskRunning(turn: PlanTurnState | undefined): boolean {
   return hasWorkLeft(turn?.plan);
+}
+
+/**
+ * True while a task may still be open: this turn's plan, or — when this
+ * turn drew none — the one the previous reply left, has work in it.
+ *
+ * Wider than isLongTaskRunning, for ONE rule only: generate_image asks the
+ * model to make a post's picture as 2-3 options. Live, Haiku carried a post
+ * on without ticking its plan and posted a single unpicked picture. Because
+ * the user may have moved on ("make an image of a cat"), that rule has an
+ * explicit way past it (`standalone`), so an unrelated picture costs one
+ * image and shows no pick grid.
+ */
+export function isTaskOpen(turn: PlanTurnState | undefined): boolean {
+  if (!turn) return false;
+  return turn.plan ? hasWorkLeft(turn.plan) : hasWorkLeft(turn.priorPlan);
 }
 
 const UNFINISHED = new Set(['pending', 'active']);

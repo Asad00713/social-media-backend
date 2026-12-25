@@ -1412,6 +1412,13 @@ export class MaestroService {
     const knownImages: KnownGeneratedImage[] = recent
       .filter((m) => m.role === 'assistant')
       .flatMap((m) => generatedImagesOf(m.metadata));
+    // The plan the last reply left: a turn that carries the task on without
+    // ticking it still gets the one-picture rule (plan-continuation.ts,
+    // isTaskOpen). generate_image's `standalone` steps past it when the user
+    // moved on.
+    const lastReply = [...recent].reverse().find((m) => m.role === 'assistant');
+    const priorPlan = lastReply ? storedPlanOf(lastReply.metadata) : null;
+    if (priorPlan && ctx.turn) ctx.turn.priorPlan = priorPlan;
     const history: ConversationTurn[] = recent
       .filter((m) => {
         if (m.role !== 'user' && m.role !== 'assistant') return false;

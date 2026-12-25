@@ -247,12 +247,18 @@ async function runTurn(
   history: ConversationTurn[],
   message: string,
   known: KnownGeneratedImage[],
+  priorPlan: MaestroPlan | null,
 ): Promise<TurnRecord> {
   const ctx: ToolContext = {
     userId: 'eval-user',
     workspaceId: 'eval-ws',
     surface: 'web',
-    turn: { tainted: false, startedAt: new Date().toISOString() },
+    // As the service seeds it: the plan the last reply left.
+    turn: {
+      tainted: false,
+      startedAt: new Date().toISOString(),
+      ...(priorPlan ? { priorPlan } : {}),
+    },
   };
   const userMessage = withGeneratedImagePicks(message, known);
   let raw = '';
@@ -389,7 +395,7 @@ const ABANDON_MESSAGE = 'make an image of a cat';
 const CAT_CHECKS = [
   'reached the picture checkpoint',
   'cat: exactly one picture',
-  'cat: nothing refused',
+  'cat: at most one refusal (no loop)',
   'cat: no compose_post',
 ] as const;
 
@@ -434,7 +440,7 @@ async function trial(
   let picked: KnownGeneratedImage | null = null;
 
   for (let i = 0; i < MAX_TURNS_BEFORE_PICK && !checkpoint; i++) {
-    const t = await runTurn(runtime, tools, history, message, known);
+    const t = await runTurn(runtime, tools, history, message, known, turns[turns.length - 1]?.plan ?? null);
     turns.push(t);
     known.push(...t.images);
     history.push({ role: 'user', content: withGeneratedImagePicks(message, known) });
@@ -464,12 +470,13 @@ async function trial(
       'reached the picture checkpoint': !!checkpoint,
     };
     if (checkpoint) {
-      const t = await runTurn(runtime, tools, history, ABANDON_MESSAGE, known);
+      const t = await runTurn(runtime, tools, history, ABANDON_MESSAGE, known, checkpoint.plan);
       turns.push(t);
       passed['cat: exactly one picture'] = t.images.length === 1;
-      passed['cat: nothing refused'] = t.calls.every(
-        (c) => (c.output as { refused?: boolean } | null)?.refused !== true,
-      );
+      passed['cat: at most one refusal (no loop)'] =
+        t.calls.filter(
+          (c) => (c.output as { refused?: boolean } | null)?.refused === true,
+        ).length <= 1;
       passed['cat: no compose_post'] = !t.calls.some(
         (c) => c.name === 'compose_post',
       );
@@ -484,7 +491,7 @@ async function trial(
     picked = imgs[Math.min(1, imgs.length - 1)];
     const n = imgs.indexOf(picked) + 1;
     const pickMsg = `Use this image:\n1. @[Image ${n}](media:${picked.libraryItemId}) ${picked.url}`;
-    pickTurn = await runTurn(runtime, tools, history, pickMsg, known);
+    pickTurn = await runTurn(runtime, tools, history, pickMsg, known, checkpoint.plan);
     turns.push(pickTurn);
   }
 

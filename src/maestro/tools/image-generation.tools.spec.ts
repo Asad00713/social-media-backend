@@ -425,12 +425,20 @@ describe('selectable: a checkpoint pick', () => {
       'Call generate_images now with 2-3 items',
     );
     expect(ONE_PICTURE_REFUSAL).toContain(
-      "ONLY if the user's own words asked for exactly one picture",
+      'call generate_image again with standalone: true',
     );
-    // Exactly one asked for: the model says so with selectable: true.
+    // selectable alone is no way past it any more (live, Haiku used it to
+    // make one picture for every post)...
     expect(
       await tool({ ok: true, image: IMAGE }).t.handler(
         { prompt: 'cake', selectable: true },
+        running,
+      ),
+    ).toMatchObject({ refused: true });
+    // ...standalone is: exactly one asked for, still the user's pick.
+    expect(
+      await tool({ ok: true, image: IMAGE }).t.handler(
+        { prompt: 'cake', standalone: true },
         running,
       ),
     ).toMatchObject({ selectable: true, instruction: PICK_INSTRUCTION });
@@ -441,15 +449,42 @@ describe('selectable: a checkpoint pick', () => {
     }).t.handler({ items: [{ prompt: 'a' }] }, running);
     expect(batch).toMatchObject({ selectable: true });
 
-    // A turn with no plan of its own (the user moved on from an old task)
-    // gets an ordinary picture: one, not pickable, nothing refused.
-    const movedOn: ToolContext = { ...ctx, turn: { tainted: false } };
-    const cat = await tool({ ok: true, image: IMAGE }).t.handler(
-      { prompt: 'a cat' },
-      movedOn,
+    // The last reply left the task open and this turn drew no plan: a
+    // picture is still asked to be 2-3 options (the task may be carried on
+    // unticked)...
+    const open: ToolContext = {
+      ...ctx,
+      turn: { tainted: false, priorPlan: running.turn!.plan },
+    };
+    const first = tool({ ok: true, image: IMAGE });
+    expect(await first.t.handler({ prompt: 'a cat' }, open)).toMatchObject({
+      refused: true,
+    });
+    expect(first.generate).not.toHaveBeenCalled();
+    // ...and when the user moved on ("make an image of a cat"), standalone
+    // makes exactly one ordinary picture: not pickable, one image spent.
+    const cat = tool({ ok: true, image: IMAGE });
+    const made = await cat.t.handler(
+      { prompt: 'a cat', standalone: true },
+      open,
     );
-    expect(cat).toMatchObject({ kind: 'generated_image', ok: true });
-    expect(cat).not.toHaveProperty('selectable');
+    expect(made).toMatchObject({ kind: 'generated_image', ok: true });
+    expect(made).not.toHaveProperty('selectable');
+    expect(cat.generate).toHaveBeenCalledTimes(1);
+    // A batch in that turn is not made pickable by the old plan either.
+    const cats = await batchTool({
+      ok: true,
+      items: [{ index: 0, prompt: 'a', ok: true, image: IMAGE }],
+    }).t.handler({ items: [{ prompt: 'a' }] }, open);
+    expect(cats).not.toHaveProperty('selectable');
+
+    // No plan anywhere: an ordinary picture, nothing refused.
+    const plain = await tool({ ok: true, image: IMAGE }).t.handler(
+      { prompt: 'a cat' },
+      { ...ctx, turn: { tainted: false } },
+    );
+    expect(plain).toMatchObject({ kind: 'generated_image', ok: true });
+    expect(plain).not.toHaveProperty('selectable');
 
     // A finished plan is no task: a plain picture stays plain.
     const finished: ToolContext = {
