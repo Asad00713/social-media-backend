@@ -241,6 +241,7 @@ describe('every Maestro tool has a policy', () => {
     ['platform_requirements', 'read', 'R0'],
     ['view_media', 'read', 'R0'],
     ['export_file', 'read', 'R1'],
+    ['update_plan', 'read', 'R0'],
   ])('%s is %s / %s, declared inline, never tainting', (name, access, risk) => {
     const t = allTools().find((x) => x.name === name);
     expect(t).toBeDefined();

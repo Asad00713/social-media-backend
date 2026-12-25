@@ -55,6 +55,8 @@ export type GeneratedImageToolResult =
       prompt: string;
       /** A logo was asked for, but the brand kit has none. */
       logoMissing?: true;
+      /** A checkpoint: the chat offers "Use this" on the picture. */
+      selectable?: true;
     }
   | { kind: 'generated_image'; ok: false; message: string; prompt: string };
 
@@ -79,7 +81,13 @@ export interface GeneratedImagesItem {
 
 /** What generate_images returns; stored for reload. */
 export type GeneratedImagesToolResult =
-  | { kind: 'generated_images'; ok: true; items: GeneratedImagesItem[] }
+  | {
+      kind: 'generated_images';
+      ok: true;
+      items: GeneratedImagesItem[];
+      /** A checkpoint: the chat offers "Use this" on each picture. */
+      selectable?: true;
+    }
   | {
       kind: 'generated_images';
       ok: false;
@@ -162,6 +170,18 @@ const IMAGE_ITEM_SHAPE = {
     .describe('Branded only: put the brand kit logo on it.'),
 };
 
+const SELECTABLE = z
+  .boolean()
+  .optional()
+  .describe(
+    'True at a CHECKPOINT, when the user should choose the picture before you go on (e.g. a long task like "make me an Instagram post"): the chat shows a "Use this" button on each picture, and their pick comes back as their next message. Then end your turn and wait; never pick for them. Omit when they just asked for a picture.',
+  );
+
+/** True when the model asked for a pickable result. */
+function selectableArg(args: Record<string, unknown>): boolean {
+  return args.selectable === true;
+}
+
 const PURPOSE = z
   .string()
   .max(100)
@@ -237,6 +257,7 @@ export function createImageGenerationTools(
       inputSchema: {
         ...IMAGE_ITEM_SHAPE,
         purpose: PURPOSE,
+        selectable: SELECTABLE,
       },
       policy: POLICY,
       handler: async (args, ctx): Promise<GeneratedImageToolResult> => {
@@ -264,6 +285,7 @@ export function createImageGenerationTools(
           image: pictureOf(result.image),
           prompt,
           ...(result.logoMissing ? { logoMissing: true as const } : {}),
+          ...(selectableArg(args) ? { selectable: true as const } : {}),
         };
       },
     },
@@ -287,6 +309,7 @@ export function createImageGenerationTools(
           .max(MAX_BATCH_IMAGES)
           .describe('One entry per image, in the order the user listed them.'),
         purpose: PURPOSE,
+        selectable: SELECTABLE,
       },
       policy: POLICY,
       handler: async (args, ctx): Promise<GeneratedImagesToolResult> => {
@@ -333,6 +356,7 @@ export function createImageGenerationTools(
             ...(item.message ? { message: item.message } : {}),
             ...(item.logoMissing ? { logoMissing: true as const } : {}),
           })),
+          ...(selectableArg(args) ? { selectable: true as const } : {}),
         };
       },
     },
