@@ -43,6 +43,20 @@ import { MaestroCollabServices } from '../tools/post-collab.shared';
 import { MaestroComposeDeps } from '../tools/compose.deps';
 import { postResultOf, type MaestroPostResult } from './post-results';
 import {
+  maestroPlanOf,
+  planChecklistText,
+  planHistoryNote,
+  storedPlanOf,
+  type MaestroPlan,
+} from './maestro-plan';
+import {
+  generatedImagesHistoryNote,
+  generatedImagesOf,
+  withGeneratedImagePicks,
+  type KnownGeneratedImage,
+} from './generated-image-picks';
+import { flushEnd, storedToolTextOffsets } from './tool-text-offsets';
+import {
   generatedImageBatchOf,
   generatedImageOf,
   type MaestroGeneratedImage,
@@ -197,10 +211,23 @@ export function withoutCadenceJudgement(suggestion: string): string {
 /** SSE events the controller writes to the client. */
 export type MaestroSseEvent =
   | { event: 'thinking'; data: { text: string } }
-  | { event: 'tool_executing'; data: { tool: string; input: unknown } }
+  | {
+      event: 'tool_executing';
+      data: {
+        /** The tool call's id (the model's tool_use id); tool_result repeats it. */
+        id: string;
+        tool: string;
+        input: unknown;
+        /**
+         * Characters of reply text sent in `message_stream` before this call
+         * started — where the call sits in the text (see tool-text-offsets.ts).
+         */
+        textOffset: number;
+      };
+    }
   | {
       event: 'tool_result';
-      data: { tool: string; output: unknown; isError: boolean };
+      data: { id: string; tool: string; output: unknown; isError: boolean };
     }
   | { event: 'message_stream'; data: { token: string } }
   /**
@@ -334,6 +361,19 @@ function withGenerated(
 /** A bridge reply's text with the turn's chart summaries after it. */
 function withChartLines(text: string, charts: string[]): string {
   return [text, ...charts].filter(Boolean).join('\n\n');
+}
+
+/**
+ * A bridge reply's text with the turn's plan after it, as a short text
+ * checklist: once per reply, the last snapshot (each update_plan call sends
+ * the whole plan, so the last one is where the turn left it).
+ */
+export function withPlanChecklist(
+  text: string,
+  plan: MaestroPlan | null,
+): string {
+  if (!plan) return text;
+  return [text, planChecklistText(plan)].filter(Boolean).join('\n\n');
 }
 
 /**
@@ -638,6 +678,8 @@ export class MaestroService {
     const generatedMedia: HeadlessMediaItem[] = [];
     // A chart cannot be drawn on a chat bridge: its summary is sent as text.
     const chartLines: string[] = [];
+    // Nor can the plan card: its last snapshot goes out as a text checklist.
+    let plan: MaestroPlan | null = null;
     for await (const ev of this.streamMessage(
       {
         conversationId: params.conversationId,
@@ -684,6 +726,11 @@ export class MaestroService {
           chartLines.push(chartSummaryText(chart));
           continue;
         }
+        const snapshot = maestroPlanOf(ev.data.tool, data);
+        if (snapshot) {
+          plan = snapshot;
+          continue;
+        }
         // A batch: every image that was made goes out, in order (the bridge's
         // own media cap sends the rest as links).
         const batch = generatedImageBatchOf(ev.data.tool, data);
@@ -714,8 +761,10 @@ export class MaestroService {
       } else if (ev.event === 'error') {
         return {
           text:
-            withChartLines((final || streamed).trim(), chartLines) ||
-            "Sorry — I hit an error and couldn't finish that.",
+            withPlanChecklist(
+              withChartLines((final || streamed).trim(), chartLines),
+              plan,
+            ) || "Sorry — I hit an error and couldn't finish that.",
           question,
           media: withGenerated(media, generatedMedia),
           // Never saved, so there is no message an approval could name.
@@ -724,7 +773,10 @@ export class MaestroService {
       }
     }
     return {
-      text: withChartLines((final || streamed).trim(), chartLines),
+      text: withPlanChecklist(
+        withChartLines((final || streamed).trim(), chartLines),
+        plan,
+      ),
       question,
       media: withGenerated(media, generatedMedia),
       ...(confirm ? { confirm: { ...confirm, messageId } } : {}),
@@ -1100,14 +1152,20 @@ export class MaestroService {
     }
 
     const tool = outcome.tool ?? 'action';
-    yield { event: 'tool_executing', data: { tool, input: {} } };
+    // No model ran, so there is no tool_use id: the call is named after the
+    // card it answers, and nothing was written before it.
+    const callId = `approval:${tool}`;
+    yield {
+      event: 'tool_executing',
+      data: { id: callId, tool, input: {}, textOffset: 0 },
+    };
     const output = [
       { type: 'text', text: JSON.stringify(outcome.result ?? {}) },
     ];
     const failed = isFailedToolResult(outcome.result);
     yield {
       event: 'tool_result',
-      data: { tool, output, isError: failed },
+      data: { id: callId, tool, output, isError: failed },
     };
 
     const text = failed
@@ -1338,6 +1396,14 @@ export class MaestroService {
       conversationId,
       HISTORY_LIMIT,
     );
+    // Pictures the recent replies made, so a message that picks one ("Use
+    // this image: <url>") can be told which Library item it is (see
+    // generated-image-picks.ts). Every reply in the window counts — a picture
+    // with no text beside it too, though such a reply is not replayed — and
+    // order does not matter: a message can only name a picture made before it.
+    const knownImages: KnownGeneratedImage[] = recent
+      .filter((m) => m.role === 'assistant')
+      .flatMap((m) => generatedImagesOf(m.metadata));
     const history: ConversationTurn[] = recent
       .filter((m) => {
         if (m.role !== 'user' && m.role !== 'assistant') return false;
@@ -1346,6 +1412,9 @@ export class MaestroService {
         if (m.role === 'assistant' && injectedMessagesOf(m.metadata).length) {
           return true;
         }
+        // A checkpoint reply may be cards only (a plan and a picture grid):
+        // its plan note is what a later turn resumes from.
+        if (m.role === 'assistant' && storedPlanOf(m.metadata)) return true;
         // Keep an image/file-only user turn (empty text) so its attachment URLs
         // still reach later turns.
         const atts = (m.metadata as { maestroAttachments?: unknown[] } | null)
@@ -1355,6 +1424,9 @@ export class MaestroService {
       .slice(0, -1)
       .map((m) => {
         let content = (m.content ?? '').trim();
+        if (m.role === 'user') {
+          content = withGeneratedImagePicks(content, knownImages);
+        }
         // Surface a past message's attachment URLs in the replayed transcript so
         // the agent can still FORWARD them on a LATER turn — e.g. after a
         // confirm card, which runs as a fresh turn where the original file is no
@@ -1414,6 +1486,20 @@ export class MaestroService {
             .join('; ');
           if (list) {
             const note = `[Files made above (URLs for tool use only, do not paste in replies): ${list}]`;
+            content = content ? `${content}\n${note}` : note;
+          }
+        }
+        if (m.role === 'assistant') {
+          const images = generatedImagesOf(m.metadata);
+          if (images.length) {
+            const note = generatedImagesHistoryNote(images);
+            content = content ? `${content}\n${note}` : note;
+          }
+          // The plan as this reply left it, so a later turn can resume the
+          // task after a checkpoint rather than start it over.
+          const plan = storedPlanOf(m.metadata);
+          if (plan) {
+            const note = planHistoryNote(plan);
             content = content ? `${content}\n${note}` : note;
           }
         }
@@ -1493,7 +1579,8 @@ export class MaestroService {
       ctx,
       systemPrompt,
       history,
-      userMessage: message,
+      // A pick of a picture Maestro made names its Library item for the model.
+      userMessage: withGeneratedImagePicks(message, knownImages),
       attachments,
       tools: this.buildTools({
         confirmBeforeSend,
@@ -1555,6 +1642,14 @@ export class MaestroService {
     // the chart survive a reload (see maestro-artifacts.ts).
     const maestroFiles: MaestroFile[] = [];
     const maestroCharts: MaestroChart[] = [];
+    // The last update_plan snapshot of the turn: every call sends the whole
+    // plan, so the last one is the plan as the turn left it.
+    let maestroPlan: MaestroPlan | null = null;
+    // Every tool call of the turn, in order, by the id the live events carry,
+    // and how far into the reply text each one started (characters streamed
+    // so far; mapped onto the stored text at save, see tool-text-offsets.ts).
+    const maestroToolCalls: { id: string; tool: string; isError?: true }[] = [];
+    const liveToolTextOffsets: Record<string, number> = {};
     // Where this turn sent the user, if anywhere. Unlike refs this does NOT
     // accumulate: two navigations in one turn leave the user at the second,
     // so recording the first would point the record at a page they passed
@@ -1742,21 +1837,56 @@ export class MaestroService {
             partialText = markerIdx === -1 ? raw : raw.slice(0, markerIdx);
             break;
           }
-          case 'tool_call':
+          case 'tool_call': {
+            // Send the text held back for a possible follow-ups marker, so
+            // the call's offset is exactly the text on screen before it.
+            if (markerIdx === -1) {
+              const end = flushEnd(raw, emittedLen, FOLLOWUPS_MARKER);
+              if (end > emittedLen) {
+                yield {
+                  event: 'message_stream',
+                  data: { token: raw.slice(emittedLen, end) },
+                };
+                emittedLen = end;
+              }
+            }
+            liveToolTextOffsets[ev.id] = emittedLen;
+            maestroToolCalls.push({ id: ev.id, tool: ev.name });
             yield {
               event: 'tool_executing',
-              data: { tool: ev.name, input: ev.input },
+              data: {
+                id: ev.id,
+                tool: ev.name,
+                input: ev.input,
+                textOffset: emittedLen,
+              },
             };
             break;
+          }
           case 'tool_result': {
             const data = this.parseToolPayload(ev.output);
+            // Stored cards name the call that drew them, so a reload can put
+            // each one where it happened in the text.
+            const toolCallId = ev.id ? { toolCallId: ev.id } : {};
+            if (ev.isError) {
+              const call = maestroToolCalls.find((c) => c.id === ev.id);
+              if (call) call.isError = true;
+            }
             // Outside the chain below: a post write is also a refs payload.
             const postResult = postResultOf(ev.name, data);
-            if (postResult) maestroPostResults.push(postResult);
+            if (postResult) {
+              maestroPostResults.push({ ...postResult, ...toolCallId });
+            }
             const generated = generatedImageOf(ev.name, data);
-            if (generated) maestroGeneratedImages.push(generated);
+            if (generated) {
+              maestroGeneratedImages.push({ ...generated, ...toolCallId });
+            }
             const batch = generatedImageBatchOf(ev.name, data);
-            if (batch) maestroGeneratedImageBatches.push(batch);
+            if (batch) {
+              maestroGeneratedImageBatches.push({ ...batch, ...toolCallId });
+            }
+            const plan = maestroPlanOf(ev.name, data);
+            if (plan) maestroPlan = plan;
             const file = maestroFileOf(ev.name, data);
             if (file) maestroFiles.push(file);
             const chart = maestroChartOf(ev.name, data);
@@ -1827,7 +1957,12 @@ export class MaestroService {
             }
             yield {
               event: 'tool_result',
-              data: { tool: ev.name, output: ev.output, isError: ev.isError },
+              data: {
+                id: ev.id,
+                tool: ev.name,
+                output: ev.output,
+                isError: ev.isError,
+              },
             };
             break;
           }
@@ -1882,9 +2017,9 @@ export class MaestroService {
         };
       }
 
-      const displayText = (
-        markerIdx === -1 ? raw : raw.slice(0, markerIdx)
-      ).trim();
+      const shownText = markerIdx === -1 ? raw : raw.slice(0, markerIdx);
+      const displayText = shownText.trim();
+      const hasToolCalls = maestroToolCalls.length > 0;
       const followups =
         markerIdx === -1
           ? []
@@ -1917,7 +2052,9 @@ export class MaestroService {
         hasGeneratedImages ||
         hasArtifacts ||
         maestroNavigated ||
-        hasInjected
+        hasInjected ||
+        maestroPlan ||
+        hasToolCalls
           ? {
               ...(maestroMedia ? { maestroMedia } : {}),
               ...(maestroQuestion ? { maestroQuestion } : {}),
@@ -1944,6 +2081,19 @@ export class MaestroService {
               // What the user added mid-turn: on reload it shows where the
               // model picked it up, and later turns replay it (history).
               ...(hasInjected ? { maestroInjectedMessages } : {}),
+              // The checklist as the turn left it; later turns replay it.
+              ...(maestroPlan ? { maestroPlan } : {}),
+              // Where each call sat in the text, so a reload interleaves
+              // text, tools and cards as they happened live.
+              ...(hasToolCalls
+                ? {
+                    maestroToolCalls,
+                    maestroToolTextOffsets: storedToolTextOffsets(
+                      liveToolTextOffsets,
+                      shownText,
+                    ),
+                  }
+                : {}),
             }
           : undefined;
 
@@ -1960,6 +2110,8 @@ export class MaestroService {
         hasPostResults ||
         hasGeneratedImages ||
         hasArtifacts ||
+        // A checkpoint may end on the plan card alone.
+        maestroPlan ||
         // The user's own words must survive even a reply with nothing else.
         hasInjected
       ) {

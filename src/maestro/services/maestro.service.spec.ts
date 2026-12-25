@@ -458,6 +458,8 @@ describe('MaestroService.streamMessage', () => {
       expect(events.find((e) => e.event === 'tool_executing')?.data).toEqual({
         tool: 'send_slack_message',
         input: {},
+        // Nothing was written before the call.
+        textOffset: 0,
       });
     });
 
@@ -2570,5 +2572,419 @@ describe('MaestroService.streamMessage — mid-turn message queue', () => {
     const reply = h.runInputs[0].history?.find((t) => t.role === 'assistant');
     expect(reply?.content).toContain('"make it blue"');
     expect(reply?.content).toContain('Here it is, in blue.');
+  });
+});
+
+describe('MaestroService — plans, checkpoints and tool placement', () => {
+  /** The metadata the turn's row was finished with. */
+  function savedMeta<T>(h: Harness): T | undefined {
+    const calls = h.updateMessage.mock.calls.filter((c) => c[0] === TURN_ID);
+    const last = calls[calls.length - 1];
+    return (last?.[1] as { metadata?: T } | undefined)?.metadata;
+  }
+  function savedContent(h: Harness): string | null | undefined {
+    const calls = h.updateMessage.mock.calls.filter((c) => c[0] === TURN_ID);
+    return (calls[calls.length - 1]?.[1] as { content?: string | null })
+      ?.content;
+  }
+
+  const call = (id: string, name: string) =>
+    ({ type: 'tool_call', id, name, input: {} }) as AgentEvent;
+  const result = (id: string, name: string, payload: unknown) =>
+    ({
+      type: 'tool_result',
+      id,
+      name,
+      output: [{ type: 'text', text: JSON.stringify(payload) }],
+      isError: false,
+    }) as AgentEvent;
+
+  const plan = (status: string) => ({
+    kind: 'plan',
+    ok: true,
+    plan: {
+      title: 'Instagram post',
+      steps: [
+        { id: 'needs', label: 'Check the rules', status: 'done' },
+        { id: 'image', label: 'Pick an image', status },
+      ],
+    },
+  });
+
+  describe('maestroToolTextOffsets / tool_executing.textOffset', () => {
+    /**
+     * The same reply as each runtime streams it. Messages API: per round,
+     * its text, then each call followed by its result. Agent SDK: the
+     * round's text, then every tool_use of the assistant message, then the
+     * results (user message). Both name calls by the model's tool_use id.
+     */
+    const PRE = '\n  Let me check the rules. ';
+    const MID = 'Here are two options.';
+    const END = ' Pick one.\n__FOLLOWUPS__ a | b';
+    const r1 = plan('active');
+    const r2 = { kind: 'media', items: [{ id: 'x' }], selectable: true };
+    const shapes: Record<string, AgentEvent[]> = {
+      'messages-api': [
+        ...textDeltas(...chunked(PRE, 4)),
+        call('toolu_A', 'update_plan'),
+        result('toolu_A', 'update_plan', r1),
+        call('toolu_B', 'search_media'),
+        result('toolu_B', 'search_media', r2),
+        ...textDeltas(...chunked(MID, 5)),
+        call('toolu_C', 'update_plan'),
+        result('toolu_C', 'update_plan', plan('blocked')),
+        ...textDeltas(...chunked(END, 3)),
+        DONE_EVENT,
+      ],
+      'claude-agent-sdk': [
+        ...textDeltas(...chunked(PRE, 7)),
+        call('toolu_A', 'update_plan'),
+        call('toolu_B', 'search_media'),
+        result('toolu_A', 'update_plan', r1),
+        result('toolu_B', 'search_media', r2),
+        ...textDeltas(MID),
+        call('toolu_C', 'update_plan'),
+        result('toolu_C', 'update_plan', plan('blocked')),
+        ...textDeltas(END),
+        DONE_EVENT,
+      ],
+    };
+
+    it.each(Object.keys(shapes))(
+      '%s: the live offset is the text streamed before the call',
+      async (shape) => {
+        const h = makeHarness(shapes[shape]);
+        const events = await run(h);
+        const seen: Record<string, number> = {};
+        let streamed = '';
+        for (const ev of events) {
+          if (ev.event === 'message_stream')
+            streamed += ev.data.token as string;
+          if (ev.event === 'tool_executing') {
+            // Exactly what the client holds at that moment.
+            expect(ev.data.textOffset).toBe(streamed.length);
+            seen[ev.data.id as string] = ev.data.textOffset as number;
+          }
+        }
+        expect(seen).toEqual({
+          toolu_A: PRE.length,
+          toolu_B: PRE.length,
+          toolu_C: PRE.length + MID.length,
+        });
+        // tool_result carries the same id as the call it answers.
+        const resultIds = events
+          .filter((e) => e.event === 'tool_result')
+          .map((e) => e.data.id);
+        expect(resultIds.sort()).toEqual(['toolu_A', 'toolu_B', 'toolu_C']);
+      },
+    );
+
+    it.each(Object.keys(shapes))(
+      '%s: stored offsets index the stored (trimmed) text',
+      async (shape) => {
+        const h = makeHarness(shapes[shape]);
+        await run(h);
+        const content = savedContent(h)!;
+        const meta = savedMeta<{
+          maestroToolTextOffsets: Record<string, number>;
+          maestroToolCalls: { id: string; tool: string }[];
+        }>(h)!;
+        expect(content).toBe(`${PRE}${MID} Pick one.`.trim());
+        const at = meta.maestroToolTextOffsets;
+        expect(content.slice(0, at.toolu_A)).toBe('Let me check the rules. ');
+        expect(at.toolu_B).toBe(at.toolu_A);
+        expect(content.slice(at.toolu_A, at.toolu_C)).toBe(MID);
+        expect(content.slice(at.toolu_C)).toBe(' Pick one.');
+        // The ordered call list uses the same ids.
+        expect(meta.maestroToolCalls.map((c) => c.id).sort()).toEqual([
+          'toolu_A',
+          'toolu_B',
+          'toolu_C',
+        ]);
+        expect(Object.keys(at).sort()).toEqual(
+          meta.maestroToolCalls.map((c) => c.id).sort(),
+        );
+      },
+    );
+
+    it('sends held-back text before the call, and the streamed text still adds up', async () => {
+      // "Done." is under the marker length: without the flush it would still
+      // be held back when the call starts, and the offset would be 0.
+      const h = makeHarness([
+        ...textDeltas('Done.'),
+        call('t1', 'update_plan'),
+        result('t1', 'update_plan', plan('done')),
+        ...textDeltas(' Next.'),
+        DONE_EVENT,
+      ]);
+      const events = await run(h);
+      const executing = events.find((e) => e.event === 'tool_executing');
+      expect(executing?.data.textOffset).toBe('Done.'.length);
+      expect(streamedText(events)).toBe('Done. Next.');
+      expect(
+        savedMeta<{ maestroToolTextOffsets: Record<string, number> }>(h)
+          ?.maestroToolTextOffsets,
+      ).toEqual({ t1: 5 });
+    });
+
+    it('a failed call is marked in the stored list', async () => {
+      const h = makeHarness([
+        call('t1', 'list_posts'),
+        {
+          type: 'tool_result',
+          id: 't1',
+          name: 'list_posts',
+          output: [{ type: 'text', text: 'boom' }],
+          isError: true,
+        } as AgentEvent,
+        ...textDeltas('That failed.'),
+        DONE_EVENT,
+      ]);
+      await run(h);
+      expect(
+        savedMeta<{ maestroToolCalls: unknown[] }>(h)?.maestroToolCalls,
+      ).toEqual([{ id: 't1', tool: 'list_posts', isError: true }]);
+    });
+
+    it('a turn with no tool calls stores no offsets', async () => {
+      const h = makeHarness([...textDeltas('Hi there.'), DONE_EVENT]);
+      await run(h);
+      expect(savedMeta(h)).not.toHaveProperty('maestroToolTextOffsets');
+    });
+
+    it('stored cards name the call that drew them', async () => {
+      const image = {
+        url: 'https://cdn.example.com/a.png',
+        width: 1,
+        height: 1,
+        libraryItemId: 'lib-1',
+        model: 'm',
+        aspect: 'square',
+      };
+      const h = makeHarness([
+        call('g1', 'generate_image'),
+        result('g1', 'generate_image', {
+          kind: 'generated_image',
+          ok: true,
+          image,
+          prompt: 'p',
+          selectable: true,
+        }),
+        call('g2', 'generate_images'),
+        result('g2', 'generate_images', {
+          kind: 'generated_images',
+          ok: true,
+          selectable: true,
+          items: [{ index: 0, prompt: 'q', ok: true, image }],
+        }),
+        ...textDeltas('Pick one.'),
+        DONE_EVENT,
+      ]);
+      await run(h);
+      const meta = savedMeta<{
+        maestroGeneratedImages: Record<string, unknown>[];
+        maestroGeneratedImageBatches: Record<string, unknown>[];
+      }>(h)!;
+      expect(meta.maestroGeneratedImages).toEqual([
+        { prompt: 'p', ok: true, image, selectable: true, toolCallId: 'g1' },
+      ]);
+      expect(meta.maestroGeneratedImageBatches).toEqual([
+        {
+          items: [{ index: 0, prompt: 'q', ok: true, image }],
+          selectable: true,
+          toolCallId: 'g2',
+        },
+      ]);
+    });
+  });
+
+  describe('maestroPlan', () => {
+    it('stores the LAST valid snapshot of the turn', async () => {
+      const h = makeHarness([
+        call('p1', 'update_plan'),
+        result('p1', 'update_plan', plan('active')),
+        call('p2', 'update_plan'),
+        result('p2', 'update_plan', plan('blocked')),
+        // A refused call does not replace the plan.
+        call('p3', 'update_plan'),
+        result('p3', 'update_plan', { kind: 'plan', ok: false, message: 'x' }),
+        ...textDeltas('Which one?'),
+        DONE_EVENT,
+      ]);
+      await run(h);
+      expect(savedMeta<{ maestroPlan: unknown }>(h)?.maestroPlan).toEqual(
+        plan('blocked').plan,
+      );
+    });
+
+    it('a checkpoint that ends on the plan card alone is still saved', async () => {
+      const h = makeHarness([
+        call('p1', 'update_plan'),
+        result('p1', 'update_plan', plan('blocked')),
+        DONE_EVENT,
+      ]);
+      await run(h);
+      expect(h.deleteMessage).not.toHaveBeenCalled();
+      expect(savedMeta<{ maestroPlan: unknown }>(h)?.maestroPlan).toEqual(
+        plan('blocked').plan,
+      );
+    });
+
+    it('a later turn sees the plan to resume, even from a cards-only reply', async () => {
+      const h = makeHarness([...textDeltas('On it.'), DONE_EVENT], {
+        messages: [
+          {
+            role: 'user',
+            content: 'make me an Instagram post',
+            metadata: null,
+          },
+          {
+            role: 'assistant',
+            content: null,
+            metadata: { maestroPlan: plan('blocked').plan },
+          },
+          { role: 'user', content: 'current', metadata: null },
+        ],
+      });
+      await run(h);
+      const reply = h.runInputs[0].history?.find((t) => t.role === 'assistant');
+      expect(reply?.content).toContain('image "Pick an image" blocked');
+      expect(reply?.content).toContain('call update_plan with the whole plan');
+    });
+  });
+
+  describe('a pick of a generated picture', () => {
+    const image = (n: number) => ({
+      url: `https://cdn.example.com/gen-${n}.png`,
+      width: 1,
+      height: 1,
+      libraryItemId: `lib-${n}`,
+      model: 'm',
+      aspect: 'portrait',
+    });
+    const checkpoint = {
+      role: 'assistant',
+      content: 'Here are two. Pick one.',
+      metadata: {
+        maestroGeneratedImageBatches: [
+          {
+            selectable: true,
+            items: [
+              { index: 0, prompt: 'eid sale A', ok: true, image: image(1) },
+              { index: 1, prompt: 'eid sale B', ok: true, image: image(2) },
+            ],
+          },
+        ],
+      },
+    };
+
+    async function pick(message: string, before: unknown[]) {
+      const h = makeHarness([...textDeltas('Great pick.'), DONE_EVENT], {
+        messages: [
+          ...before,
+          { role: 'user', content: message, metadata: null },
+        ],
+      });
+      await collect(
+        h.service.streamMessage(
+          { conversationId: CONVERSATION_ID, userId: USER_ID, message },
+          new AbortController().signal,
+        ) as AsyncGenerator<unknown, void, unknown>,
+      );
+      return h;
+    }
+
+    it("tells the model which Library item the user's pick is", async () => {
+      const message = `Use this image in a post:\n1. ${image(2).url}`;
+      const h = await pick(message, [checkpoint]);
+      const input = h.runInputs[0] as unknown as { userMessage: string };
+      expect(input.userMessage.startsWith(message)).toBe(true);
+      expect(input.userMessage).toContain('libraryItemId lib-2');
+      expect(input.userMessage).not.toContain('lib-1');
+      // The user's own words are saved as typed, without the note.
+      const userRow = h.addMessage.mock.calls.find((c) => c[1] === 'user');
+      expect(userRow?.[2]).toBe(message);
+    });
+
+    it('an ordinary message gets no note', async () => {
+      const h = await pick('make it brighter', [checkpoint]);
+      const input = h.runInputs[0] as unknown as { userMessage: string };
+      expect(input.userMessage).toBe('make it brighter');
+    });
+
+    it('a past pick still names its item, and past pictures list their ids', async () => {
+      const h = await pick('now schedule it', [
+        checkpoint,
+        {
+          role: 'user',
+          content: `Use this image in a post:\n1. ${image(1).url}`,
+          metadata: null,
+        },
+      ]);
+      const history = h.runInputs[0].history ?? [];
+      const pastPick = history.find((t) => t.content.includes(image(1).url));
+      expect(pastPick?.content).toContain('libraryItemId lib-1');
+      const reply = history.find((t) => t.role === 'assistant');
+      expect(reply?.content).toContain(
+        '1. libraryItemId lib-1 ("eid sale A"); 2. libraryItemId lib-2 ("eid sale B")',
+      );
+    });
+  });
+
+  describe('the bridges', () => {
+    function scripted(
+      h: Harness,
+      events: Array<{ event: string; data: Record<string, unknown> }>,
+    ) {
+      jest
+        .spyOn(h.service, 'streamMessage')
+        // eslint-disable-next-line @typescript-eslint/require-await -- scripted events, nothing to await
+        .mockImplementation(async function* () {
+          for (const ev of events) yield ev as never;
+        } as never);
+    }
+    const planResult = (status: string) => ({
+      event: 'tool_result',
+      data: {
+        id: 'x',
+        tool: 'update_plan',
+        output: [{ type: 'text', text: JSON.stringify(plan(status)) }],
+        isError: false,
+      },
+    });
+
+    it('append the LAST plan once, as a text checklist', async () => {
+      const h = makeHarness([DONE_EVENT]);
+      scripted(h, [
+        planResult('active'),
+        planResult('blocked'),
+        {
+          event: 'message_complete',
+          data: { content: 'Which one?', messageId: 'm' },
+        },
+      ]);
+      const out = await h.service.runHeadlessTurn({
+        conversationId: CONVERSATION_ID,
+        userId: USER_ID,
+        message: 'make me an Instagram post',
+      });
+      expect(out.text).toBe(
+        'Which one?\n\nInstagram post\n✓ Check the rules\n→ Pick an image',
+      );
+      expect(out.text.match(/Instagram post/g)).toHaveLength(1);
+    });
+
+    it('send no checklist when there was no plan', async () => {
+      const h = makeHarness([DONE_EVENT]);
+      scripted(h, [
+        { event: 'message_complete', data: { content: 'Hi.', messageId: 'm' } },
+      ]);
+      const out = await h.service.runHeadlessTurn({
+        conversationId: CONVERSATION_ID,
+        userId: USER_ID,
+        message: 'hi',
+      });
+      expect(out.text).toBe('Hi.');
+    });
   });
 });
