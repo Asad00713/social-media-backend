@@ -54,7 +54,8 @@ const IS_IN_GROUP: SQL = sql`
  * it when they do so while it is.
  */
 const isComing = (now: Date): SQL => sql`
-  NOT ${HAS_NEXT} AND NOT ${HAS_ANSWERED} AND NOT ${HAS_STOPPED}
+  w.stopped_at IS NULL
+  AND NOT ${HAS_NEXT} AND NOT ${HAS_ANSWERED} AND NOT ${HAS_STOPPED}
   AND (${IS_IN_GROUP} OR ${DUE_AT} > ${now.toISOString()}::timestamptz)`;
 
 /** For a WHERE on `campaigns c`: someone can still get a follow-up. */
@@ -77,7 +78,7 @@ export async function addDueFollowUps(db: DbType, now: Date): Promise<number> {
                r.phone_e164, r.name, r.send_order
           FROM ${PAIRS}
           JOIN campaigns c ON c.id = n.campaign_id AND c.status = 'active'
-         WHERE n.position > 1 AND ${DUE_AT} <= ${now.toISOString()}::timestamptz
+         WHERE n.position > 1 AND w.stopped_at IS NULL AND ${DUE_AT} <= ${now.toISOString()}::timestamptz
            AND ${IS_IN_GROUP}
            AND NOT ${HAS_NEXT} AND NOT ${HAS_ANSWERED} AND NOT ${HAS_STOPPED}
         ON CONFLICT DO NOTHING
@@ -144,6 +145,23 @@ export async function loadComing(
     coming.set(Number(r.position), c);
   }
   return coming;
+}
+
+/** When the next person's turn comes, by campaign; past = with the next sweep. */
+export async function loadNextTurns(
+  db: Db,
+  campaignIds: string[],
+  now: Date,
+): Promise<Map<string, Date>> {
+  if (campaignIds.length === 0) return new Map();
+  const res = await db.execute<{ id: string; at: Date | string }>(sql`
+    SELECT n.campaign_id AS id, min(${DUE_AT}) AS at
+      FROM ${PAIRS}
+     WHERE n.campaign_id IN
+           (SELECT jsonb_array_elements_text(${JSON.stringify(campaignIds)}::jsonb)::uuid)
+       AND ${isComing(now)}
+     GROUP BY 1`);
+  return new Map(res.rows.map((r) => [r.id, new Date(r.at)]));
 }
 
 export interface FollowUpPeople {

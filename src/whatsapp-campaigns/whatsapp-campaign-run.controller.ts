@@ -26,6 +26,7 @@ import { CampaignApprovalService } from './campaign-approval.service';
 import { CampaignLifecycleService } from './campaign-lifecycle.service';
 import { CampaignOffersService } from './campaign-offers.service';
 import { CampaignReadyService } from './campaign-ready.service';
+import { CampaignTimesService } from './campaign-times.service';
 import { CampaignReportService } from './campaign-report.service';
 import { toMessageRules } from './dto/message.dto';
 import {
@@ -34,7 +35,9 @@ import {
   ChangeRestDto,
   LaunchDto,
   ResultsCsvQueryDto,
+  PartQueryDto,
   ResultsQueryDto,
+  SetTimeRulesDto,
   ResumeDto,
   SendBackDto,
   SetOffersDto,
@@ -45,6 +48,7 @@ import type {
   CampaignReadyDto,
   CampaignReportDto,
   CampaignResultsDto,
+  CampaignTimesDto,
   ChatOffersDto,
   WhatsAppCampaignDto,
 } from './types/campaign-api.types';
@@ -77,6 +81,7 @@ export class WhatsAppCampaignRunController {
     private readonly readiness: CampaignReadyService,
     private readonly reports: CampaignReportService,
     private readonly offers: CampaignOffersService,
+    private readonly repeats: CampaignTimesService,
   ) {}
 
   /** Whether this person still wants offers, and replies that may say no. */
@@ -231,6 +236,7 @@ export class WhatsAppCampaignRunController {
     @Body() dto: ChangeRestDto,
   ): Promise<WhatsAppCampaignDto> {
     await this.lifecycle.changeRest(workspaceId, user.userId, id, {
+      messageId: dto.messageId,
       templateId: dto.templateId,
       rules: toMessageRules(dto.rules),
     });
@@ -303,8 +309,60 @@ export class WhatsAppCampaignRunController {
   report(
     @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
     @Param('id', ParseUUIDPipe) id: string,
+    @Query() query: PartQueryDto,
   ): Promise<CampaignReportDto> {
-    return this.reports.report(workspaceId, id);
+    return this.reports.report(workspaceId, id, query.runId);
+  }
+
+  /** Every time of a repeating campaign, gone and to come. */
+  @Get(':id/times')
+  @RequireCapability('posts:view')
+  times(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+  ): Promise<CampaignTimesDto> {
+    return this.repeats.list(workspaceId, id);
+  }
+
+  @Post(':id/times/:runId/skip')
+  @HttpCode(200)
+  @RequireCapability('campaigns:broadcast')
+  async skipTime(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('runId', ParseUUIDPipe) runId: string,
+    @CurrentUser() user: AuthUser,
+  ): Promise<CampaignTimesDto> {
+    await this.repeats.skip(workspaceId, user.userId, id, runId);
+    return this.repeats.list(workspaceId, id);
+  }
+
+  @Post(':id/times/:runId/restore')
+  @HttpCode(200)
+  @RequireCapability('campaigns:broadcast')
+  async restoreTime(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('runId', ParseUUIDPipe) runId: string,
+    @CurrentUser() user: AuthUser,
+  ): Promise<CampaignTimesDto> {
+    await this.repeats.restore(workspaceId, user.userId, id, runId);
+    return this.repeats.list(workspaceId, id);
+  }
+
+  /** "Change the special": its blanks and its picture, not the template. */
+  @Put(':id/times/:runId/message')
+  @RequireCapability('campaigns:broadcast')
+  async setTimeRules(
+    @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('runId', ParseUUIDPipe) runId: string,
+    @CurrentUser() user: AuthUser,
+    @Body() dto: SetTimeRulesDto,
+  ): Promise<CampaignTimesDto> {
+    const rules = dto.rules && toMessageRules(dto.rules);
+    await this.repeats.setRules(workspaceId, user.userId, id, runId, rules);
+    return this.repeats.list(workspaceId, id);
   }
 
   @Get(':id/results')
@@ -328,8 +386,7 @@ export class WhatsAppCampaignRunController {
     const { fileName, body } = await this.reports.resultsCsv(
       workspaceId,
       id,
-      query.tab,
-      query.q,
+      query,
     );
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);

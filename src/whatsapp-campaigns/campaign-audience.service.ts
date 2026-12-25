@@ -20,6 +20,7 @@ import { toCsv } from '../inbox/contacts/lib/contacts-csv';
 import type { MessagingHealthDto } from '../inbox/whatsapp-new-message/new-message.types';
 import { WhatsAppNewMessageService } from '../inbox/whatsapp-new-message/whatsapp-new-message.service';
 import {
+  addDays,
   loadWorkspaceTimezone,
   localDateOf,
 } from '../planner/lib/workspace-time';
@@ -43,8 +44,10 @@ import {
   touch,
   type Editor,
   type LoadedCampaign,
+  type LoadedMessage,
 } from './campaign.repository';
 import {
+  isUsNumber,
   sortAudience,
   type AudiencePerson,
   type LeftOutReason,
@@ -52,6 +55,11 @@ import {
 } from './lib/audience';
 import { openStart, planDays } from './lib/day-plan';
 import { costOf } from './lib/rate-card';
+import {
+  firstRepeatTime,
+  repeatTimes,
+  type RepeatTime,
+} from './lib/repeat-times';
 import { offerEndOf } from './lib/value-rules';
 import type {
   CampaignPeopleDto,
@@ -154,6 +162,9 @@ const optInTokenOf = (
 
 export interface LoadedAudience extends LoadedCampaign {
   category: 'MARKETING' | 'UTILITY';
+  /** In order, the first one first. */
+  messages: LoadedMessage[];
+  /** The first message's. */
   template: WhatsAppMessageTemplate | null;
   messageId: string | null;
   rules: MessageRules;
@@ -250,7 +261,7 @@ export class CampaignAudienceService {
     id: string,
     now: Date = new Date(),
   ): Promise<CampaignSummaryDto> {
-    const { loaded, lists, zone } = await this.guarded(
+    const { loaded, lists, zone, times } = await this.guarded(
       'summary',
       workspaceId,
       async () => {
@@ -259,13 +270,15 @@ export class CampaignAudienceService {
           loadLists(this.db, workspaceId, id),
           loadWorkspaceTimezone(this.db, workspaceId),
         ]);
-        return { loaded, lists, zone };
+        const times = await timesToCome(this.db, loaded, zone, now);
+        return { loaded, lists, zone, times };
       },
     );
-    const { wa, audience } = loaded;
+    const { wa, audience, messages } = loaded;
     const people = audience.getting.length;
     const isLater = wa.sendMode === 'later' && wa.startAt !== null;
-    const asked = isLater && wa.startAt! > now ? wa.startAt! : now;
+    const asked =
+      times?.[0]?.at ?? (isLater && wa.startAt! > now ? wa.startAt! : now);
     const startAt = openStart(asked, zone, wa.quietHours);
 
     const health = await this.health(workspaceId, wa.channelId);
@@ -280,21 +293,30 @@ export class CampaignAudienceService {
         startAt,
         perDay: limit?.perDay ?? null,
         timeZone: zone,
+        turn: wa.sendMode === 'repeat' ? 0 : 1,
       }),
     );
+    const costs = costsOf(loaded, localDateOf(startAt, zone));
+    const usd = costs.reduce((sum, m) => sum + (m.cost?.usd ?? 0), 0);
 
     return {
       lists,
       audience: audience.summary,
       optInToken: optInTokenOf(wa.channelId, noOptInKeys(audience)),
-      cost:
+      cost: costs[0]?.cost ?? null,
+      costUpTo:
         people === 0
           ? null
-          : costOf(
-              audience.getting.flatMap((p) => (p.phone ? [p.phone] : [])),
-              loaded.category,
-              localDateOf(startAt, zone),
-            ),
+          : Math.round(usd * (times?.length ?? 1) * 10_000) / 10_000,
+      messages: costs,
+      repeat: times && {
+        times: times.length,
+        endsOn: times[times.length - 1]?.date ?? null,
+        next: times.slice(0, 4).map((t) => ({
+          number: t.number,
+          at: openStart(t.at, zone, wa.quietHours).toISOString(),
+        })),
+      },
       quality: health?.quality.level ?? 'unknown',
       limit: { isKnown, perDay: limit?.perDay ?? null },
       sharesLimitWith: sharing.map(({ campaignId, name, people }) => ({
@@ -314,6 +336,10 @@ export class CampaignAudienceService {
               quietHours: wa.quietHours,
               ...use,
               offerEnd: offerEndOf(loaded.rules),
+              followUps: messages.slice(1).map(({ message: m }) => ({
+                gapDays: m.gapDays ?? 0,
+                offerEnd: offerEndOf(m.rules),
+              })),
             })
           : null,
     };
@@ -428,7 +454,8 @@ export class CampaignAudienceService {
     id: string,
   ): Promise<LoadedAudience> {
     const row = await loadCampaign(db, workspaceId, id);
-    const [first] = await loadMessages(db, id);
+    const messages = await loadMessages(db, id);
+    const [first] = messages;
     // Without a template yet, the stricter and dearer kind is assumed.
     const category =
       first?.template?.category === 'UTILITY' ? 'UTILITY' : 'MARKETING';
@@ -442,6 +469,7 @@ export class CampaignAudienceService {
     return {
       ...row,
       category,
+      messages,
       template: first?.template ?? null,
       messageId: first?.message.id ?? null,
       rules: first?.message.rules ?? { blanks: [] },
@@ -491,6 +519,52 @@ export class CampaignAudienceService {
   ): Promise<T> {
     return guardedDb(this.logger, `waCampaign.${what}`, workspaceId, fn);
   }
+}
+
+/** The times a repeat still has; null when it isn't one, or has no end yet. */
+async function timesToCome(
+  db: DbType,
+  { campaign, wa }: LoadedAudience,
+  timeZone: string,
+  now: Date,
+): Promise<RepeatTime[] | null> {
+  if (wa.sendMode !== 'repeat' || !wa.repeat) return null;
+  if (!wa.repeatFrom) {
+    const first = firstRepeatTime(wa.repeat, now, timeZone);
+    return first ? repeatTimes(wa.repeat, first.date, timeZone) : [];
+  }
+  const res = await db.execute<{ number: number }>(sql`
+    SELECT number FROM whatsapp_campaign_runs
+     WHERE campaign_id = ${campaign.id}::uuid
+       AND (started_at IS NOT NULL OR skipped_at IS NOT NULL)`);
+  const gone = new Set(res.rows.map((r) => Number(r.number)));
+  return repeatTimes(wa.repeat, wa.repeatFrom, timeZone).filter(
+    (t) => !gone.has(t.number),
+  );
+}
+
+/** What each message costs when everyone who can gets it. */
+function costsOf(
+  { messages, category, audience }: LoadedAudience,
+  startsOn: string,
+): CampaignSummaryDto['messages'] {
+  const phones = audience.getting.flatMap((p) => (p.phone ? [p.phone] : []));
+  let day = startsOn;
+  return messages.map(({ message, template }, i) => {
+    if (i > 0) day = addDays(day, message.gapDays ?? 0);
+    const own = template?.category === 'UTILITY' ? 'UTILITY' : 'MARKETING';
+    const kind = i === 0 ? category : own;
+    const getting =
+      i > 0 && kind === 'MARKETING'
+        ? phones.filter((p) => !isUsNumber(p))
+        : phones;
+    return {
+      id: message.id,
+      position: message.position,
+      people: getting.length,
+      cost: getting.length === 0 ? null : costOf(getting, kind, day),
+    };
+  });
 }
 
 async function removeSources(

@@ -165,6 +165,12 @@ export async function claimPeople(
                  WHEN p.id IS NULL THEN 'removed'
                  -- The old number may be someone else's.
                  WHEN p.phone_e164 IS DISTINCT FROM r.phone_e164 THEN 'number_changed'
+                 -- Held up until the next time of a repeat: that one is theirs.
+                 WHEN EXISTS (
+                   SELECT 1 FROM whatsapp_campaign_runs x
+                     JOIN whatsapp_campaign_runs y
+                       ON y.campaign_id = x.campaign_id AND y.started_at > x.started_at
+                    WHERE x.id = r.run_id) THEN 'next_time'
                  -- Someone is talking to them now.
                  WHEN ${i.isFollowUp} AND ${HAS_ANSWERED} THEN 'replied'
                  WHEN ${i.isMarketing} AND EXISTS (

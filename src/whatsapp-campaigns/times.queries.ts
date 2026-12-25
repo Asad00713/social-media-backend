@@ -8,6 +8,7 @@ import type {
   WhatsAppCampaign,
 } from '../drizzle/schema/whatsapp-campaigns.schema';
 import type { Tx } from './audience.queries';
+import { recordEvent } from './campaign-events';
 import { openStart } from './lib/day-plan';
 import { isTooLate, repeatTimes } from './lib/repeat-times';
 import type { MessageRules } from './types/message-rules';
@@ -50,7 +51,8 @@ export async function nextTime(
 
 /**
  * Makes sure the next time exists and answers with it. Times that passed while
- * nothing could go are written down as missed. The campaign must be locked.
+ * nothing could go are written down as missed; `missed` is the last of them.
+ * The campaign must be locked.
  */
 export async function planNextTime(
   tx: Tx,
@@ -60,25 +62,41 @@ export async function planNextTime(
   >,
   timeZone: string,
   now: Date,
-): Promise<ComingTime | null> {
-  const known = await nextTime(tx, wa.campaignId);
-  if (known || !wa.repeat || !wa.repeatFrom) return known;
+): Promise<{ next: ComingTime | null; missed: Date | null }> {
+  const { campaignId, repeat, repeatFrom } = wa;
+  let missed: Date | null = null;
+  const miss = async (at: Date) => {
+    missed = at;
+    await recordEvent(tx, campaignId, 'time_skipped', {
+      reason: 'missed',
+      at: at.toISOString(),
+    });
+  };
+  for (;;) {
+    const next = await nextTime(tx, campaignId);
+    if (!next) break;
+    if (!isTooLate(next.plannedAt, now, timeZone)) return { next, missed };
+    await skipTime(tx, next.id, 'missed', now);
+    await miss(next.plannedAt);
+  }
+  if (!repeat || !repeatFrom) return { next: null, missed };
   const res = await tx.execute<{ last: number }>(sql`
     SELECT coalesce(max(number), 0)::int AS last FROM whatsapp_campaign_runs
-     WHERE campaign_id = ${wa.campaignId}::uuid`);
+     WHERE campaign_id = ${campaignId}::uuid`);
   const last = Number(res.rows[0]?.last ?? 0);
-  for (const t of repeatTimes(wa.repeat, wa.repeatFrom, timeZone)) {
+  for (const t of repeatTimes(repeat, repeatFrom, timeZone)) {
     if (t.number <= last) continue;
     const plannedAt = openStart(t.at, timeZone, wa.quietHours);
     const isMissed = isTooLate(plannedAt, now, timeZone);
     await tx.execute(sql`
       INSERT INTO whatsapp_campaign_runs
         (campaign_id, number, planned_at, skipped_at, skip_reason)
-      VALUES (${wa.campaignId}::uuid, ${t.number}::int, ${plannedAt.toISOString()}::timestamptz,
+      VALUES (${campaignId}::uuid, ${t.number}::int, ${plannedAt.toISOString()}::timestamptz,
               ${isMissed ? now.toISOString() : null}::timestamptz, ${isMissed ? 'missed' : null})`);
-    if (!isMissed) return nextTime(tx, wa.campaignId);
+    if (!isMissed) return { next: await nextTime(tx, campaignId), missed };
+    await miss(plannedAt);
   }
-  return null;
+  return { next: null, missed };
 }
 
 export async function skipTime(

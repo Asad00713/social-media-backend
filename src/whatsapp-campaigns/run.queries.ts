@@ -85,9 +85,11 @@ export async function planWaiting(
   timeZone: string,
   now: Date,
 ): Promise<void> {
-  const res = await db.execute<{ n: number }>(sql`
-    SELECT count(*)::int AS n FROM whatsapp_campaign_recipients
-     WHERE campaign_id = ${campaign.id}::uuid AND state = 'waiting'`);
+  const res = await db.execute<{ n: number; is_follow_up: boolean | null }>(sql`
+    SELECT count(*)::int AS n, bool_and(m.position > 1) AS is_follow_up
+      FROM whatsapp_campaign_recipients r
+      JOIN whatsapp_campaign_messages m ON m.id = r.message_id
+     WHERE r.campaign_id = ${campaign.id}::uuid AND r.state = 'waiting'`);
   const people = Number(res.rows[0]?.n ?? 0);
   if (people === 0) return;
   const perDay = await perDayOf(db, wa.wabaId);
@@ -98,7 +100,7 @@ export async function planWaiting(
     startAt: now,
     perDay,
     timeZone,
-    turn: wa.sendMode === 'repeat' ? 0 : 1,
+    turn: wa.sendMode === 'repeat' ? 0 : res.rows[0]?.is_follow_up ? 2 : 1,
   });
   const isQuietOff = wa.quietOffUntil !== null && wa.quietOffUntil > now;
   const { days } = planDays({

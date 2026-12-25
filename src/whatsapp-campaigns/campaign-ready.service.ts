@@ -17,7 +17,8 @@ import { CampaignAccountService } from './campaign-account.service';
 import { CampaignAudienceService } from './campaign-audience.service';
 import { campaignError } from './campaign-errors';
 import { hhmm, isQuiet } from './lib/day-plan';
-import { readyProblems, templateStateOf } from './lib/readiness';
+import { whenOf } from './campaign.repository';
+import { readyMessages, readyProblems, templateStateOf } from './lib/readiness';
 import {
   messageIssues,
   resolveValues,
@@ -44,7 +45,7 @@ export class CampaignReadyService {
     now: Date = new Date(),
   ): Promise<CampaignReadyDto> {
     return this.guarded('ready', workspaceId, async () => {
-      const [{ campaign, wa, template, rules, audience }, timeZone, admins] =
+      const [{ campaign, wa, template, messages, audience }, timeZone, admins] =
         await Promise.all([
           this.audience.load(this.db, workspaceId, id),
           loadWorkspaceTimezone(this.db, workspaceId),
@@ -55,20 +56,20 @@ export class CampaignReadyService {
         problems: readyProblems(
           {
             channelId: wa.channelId,
-            template,
-            rules,
+            messages: readyMessages(messages),
             people,
             timeZone,
             // Once launched its time was fine: it may be past while Meta still
             // reads the message, and it goes out by itself after that.
             when:
               campaign.status === 'draft'
-                ? { sendMode: wa.sendMode, startAt: wa.startAt }
+                ? whenOf(wa, now, timeZone)
                 : undefined,
           },
           now,
         ),
         people,
+        // A follow-up in review only holds itself up.
         isInReview: templateStateOf(template) === 'review',
         isQuietNow: isQuiet(hhmm(zonedClock(now, timeZone)), wa.quietHours),
         payment: await this.payment(workspaceId, wa.channelId, wa.wabaId),
@@ -82,14 +83,20 @@ export class CampaignReadyService {
     workspaceId: string,
     userId: string,
     id: string,
-    i: { to: string; contactId?: string },
+    i: { to: string; contactId?: string; messageId?: string },
   ): Promise<{ messageId: string }> {
     return this.guarded('test', workspaceId, async () => {
-      const { wa, template, rules, audience } = await this.audience.load(
+      const { wa, messages, audience } = await this.audience.load(
         this.db,
         workspaceId,
         id,
       );
+      const chosen = i.messageId
+        ? messages.find((m) => m.message.id === i.messageId)
+        : messages[0];
+      if (!chosen) throw campaignError('MESSAGE_NOT_FOUND');
+      const { template } = chosen;
+      const { rules } = chosen.message;
       if (wa.channelId === null) throw campaignError('NUMBER_NOT_FOUND');
       if (!template) {
         throw campaignError('NOT_READY', { problems: ['message'] });

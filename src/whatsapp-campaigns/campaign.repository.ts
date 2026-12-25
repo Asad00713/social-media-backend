@@ -8,6 +8,8 @@ import {
 import { whatsappMessageTemplates } from '../drizzle/schema/whatsapp-templates.schema';
 import type { Tx } from './audience.queries';
 import { campaignError } from './campaign-errors';
+import { firstRepeatTime } from './lib/repeat-times';
+import type { ReadyInput } from './lib/readiness';
 
 /** A WhatsApp campaign of this workspace, or 404. */
 export async function loadCampaign(
@@ -29,6 +31,20 @@ export async function loadCampaign(
 }
 
 export type LoadedCampaign = Awaited<ReturnType<typeof loadCampaign>>;
+
+/** When a campaign that hasn't been launched would go, for its check. */
+export const whenOf = (
+  { sendMode, startAt, repeat }: LoadedCampaign['wa'],
+  now: Date,
+  timeZone: string,
+): NonNullable<ReadyInput['when']> => ({
+  sendMode,
+  startAt,
+  repeat: {
+    isSet: repeat !== null,
+    firstAt: firstRepeatTime(repeat, now, timeZone)?.at ?? null,
+  },
+});
 
 /** The campaign, locked until the transaction ends: two tabs can't interleave. */
 export async function lockCampaign(
@@ -92,6 +108,8 @@ export async function touch(tx: Tx, id: string): Promise<void> {
     .set({ updatedAt: new Date() })
     .where(eq(campaigns.id, id));
 }
+
+export type LoadedMessage = Awaited<ReturnType<typeof loadMessages>>[number];
 
 /** The campaign's messages in order, each with its template when it has one. */
 export function loadMessages(db: DbType | Tx, campaignId: string) {

@@ -5,8 +5,10 @@ import type {
   AudienceKind,
   AudienceMode,
   EarlierGroup,
+  FollowUpGroup,
   PauseReason,
   QuietHours,
+  Repeat,
   WaSendMode,
 } from '../../drizzle/schema/whatsapp-campaigns.schema';
 import type { QualityLevel } from '../../inbox/whatsapp-new-message/messaging-health';
@@ -19,6 +21,7 @@ import type {
   TemplateSpec,
   TemplateType,
 } from '../../whatsapp-templates/types/template-spec.types';
+import type { FollowUpPeople } from '../follow-up.queries';
 import type { AudienceSummary, LeftOutReason } from '../lib/audience';
 import type { DayPlan } from '../lib/day-plan';
 import type { CampaignCost } from '../lib/rate-card';
@@ -46,6 +49,10 @@ export interface CampaignTemplateDto extends Omit<
 export interface CampaignMessageDto {
   id: string;
   position: number;
+  /** Days after the person got the message before; null on the first. */
+  gapDays: number | null;
+  /** Never to people who replied or asked to stop; null on the first. */
+  goesTo: FollowUpGroup | null;
   /** Null until one is chosen, or when the chosen one was deleted. */
   template: CampaignTemplateDto | null;
   rules: MessageRules;
@@ -85,6 +92,10 @@ export interface WhatsAppCampaignDto {
   timezone: string;
   sendMode: WaSendMode | null;
   startAt: string | null;
+  /** Kept while another way of sending is chosen. */
+  repeat: Repeat | null;
+  /** The next time of a launched repeat. */
+  nextAt: string | null;
   quietHours: QuietHours;
   /** Null = people messaged recently are not left out. */
   skipRecentDays: number | null;
@@ -124,8 +135,29 @@ export interface CampaignSummaryDto {
    * Sent back when they are confirmed; null when there is nobody to confirm.
    */
   optInToken: string | null;
-  /** Null while nobody gets it. */
+  /** Of the first message, or of one time. Null while nobody gets it. */
   cost: CampaignCost | null;
+  /**
+   * The most it can cost: everyone gets every follow-up, or every time of the
+   * repeat goes to as many people. The same as `cost` for a single message.
+   */
+  costUpTo: number | null;
+  /** The most people each message goes to, if nobody replies. */
+  messages: {
+    id: string;
+    position: number;
+    people: number;
+    cost: CampaignCost | null;
+  }[];
+  /** Null unless it repeats and an end is chosen. */
+  repeat: {
+    /** Times still to come. */
+    times: number;
+    /** The day of the last one. */
+    endsOn: string | null;
+    /** The next four. */
+    next: { number: number; at: string }[];
+  } | null;
   quality: QualityLevel;
   limit: {
     /** False when Meta did not tell: then there is no day plan either. */
@@ -185,13 +217,40 @@ export interface CampaignReadyDto {
   approvers: UserRef[];
 }
 
+export interface CampaignMessageReportDto {
+  id: string;
+  position: number;
+  gapDays: number | null;
+  goesTo: FollowUpGroup | null;
+  sent: number;
+  delivered: number;
+  read: number;
+  replied: number;
+  /** In line now. People whose turn is days away are in `group.gets`. */
+  waiting: number;
+  failed: number;
+  firstSentAt: string | null;
+  lastSentAt: string | null;
+  /** When the next person's turn comes; null when nobody is left. */
+  nextAt: string | null;
+  /** Null when Meta didn't tell or they can't be told apart. */
+  clicks: number | null;
+  cost: { usd: number; perReply: number | null; perClick: number | null };
+  /** "Who gets message 2"; null for the first. */
+  group: FollowUpPeople | null;
+}
+
 export interface CampaignReportDto {
   status: string;
   startedAt: string | null;
   /** Set when a person ended it early. */
   stoppedAt: string | null;
+  /** Set when this is the report of one time of a repeat. */
+  time: { id: string; number: number; plannedAt: string } | null;
   pause: {
     reason: PauseReason;
+    /** The message it is about; null = the first one, or all of them. */
+    messageId: string | null;
     at: string | null;
     until: string | null;
     /** Meta's error code, when there is one. */
@@ -204,7 +263,12 @@ export interface CampaignReportDto {
     /** People who got another campaign in the two weeks before, and how many days before. */
     earlierMessage: { people: number; days: number } | null;
   } | null;
+  /** One per message: someone with a follow-up counts twice. */
   people: PeopleCounts;
+  /** Different people it reached. */
+  peopleReached: number;
+  /** In order; one entry in a campaign without follow-ups. */
+  messages: CampaignMessageReportDto[];
   /** People who wrote back and wait for an answer. */
   replies: { waiting: number; firstClosesAt: string | null };
   /** `others`: people other campaigns on the same daily limit reach that day. */
@@ -223,6 +287,41 @@ export interface CampaignReportDto {
   /** An estimate, for delivered messages: Meta bills only those. */
   cost: { usd: number; perReply: number | null; perClick: number | null };
   events: CampaignEventDto[];
+}
+
+export interface CampaignTimeDto {
+  id: string;
+  /** 1 for the first; a skipped one keeps its number. */
+  number: number;
+  plannedAt: string;
+  startedAt: string | null;
+  /**
+   * `skipped`: by a person. `missed`: its moment passed while the campaign
+   * couldn't go. `nobody`: nobody could get it.
+   */
+  state:
+    | 'next'
+    | 'planned'
+    | 'sending'
+    | 'sent'
+    | 'skipped'
+    | 'missed'
+    | 'nobody';
+  /** What it says; of one to come, the last one's until it is changed. */
+  rules: MessageRules;
+  /** One to come that was given its own words or picture. */
+  isChanged: boolean;
+  /** Null before it starts. */
+  people: Pick<PeopleCounts, 'total' | 'reached' | 'read' | 'replied'> | null;
+}
+
+export interface CampaignTimesDto {
+  /** All of them, from the first to the last. */
+  total: number;
+  /** In order: those that went, were skipped, and the next one. */
+  items: CampaignTimeDto[];
+  /** After those; each can be changed once it is the next one. */
+  later: { number: number; plannedAt: string }[];
 }
 
 export interface CampaignResultsDto {

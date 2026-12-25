@@ -71,6 +71,17 @@ export function repeatTimes(
   return times;
 }
 
+/** The first time a repeat would go when it is launched now; null = none left. */
+export function firstRepeatTime(
+  r: Repeat | null,
+  now: Date,
+  timeZone: string,
+): RepeatTime | null {
+  if (!r) return null;
+  const from = firstRepeatDate(r, now, timeZone);
+  return repeatTimes(r, from, timeZone)[0] ?? null;
+}
+
 /** Friday's special is not sent on Saturday. */
 export const isTooLate = (
   plannedAt: Date,

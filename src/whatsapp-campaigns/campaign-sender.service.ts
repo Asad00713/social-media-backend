@@ -129,7 +129,8 @@ export class CampaignSenderService {
       return 'held';
     }
     if (hasOfferEnded(rules, now, timeZone)) {
-      if (wa.leaveOutLate) await skipWaiting(this.db, id, 'offer_ended', messageId);
+      if (wa.leaveOutLate)
+        await skipWaiting(this.db, id, 'offer_ended', messageId);
       else await this.runs.pause(id, { reason: 'offer_ended', messageId }, now);
       return 'held';
     }

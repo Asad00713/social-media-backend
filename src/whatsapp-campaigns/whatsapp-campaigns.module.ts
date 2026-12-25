@@ -21,6 +21,7 @@ import { CampaignRunService } from './campaign-run.service';
 import { CampaignSenderService } from './campaign-sender.service';
 import { CampaignSignalsService } from './campaign-signals.service';
 import { CampaignTickService } from './campaign-tick.service';
+import { CampaignTimesService } from './campaign-times.service';
 import {
   CampaignSendProcessor,
   CampaignSignalsProcessor,
@@ -60,6 +61,7 @@ import { WhatsAppCampaignsService } from './whatsapp-campaigns.service';
     CampaignSenderService,
     CampaignSignalsService,
     CampaignTickService,
+    CampaignTimesService,
     CampaignSendProcessor,
     CampaignSignalsProcessor,
     CampaignLifecycleService,

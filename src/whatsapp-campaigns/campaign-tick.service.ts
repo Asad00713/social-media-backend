@@ -12,7 +12,9 @@ import { recordEvent } from './campaign-events';
 import { CampaignChatsService } from './campaign-chats.service';
 import { CampaignNotifyService } from './campaign-notify.service';
 import { CampaignRunService } from './campaign-run.service';
+import { addDueFollowUps } from './follow-up.queries';
 import { numbersWithWork, settleSilent } from './sender.queries';
+import { finishTimes, takeReminders } from './times.queries';
 
 @Injectable()
 export class CampaignTickService {
@@ -43,8 +45,11 @@ export class CampaignTickService {
     await this.step('numbers', () => this.pauseNumberless(now));
     await this.step('chats', () => this.chats.heal(now));
     await this.step('templates', () => this.noticeAllowed(now));
+    await this.step('follow-ups', () => addDueFollowUps(this.db, now));
+    await this.step('times', () => finishTimes(this.db, now));
     await this.step('finish', () => this.finish(now));
     await this.step('start', () => this.startDue(now));
+    await this.step('remind', () => this.remind(now));
     await this.step('plan', () => this.replanLate(now));
     await this.step('ledger', () =>
       this.db.execute(sql`
@@ -73,21 +78,40 @@ export class CampaignTickService {
   private async startDue(now: Date): Promise<void> {
     const res = await this.db.execute<{ id: string }>(sql`
       SELECT c.id FROM campaigns c
-        JOIN whatsapp_campaigns w ON w.campaign_id = c.id AND w.locked_at IS NULL
+        JOIN whatsapp_campaigns w ON w.campaign_id = c.id
         JOIN workspace ws ON ws.id = c.workspace_id AND ws.deleted_at IS NULL
        WHERE c.status IN ('scheduled', 'active')
-         AND w.start_at <= ${now.toISOString()}::timestamptz
+         AND CASE WHEN w.send_mode = 'repeat' THEN EXISTS (
+               SELECT 1 FROM whatsapp_campaign_runs x
+                WHERE x.campaign_id = c.id AND x.started_at IS NULL
+                  AND x.skipped_at IS NULL
+                  AND x.planned_at <= ${now.toISOString()}::timestamptz)
+             ELSE w.locked_at IS NULL
+                  AND w.start_at <= ${now.toISOString()}::timestamptz END
        ORDER BY w.start_at`);
     for (const { id } of res.rows) {
       await this.step('start one', () => this.runs.start(id, now));
     }
   }
 
+  /** A repeat goes again tomorrow: there is still time to change it. */
+  private async remind(now: Date): Promise<void> {
+    for (const r of await takeReminders(this.db, now)) {
+      await this.notify.tell(r.campaignId, {
+        kind: 'next_time',
+        at: r.at,
+        timeZone: safeTimeZone(r.timeZone),
+        people: r.people,
+      });
+    }
+  }
+
   private async finish(now: Date): Promise<void> {
     const res = await this.db.execute<{ id: string }>(sql`
       SELECT c.id FROM campaigns c
-        JOIN whatsapp_campaigns w ON w.campaign_id = c.id AND w.locked_at IS NOT NULL
-       WHERE c.status = 'active'
+        JOIN whatsapp_campaigns w ON w.campaign_id = c.id
+       WHERE ((c.status = 'active' AND w.locked_at IS NOT NULL)
+           OR (c.status = 'scheduled' AND w.send_mode = 'repeat'))
          AND NOT EXISTS (SELECT 1 FROM whatsapp_campaign_recipients r
                           WHERE r.campaign_id = c.id AND r.state = 'waiting')`);
     for (const { id } of res.rows) await this.runs.finish(id, now);
@@ -129,6 +153,9 @@ export class CampaignTickService {
          AND m.campaign_id = w.campaign_id AND t.id = m.template_id
          AND w.pause_reason IN ('template_paused', 'template_disabled')
          AND w.allowed_again_at IS NULL AND t.status = 'APPROVED'
+         AND m.id = coalesce(w.pause_message_id, (
+           SELECT f.id FROM whatsapp_campaign_messages f
+            WHERE f.campaign_id = w.campaign_id ORDER BY f.position LIMIT 1))
       RETURNING w.campaign_id AS id`);
     for (const { id } of res.rows) {
       await recordEvent(this.db, id, 'allowed_again');

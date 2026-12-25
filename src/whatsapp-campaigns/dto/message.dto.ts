@@ -21,6 +21,7 @@ import {
   Min,
   ValidateIf,
 } from 'class-validator';
+import type { FollowUpGroup } from '../../drizzle/schema/whatsapp-campaigns.schema';
 import { cleanJson } from '../lib/clean-text';
 import type {
   BlankRule,
@@ -152,6 +153,19 @@ export class SetMessageDto {
   @IsNested()
   @Type(() => MessageRulesDto)
   rules!: MessageRulesDto;
+}
+
+export class SetFollowUpDto extends SetMessageDto {
+  /** Days after the person got the message before. */
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(30)
+  gapDays?: number;
+
+  @IsOptional()
+  @IsIn(['no_reply', 'read_no_reply'])
+  goesTo?: FollowUpGroup;
 }
 
 function toValueRule(r: ValueRuleDto): ValueRule {

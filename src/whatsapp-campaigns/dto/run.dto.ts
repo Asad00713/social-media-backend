@@ -14,6 +14,7 @@ import {
   Max,
   MaxLength,
   Min,
+  ValidateIf,
 } from 'class-validator';
 import { RESULT_TABS, type ResultTab } from '../report.queries';
 import { MessageRulesDto } from './message.dto';
@@ -53,12 +54,25 @@ export class ResumeDto {
 }
 
 export class ChangeRestDto {
+  /** Left out: the message it is paused for, or the first. */
+  @IsOptional()
+  @IsUUID()
+  messageId?: string;
+
   @IsUUID()
   templateId!: string;
 
   @IsNested()
   @Type(() => MessageRulesDto)
   rules!: MessageRulesDto;
+}
+
+export class SetTimeRulesDto {
+  /** Null: the same as the last time. */
+  @ValidateIf((_o, value) => value !== null)
+  @IsNested()
+  @Type(() => MessageRulesDto)
+  rules!: MessageRulesDto | null;
 }
 
 export class AskApprovalDto {
@@ -90,9 +104,25 @@ export class TestMessageDto {
   @IsOptional()
   @IsUUID()
   contactId?: string;
+
+  /** Left out: the first message. */
+  @IsOptional()
+  @IsUUID()
+  messageId?: string;
 }
 
-export class ResultsQueryDto {
+/** A part of a campaign: one of its messages, or one time of a repeat. */
+export class PartQueryDto {
+  @IsOptional()
+  @IsUUID()
+  messageId?: string;
+
+  @IsOptional()
+  @IsUUID()
+  runId?: string;
+}
+
+export class ResultsQueryDto extends PartQueryDto {
   @IsIn(RESULT_TABS)
   tab: ResultTab = 'all';
 
@@ -119,7 +149,7 @@ export class ResultsQueryDto {
   asOf?: string;
 }
 
-export class ResultsCsvQueryDto {
+export class ResultsCsvQueryDto extends PartQueryDto {
   @IsIn(RESULT_TABS)
   tab: ResultTab = 'all';
 
@@ -129,7 +159,7 @@ export class ResultsCsvQueryDto {
   q?: string;
 }
 
-export class TagResultsDto {
+export class TagResultsDto extends PartQueryDto {
   @IsIn(RESULT_TABS)
   tab!: ResultTab;
 
