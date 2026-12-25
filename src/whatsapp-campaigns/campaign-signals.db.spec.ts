@@ -277,9 +277,9 @@ describeInboxDb('What Meta tells us after sending (real Postgres)', () => {
         items: [{ phone: phoneOf(0), reply: 'How much is it?' }],
       });
       expect(
-        (await w.report.resultsCsv(w.workspaceId, id, 'stopped')).body.split(
-          '\r\n',
-        ),
+        (
+          await w.report.resultsCsv(w.workspaceId, id, { tab: 'stopped' })
+        ).body.split('\r\n'),
       ).toHaveLength(3);
     }));
 

@@ -36,6 +36,7 @@ export const INBOX_MIGRATIONS: string[] = [
   '0119_campaign_sync.sql',
   '0120_whatsapp_campaigns.sql',
   '0121_whatsapp_campaign_sending.sql',
+  '0123_whatsapp_campaign_follow_up.sql',
 ];
 
 export const describeInboxDb = describeDb;
