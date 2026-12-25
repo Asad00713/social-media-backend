@@ -35,7 +35,7 @@ import {
   ChangeRestDto,
   LaunchDto,
   ResultsCsvQueryDto,
-  PartQueryDto,
+  ReportQueryDto,
   ResultsQueryDto,
   SetTimeRulesDto,
   ResumeDto,
@@ -309,7 +309,7 @@ export class WhatsAppCampaignRunController {
   report(
     @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
     @Param('id', ParseUUIDPipe) id: string,
-    @Query() query: PartQueryDto,
+    @Query() query: ReportQueryDto,
   ): Promise<CampaignReportDto> {
     return this.reports.report(workspaceId, id, query.runId);
   }

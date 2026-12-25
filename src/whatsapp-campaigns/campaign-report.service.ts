@@ -51,7 +51,7 @@ import {
 import { forecastDays } from './report-forecast';
 import { loadPauseFacts, shareDays } from './report-facts.queries';
 import { perDayOf } from './run.queries';
-import { nextTime } from './times.queries';
+import { timesToCome } from './times.queries';
 import type {
   CampaignReportDto,
   CampaignResultsDto,
@@ -151,7 +151,7 @@ export class CampaignReportService {
         events,
         coming,
         groups,
-        next,
+        [next],
       ] = await Promise.all([
         loadScopeCounts(this.db, scope).then((c) => c ?? NOBODY),
         loadMessages(this.db, id),
@@ -165,7 +165,7 @@ export class CampaignReportService {
         loadEvents(this.db, id),
         isOpen ? loadComing(this.db, id, now, timeZone) : NO_COMING,
         loadFollowUpPeople(this.db, id, now),
-        nextTime(this.db, id),
+        timesToCome(this.db, row, timeZone, now),
       ]);
       void this.refreshClicks(workspaceId, id, wa);
 
@@ -450,6 +450,8 @@ export class CampaignReportService {
         }),
       );
       if (read.every((t) => t.isKnowable && t.clicks === null)) return;
+      // Another campaign uses the message now: what was read before still holds.
+      if (read.some((t) => t.isShared)) return;
       const isWhole = read.every((t) => t.isKnowable);
       const total = read.reduce((sum, t) => sum + (t.clicks ?? 0), 0);
       await this.db.execute(sql`

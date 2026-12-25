@@ -17,12 +17,9 @@ import type {
   Repeat,
   WaSendMode,
 } from '../../drizzle/schema/whatsapp-campaigns.schema';
-import { IsInstant, IsNested, Tidy } from './validators';
+import { IfSent, IsInstant, IsNested, Tidy } from './validators';
 
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
-
-/** Absent is fine, null is not: these columns can't be cleared. */
-const IfSent = () => ValidateIf((_o, value) => value !== undefined);
 
 export class CreateWhatsAppCampaignDto {
   @Tidy()

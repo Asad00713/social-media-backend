@@ -7,7 +7,7 @@ import type { DbType } from '../drizzle/db';
 import type { RecipientState } from '../drizzle/schema/whatsapp-campaigns.schema';
 import { countUsed, sharedAccounts, turnOf } from './audience.queries';
 import { HAS_ANSWERED } from './follow-up.queries';
-import { openCampaign, perDayOf } from './run.queries';
+import { isAsWritten, openCampaign, perDayOf } from './run.queries';
 
 export const BATCH = 10;
 
@@ -85,6 +85,8 @@ export type Claim =
   | { is: 'full' }
   /** What is left of it belongs to a message that goes first. */
   | { is: 'behind' }
+  /** The message says something else now: read it again. */
+  | { is: 'changed' }
   | { is: 'stopped' };
 
 export async function claimPeople(
@@ -92,6 +94,8 @@ export async function claimPeople(
   i: {
     campaignId: string;
     messageId: string;
+    /** When the words about to be sent were written. */
+    writtenAt: Date;
     /** Whoever has answered since doesn't get it. */
     isFollowUp: boolean;
     channelId: number;
@@ -113,6 +117,10 @@ export async function claimPeople(
       SELECT 1 FROM campaigns
        WHERE id = ${i.campaignId}::uuid AND status = 'active' FOR SHARE`);
     if (going.rows.length === 0) return { is: 'stopped' };
+    // A new time of a repeat, or a change, came in between.
+    const same = await tx.execute(sql`
+      SELECT 1 FROM whatsapp_campaign_messages m WHERE ${isAsWritten(i)}`);
+    if (same.rows.length === 0) return { is: 'changed' };
 
     const perDay = await perDayOf(tx, i.wabaId);
     let room = BATCH;
@@ -173,7 +181,7 @@ export async function claimPeople(
                     WHERE x.id = r.run_id) THEN 'next_time'
                  -- Someone is talking to them now.
                  WHEN ${i.isFollowUp} AND ${HAS_ANSWERED} THEN 'replied'
-                 WHEN ${i.isMarketing} AND EXISTS (
+                 WHEN ${i.isMarketing || i.isFollowUp} AND EXISTS (
                    SELECT 1 FROM whatsapp_marketing_stops s
                     WHERE s.waba_id = ${i.wabaId} AND s.phone_e164 = r.phone_e164)
                    THEN 'stopped'
@@ -205,7 +213,9 @@ export async function claimPeople(
              claimed_at = CASE WHEN k.why IS NULL THEN ${at}::timestamptz END,
              next_try_at = NULL, error_code = NULL,
              template_id = CASE WHEN k.why IS NULL THEN ${i.templateId}::uuid END
-        FROM checked k LEFT JOIN ledger l ON l.phone_e164 = k.phone_e164
+        FROM checked k
+        -- One person can be here twice, from this time of a repeat and the last.
+        LEFT JOIN ledger l ON k.why IS NULL AND l.phone_e164 = k.phone_e164
        WHERE r.id = k.id
       RETURNING r.id, r.phone_e164 AS phone, k.name, k.email, r.attempts,
                 l.id AS ledger_id

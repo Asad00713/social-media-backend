@@ -111,8 +111,9 @@ export class CampaignSenderService {
     ]);
     const { wa } = loaded;
     const mine = messages.find((m) => m.message.id === messageId);
-    const template = mine?.template ?? null;
-    const rules = mine?.message.rules ?? { blanks: [] };
+    if (!mine) return 'held';
+    const { template } = mine;
+    const { rules, updatedAt: writtenAt } = mine.message;
 
     const state = templateStateOf(template);
     if (state === 'review') return 'held';
@@ -130,7 +131,7 @@ export class CampaignSenderService {
     }
     if (hasOfferEnded(rules, now, timeZone)) {
       if (wa.leaveOutLate)
-        await skipWaiting(this.db, id, 'offer_ended', messageId);
+        await skipWaiting(this.db, id, 'offer_ended', { messageId, writtenAt });
       else await this.runs.pause(id, { reason: 'offer_ended', messageId }, now);
       return 'held';
     }
@@ -153,7 +154,8 @@ export class CampaignSenderService {
       {
         campaignId: id,
         messageId,
-        isFollowUp: (mine?.message.position ?? 1) > 1,
+        writtenAt,
+        isFollowUp: mine.message.position > 1,
         channelId: run.channelId,
         wabaId: wa.wabaId,
         templateId: template.id,
@@ -163,6 +165,7 @@ export class CampaignSenderService {
       now,
     );
     if (claim.is === 'full') return 'rest';
+    if (claim.is === 'changed') return 'sent';
     if (claim.is !== 'claimed') return 'held';
     if (claim.people.length === 0) return 'sent';
 

@@ -87,6 +87,18 @@ describeInboxDb('What Meta tells us after sending (real Postgres)', () => {
       const later = await w.report.report(w.workspaceId, id);
       expect(later.clicks).toBe(3);
       expect(later.cost.perClick).toBeCloseTo(cost.usd / 3, 3);
+
+      // Another campaign with the same message can't be told apart from then
+      // on; what was read before stays.
+      const copy = await w.campaigns.duplicate(w.workspaceId, w.ownerId, id);
+      await w.campaigns.update(w.workspaceId, copy.id, { sendMode: 'now' });
+      await w.lifecycle.launch(w.workspaceId, w.ownerId, copy.id, {
+        people: 1,
+      });
+      await w.drain();
+      await w.client.query(`UPDATE whatsapp_campaigns SET clicks_at = NULL`);
+      await w.report.refreshClicks(w.workspaceId, id, wa);
+      expect((await w.report.report(w.workspaceId, id)).clicks).toBe(3);
     }));
 
   it('a receipt finds a message whose answer we never got, by its tag', () =>

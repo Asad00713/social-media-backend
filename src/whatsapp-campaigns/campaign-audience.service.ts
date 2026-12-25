@@ -55,12 +55,10 @@ import {
 } from './lib/audience';
 import { openStart, planDays } from './lib/day-plan';
 import { costOf } from './lib/rate-card';
-import {
-  firstRepeatTime,
-  repeatTimes,
-  type RepeatTime,
-} from './lib/repeat-times';
+import { hasOfferEnded } from './lib/readiness';
+import { firstRepeatTime, repeatTimes } from './lib/repeat-times';
 import { offerEndOf } from './lib/value-rules';
+import { timesToCome, type TimeToCome } from './times.queries';
 import type {
   CampaignPeopleDto,
   CampaignSummaryDto,
@@ -270,15 +268,15 @@ export class CampaignAudienceService {
           loadLists(this.db, workspaceId, id),
           loadWorkspaceTimezone(this.db, workspaceId),
         ]);
-        const times = await timesToCome(this.db, loaded, zone, now);
+        const times = await timesOf(this.db, loaded, zone, now);
         return { loaded, lists, zone, times };
       },
     );
     const { wa, audience, messages } = loaded;
     const people = audience.getting.length;
     const isLater = wa.sendMode === 'later' && wa.startAt !== null;
-    const asked =
-      times?.[0]?.at ?? (isLater && wa.startAt! > now ? wa.startAt! : now);
+    const wanted = times ? times[0]?.at : isLater ? wa.startAt : null;
+    const asked = wanted && wanted > now ? wanted : now;
     const startAt = openStart(asked, zone, wa.quietHours);
 
     const health = await this.health(workspaceId, wa.channelId);
@@ -298,6 +296,26 @@ export class CampaignAudienceService {
     );
     const costs = costsOf(loaded, localDateOf(startAt, zone));
     const usd = costs.reduce((sum, m) => sum + (m.cost?.usd ?? 0), 0);
+    const plan =
+      isKnown && people > 0
+        ? planDays({
+            people,
+            perDay: limit.perDay,
+            startAt: asked,
+            timeZone: zone,
+            quietHours: wa.quietHours,
+            ...use,
+            offerEnd: offerEndOf(times?.[0]?.rules ?? loaded.rules),
+            followUps: messages.slice(1).map(({ message: m }) => ({
+              gapDays: m.gapDays ?? 0,
+              offerEnd: offerEndOf(m.rules),
+            })),
+          })
+        : null;
+    // A repeat is there for months: it only matters on days they both use.
+    const sharers = sharing.filter(
+      (s) => !s.isRepeat || plan?.days.some((d) => s.days[d.date]),
+    );
 
     return {
       lists,
@@ -314,34 +332,20 @@ export class CampaignAudienceService {
         endsOn: times[times.length - 1]?.date ?? null,
         next: times.slice(0, 4).map((t) => ({
           number: t.number,
-          at: openStart(t.at, zone, wa.quietHours).toISOString(),
+          at: t.plannedAt.toISOString(),
         })),
+        afterOffer: countAfterOffer(times, loaded.rules, zone),
       },
       quality: health?.quality.level ?? 'unknown',
       limit: { isKnown, perDay: limit?.perDay ?? null },
-      sharesLimitWith: sharing.map(({ campaignId, name, people }) => ({
+      sharesLimitWith: sharers.map(({ campaignId, name, people }) => ({
         campaignId,
         name,
         people,
       })),
       startsAt: startAt.toISOString(),
       isMovedByQuietHours: startAt > asked,
-      plan:
-        isKnown && people > 0
-          ? planDays({
-              people,
-              perDay: limit.perDay,
-              startAt: asked,
-              timeZone: zone,
-              quietHours: wa.quietHours,
-              ...use,
-              offerEnd: offerEndOf(loaded.rules),
-              followUps: messages.slice(1).map(({ message: m }) => ({
-                gapDays: m.gapDays ?? 0,
-                offerEnd: offerEndOf(m.rules),
-              })),
-            })
-          : null,
+      plan,
     };
   }
 
@@ -522,25 +526,36 @@ export class CampaignAudienceService {
 }
 
 /** The times a repeat still has; null when it isn't one, or has no end yet. */
-async function timesToCome(
+async function timesOf(
   db: DbType,
-  { campaign, wa }: LoadedAudience,
+  loaded: LoadedAudience,
   timeZone: string,
   now: Date,
-): Promise<RepeatTime[] | null> {
-  if (wa.sendMode !== 'repeat' || !wa.repeat) return null;
-  if (!wa.repeatFrom) {
-    const first = firstRepeatTime(wa.repeat, now, timeZone);
-    return first ? repeatTimes(wa.repeat, first.date, timeZone) : [];
-  }
-  const res = await db.execute<{ number: number }>(sql`
-    SELECT number FROM whatsapp_campaign_runs
-     WHERE campaign_id = ${campaign.id}::uuid
-       AND (started_at IS NOT NULL OR skipped_at IS NOT NULL)`);
-  const gone = new Set(res.rows.map((r) => Number(r.number)));
-  return repeatTimes(wa.repeat, wa.repeatFrom, timeZone).filter(
-    (t) => !gone.has(t.number),
-  );
+): Promise<TimeToCome[] | null> {
+  const { sendMode, repeat, repeatFrom, quietHours } = loaded.wa;
+  if (sendMode !== 'repeat' || !repeat) return null;
+  if (repeatFrom) return timesToCome(db, loaded, timeZone, now);
+  const first = firstRepeatTime(repeat, now, timeZone);
+  if (!first) return [];
+  return repeatTimes(repeat, first.date, timeZone).map((t) => ({
+    ...t,
+    plannedAt: openStart(t.at, timeZone, quietHours),
+    rules: null,
+  }));
+}
+
+/** Times that would come after the offer in the message has ended. */
+function countAfterOffer(
+  times: TimeToCome[],
+  now: MessageRules,
+  timeZone: string,
+): number {
+  let rules = now;
+  return times.filter((t) => {
+    // Other words for one time are the words of the next ones too.
+    rules = t.rules ?? rules;
+    return hasOfferEnded(rules, t.plannedAt, timeZone);
+  }).length;
 }
 
 /** What each message costs when everyone who can gets it. */

@@ -103,6 +103,8 @@ export const whatsappCampaigns = pgTable('whatsapp_campaigns', {
   /** The list was made, just before the first message. */
   lockedAt: at('locked_at'),
   stoppedAt: at('stopped_at'),
+  /** "Try again" opened a finished one: turns before this are over. */
+  reopenedAt: at('reopened_at'),
   pausedAt: at('paused_at'),
   pauseReason: varchar('pause_reason', { length: 32 }).$type<PauseReason>(),
   pauseUntil: at('pause_until'),

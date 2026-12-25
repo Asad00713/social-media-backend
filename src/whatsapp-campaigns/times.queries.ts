@@ -10,7 +10,7 @@ import type {
 import type { Tx } from './audience.queries';
 import { recordEvent } from './campaign-events';
 import { openStart } from './lib/day-plan';
-import { isTooLate, repeatTimes } from './lib/repeat-times';
+import { isTooLate, repeatTimes, type RepeatTime } from './lib/repeat-times';
 import type { MessageRules } from './types/message-rules';
 
 type Db = DbType | Tx;
@@ -49,6 +49,47 @@ export async function nextTime(
     : null;
 }
 
+export interface TimeToCome extends RepeatTime {
+  /** Later than `at` in quiet hours. */
+  plannedAt: Date;
+  /** Its own words; null = those of the one before. */
+  rules: MessageRules | null;
+}
+
+/**
+ * Every time a launched repeat still has, also the ones without a row yet. One
+ * that passed while the campaign was paused is not among them.
+ */
+export async function timesToCome(
+  db: Db,
+  { campaign, wa }: { campaign: { status: string }; wa: WhatsAppCampaign },
+  timeZone: string,
+  now: Date,
+): Promise<TimeToCome[]> {
+  const { repeat, repeatFrom } = wa;
+  if (wa.sendMode !== 'repeat' || !repeat || !repeatFrom) return [];
+  if (campaign.status === 'completed' || wa.stoppedAt) return [];
+  const res = await db.execute<{
+    number: number;
+    planned_at: Date | string;
+    is_gone: boolean;
+    rules: MessageRules | null;
+  }>(sql`
+    SELECT x.number, x.planned_at, NOT (${IS_COMING}) AS is_gone, x.rules
+      FROM whatsapp_campaign_runs x
+     WHERE x.campaign_id = ${wa.campaignId}::uuid`);
+  const runs = new Map(res.rows.map((r) => [Number(r.number), r]));
+  return repeatTimes(repeat, repeatFrom, timeZone).flatMap((t) => {
+    const run = runs.get(t.number);
+    const plannedAt = run
+      ? new Date(run.planned_at)
+      : openStart(t.at, timeZone, wa.quietHours);
+    return run?.is_gone || isTooLate(plannedAt, now, timeZone)
+      ? []
+      : [{ ...t, plannedAt, rules: run?.rules ?? null }];
+  });
+}
+
 /**
  * Makes sure the next time exists and answers with it. Times that passed while
  * nothing could go are written down as missed; `missed` is the last of them.
@@ -58,12 +99,14 @@ export async function planNextTime(
   tx: Tx,
   wa: Pick<
     WhatsAppCampaign,
-    'campaignId' | 'repeat' | 'repeatFrom' | 'quietHours'
+    'campaignId' | 'repeat' | 'repeatFrom' | 'quietHours' | 'stoppedAt'
   >,
   timeZone: string,
   now: Date,
 ): Promise<{ next: ComingTime | null; missed: Date | null }> {
   const { campaignId, repeat, repeatFrom } = wa;
+  // Ended by the user, and open again only to try someone again.
+  if (wa.stoppedAt) return { next: null, missed: null };
   let missed: Date | null = null;
   const miss = async (at: Date) => {
     missed = at;
@@ -151,6 +194,8 @@ export interface Reminder {
   at: Date;
   timeZone: string | null;
   people: number;
+  /** What it says when nobody changes it. */
+  rules: MessageRules;
 }
 
 /**
@@ -164,6 +209,7 @@ export async function takeReminders(db: Db, now: Date): Promise<Reminder[]> {
     planned_at: Date | string;
     timezone: string | null;
     people: number;
+    rules: MessageRules;
   }>(sql`
     UPDATE whatsapp_campaign_runs x SET reminded_at = ${at}
       FROM whatsapp_campaigns w
@@ -173,11 +219,14 @@ export async function takeReminders(db: Db, now: Date): Promise<Reminder[]> {
        AND ${IS_COMING} AND x.reminded_at IS NULL AND x.rules IS NULL
        AND x.planned_at BETWEEN ${at} + interval '2 hours' AND ${at} + interval '24 hours'
        AND c.launched_at < x.planned_at - interval '48 hours'
-    RETURNING x.campaign_id, x.planned_at, ws.timezone, w.planned_people AS people`);
+    RETURNING x.campaign_id, x.planned_at, ws.timezone, w.planned_people AS people,
+              (SELECT m.rules FROM whatsapp_campaign_messages m
+                WHERE m.campaign_id = x.campaign_id ORDER BY m.position LIMIT 1) AS rules`);
   return res.rows.map((r) => ({
     campaignId: r.campaign_id,
     at: new Date(r.planned_at),
     timeZone: r.timezone,
     people: Number(r.people),
+    rules: r.rules,
   }));
 }

@@ -12,10 +12,11 @@ import type {
   AudienceKind,
   AudienceMode,
   EarlierGroup,
+  QuietHours,
   Repeat,
 } from '../drizzle/schema/whatsapp-campaigns.schema';
 import type { AudiencePerson } from './lib/audience';
-import { planDays } from './lib/day-plan';
+import { openStart, planDays } from './lib/day-plan';
 import { repeatTimes } from './lib/repeat-times';
 import type {
   CampaignListDto,
@@ -363,6 +364,7 @@ export interface LimitSharer {
   campaignId: string;
   name: string;
   people: number;
+  isRepeat: boolean;
   /** Its people by the day they are expected to go. */
   days: Record<string, number>;
 }
@@ -397,12 +399,14 @@ export async function loadLimitUse(
     people: number;
     repeat: Repeat | null;
     repeat_from: string | null;
+    quiet_hours: QuietHours | null;
     gone: number[] | null;
   }>(sql`
     SELECT c.id, c.name, c.workspace_id = ${i.workspaceId}::uuid AS is_mine,
            r.planned_on::text AS day, NULL::timestamptz AS start_at,
            count(*)::int AS people, NULL::jsonb AS repeat,
-           NULL::text AS repeat_from, NULL::jsonb AS gone
+           NULL::text AS repeat_from, NULL::jsonb AS quiet_hours,
+           NULL::jsonb AS gone
       FROM whatsapp_campaigns w
       JOIN campaigns c ON c.id = w.campaign_id AND c.status = 'active'
       JOIN workspace ws ON ws.id = c.workspace_id AND ws.deleted_at IS NULL
@@ -415,7 +419,7 @@ export async function loadLimitUse(
      GROUP BY c.id, r.planned_on
     UNION ALL
     SELECT c.id, c.name, c.workspace_id = ${i.workspaceId}::uuid, NULL,
-           w.start_at, w.planned_people, NULL, NULL, NULL
+           w.start_at, w.planned_people, NULL, NULL, NULL, NULL
       FROM whatsapp_campaigns w
       JOIN campaigns c ON c.id = w.campaign_id AND c.status = 'scheduled'
       JOIN workspace ws ON ws.id = c.workspace_id AND ws.deleted_at IS NULL
@@ -425,7 +429,7 @@ export async function loadLimitUse(
        AND w.start_at <= ${i.startAt.toISOString()}::timestamptz
     UNION ALL
     SELECT c.id, c.name, c.workspace_id = ${i.workspaceId}::uuid, NULL, NULL,
-           w.planned_people, w.repeat, w.repeat_from::text,
+           w.planned_people, w.repeat, w.repeat_from::text, w.quiet_hours,
            (SELECT jsonb_agg(x.number) FROM whatsapp_campaign_runs x
              WHERE x.campaign_id = c.id
                AND (x.started_at IS NOT NULL OR x.skipped_at IS NOT NULL))
@@ -434,7 +438,12 @@ export async function loadLimitUse(
       JOIN workspace ws ON ws.id = c.workspace_id AND ws.deleted_at IS NULL
      WHERE w.waba_id IN (${sharedAccounts(i.wabaId)})
        AND c.id <> ${i.campaignId}::uuid AND w.planned_people > 0
-       AND w.send_mode = 'repeat' AND w.repeat_from IS NOT NULL
+       AND w.send_mode = 'repeat' AND w.repeat_from IS NOT NULL AND w.stopped_at IS NULL
+       -- Two repeats on one day: the one that began first goes first.
+       AND (${i.turn}::int > 0
+            OR (coalesce(w.locked_at, w.start_at), c.id) < (
+              SELECT coalesce(me.locked_at, me.start_at, 'infinity'), me.campaign_id
+                FROM whatsapp_campaigns me WHERE me.campaign_id = ${i.campaignId}::uuid))
      ORDER BY start_at NULLS FIRST, day
   `);
   const others: Record<string, number> = {};
@@ -445,6 +454,7 @@ export async function loadLimitUse(
       campaignId: r.id,
       name: r.name,
       people: 0,
+      isRepeat: r.repeat !== null,
       days: {},
     };
     if (!r.repeat || sharer.people === 0) sharer.people += people;
@@ -462,7 +472,9 @@ export async function loadLimitUse(
       r.repeat && r.repeat_from
         ? repeatTimes(r.repeat, r.repeat_from, i.timeZone)
             .filter((t) => !gone.has(t.number))
-            .map((t) => t.at)
+            .map((t) =>
+              r.quiet_hours ? openStart(t.at, i.timeZone, r.quiet_hours) : t.at,
+            )
         : [new Date(r.start_at!)];
     for (const startAt of starts) {
       const { days } = planDays({

@@ -41,6 +41,8 @@ export interface WhatsAppCampaignBriefDto {
     total: number;
     waiting: number;
     reached: number;
+    /** Different people: with a follow-up one person counts in `reached` twice. */
+    peopleReached: number;
     delivered: number;
     read: number;
     replied: number;
@@ -108,8 +110,12 @@ export async function loadCampaignBriefs(
     res.rows.map((r) => {
       const n = counts.get(r.id);
       const isPaused = r.status === 'paused';
-      const nextAt =
-        r.next_time ?? (n && n.waiting > 0 ? null : turns.get(r.id));
+      // Passed while it was paused: only "Continue" decides which is next.
+      const time =
+        isPaused && r.next_time && new Date(r.next_time) <= now
+          ? null
+          : r.next_time;
+      const nextAt = time ?? (n && n.waiting > 0 ? null : turns.get(r.id));
       return [
         r.id,
         {
@@ -135,6 +141,7 @@ export async function loadCampaignBriefs(
                 total: n.total,
                 waiting: n.waiting,
                 reached: n.reached,
+                peopleReached: n.peopleReached,
                 delivered: n.delivered,
                 read: n.read,
                 replied: n.replied,

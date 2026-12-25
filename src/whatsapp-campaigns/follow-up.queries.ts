@@ -10,6 +10,10 @@ import { isUsNumber } from './lib/audience';
 
 type Db = DbType | Tx;
 
+// People are looked up by phone, never by message or run: just after a message
+// began, Postgres still thinks nobody has it, and would read all its people
+// again for each one. IS NOT DISTINCT FROM keeps those two out of the index.
+
 /**
  * `r`'s person wrote back since any message of this run. The Inbox is asked
  * too: an answer a week later, or to nothing in particular, is an answer.
@@ -17,7 +21,7 @@ type Db = DbType | Tx;
 export const HAS_ANSWERED: SQL = sql`
   EXISTS (SELECT 1 FROM whatsapp_campaign_recipients a
            WHERE a.workspace_id = r.workspace_id AND a.phone_e164 = r.phone_e164
-             AND a.run_id = r.run_id
+             AND a.run_id IS NOT DISTINCT FROM r.run_id
              AND (a.replied_at IS NOT NULL OR EXISTS (
                SELECT 1 FROM inbox_conversations ic
                 WHERE ic.workspace_id = a.workspace_id AND ic.thread_key = a.thread_key
@@ -31,6 +35,9 @@ const HAS_STOPPED: SQL = sql`
 const DUE_AT: SQL = sql`
   (coalesce(r.delivered_at, r.sent_at) + make_interval(days => n.gap_days))`;
 
+/** The campaign had finished by their turn, and "Try again" opened it since. */
+const IS_TURN_OVER: SQL = sql`coalesce(${DUE_AT} <= w.reopened_at, false)`;
+
 /** `r` got message m; `n` comes after it. */
 const PAIRS: SQL = sql`
   whatsapp_campaign_messages n
@@ -40,10 +47,14 @@ const PAIRS: SQL = sql`
   JOIN whatsapp_campaign_recipients r
     ON r.message_id = m.id AND r.state IN ('sent', 'delivered', 'read')`;
 
+/** `x` is `r`'s person's row for n. */
+const IS_NEXT: SQL = sql`
+  (x.workspace_id = r.workspace_id AND x.phone_e164 = r.phone_e164
+   AND x.run_id IS NOT DISTINCT FROM r.run_id
+   AND x.message_id IS NOT DISTINCT FROM n.id)`;
+
 const HAS_NEXT: SQL = sql`
-  EXISTS (SELECT 1 FROM whatsapp_campaign_recipients x
-           WHERE x.run_id = r.run_id AND x.message_id = n.id
-             AND x.phone_e164 = r.phone_e164)`;
+  EXISTS (SELECT 1 FROM whatsapp_campaign_recipients x WHERE ${IS_NEXT})`;
 
 const IS_IN_GROUP: SQL = sql`
   (r.state <> 'sent' AND (n.goes_to = 'no_reply' OR r.state = 'read'))`;
@@ -54,7 +65,7 @@ const IS_IN_GROUP: SQL = sql`
  * it when they do so while it is.
  */
 const isComing = (now: Date): SQL => sql`
-  w.stopped_at IS NULL
+  w.stopped_at IS NULL AND NOT ${IS_TURN_OVER}
   AND NOT ${HAS_NEXT} AND NOT ${HAS_ANSWERED} AND NOT ${HAS_STOPPED}
   AND (${IS_IN_GROUP} OR ${DUE_AT} > ${now.toISOString()}::timestamptz)`;
 
@@ -62,8 +73,34 @@ const isComing = (now: Date): SQL => sql`
 export const owesFollowUps = (now: Date): SQL => sql`
   EXISTS (SELECT 1 FROM ${PAIRS} WHERE n.campaign_id = c.id AND ${isComing(now)})`;
 
-/** Puts everyone whose turn has come in line. Twice changes nothing. */
-export async function addDueFollowUps(db: DbType, now: Date): Promise<number> {
+/** Follow-ups of campaigns that are going. */
+export async function openFollowUps(db: DbType): Promise<string[]> {
+  const res = await db.execute<{ id: string }>(sql`
+    SELECT n.id FROM whatsapp_campaign_messages n
+      JOIN campaigns c ON c.id = n.campaign_id AND c.status = 'active'
+      JOIN whatsapp_campaigns w ON w.campaign_id = c.id AND w.stopped_at IS NULL
+     WHERE n.position > 1
+     ORDER BY w.locked_at, n.position`);
+  return res.rows.map((r) => r.id);
+}
+
+/** People put in line at once: a big list doesn't hold a lock for long. */
+const DUE_BATCH = 2000;
+
+/** Puts everyone whose turn for this one has come in line. Twice changes nothing. */
+export async function addDueFollowUps(
+  db: DbType,
+  messageId: string,
+  now: Date,
+): Promise<void> {
+  while ((await addDueBatch(db, messageId, now)) === DUE_BATCH);
+}
+
+function addDueBatch(
+  db: DbType,
+  messageId: string,
+  now: Date,
+): Promise<number> {
   return db.transaction(async (tx) => {
     const res = await tx.execute<{
       id: string;
@@ -78,9 +115,11 @@ export async function addDueFollowUps(db: DbType, now: Date): Promise<number> {
                r.phone_e164, r.name, r.send_order
           FROM ${PAIRS}
           JOIN campaigns c ON c.id = n.campaign_id AND c.status = 'active'
-         WHERE n.position > 1 AND w.stopped_at IS NULL AND ${DUE_AT} <= ${now.toISOString()}::timestamptz
+         WHERE n.id = ${messageId}::uuid AND n.position > 1 AND w.stopped_at IS NULL
+           AND NOT ${IS_TURN_OVER} AND ${DUE_AT} <= ${now.toISOString()}::timestamptz
            AND ${IS_IN_GROUP}
            AND NOT ${HAS_NEXT} AND NOT ${HAS_ANSWERED} AND NOT ${HAS_STOPPED}
+         LIMIT ${DUE_BATCH}::int
         ON CONFLICT DO NOTHING
         RETURNING id, phone_e164, message_id
       )
@@ -171,7 +210,7 @@ export interface FollowUpPeople {
   replied: number;
   stopped: number;
   notRead: number;
-  /** Removed, another campaign just before, no opt-in, and the like. */
+  /** Removed, another campaign just before, the campaign was ended, and the like. */
   other: number;
   /** Has it, is in line for it, or can still get it. */
   gets: number;
@@ -198,13 +237,17 @@ export async function loadFollowUpPeople(
                  WHEN x.state IS NOT NULL AND x.state <> 'skipped' THEN NULL
                  WHEN x.reason = 'replied' OR ${HAS_ANSWERED} THEN 'replied'
                  WHEN x.reason = 'stopped' OR ${HAS_STOPPED} THEN 'stopped'
-                 WHEN x.state = 'skipped' THEN 'other'
+                 WHEN x.state = 'skipped' OR (x.state IS NULL AND w.stopped_at IS NOT NULL)
+                 THEN 'other'
                  WHEN NOT ${IS_IN_GROUP}
                       AND ${DUE_AT} <= ${now.toISOString()}::timestamptz THEN 'not_read'
+                 -- Read it, or got it, after the campaign was over.
+                 WHEN x.state IS NULL AND (c.status = 'completed' OR ${IS_TURN_OVER})
+                 THEN CASE n.goes_to WHEN 'read_no_reply' THEN 'not_read' ELSE 'other' END
                END AS why
           FROM ${PAIRS}
-          LEFT JOIN whatsapp_campaign_recipients x
-            ON x.run_id = r.run_id AND x.message_id = n.id AND x.phone_e164 = r.phone_e164
+          JOIN campaigns c ON c.id = n.campaign_id
+          LEFT JOIN whatsapp_campaign_recipients x ON ${IS_NEXT}
          WHERE n.campaign_id = ${id}::uuid AND r.state <> 'sent') g
      GROUP BY id`);
   return new Map(

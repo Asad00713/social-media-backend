@@ -167,18 +167,27 @@ export async function markPaused(
   return res.rows.length > 0;
 }
 
+/** Message `m` still says what was read. Our clock counts in milliseconds. */
+export const isAsWritten = (i: { messageId: string; writtenAt: Date }): SQL =>
+  sql`(m.id = ${i.messageId}::uuid
+       AND date_trunc('milliseconds', m.updated_at) = ${i.writtenAt.toISOString()}::timestamptz)`;
+
 /** Everyone still waiting, for one message or for all, is left out for good. */
 export async function skipWaiting(
   db: Db,
   id: string,
   reason: 'campaign_stopped' | 'offer_ended' | 'next_time',
-  messageId: string | null = null,
+  message: { messageId: string; writtenAt: Date } | null = null,
 ): Promise<number> {
+  const isMeant = message
+    ? sql`message_id IN (SELECT m.id FROM whatsapp_campaign_messages m
+                          WHERE ${isAsWritten(message)})`
+    : sql`true`;
   const res = await db.execute(sql`
     UPDATE whatsapp_campaign_recipients
        SET state = 'skipped', reason = ${reason}, next_try_at = NULL
      WHERE campaign_id = ${id}::uuid AND state = 'waiting'
-       AND message_id = coalesce(${messageId}::uuid, message_id)`);
+       AND ${isMeant}`);
   return res.rowCount ?? 0;
 }
 
@@ -201,7 +210,8 @@ export async function markFinished(
                       WHERE w.campaign_id = c.id
                         AND ((c.status = 'active' AND w.locked_at IS NOT NULL)
                           OR (w.send_mode = 'repeat' AND w.repeat_from IS NOT NULL))
-                        AND (w.send_mode IS DISTINCT FROM 'repeat' OR NOT ${hasComingTimes(now)}))
+                        AND (w.send_mode IS DISTINCT FROM 'repeat' OR w.stopped_at IS NOT NULL
+                          OR NOT ${hasComingTimes(now)}))
          AND NOT ${owesFollowUps(now)}
          AND NOT EXISTS (
            SELECT 1 FROM whatsapp_campaign_recipients r

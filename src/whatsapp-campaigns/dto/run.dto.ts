@@ -122,6 +122,13 @@ export class PartQueryDto {
   runId?: string;
 }
 
+/** The report has every message in it already; only a time can be chosen. */
+export class ReportQueryDto {
+  @IsOptional()
+  @IsUUID()
+  runId?: string;
+}
+
 export class ResultsQueryDto extends PartQueryDto {
   @IsIn(RESULT_TABS)
   tab: ResultTab = 'all';

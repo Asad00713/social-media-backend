@@ -12,7 +12,8 @@ import { recordEvent } from './campaign-events';
 import { CampaignChatsService } from './campaign-chats.service';
 import { CampaignNotifyService } from './campaign-notify.service';
 import { CampaignRunService } from './campaign-run.service';
-import { addDueFollowUps } from './follow-up.queries';
+import { addDueFollowUps, openFollowUps } from './follow-up.queries';
+import { hasOfferEnded } from './lib/readiness';
 import { numbersWithWork, settleSilent } from './sender.queries';
 import { finishTimes, takeReminders } from './times.queries';
 
@@ -45,7 +46,7 @@ export class CampaignTickService {
     await this.step('numbers', () => this.pauseNumberless(now));
     await this.step('chats', () => this.chats.heal(now));
     await this.step('templates', () => this.noticeAllowed(now));
-    await this.step('follow-ups', () => addDueFollowUps(this.db, now));
+    await this.step('follow-ups', () => this.addFollowUps(now));
     await this.step('times', () => finishTimes(this.db, now));
     await this.step('finish', () => this.finish(now));
     await this.step('start', () => this.startDue(now));
@@ -75,6 +76,12 @@ export class CampaignTickService {
     }
   }
 
+  private async addFollowUps(now: Date): Promise<void> {
+    for (const id of await openFollowUps(this.db)) {
+      await this.step('follow-up', () => addDueFollowUps(this.db, id, now));
+    }
+  }
+
   private async startDue(now: Date): Promise<void> {
     const res = await this.db.execute<{ id: string }>(sql`
       SELECT c.id FROM campaigns c
@@ -97,10 +104,12 @@ export class CampaignTickService {
   /** A repeat goes again tomorrow: there is still time to change it. */
   private async remind(now: Date): Promise<void> {
     for (const r of await takeReminders(this.db, now)) {
+      const timeZone = safeTimeZone(r.timeZone);
       await this.notify.tell(r.campaignId, {
         kind: 'next_time',
         at: r.at,
-        timeZone: safeTimeZone(r.timeZone),
+        hasOfferEnded: hasOfferEnded(r.rules, r.at, timeZone),
+        timeZone,
         people: r.people,
       });
     }

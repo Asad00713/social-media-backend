@@ -1,8 +1,9 @@
 import type { Repeat } from '../drizzle/schema/whatsapp-campaigns.schema';
 import { describeInboxDb } from '../inbox/testing/inbox-db';
 import { addDays } from '../planner/lib/workspace-time';
+import { loadLimitUse } from './audience.queries';
 import { loadCampaignBriefs } from './campaign-brief';
-import { codeOf, seedPerson, seedTemplate } from './testing/campaign-db';
+import { codeOf, seedPerson, seedTemplate, WABA } from './testing/campaign-db';
 import {
   phoneOf,
   RULES,
@@ -228,6 +229,88 @@ describeInboxDb('A campaign that repeats (real Postgres)', () => {
       expect(reasons.filter((r) => r === 'next_time')).toHaveLength(2);
     }));
 
+  it('back in line from the last time, one person still gets one message', () =>
+    withRunWorld(async (w) => {
+      const id = await seedRepeat(w, 2, 2);
+      await goTo(w, after(timeNo(1), 1000));
+      const at = after(timeNo(2), 1000);
+      w.sender.now = () => at;
+      await w.tick.sweep(at);
+      // Meta's "failed" about last time comes only now.
+      await w.client.query(
+        `UPDATE whatsapp_campaign_recipients SET state = 'waiting'
+          WHERE campaign_id = $1 AND phone_e164 = $2 AND state = 'sent'`,
+        [id, phoneOf(0)],
+      );
+      await w.drain();
+      const to = w.send.mock.calls.slice(2).map((c) => c[2].to);
+      expect(to.sort()).toEqual(
+        [phoneOf(0), phoneOf(1)].map((p) => p.slice(1)),
+      );
+      const mine = (await w.people(id)).filter((p) => p.phone === phoneOf(0));
+      expect(mine.map((p) => p.reason ?? p.state).sort()).toEqual([
+        'next_time',
+        'sent',
+      ]);
+    }));
+
+  it('a time that starts while the last words are in hand gets its own', () =>
+    withRunWorld(async (w) => {
+      const id = await seedRepeat(w, 1, 2);
+      await w.tick.sweep(after(timeNo(1), 1000));
+      const next = (await list(w, id)).items[1];
+      await w.times.setRules(
+        w.workspaceId,
+        w.ownerId,
+        id,
+        next.id,
+        special('FISH'),
+      );
+      const at = after(timeNo(2), 1000);
+      w.sender.now = () => at;
+      jest.spyOn(w.accounts, 'refresh').mockImplementationOnce(async () => {
+        expect(await w.runs.start(id, at)).toBe('started');
+      });
+      await w.drain();
+      expect(words(w)).toEqual(['FISH']);
+    }));
+
+  it('ended, it never goes again, also after trying someone again', () =>
+    withRunWorld(async (w) => {
+      const id = await seedRepeat(w, 1, 3);
+      const third = async () => {
+        const { items } = await list(w, id);
+        return items[items.length - 1];
+      };
+      await goTo(w, after(timeNo(1), 1000));
+      await w.client.query(
+        `UPDATE whatsapp_campaign_recipients
+            SET state = 'failed', reason = 'temporary', failed_at = now()
+          WHERE campaign_id = $1`,
+        [id],
+      );
+      // Left out by hand: it could be brought back until it has passed.
+      const skipped = await third();
+      await w.times.skip(w.workspaceId, w.ownerId, id, skipped.id);
+      await w.lifecycle.stop(w.workspaceId, w.ownerId, id);
+      const now = after(timeNo(1), DAY);
+      await w.lifecycle.retry(w.workspaceId, w.ownerId, id, now);
+      expect(
+        await codeOf(
+          w.times.restore(w.workspaceId, w.ownerId, id, skipped.id, now),
+        ),
+      ).toBe('NOT_RUNNING');
+      expect((await list(w, id)).later).toEqual([]);
+      await w.lifecycle.pause(w.workspaceId, w.ownerId, id);
+      await w.lifecycle.resume(w.workspaceId, w.ownerId, id, {}, now);
+      expect(await statesOf(w, id)).toEqual(['sending', 'skipped']);
+      await goTo(w, now);
+      await goTo(w, after(now, 5 * 60_000));
+      expect(await w.statusOf(id)).toBe('completed');
+      await goTo(w, after(timeNo(3), 1000));
+      expect(w.send).toHaveBeenCalledTimes(2);
+    }));
+
   it('reminds once, a day before, unless that time was already changed', () =>
     withRunWorld(async (w) => {
       const id = await seedRepeat(w, 1, 3);
@@ -360,5 +443,238 @@ describeInboxDb('A campaign that repeats (real Postgres)', () => {
       expect(await codeOf(w.campaigns.addMessage(w.workspaceId, id))).toBe(
         'SERIES_OR_REPEAT',
       );
+    }));
+
+  describe('changed after it was launched, before its first time', () => {
+    const by = { canBroadcast: true };
+    /** The first time is left out, and the second has its own words. */
+    async function seedChosen(w: RunWorld): Promise<string> {
+      const id = await seedRepeat(w, 1, 4);
+      const [first] = (await list(w, id)).items;
+      await w.times.skip(w.workspaceId, w.ownerId, id, first.id);
+      const second = (await list(w, id)).items[1];
+      await w.times.setRules(
+        w.workspaceId,
+        w.ownerId,
+        id,
+        second.id,
+        special('Second'),
+      );
+      return id;
+    }
+    const chosen = async (w: RunWorld, id: string) =>
+      (await list(w, id)).items.map((t) => [t.plannedAt, t.state, t.isChanged]);
+
+    it('quiet hours leave the skipped time out and the words where they were', () =>
+      withRunWorld(async (w) => {
+        const id = await seedChosen(w);
+        await w.campaigns.update(
+          w.workspaceId,
+          id,
+          { quietHours: { enabled: true, from: '11:00', to: '13:00' } },
+          by,
+        );
+        expect(await chosen(w, id)).toEqual([
+          [after(timeNo(1), HOUR).toISOString(), 'skipped', false],
+          [after(timeNo(2), HOUR).toISOString(), 'next', true],
+        ]);
+        await goTo(w, after(timeNo(1), 2 * HOUR));
+        expect(w.send).not.toHaveBeenCalled();
+        await goTo(w, after(timeNo(2), 2 * HOUR));
+        expect(words(w)).toEqual(['Second']);
+      }));
+
+    it('so do another hour and another end', () =>
+      withRunWorld(async (w) => {
+        const id = await seedChosen(w);
+        const repeat = { ...weekly(6), time: '15:00' };
+        const edited = await w.campaigns.update(
+          w.workspaceId,
+          id,
+          { repeat },
+          by,
+        );
+        const second = after(timeNo(2), 3 * HOUR).toISOString();
+        expect(edited).toMatchObject({ startAt: second, nextAt: second });
+        expect((await list(w, id)).total).toBe(6);
+        expect(await chosen(w, id)).toEqual([
+          [after(timeNo(1), 3 * HOUR).toISOString(), 'skipped', false],
+          [second, 'next', true],
+        ]);
+      }));
+
+    it('another rhythm keeps them on the days it still has', () =>
+      withRunWorld(async (w) => {
+        const id = await seedChosen(w);
+        await w.campaigns.update(
+          w.workspaceId,
+          id,
+          { repeat: { ...weekly(4), every: 'two_weeks' } as Repeat },
+          by,
+        );
+        // The second week is gone; its words were for the next one to go.
+        expect(await chosen(w, id)).toEqual([
+          [timeNo(1).toISOString(), 'skipped', false],
+          [timeNo(3).toISOString(), 'next', true],
+        ]);
+      }));
+
+    it('a start of its own does nothing to a repeat', () =>
+      withRunWorld(async (w) => {
+        const id = await seedRepeat(w, 1, 2);
+        for (const startAt of [timeNo(4).toISOString(), null]) {
+          const edited = await w.campaigns.update(
+            w.workspaceId,
+            id,
+            { startAt },
+            by,
+          );
+          expect(edited.startAt).toBe(timeNo(1).toISOString());
+        }
+      }));
+  });
+
+  it('paused over a time: only the ones still ahead are counted', () =>
+    withRunWorld(async (w) => {
+      const id = await seedRepeat(w, 1, 5);
+      await goTo(w, after(timeNo(1), 1000));
+      await w.lifecycle.pause(w.workspaceId, w.ownerId, id);
+      const now = after(timeNo(3), DAY);
+      const s = await w.audience.summary(w.workspaceId, id, now);
+      expect(s.repeat).toMatchObject({ times: 2 });
+      expect(s.repeat?.next[0].at).toBe(timeNo(4).toISOString());
+      expect(s.startsAt).toBe(timeNo(4).toISOString());
+      expect(s.costUpTo).toBeCloseTo(2 * s.cost!.usd, 3);
+      await w.lifecycle.stop(w.workspaceId, w.ownerId, id);
+      const ended = await w.audience.summary(w.workspaceId, id, now);
+      expect(ended.repeat).toMatchObject({ times: 0, next: [] });
+    }));
+
+  it('says how many times come after the offer in it has ended', () =>
+    withRunWorld(async (w) => {
+      const id = await seedReady(w, 1);
+      const { messages } = await w.campaigns.get(w.workspaceId, id);
+      await w.campaigns.setMessage(w.workspaceId, id, {
+        templateId: messages[0].template!.id,
+        rules: {
+          blanks: [
+            {
+              component: 'BODY',
+              key: '1',
+              rule: { from: 'date', date: addDays(firstDay, 8) },
+            },
+          ],
+        },
+      });
+      await w.campaigns.update(w.workspaceId, id, {
+        sendMode: 'repeat',
+        repeat: weekly(4),
+      });
+      const summary = () => w.audience.summary(w.workspaceId, id);
+      expect((await summary()).repeat?.afterOffer).toBe(2);
+      await w.lifecycle.launch(w.workspaceId, w.ownerId, id, { people: 1 });
+      await goTo(w, after(timeNo(1), 1000));
+      await goTo(w, after(timeNo(2), 1000));
+      await goTo(w, after(timeNo(3), -20 * HOUR));
+      expect(w.news.at(-1)?.news).toMatchObject({
+        kind: 'next_time',
+        hasOfferEnded: true,
+      });
+      const third = (await list(w, id)).items[2];
+      await w.times.setRules(
+        w.workspaceId,
+        w.ownerId,
+        id,
+        third.id,
+        special('No date'),
+      );
+      expect((await summary()).repeat?.afterOffer).toBe(0);
+    }));
+
+  it('a change in the middle of a time is what that time says', () =>
+    withRunWorld(async (w) => {
+      const id = await seedRepeat(w, 2, 2);
+      w.sender.now = () => after(timeNo(1), 1000);
+      await w.tick.sweep(after(timeNo(1), 1000));
+      const { messages } = await w.campaigns.get(w.workspaceId, id);
+      await w.lifecycle.changeRest(w.workspaceId, w.ownerId, id, {
+        templateId: messages[0].template!.id,
+        rules: special('New'),
+      });
+      await w.drain();
+      expect(words(w)).toEqual(['New', 'New']);
+      expect((await list(w, id)).items[0].rules).toEqual(special('New'));
+    }));
+
+  it('shares the daily limit on the days it really goes, and one repeat goes first', () =>
+    withRunWorld(async (w) => {
+      await w.client.query(
+        `UPDATE whatsapp_accounts SET per_day = 250, is_unlimited = false`,
+      );
+      const evening = (id: string) =>
+        w.campaigns.update(
+          w.workspaceId,
+          id,
+          {
+            repeat: { ...weekly(2), time: '22:30' },
+            quietHours: { enabled: true, from: '21:00', to: '08:00' },
+          },
+          { canBroadcast: true },
+        );
+      const older = await seedRepeat(w, 2, 2);
+      await evening(older);
+      const use = (id: string, turn: 0 | 1) =>
+        loadLimitUse(w.db, {
+          workspaceId: w.workspaceId,
+          wabaId: WABA,
+          campaignId: id,
+          startAt: new Date(),
+          perDay: 250,
+          timeZone: 'UTC',
+          turn,
+        });
+      const single = await seedReady(w, 1, { from: 20 });
+      const { others, sharing } = await use(single, 1);
+      expect(others).toEqual({
+        [addDays(firstDay, 1)]: 2,
+        [addDays(firstDay, 8)]: 2,
+      });
+      expect(sharing).toMatchObject([{ campaignId: older, isRepeat: true }]);
+      // This one is over long before the repeat goes.
+      const s = await w.audience.summary(w.workspaceId, single);
+      expect(s.sharesLimitWith).toEqual([]);
+
+      const younger = await seedReady(w, 3, { from: 30 });
+      await w.campaigns.update(w.workspaceId, younger, {
+        sendMode: 'repeat',
+        repeat: weekly(2),
+      });
+      expect((await use(younger, 0)).others).toEqual(others);
+      await w.lifecycle.launch(w.workspaceId, w.ownerId, younger, {
+        people: 3,
+      });
+      const uses = [await use(younger, 0), await use(older, 0)];
+      expect(uses.filter((u) => Object.keys(u.others).length > 0)).toHaveLength(
+        1,
+      );
+    }));
+
+  it('the check before "Continue" and "Continue" agree', () =>
+    withRunWorld(async (w) => {
+      const id = await seedRepeat(w, 1, 2);
+      await goTo(w, after(timeNo(1), 1000));
+      await w.lifecycle.pause(w.workspaceId, w.ownerId, id);
+      const now = after(timeNo(1), DAY);
+      const ready = () => w.ready.ready(w.workspaceId, id, now);
+      expect((await ready()).problems).toEqual([]);
+      const next = (await list(w, id)).items[1];
+      await w.client.query(
+        `UPDATE whatsapp_campaign_runs SET rules = '{"blanks":[]}' WHERE id = $1`,
+        [next.id],
+      );
+      expect((await ready()).problems).toEqual(['blanks']);
+      expect(
+        await codeOf(w.lifecycle.resume(w.workspaceId, w.ownerId, id, {}, now)),
+      ).toBe('NOT_READY');
     }));
 });

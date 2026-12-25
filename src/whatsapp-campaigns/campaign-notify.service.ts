@@ -42,7 +42,14 @@ export type CampaignNews =
   | { kind: 'paused'; reason: Exclude<PauseReason, 'user'> }
   | { kind: 'allowed_again' }
   /** A repeat goes tomorrow. */
-  | { kind: 'next_time'; at: Date; timeZone: string; people: number }
+  | {
+      kind: 'next_time';
+      at: Date;
+      timeZone: string;
+      people: number;
+      /** The date in it is over by then: unchanged, it can't go. */
+      hasOfferEnded: boolean;
+    }
   | {
       kind: 'skipped_time';
       reason: 'missed' | 'nobody';
@@ -107,7 +114,9 @@ function wordsOf(news: CampaignNews): {
     case 'next_time':
       return {
         title: 'Your campaign goes out again soon',
-        message: `${dayAndTime(news.at, news.timeZone)}. If you change nothing, the last message goes again.`,
+        message: news.hasOfferEnded
+          ? `${dayAndTime(news.at, news.timeZone)}. The date in the message is over by then. Change it, or the campaign pauses.`
+          : `${dayAndTime(news.at, news.timeZone)}. If you change nothing, the last message goes again.`,
         priority: 'medium',
       };
     case 'skipped_time':

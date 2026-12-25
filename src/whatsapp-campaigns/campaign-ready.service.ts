@@ -18,12 +18,14 @@ import { CampaignAudienceService } from './campaign-audience.service';
 import { campaignError } from './campaign-errors';
 import { hhmm, isQuiet } from './lib/day-plan';
 import { whenOf } from './campaign.repository';
-import { readyMessages, readyProblems, templateStateOf } from './lib/readiness';
+import { readyProblems, templateStateOf } from './lib/readiness';
 import {
   messageIssues,
   resolveValues,
   type MessagePerson,
 } from './lib/value-rules';
+import { messagesOfTime, openMessages } from './ready-messages';
+import { timesToCome } from './times.queries';
 import type { CampaignReadyDto } from './types/campaign-api.types';
 
 @Injectable()
@@ -45,18 +47,22 @@ export class CampaignReadyService {
     now: Date = new Date(),
   ): Promise<CampaignReadyDto> {
     return this.guarded('ready', workspaceId, async () => {
-      const [{ campaign, wa, template, messages, audience }, timeZone, admins] =
-        await Promise.all([
-          this.audience.load(this.db, workspaceId, id),
-          loadWorkspaceTimezone(this.db, workspaceId),
-          this.recipients.admins(workspaceId),
-        ]);
+      const [loaded, timeZone, admins] = await Promise.all([
+        this.audience.load(this.db, workspaceId, id),
+        loadWorkspaceTimezone(this.db, workspaceId),
+        this.recipients.admins(workspaceId),
+      ]);
+      const { campaign, wa, template, messages, audience } = loaded;
+      const [next = null] = await timesToCome(this.db, loaded, timeZone, now);
       const people = audience.getting.length;
       return {
         problems: readyProblems(
           {
             channelId: wa.channelId,
-            messages: readyMessages(messages),
+            messages:
+              wa.lockedAt === null
+                ? messagesOfTime(messages, next, now)
+                : await openMessages(this.db, loaded, next, now),
             people,
             timeZone,
             // Once launched its time was fine: it may be past while Meta still

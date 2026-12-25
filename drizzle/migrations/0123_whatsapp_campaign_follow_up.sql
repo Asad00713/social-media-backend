@@ -33,7 +33,9 @@ ALTER TABLE "whatsapp_campaigns"
   ADD COLUMN IF NOT EXISTS "repeat_from" date,
   -- The message a pause is about, when the campaign has more than one.
   ADD COLUMN IF NOT EXISTS "pause_message_id" uuid
-    REFERENCES "whatsapp_campaign_messages"("id") ON DELETE SET NULL;
+    REFERENCES "whatsapp_campaign_messages"("id") ON DELETE SET NULL,
+  -- "Try again" opened a finished campaign: turns before this are over.
+  ADD COLUMN IF NOT EXISTS "reopened_at" timestamptz;
 
 ALTER TABLE "whatsapp_campaign_messages"
   -- Both null on the first message.

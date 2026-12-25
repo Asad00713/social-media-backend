@@ -26,9 +26,8 @@ import {
   lockCampaign,
   whenOf,
   type LoadedCampaign,
-  type LoadedMessage,
 } from './campaign.repository';
-import { firstOpenPosition, skipUs } from './follow-up.queries';
+import { skipUs } from './follow-up.queries';
 import { openStart } from './lib/day-plan';
 import {
   readyMessages,
@@ -38,12 +37,9 @@ import {
 } from './lib/readiness';
 import { firstRepeatTime } from './lib/repeat-times';
 import { META_LIMIT_REST_MS, RETRYABLE } from './lib/send-outcome';
+import { messagesOfTime, openMessages } from './ready-messages';
 import { markPaused, planWaiting, skipWaiting } from './run.queries';
-import {
-  dropComingTimes,
-  planNextTime,
-  type ComingTime,
-} from './times.queries';
+import { dropComingTimes, planNextTime } from './times.queries';
 import type { MessageRules } from './types/message-rules';
 import { forgetTimeRules, usableTemplate } from './whatsapp-campaigns.service';
 
@@ -477,6 +473,14 @@ export class CampaignLifecycleService {
       if (isNewTemplate) {
         await forgetTimeRules(tx, id);
       }
+      if (row.wa.sendMode === 'repeat') {
+        // The time that is going out now says this from here on.
+        await tx.execute(sql`
+          UPDATE whatsapp_campaign_runs x SET rules = ${JSON.stringify(i.rules)}::jsonb
+           WHERE x.campaign_id = ${id}::uuid AND x.started_at IS NOT NULL
+             AND EXISTS (SELECT 1 FROM whatsapp_campaign_recipients r
+                          WHERE r.run_id = x.id AND r.state = 'waiting')`);
+      }
       if (template.category !== 'UTILITY') {
         const waiting = await tx.execute<{ id: string; phone: string }>(sql`
           SELECT id, phone_e164 AS phone FROM whatsapp_campaign_recipients
@@ -567,13 +571,14 @@ export class CampaignLifecycleService {
         const people = res.rowCount ?? 0;
         if (status === 'completed') {
           await setStatus(tx, id, { status: 'active' });
-          // A series that was stopped stays so: its follow-ups don't go.
-          if (messages.length === 1) {
-            await tx
-              .update(whatsappCampaigns)
-              .set({ stoppedAt: null })
-              .where(eq(whatsappCampaigns.campaignId, id));
-          }
+          // What was stopped stays so: no follow-ups, no more times. And of a
+          // finished series only the people tried again have a turn to come.
+          const isSingle =
+            messages.length === 1 && row.wa.sendMode !== 'repeat';
+          await tx
+            .update(whatsappCampaigns)
+            .set({ reopenedAt: now, ...(isSingle ? { stoppedAt: null } : {}) })
+            .where(eq(whatsappCampaigns.campaignId, id));
         }
         if (status === 'completed' || row.wa.sendMode === 'repeat') {
           await tx.execute(sql`
@@ -634,37 +639,4 @@ async function setStatus(
     .update(campaigns)
     .set({ ...set, updatedAt: new Date() })
     .where(eq(campaigns.id, id));
-}
-
-/** The first message as the next time of a repeat sends it, and all after it. */
-const messagesOfTime = (
-  messages: LoadedMessage[],
-  next: ComingTime | null,
-  now: Date,
-): ReadyInput['messages'] =>
-  readyMessages(messages).map((m) =>
-    next
-      ? {
-          ...m,
-          rules: next.rules ?? m.rules,
-          afterMs: Math.max(0, next.plannedAt.getTime() - now.getTime()),
-        }
-      : m,
-  );
-
-/** The messages of a started campaign that still have someone to go to. */
-async function openMessages(
-  tx: Tx,
-  {
-    campaign,
-    messages,
-  }: { campaign: { id: string }; messages: LoadedMessage[] },
-  next: ComingTime | null,
-  now: Date,
-): Promise<ReadyInput['messages']> {
-  const from = await firstOpenPosition(tx, campaign.id, now);
-  return [
-    ...readyMessages(messages, from),
-    ...(next ? messagesOfTime(messages, next, now) : []),
-  ];
 }

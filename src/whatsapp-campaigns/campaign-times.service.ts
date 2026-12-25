@@ -74,18 +74,19 @@ export class CampaignTimesService {
               ),
             )
           : [],
-        later: isOpen(campaign.status)
-          ? all
-              .filter((t) => t.number > last)
-              .map((t) => ({
-                number: t.number,
-                plannedAt: openStart(
-                  t.at,
-                  timeZone,
-                  wa.quietHours,
-                ).toISOString(),
-              }))
-          : [],
+        later:
+          isOpen(campaign.status) && !wa.stoppedAt
+            ? all
+                .filter((t) => t.number > last)
+                .map((t) => ({
+                  number: t.number,
+                  plannedAt: openStart(
+                    t.at,
+                    timeZone,
+                    wa.quietHours,
+                  ).toISOString(),
+                }))
+            : [],
       };
     });
   }
@@ -197,7 +198,9 @@ export class CampaignTimesService {
     return this.guarded(what, workspaceId, () =>
       this.db.transaction(async (tx) => {
         const row = await lockCampaign(tx, workspaceId, id);
-        if (row.wa.sendMode !== 'repeat' || !isOpen(row.campaign.status)) {
+        const { sendMode, stoppedAt } = row.wa;
+        const isGoing = isOpen(row.campaign.status) && !stoppedAt;
+        if (sendMode !== 'repeat' || !isGoing) {
           throw campaignError('NOT_RUNNING');
         }
         const [run] = await tx

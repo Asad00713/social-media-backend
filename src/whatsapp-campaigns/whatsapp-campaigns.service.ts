@@ -51,10 +51,10 @@ import {
   type Editor,
   type LoadedCampaign,
 } from './campaign.repository';
-import { openStart } from './lib/day-plan';
-import { firstRepeatTime, REPEAT_MAX_DAYS } from './lib/repeat-times';
+import { REPEAT_MAX_DAYS } from './lib/repeat-times';
 import { messageIssues } from './lib/value-rules';
-import { nextTime, planNextTime } from './times.queries';
+import { replanTimes } from './repeat-replan.queries';
+import { timesToCome } from './times.queries';
 import type {
   CampaignMessageDto,
   CampaignTemplateDto,
@@ -182,15 +182,20 @@ export class WhatsAppCampaignsService {
       const templates = messages.flatMap((m) =>
         m.template ? [m.template] : [],
       );
-      const [ctx, timezone, approval, channels, next] = await Promise.all([
+      const [ctx, timezone, approval, channels] = await Promise.all([
         this.templates.presentCtx(workspaceId, templates, { canManage: false }),
         loadWorkspaceTimezone(this.db, workspaceId),
         loadApproval(this.db, id),
         this.channels.getWorkspaceChannels(workspaceId, {
           platform: 'whatsapp',
         }),
-        nextTime(this.db, id),
       ]);
+      const [next] = await timesToCome(
+        this.db,
+        { campaign, wa },
+        timezone,
+        new Date(),
+      );
       return {
         id: campaign.id,
         name: campaign.name,
@@ -241,8 +246,11 @@ export class WhatsAppCampaignsService {
         }
         if (p.repeat) await assertEnd(tx, workspaceId, p.repeat, now);
         // "Now" has no time of its own, and a repeat has its own times.
-        const startAt =
-          p.sendMode === 'now' || p.sendMode === 'repeat'
+        const startAt = isRepeat
+          ? wa.sendMode === 'repeat'
+            ? undefined
+            : null
+          : p.sendMode === 'now'
             ? null
             : p.startAt === undefined || p.startAt === null
               ? p.startAt
@@ -320,11 +328,10 @@ export class WhatsAppCampaignsService {
       now: Date;
     },
   ): Promise<void> {
-    const rules = (await nextTime(tx, id))?.rules ?? null;
-    await tx
-      .delete(whatsappCampaignRuns)
-      .where(eq(whatsappCampaignRuns.campaignId, id));
     if (!i.isRepeat) {
+      await tx
+        .delete(whatsappCampaignRuns)
+        .where(eq(whatsappCampaignRuns.campaignId, id));
       if (wa.sendMode === 'repeat') {
         await tx
           .update(whatsappCampaigns)
@@ -335,47 +342,38 @@ export class WhatsAppCampaignsService {
     }
     if (!i.repeat) throw campaignError('CHOOSE_TIME');
     const timeZone = await loadWorkspaceTimezone(tx, workspaceId);
-    const first = firstRepeatTime(i.repeat, i.now, timeZone);
-    if (!first) throw campaignError('START_PASSED');
-    const times = {
-      campaignId: id,
-      repeat: i.repeat,
-      repeatFrom: first.date,
-      quietHours: i.quietHours,
-    };
-    await tx
-      .update(whatsappCampaigns)
-      .set({
-        repeatFrom: first.date,
-        startAt: openStart(first.at, timeZone, i.quietHours),
-      })
-      .where(eq(whatsappCampaigns.campaignId, id));
-    const { next } = await planNextTime(tx, times, timeZone, i.now);
-    if (next && rules) {
-      await tx
-        .update(whatsappCampaignRuns)
-        .set({ rules })
-        .where(eq(whatsappCampaignRuns.id, next.id));
-    }
+    const { repeat, quietHours } = i;
+    await replanTimes(tx, wa, { repeat, quietHours }, timeZone, i.now);
   }
 
-  /** A follow-up after the last message, to be filled in. */
+  /**
+   * A follow-up after the last message: empty in a draft. A scheduled campaign
+   * takes only a finished one, or its first message would wait for the second.
+   */
   addMessage(
     workspaceId: string,
     id: string,
     by?: Editor,
+    i: Partial<MessageChange> = {},
   ): Promise<WhatsAppCampaignDto> {
     return this.guarded('addMessage', workspaceId, async () => {
       await this.db.transaction(async (tx) => {
-        const { wa } = await lockEditable(tx, workspaceId, id, by);
+        const { campaign, wa } = await lockEditable(tx, workspaceId, id, by);
         if (wa.sendMode === 'repeat') throw campaignError('SERIES_OR_REPEAT');
         const { length } = await loadMessages(tx, id);
         if (length >= MAX_MESSAGES) throw campaignError('TOO_MANY_MESSAGES');
+        const rules = i.rules ?? EMPTY_RULES;
+        const template = i.templateId
+          ? await usableTemplate(tx, workspaceId, id, wa.wabaId, i.templateId)
+          : null;
+        if (campaign.status !== 'draft') assertFilled(template, rules);
         await tx.insert(whatsappCampaignMessages).values({
           campaignId: id,
           position: length + 1,
-          gapDays: FIRST_GAP_DAYS,
-          goesTo: 'no_reply',
+          templateId: template?.id ?? null,
+          rules: template ? rules : EMPTY_RULES,
+          gapDays: i.gapDays ?? FIRST_GAP_DAYS,
+          goesTo: i.goesTo ?? 'no_reply',
         });
         await touch(tx, id);
       });
@@ -425,15 +423,25 @@ export class WhatsAppCampaignsService {
   ): Promise<WhatsAppCampaignDto> {
     return this.guarded('setMessage', workspaceId, async () => {
       await this.db.transaction(async (tx) => {
-        const { wa } = await lockEditable(tx, workspaceId, id, by);
+        const { campaign, wa } = await lockEditable(tx, workspaceId, id, by);
         const messages = await loadMessages(tx, id);
         const chosen = i.messageId
           ? messages.find((m) => m.message.id === i.messageId)
           : messages[0];
         if (!chosen) throw campaignError('MESSAGE_NOT_FOUND');
         const { message } = chosen;
-        if (i.templateId !== null) {
-          await usableTemplate(tx, workspaceId, id, wa.wabaId, i.templateId);
+        const template =
+          i.templateId === null
+            ? null
+            : await usableTemplate(
+                tx,
+                workspaceId,
+                id,
+                wa.wabaId,
+                i.templateId,
+              );
+        if (campaign.status !== 'draft' && message.position > 1) {
+          assertFilled(template, i.rules);
         }
         await tx
           .update(whatsappCampaignMessages)
@@ -536,6 +544,17 @@ export class WhatsAppCampaignsService {
     const found = numbers.find((n) => n.channelId === channelId);
     if (!found) throw campaignError('NUMBER_NOT_FOUND');
     return found;
+  }
+}
+
+/** A scheduled campaign goes by itself: a half-written follow-up would stop it. */
+function assertFilled(
+  template: WhatsAppMessageTemplate | null,
+  rules: MessageRules,
+): void {
+  if (!template) throw campaignError('NOT_READY', { problems: ['message'] });
+  if (messageIssues(template, rules).length > 0) {
+    throw campaignError('NOT_READY', { problems: ['blanks'] });
   }
 }
 

@@ -126,6 +126,8 @@ describeInboxDb('A campaign with a follow-up (real Postgres)', () => {
       });
       expect(await w.statusOf(id)).toBe('completed');
       expect(w.news.at(-1)?.news).toEqual({ kind: 'finished', people: 5 });
+      const brief = (await loadCampaignBriefs(w.db, [id])).get(id);
+      expect(brief?.progress).toMatchObject({ reached: 7, peopleReached: 5 });
 
       const results = await w.report.results(w.workspaceId, id, {
         tab: 'all',
@@ -251,12 +253,81 @@ describeInboxDb('A campaign with a follow-up (real Postgres)', () => {
       await w.lifecycle.stop(w.workspaceId, w.ownerId, id);
       await goTo(w, inDays(4));
       expect(await w.statusOf(id)).toBe('completed');
+      const ended = await w.report.report(
+        w.workspaceId,
+        id,
+        undefined,
+        inDays(4),
+      );
+      expect(ended.messages[1].group).toMatchObject({
+        got: 1,
+        other: 1,
+        gets: 0,
+      });
       await w.lifecycle.retry(w.workspaceId, w.ownerId, id);
       await goTo(w, inDays(4));
       await goTo(w, inDays(8));
       expect(await gotBy(w, second)).toEqual([]);
       expect(await w.statusOf(id)).toBe('completed');
       expect(w.send).toHaveBeenCalledTimes(3);
+    }));
+
+  it('trying someone again weeks later wakes up nobody else', () =>
+    withRunWorld(async (w) => {
+      const { id, second } = await seedSeries(w, 2, {
+        goesTo: 'read_no_reply',
+      });
+      await launch(w, id, 2);
+      await w.drain();
+      await mark(w, id, 0, 'delivered');
+      await mark(w, id, 1, 'failed');
+      await goTo(w, inDays(3.01));
+      expect(await w.statusOf(id)).toBe('completed');
+      // Read long after their turn.
+      await mark(w, id, 0, 'read');
+      const groupAt = async (at: Date) =>
+        (await w.report.report(w.workspaceId, id, undefined, at)).messages[1]
+          .group;
+      expect(await groupAt(inDays(59))).toMatchObject({ notRead: 1, gets: 0 });
+
+      await w.lifecycle.retry(w.workspaceId, w.ownerId, id, inDays(60));
+      await goTo(w, inDays(60.001));
+      expect(await gotBy(w, second)).toEqual([]);
+      expect(w.send).toHaveBeenCalledTimes(3);
+      await mark(w, id, 1, 'read');
+      await goTo(w, inDays(63.01));
+      expect(await gotBy(w, second)).toEqual([
+        { phone: phoneOf(1), state: 'sent', reason: null },
+      ]);
+      expect(await groupAt(inDays(63.02))).toMatchObject({
+        notRead: 1,
+        gets: 1,
+      });
+    }));
+
+  it('a stop holds back every kind of follow-up, also one already in line', () =>
+    withRunWorld(async (w) => {
+      const { id, second } = await seedSeries(w, 1);
+      await w.campaigns.setMessage(w.workspaceId, id, {
+        messageId: second,
+        templateId: await seedTemplate(w, { category: 'UTILITY' }),
+        rules: RULES,
+      });
+      await launch(w, id, 1);
+      await w.drain();
+      await mark(w, id, 0, 'read');
+      const at = inDays(3.01);
+      w.sender.now = () => at;
+      await w.tick.sweep(at);
+      expect((await gotBy(w, second))[0].state).toBe('waiting');
+      await w.client.query(
+        `INSERT INTO whatsapp_marketing_stops (waba_id, phone_e164, how) VALUES ($1, $2, 'manual')`,
+        [WABA, phoneOf(0)],
+      );
+      await w.drain();
+      expect(await gotBy(w, second)).toEqual([
+        { phone: phoneOf(0), state: 'skipped', reason: 'stopped' },
+      ]);
     }));
 
   it('drafts: up to five, removed in the middle, and never with a repeat', () =>
@@ -290,6 +361,67 @@ describeInboxDb('A campaign with a follow-up (real Postgres)', () => {
         gapDays: 3,
         goesTo: 'no_reply',
       });
+    }));
+
+  it('a scheduled one takes only a finished follow-up', () =>
+    withRunWorld(async (w) => {
+      const by = { canBroadcast: true };
+      const id = await seedReady(w, 1);
+      await w.campaigns.update(w.workspaceId, id, {
+        sendMode: 'later',
+        startAt: inDays(1).toISOString(),
+      });
+      await launch(w, id, 1);
+      const template = await seedTemplate(w);
+      const add = (i: Parameters<typeof w.campaigns.addMessage>[3]) =>
+        w.campaigns.addMessage(w.workspaceId, id, by, i);
+      expect(await codeOf(add({}))).toBe('NOT_READY');
+      expect(await codeOf(add({ templateId: template }))).toBe('NOT_READY');
+      const saved = await add({
+        templateId: template,
+        rules: RULES,
+        gapDays: 5,
+        goesTo: 'read_no_reply',
+      });
+      expect(saved.messages[1]).toMatchObject({
+        gapDays: 5,
+        goesTo: 'read_no_reply',
+        template: { id: template },
+        rules: RULES,
+      });
+      expect(
+        await codeOf(
+          w.campaigns.setMessage(
+            w.workspaceId,
+            id,
+            {
+              messageId: saved.messages[1].id,
+              templateId: null,
+              rules: { blanks: [] },
+            },
+            by,
+          ),
+        ),
+      ).toBe('NOT_READY');
+    }));
+
+  it('a message everyone has got no longer stops "Continue"', () =>
+    withRunWorld(async (w) => {
+      const { id } = await seedSeries(w, 1);
+      await launch(w, id, 1);
+      await w.drain();
+      await mark(w, id, 0, 'read');
+      await w.lifecycle.pause(w.workspaceId, w.ownerId, id);
+      await w.client.query(
+        `UPDATE whatsapp_message_templates t SET status = 'DISABLED'
+           FROM whatsapp_campaign_messages m
+          WHERE m.campaign_id = $1 AND m.position = 1 AND t.id = m.template_id`,
+        [id],
+      );
+      const { problems } = await w.ready.ready(w.workspaceId, id);
+      expect(problems).toEqual([]);
+      await resume(w, id);
+      expect(await w.statusOf(id)).toBe('active');
     }));
 
   it('plans for the worst: nobody replies, everyone gets both', () =>

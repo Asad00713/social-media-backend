@@ -157,6 +157,8 @@ export interface CampaignSummaryDto {
     endsOn: string | null;
     /** The next four. */
     next: { number: number; at: string }[];
+    /** Times after the offer in the message has ended: it pauses at the first. */
+    afterOffer: number;
   } | null;
   quality: QualityLevel;
   limit: {

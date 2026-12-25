@@ -37,6 +37,7 @@ import {
   UpdateWhatsAppCampaignDto,
 } from './dto/campaign.dto';
 import {
+  AddFollowUpDto,
   SetFollowUpDto,
   SetMessageDto,
   toMessageRules,
@@ -189,8 +190,15 @@ export class WhatsAppCampaignsController {
     @Param('workspaceId', ParseUUIDPipe) workspaceId: string,
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentWorkspaceRole() role: CallerRole,
+    @Body() dto: AddFollowUpDto,
   ): Promise<WhatsAppCampaignDto> {
-    return this.campaigns.addMessage(workspaceId, id, editorOf(role));
+    const { templateId, rules, gapDays, goesTo } = dto;
+    return this.campaigns.addMessage(workspaceId, id, editorOf(role), {
+      templateId,
+      rules: rules && toMessageRules(rules),
+      gapDays,
+      goesTo,
+    });
   }
 
   @Put(':id/messages/:messageId')
