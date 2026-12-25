@@ -329,3 +329,63 @@ describe('generate_images', () => {
     expect(n(5)).toBe(false);
   });
 });
+
+describe('selectable: a checkpoint pick', () => {
+  it('generate_image carries selectable:true only when asked, and never on a failure', async () => {
+    const asked = await tool({ ok: true, image: IMAGE }).t.handler(
+      { prompt: 'eid poster', selectable: true },
+      ctx,
+    );
+    expect(asked).toMatchObject({ ok: true, selectable: true });
+
+    for (const value of [undefined, false, 'true', 1]) {
+      const out = await tool({ ok: true, image: IMAGE }).t.handler(
+        { prompt: 'eid poster', selectable: value },
+        ctx,
+      );
+      expect(out).not.toHaveProperty('selectable');
+    }
+
+    const failed = await tool({ ok: false, message: 'busy' }).t.handler(
+      { prompt: 'eid poster', selectable: true },
+      ctx,
+    );
+    expect(failed).not.toHaveProperty('selectable');
+  });
+
+  it('generate_images carries selectable:true at the top level only', async () => {
+    const { t } = batchTool({
+      ok: true,
+      items: [{ index: 0, prompt: 'a', ok: true, image: IMAGE }],
+    });
+    const out = (await t.handler(
+      { items: [{ prompt: 'a' }], selectable: true },
+      ctx,
+    )) as { selectable?: true; items: Record<string, unknown>[] };
+    expect(out.selectable).toBe(true);
+    expect(out.items[0]).not.toHaveProperty('selectable');
+
+    const plain = await batchTool({
+      ok: true,
+      items: [{ index: 0, prompt: 'a', ok: true, image: IMAGE }],
+    }).t.handler({ items: [{ prompt: 'a' }] }, ctx);
+    expect(plain).not.toHaveProperty('selectable');
+  });
+
+  it('is never forwarded to the image service', async () => {
+    const { t, generate } = tool({ ok: true, image: IMAGE });
+    await t.handler({ prompt: 'x', selectable: true }, ctx);
+    const sent = (generate.mock.calls as unknown[][])[0][0];
+    expect(sent).not.toHaveProperty('selectable');
+  });
+
+  it('both schemas take it as an optional boolean', () => {
+    for (const t of createImageGenerationTools({ images: {} as never })) {
+      const shape = t.inputSchema as Record<string, z.ZodTypeAny>;
+      expect(shape.selectable).toBeDefined();
+      expect(shape.selectable.safeParse(undefined).success).toBe(true);
+      expect(shape.selectable.safeParse(true).success).toBe(true);
+      expect(shape.selectable.safeParse('yes').success).toBe(false);
+    }
+  });
+});

@@ -20,6 +20,7 @@ import {
   type ImageGenerationToolDeps,
 } from './image-generation.tools';
 import { createInteractionTools } from './interaction.tools';
+import { createPlanTools } from './plan.tools';
 import {
   createExportFileTools,
   type ExportFileToolDeps,
@@ -251,6 +252,8 @@ export function assembleMaestroTools(
       users: d.users,
     }),
     ...createInteractionTools(),
+    // The live checklist for long, multi-step tasks.
+    ...createPlanTools(),
     // Only where there is a page to navigate: the bridges are plain chat.
     ...(opts.canNavigate ? createNavigateTools() : []),
     // Parity phase 3.

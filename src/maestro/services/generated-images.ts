@@ -23,6 +23,10 @@ export interface MaestroGeneratedImage {
   message?: string;
   /** A logo was asked for, but the brand kit has none. */
   logoMissing?: true;
+  /** Made at a checkpoint: the chat offers "Use this" on it. */
+  selectable?: true;
+  /** The tool call that made it (the id the live SSE events carry). */
+  toolCallId?: string;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -55,6 +59,7 @@ export function generatedImageOf(
         aspect: str(i.aspect),
       },
       ...(data.logoMissing === true ? { logoMissing: true as const } : {}),
+      ...(data.selectable === true ? { selectable: true as const } : {}),
     };
   }
   return {
@@ -77,6 +82,10 @@ export interface MaestroGeneratedBatchItem {
 /** One generate_images call, as `maestroGeneratedImageBatches` stores it. */
 export interface MaestroGeneratedImageBatch {
   items: MaestroGeneratedBatchItem[];
+  /** Made at a checkpoint: the chat offers "Use this" on each picture. */
+  selectable?: true;
+  /** The tool call that made it (the id the live SSE events carry). */
+  toolCallId?: string;
 }
 
 /**
@@ -121,5 +130,9 @@ export function generatedImageBatchOf(
       });
     }
   }
-  return items.length ? { items } : null;
+  if (!items.length) return null;
+  return {
+    items,
+    ...(data.selectable === true ? { selectable: true as const } : {}),
+  };
 }

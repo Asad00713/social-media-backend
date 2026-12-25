@@ -21,6 +21,8 @@ const POST_RESULT_TOOLS: ReadonlySet<string> = new Set([
 export interface MaestroPostResult {
   tool: string;
   data: Record<string, unknown>;
+  /** The tool call that wrote it (the id the live SSE events carry). */
+  toolCallId?: string;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

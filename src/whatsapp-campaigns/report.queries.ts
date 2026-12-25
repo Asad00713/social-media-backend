@@ -6,6 +6,7 @@ import type { DbType } from '../drizzle/db';
 import type { RecipientState } from '../drizzle/schema/whatsapp-campaigns.schema';
 import { sharedAccounts } from './audience.queries';
 import type { FailedGroup } from './lib/report';
+import { META_LIMIT_REST_MS } from './lib/send-outcome';
 
 export interface PeopleCounts {
   total: number;
@@ -141,14 +142,18 @@ export async function loadReadHours(
 export async function loadFailed(
   db: DbType,
   id: string,
+  now: Date,
 ): Promise<FailedGroup[]> {
+  const restedBy = new Date(now.getTime() - META_LIMIT_REST_MS).toISOString();
   const res = await db.execute<{
     reason: string;
     people: number;
     last: Date | string;
+    resting: number;
   }>(sql`
     SELECT coalesce(reason, 'other') AS reason, count(*)::int AS people,
-           max(coalesce(failed_at, claimed_at, created_at)) AS last
+           max(coalesce(failed_at, claimed_at, created_at)) AS last,
+           count(*) FILTER (WHERE failed_at > ${restedBy}::timestamptz)::int AS resting
       FROM whatsapp_campaign_recipients
      WHERE campaign_id = ${id}::uuid AND state = 'failed'
      GROUP BY 1`);
@@ -156,6 +161,7 @@ export async function loadFailed(
     reason: r.reason,
     people: Number(r.people),
     lastFailedAt: new Date(r.last),
+    resting: Number(r.resting),
   }));
 }
 
@@ -282,10 +288,14 @@ export interface ResultPerson {
   conversationId: string | null;
 }
 
+/**
+ * Who replied last comes first. Replies after `asOf` don't move anyone, so the
+ * next page starts where the last one ended while replies keep coming in.
+ */
 export async function loadResults(
   db: DbType,
   id: string,
-  i: { tab: ResultTab; q?: string; offset: number; limit: number },
+  i: { tab: ResultTab; q?: string; offset: number; limit: number; asOf: Date },
 ): Promise<{ items: ResultPerson[]; total: number }> {
   const where = resultsWhere(id, i.tab, i.q);
   type Row = Record<
@@ -325,7 +335,8 @@ export async function loadResults(
              AND x.platform_created_at >= r.sent_at - interval '1 minute'
            ORDER BY x.platform_created_at LIMIT 1) a ON true
        WHERE ${where}
-       ORDER BY r.replied_at DESC NULLS LAST, r.send_order, r.id
+       ORDER BY CASE WHEN r.replied_at <= ${i.asOf.toISOString()}::timestamptz
+                     THEN r.replied_at END DESC NULLS LAST, r.send_order, r.id
        LIMIT ${i.limit}::int OFFSET ${i.offset}::int`),
     db.execute<{ n: number }>(sql`
       SELECT count(*)::int AS n FROM whatsapp_campaign_recipients r

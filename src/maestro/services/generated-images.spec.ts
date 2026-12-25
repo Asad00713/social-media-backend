@@ -110,3 +110,40 @@ describe('generatedImageBatchOf', () => {
     expect(generatedImageBatchOf(tool, data)).toBeNull();
   });
 });
+
+describe('selectable survives storage', () => {
+  it('a single image keeps selectable:true, and only a literal true', () => {
+    const base = {
+      kind: 'generated_image',
+      ok: true,
+      image,
+      prompt: 'a poster',
+    };
+    expect(
+      generatedImageOf('generate_image', { ...base, selectable: true }),
+    ).toEqual({ prompt: 'a poster', ok: true, image, selectable: true });
+    expect(
+      generatedImageOf('generate_image', { ...base, selectable: 'yes' }),
+    ).not.toHaveProperty('selectable');
+    expect(generatedImageOf('generate_image', base)).not.toHaveProperty(
+      'selectable',
+    );
+  });
+
+  it('a batch keeps selectable:true at its top level', () => {
+    const batch = {
+      kind: 'generated_images',
+      ok: true,
+      items: [{ index: 0, prompt: 'a', ok: true, image }],
+    };
+    expect(
+      generatedImageBatchOf('generate_images', { ...batch, selectable: true }),
+    ).toEqual({
+      items: [{ index: 0, prompt: 'a', ok: true, image }],
+      selectable: true,
+    });
+    expect(generatedImageBatchOf('generate_images', batch)).toEqual({
+      items: [{ index: 0, prompt: 'a', ok: true, image }],
+    });
+  });
+});

@@ -178,6 +178,54 @@ describe('MessagesApiRuntime', () => {
       ]);
     });
 
+    it('streams the text before a tool call ahead of it, and names call and result by the tool_use id', async () => {
+      // What the service places each call in the text by (textOffset).
+      mockStream
+        .mockReturnValueOnce(
+          scriptReply({
+            deltas: [{ type: 'text_delta', text: 'Let me check. ' }],
+            content: [
+              { type: 'text', text: 'Let me check. ' },
+              {
+                type: 'tool_use',
+                id: 'toolu_1',
+                name: 'list_posts',
+                input: {},
+              },
+              {
+                type: 'tool_use',
+                id: 'toolu_2',
+                name: 'list_posts',
+                input: {},
+              },
+            ],
+          }),
+        )
+        .mockReturnValueOnce(
+          scriptReply({
+            deltas: [{ type: 'text_delta', text: 'Done.' }],
+            content: [{ type: 'text', text: 'Done.' }],
+          }),
+        );
+
+      const events = (await collect(input())).filter((e) => e.type !== 'usage');
+      expect(
+        events.map((e) =>
+          e.type === 'tool_call' || e.type === 'tool_result'
+            ? `${e.type}:${e.id}`
+            : e.type,
+        ),
+      ).toEqual([
+        'text_delta',
+        'tool_call:toolu_1',
+        'tool_result:toolu_1',
+        'tool_call:toolu_2',
+        'tool_result:toolu_2',
+        'text_delta',
+        'done',
+      ]);
+    });
+
     it('a running tool streams progress between its call and its result', async () => {
       mockStream
         .mockReturnValueOnce(

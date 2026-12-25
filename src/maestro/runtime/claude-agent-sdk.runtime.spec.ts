@@ -205,6 +205,41 @@ describe('ClaudeAgentSdkRuntime', () => {
       expect(names).toEqual(['list_campaigns', 'list_channels']);
     });
 
+    it('streams the text before a tool call ahead of it, and names call and result by the tool_use id', async () => {
+      // What the service places each call in the text by (textOffset).
+      const textDelta = (text: string) => ({
+        type: 'stream_event',
+        event: {
+          type: 'content_block_delta',
+          delta: { type: 'text_delta', text },
+        },
+      });
+      scriptMessages([
+        textDelta('Let me '),
+        textDelta('check. '),
+        assistantToolUse('toolu_1', 'list_channels'),
+        userToolResult('toolu_1'),
+        textDelta('Done.'),
+      ]);
+
+      const events = (await collect()).filter((e) =>
+        ['text_delta', 'tool_call', 'tool_result'].includes(e.type),
+      );
+      expect(
+        events.map((e) =>
+          e.type === 'tool_call' || e.type === 'tool_result'
+            ? `${e.type}:${e.id}`
+            : e.type,
+        ),
+      ).toEqual([
+        'text_delta',
+        'text_delta',
+        'tool_call:toolu_1',
+        'tool_result:toolu_1',
+        'text_delta',
+      ]);
+    });
+
     it('carries the error flag through', async () => {
       scriptMessages([
         assistantToolUse('call-1', 'list_channels'),
