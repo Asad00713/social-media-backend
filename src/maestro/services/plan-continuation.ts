@@ -28,7 +28,7 @@ import { maestroPlanOf, type MaestroPlan } from './maestro-plan';
 /** The per-turn state this check reads (see `ToolContext.turn`). */
 export type PlanTurnState = Pick<
   NonNullable<ToolContext['turn']>,
-  'plan' | 'awaitingUser' | 'lastToolFailed'
+  'plan' | 'awaitingUser' | 'lastToolFailed' | 'pickShown'
 >;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -42,7 +42,12 @@ function isRecord(v: unknown): v is Record<string, unknown> {
  */
 export function isAwaitingUserResult(data: unknown): boolean {
   if (!isRecord(data)) return false;
-  if (data.kind === 'question') return true;
+  return data.kind === 'question' || isPickGridResult(data);
+}
+
+/** True when a tool result is a picture grid the user picks from. */
+export function isPickGridResult(data: unknown): boolean {
+  if (!isRecord(data)) return false;
   if (data.selectable !== true || data.ok === false) return false;
   switch (data.kind) {
     case 'generated_image':
@@ -62,6 +67,9 @@ export function isAwaitingUserResult(data: unknown): boolean {
 /** True when a tool result reports a failure the model should relay. */
 function isFailedResult(data: unknown): boolean {
   if (!isRecord(data)) return false;
+  // A call the server turned away (wrong tool for the moment) is a redirect
+  // the model acts on, not a failure it has to report.
+  if (data.refused === true) return false;
   if (data.ok === false) return true;
   // A batch where every picture failed is a failure too.
   return (
@@ -91,6 +99,29 @@ export function recordToolOutcome(
   const plan = maestroPlanOf(tool, data);
   if (plan) turn.plan = plan;
   if (isAwaitingUserResult(data)) turn.awaitingUser = true;
+  if (isPickGridResult(data)) turn.pickShown = true;
+}
+
+/** True when a plan still has work in it (any step not done or skipped). */
+function hasWorkLeft(plan: MaestroPlan | undefined): boolean {
+  return Boolean(
+    plan?.steps.some((s) => s.status !== 'done' && s.status !== 'skipped'),
+  );
+}
+
+/**
+ * True while a long task runs: the plan THIS turn drew still has work in it.
+ * A picture made then is for that task, so the user picks it from 2-3
+ * options (see image-generation.tools.ts) — a small model otherwise made one
+ * picture and posted it without ever showing a choice.
+ *
+ * Only this turn's plan counts, never the one an earlier reply left: the user
+ * may have moved on ("now make an image of a cat"), and that picture must
+ * not cost 2-3 images or show a pick grid. A turn that carries an old task on
+ * ticks its plan with update_plan, which is what turns this on.
+ */
+export function isLongTaskRunning(turn: PlanTurnState | undefined): boolean {
+  return hasWorkLeft(turn?.plan);
 }
 
 const UNFINISHED = new Set(['pending', 'active']);
@@ -109,17 +140,67 @@ function remainingSteps(plan: MaestroPlan): MaestroPlan['steps'] {
 export function planContinuationReason(
   turn: PlanTurnState | undefined,
 ): string | null {
-  if (!turn?.plan || turn.awaitingUser || turn.lastToolFailed) return null;
+  if (!turn?.plan || turn.lastToolFailed) return null;
+  if (turn.awaitingUser) return checkpointReason(turn);
   const left = remainingSteps(turn.plan);
   if (left.length === 0) return null;
   const names = left.map((s) => `"${s.label}"`).join(', ');
   return (
     `Your plan is not finished: ${names} ${left.length === 1 ? 'is' : 'are'} not done, and nothing is waiting on the user. ` +
     'Do not stop and do not ask about it in prose. Carry out the remaining steps now with your tools, ticking each one with update_plan as it starts and finishes. ' +
+    'If a step is in fact already done, just tick it with update_plan and add nothing to your reply. ' +
     'For a post, write the caption and hashtags and call compose_post to save the draft with the chosen media (never schedule or publish unless the user asked); the post card has Edit, so offer tweaks only in the __FOLLOWUPS__ line. ' +
     "If a step truly needs the user's choice, show the options (selectable images or ask_user), mark that step blocked with a note and end your turn. " +
     'If a step cannot be done (a tool failed, something only the user has is missing), do not retry a failed tool: mark that step blocked with a note saying why, tell the user in one line, and end. ' +
     'If the user changed or cancelled the task, mark the remaining steps skipped with update_plan and answer what they asked. ' +
+    'This message is from the system, not the user: do not answer it, greet, or mention it.'
+  );
+}
+
+/**
+ * A picture grid ended the turn, but the plan does not say it is waiting:
+ * the card would show the task under way while it waits on the user. Sent
+ * back once to mark the step blocked — nothing else. A question card
+ * (ask_user) is left alone: it carries its own "waiting" state.
+ */
+function checkpointReason(turn: PlanTurnState): string | null {
+  if (!turn.pickShown || !turn.plan) return null;
+  if (turn.plan.steps.some((s) => s.status === 'blocked')) return null;
+  const left = turn.plan.steps.filter((s) => UNFINISHED.has(s.status));
+  if (left.length === 0) return null;
+  const pick =
+    left.find((s) => /pick|choose|select|image|photo|picture/i.test(s.label)) ??
+    left[0];
+  return (
+    'You showed pictures for the user to pick from, but your plan does not say it is waiting. ' +
+    `Call update_plan now with the whole plan: "${pick.label}" blocked with the note "Waiting for your pick", every step before it done. ` +
+    'Call no other tool and write no text, then end your turn. ' +
     'This message is from the system, not the user: do not mention it.'
   );
+}
+
+/**
+ * Once a long task's turn is waiting on the user — a question card or a pick
+ * grid — only update_plan may still run (to mark the step blocked). Live, a
+ * small model asked "simple or branded?" and then made the picture anyway in
+ * the same turn, or showed a pick grid and posted a picture itself: either
+ * way the user never chose. The refusal reads as a result the model acts on
+ * ("end your turn now"), not an error it reports.
+ *
+ * Only while a long task runs: elsewhere a card still ends the turn by the
+ * prompt alone, exactly as before.
+ */
+export function checkpointRefusal(
+  turn: PlanTurnState | undefined,
+  tool: string,
+): { ok: false; refused: true; message: string } | null {
+  if (!turn?.awaitingUser || tool === 'update_plan') return null;
+  if (!isLongTaskRunning(turn)) return null;
+  return {
+    ok: false,
+    refused: true,
+    message: turn.pickShown
+      ? 'Not run: the user has not picked a picture yet. Mark the pick step blocked with update_plan ("Waiting for your pick") if you have not, then end your turn with one short line. Their pick comes back as their next message.'
+      : 'Not run: you asked the user a question this turn. Do not answer it yourself or carry on without them: end your turn now. Their answer comes back as their next message.',
+  };
 }

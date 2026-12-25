@@ -1,5 +1,8 @@
 import {
+  checkpointRefusal,
   isAwaitingUserResult,
+  isLongTaskRunning,
+  isPickGridResult,
   planContinuationReason,
   recordToolOutcome,
   type PlanTurnState,
@@ -207,5 +210,157 @@ describe('recordToolOutcome', () => {
     const c: ToolContext = { userId: 'u', workspaceId: 'w' };
     recordToolOutcome(c, 'ask_user', { kind: 'question' }, false);
     expect(c.turn).toBeUndefined();
+  });
+});
+
+describe('planContinuationReason at a picture checkpoint', () => {
+  const pickPlan = (...statuses: PlanStepStatus[]): MaestroPlan => ({
+    steps: statuses.map((status, i) => ({
+      id: `s${i}`,
+      label: ['Check Instagram rules', 'Pick an image', 'Write caption'][i],
+      status,
+    })),
+  });
+
+  it('a pick grid with no blocked step: sent back once to block the pick step', () => {
+    const reason = planContinuationReason({
+      plan: pickPlan('done', 'active', 'pending'),
+      awaitingUser: true,
+      pickShown: true,
+    });
+    expect(reason).toContain(
+      '"Pick an image" blocked with the note "Waiting for your pick"',
+    );
+    expect(reason).toContain('Call no other tool and write no text');
+  });
+
+  it('names the first unfinished step when no label says pick/image', () => {
+    const generic = planContinuationReason({
+      plan: {
+        steps: [
+          { id: 'a', label: 'Draft it', status: 'active' },
+          { id: 'b', label: 'Send it', status: 'pending' },
+        ],
+      },
+      awaitingUser: true,
+      pickShown: true,
+    });
+    expect(generic).toContain('"Draft it" blocked');
+  });
+
+  it('is null once the step is blocked, or with nothing left', () => {
+    expect(
+      planContinuationReason({
+        plan: pickPlan('done', 'blocked', 'pending'),
+        awaitingUser: true,
+        pickShown: true,
+      }),
+    ).toBeNull();
+    expect(
+      planContinuationReason({
+        plan: pickPlan('done', 'done', 'done'),
+        awaitingUser: true,
+        pickShown: true,
+      }),
+    ).toBeNull();
+  });
+
+  it('leaves an ask_user card alone (it is its own waiting state)', () => {
+    expect(
+      planContinuationReason({
+        plan: pickPlan('active', 'pending', 'pending'),
+        awaitingUser: true,
+      }),
+    ).toBeNull();
+  });
+
+  it('never for a grid with no plan this turn', () => {
+    expect(
+      planContinuationReason({ awaitingUser: true, pickShown: true }),
+    ).toBeNull();
+  });
+});
+
+describe('isLongTaskRunning', () => {
+  it("true while this turn's plan has work left, blocked steps included", () => {
+    expect(isLongTaskRunning({ plan: plan('done', 'pending') })).toBe(true);
+    expect(isLongTaskRunning({ plan: plan('done', 'blocked') })).toBe(true);
+  });
+
+  it('false with no plan this turn, or a finished one', () => {
+    // An earlier reply's unfinished plan is not on the turn at all: a user
+    // who moved on ("make an image of a cat") gets an ordinary picture.
+    expect(isLongTaskRunning(undefined)).toBe(false);
+    expect(isLongTaskRunning({})).toBe(false);
+    expect(isLongTaskRunning({ plan: plan('done', 'skipped') })).toBe(false);
+  });
+});
+
+describe('recordToolOutcome and pick grids', () => {
+  it('a selectable grid marks pickShown; a question does not', () => {
+    const c: ToolContext = {
+      userId: 'u',
+      workspaceId: 'w',
+      turn: { tainted: false },
+    };
+    recordToolOutcome(c, 'ask_user', { kind: 'question' }, false);
+    expect(c.turn!.pickShown).toBeUndefined();
+    recordToolOutcome(
+      c,
+      'generate_image',
+      { kind: 'generated_image', ok: true, selectable: true },
+      false,
+    );
+    expect(c.turn!.pickShown).toBe(true);
+    expect(isPickGridResult({ kind: 'question' })).toBe(false);
+  });
+});
+
+describe('checkpointRefusal', () => {
+  const running = plan('done', 'active', 'pending');
+
+  it('after a pick grid in a long task, runs nothing but update_plan', () => {
+    const turn = { plan: running, awaitingUser: true, pickShown: true };
+    const refusal = checkpointRefusal(turn, 'compose_post');
+    expect(refusal).toMatchObject({ ok: false, refused: true });
+    expect(refusal?.message).toContain('the user has not picked a picture yet');
+    expect(checkpointRefusal(turn, 'update_plan')).toBeNull();
+  });
+
+  it('after a question in a long task, will not let the model answer it itself', () => {
+    const refusal = checkpointRefusal(
+      { plan: running, awaitingUser: true },
+      'generate_images',
+    );
+    expect(refusal?.message).toContain('you asked the user a question');
+  });
+
+  it('never outside a long task, nor before the turn waits on the user', () => {
+    expect(
+      checkpointRefusal({ awaitingUser: true }, 'compose_post'),
+    ).toBeNull();
+    expect(
+      checkpointRefusal(
+        { plan: plan('done', 'done'), awaitingUser: true },
+        'compose_post',
+      ),
+    ).toBeNull();
+    expect(checkpointRefusal({ plan: running }, 'compose_post')).toBeNull();
+    expect(checkpointRefusal(undefined, 'compose_post')).toBeNull();
+  });
+
+  it('a refusal is not a failure: the turn may still be sent back', () => {
+    const c: ToolContext = {
+      userId: 'u',
+      workspaceId: 'w',
+      turn: { tainted: false },
+    };
+    recordToolOutcome(
+      c,
+      'generate_image',
+      { ok: false, refused: true, message: 'use generate_images' },
+      false,
+    );
+    expect(c.turn!.lastToolFailed).toBe(false);
   });
 });

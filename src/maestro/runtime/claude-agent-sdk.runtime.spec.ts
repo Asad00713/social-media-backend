@@ -697,7 +697,10 @@ describe('ClaudeAgentSdkRuntime', () => {
               signal,
             })) ?? {};
           decisions.push(first);
-          if (first.decision !== 'block') return yield RESULT;
+          if (first.decision !== 'block') {
+            yield RESULT;
+            return;
+          }
           yield textEvent('Saved the draft.');
           decisions.push(
             (await hook?.(stopInput(true), undefined, { signal })) ?? {},

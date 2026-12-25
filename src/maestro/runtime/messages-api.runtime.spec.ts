@@ -1032,6 +1032,74 @@ describe('MessagesApiRuntime', () => {
       expect(events.some((e) => e.type === 'continuation')).toBe(false);
     });
 
+    it('a pick grid with the plan not blocked: sent back once to block the step', async () => {
+      const grid = tool({
+        name: 'generate_images',
+        handler: () =>
+          Promise.resolve({
+            kind: 'generated_images',
+            ok: true,
+            selectable: true,
+            items: [{ index: 0, prompt: 'cake', ok: true }],
+          }),
+      });
+      mockStream
+        .mockReturnValueOnce(planCall('done', 'active', 'pending'))
+        .mockReturnValueOnce(
+          scriptReply({
+            content: [
+              {
+                type: 'tool_use',
+                id: 'g-1',
+                name: 'generate_images',
+                input: {},
+              },
+            ],
+          }),
+        )
+        .mockReturnValueOnce(prose('Pick one.'))
+        .mockReturnValueOnce(planCall('done', 'blocked', 'pending'))
+        .mockReturnValueOnce(prose(''));
+
+      const events = await run({ tools: [planTool, grid] });
+
+      expect(mockStream).toHaveBeenCalledTimes(5);
+      expect(events.filter((e) => e.type === 'continuation')).toHaveLength(1);
+      // The nudge is in the transcript the model read next (the array is
+      // shared across calls, so look it up rather than by position).
+      expect(JSON.stringify(messagesOfCall(3))).toContain(
+        '\\"Write caption\\" blocked with the note \\"Waiting for your pick\\"',
+      );
+    });
+
+    it('after a question in a long task, a further tool is turned away, unrun', async () => {
+      const compose = jest.fn(() =>
+        Promise.resolve({ kind: 'post', ok: true }),
+      );
+      mockStream
+        .mockReturnValueOnce(planCall('active', 'pending', 'pending'))
+        .mockReturnValueOnce(
+          scriptReply({
+            content: [
+              { type: 'tool_use', id: 'a-1', name: 'ask_user', input: {} },
+              { type: 'tool_use', id: 'c-1', name: 'list_posts', input: {} },
+            ],
+          }),
+        )
+        .mockReturnValueOnce(prose(''));
+
+      const events = await run({
+        tools: [planTool, askUser, tool({ handler: compose })],
+      });
+
+      expect(compose).not.toHaveBeenCalled();
+      const refused = events.find(
+        (e) => e.type === 'tool_result' && e.id === 'c-1',
+      );
+      expect(textOf(refused)).toContain('"refused":true');
+      expect(textOf(refused)).toContain('you asked the user a question');
+    });
+
     it('does not send back a finished plan', async () => {
       mockStream
         .mockReturnValueOnce(planCall('done', 'done', 'done'))

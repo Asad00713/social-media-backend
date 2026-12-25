@@ -1,5 +1,9 @@
 import { z } from 'zod';
-import { createImageGenerationTools } from './image-generation.tools';
+import {
+  createImageGenerationTools,
+  ONE_PICTURE_REFUSAL,
+  PICK_INSTRUCTION,
+} from './image-generation.tools';
 import { policyFor } from './tool-policy';
 import type { ToolContext } from '../maestro.types';
 
@@ -370,6 +374,113 @@ describe('selectable: a checkpoint pick', () => {
       items: [{ index: 0, prompt: 'a', ok: true, image: IMAGE }],
     }).t.handler({ items: [{ prompt: 'a' }] }, ctx);
     expect(plain).not.toHaveProperty('selectable');
+  });
+
+  it('a pickable result tells the model to block the step and stop, a plain one does not', async () => {
+    const single = await tool({ ok: true, image: IMAGE }).t.handler(
+      { prompt: 'cake', selectable: true },
+      ctx,
+    );
+    expect(single).toMatchObject({ instruction: PICK_INSTRUCTION });
+    const batch = await batchTool({
+      ok: true,
+      items: [{ index: 0, prompt: 'a', ok: true, image: IMAGE }],
+    }).t.handler({ items: [{ prompt: 'a' }], selectable: true }, ctx);
+    expect(batch).toMatchObject({ instruction: PICK_INSTRUCTION });
+    expect(PICK_INSTRUCTION).toContain('pick step blocked');
+    expect(PICK_INSTRUCTION).toContain('Do not ask a question');
+    expect(PICK_INSTRUCTION).toContain('no __FOLLOWUPS__ line');
+
+    const plain = await tool({ ok: true, image: IMAGE }).t.handler(
+      { prompt: 'cake' },
+      ctx,
+    );
+    expect(plain).not.toHaveProperty('instruction');
+  });
+
+  it('while a long task runs, a picture is pickable even when not asked', async () => {
+    const running: ToolContext = {
+      ...ctx,
+      turn: {
+        tainted: false,
+        plan: {
+          steps: [
+            { id: 'img', label: 'Pick an image', status: 'active' },
+            { id: 'post', label: 'Create the post', status: 'pending' },
+          ],
+        },
+      },
+    };
+    // One picture, not asked to be pickable: turned away before anything is
+    // spent, with the way to do it right.
+    const one = tool({ ok: true, image: IMAGE });
+    const refused = await one.t.handler({ prompt: 'cake' }, running);
+    expect(refused).toEqual({
+      ok: false,
+      refused: true,
+      message: ONE_PICTURE_REFUSAL,
+    });
+    expect(one.generate).not.toHaveBeenCalled();
+    expect(ONE_PICTURE_REFUSAL).toContain(
+      'Call generate_images now with 2-3 items',
+    );
+    expect(ONE_PICTURE_REFUSAL).toContain(
+      "ONLY if the user's own words asked for exactly one picture",
+    );
+    // Exactly one asked for: the model says so with selectable: true.
+    expect(
+      await tool({ ok: true, image: IMAGE }).t.handler(
+        { prompt: 'cake', selectable: true },
+        running,
+      ),
+    ).toMatchObject({ selectable: true, instruction: PICK_INSTRUCTION });
+
+    const batch = await batchTool({
+      ok: true,
+      items: [{ index: 0, prompt: 'a', ok: true, image: IMAGE }],
+    }).t.handler({ items: [{ prompt: 'a' }] }, running);
+    expect(batch).toMatchObject({ selectable: true });
+
+    // A turn with no plan of its own (the user moved on from an old task)
+    // gets an ordinary picture: one, not pickable, nothing refused.
+    const movedOn: ToolContext = { ...ctx, turn: { tainted: false } };
+    const cat = await tool({ ok: true, image: IMAGE }).t.handler(
+      { prompt: 'a cat' },
+      movedOn,
+    );
+    expect(cat).toMatchObject({ kind: 'generated_image', ok: true });
+    expect(cat).not.toHaveProperty('selectable');
+
+    // A finished plan is no task: a plain picture stays plain.
+    const finished: ToolContext = {
+      ...ctx,
+      turn: {
+        tainted: false,
+        plan: { steps: [{ id: 'a', label: 'Done', status: 'done' }] },
+      },
+    };
+    expect(
+      await tool({ ok: true, image: IMAGE }).t.handler(
+        { prompt: 'cake' },
+        finished,
+      ),
+    ).not.toHaveProperty('selectable');
+  });
+
+  it('steers a picture for a post to 2-3 pickable options', () => {
+    const [single, batch] = createImageGenerationTools({ images: {} as never });
+    expect(single.description).toContain(
+      'For a POST (a plan is running), do not use this: use generate_images with 2-3 items and selectable: true',
+    );
+    const selectable = (single.inputSchema as Record<string, z.ZodTypeAny>)
+      .selectable;
+    expect(selectable.description).toContain(
+      'ALWAYS for a picture that will go in a post',
+    );
+    expect(selectable.description).toContain(
+      'never compose the post before they pick',
+    );
+    expect(batch.name).toBe('generate_images');
   });
 
   it('is never forwarded to the image service', async () => {

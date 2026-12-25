@@ -2,7 +2,10 @@ import { Logger } from '@nestjs/common';
 import type { AgentToolDefinition, ToolContext } from '../maestro.types';
 import { stampPendingAction } from './confirm';
 import { redactSecrets, redactSecretsDeep } from './redact-secrets';
-import { recordToolOutcome } from '../services/plan-continuation';
+import {
+  checkpointRefusal,
+  recordToolOutcome,
+} from '../services/plan-continuation';
 
 /**
  * Running one tool, the same way for every runtime.
@@ -99,6 +102,13 @@ export async function runTool(
   // The model's own arguments, before anything defaults them — this is
   // the line that says whether a wrong answer came from a wrong question.
   toolLogger.debug(`${def.name} args=${JSON.stringify(args)}`);
+  // A long task waiting on the user runs nothing but update_plan
+  // (plan-continuation.ts). Not recorded: the turn's state is unchanged.
+  const refusal = checkpointRefusal(ctx.turn, def.name);
+  if (refusal) {
+    toolLogger.debug(`${def.name} -> refused at a checkpoint`);
+    return { text: JSON.stringify(refusal), isError: false };
+  }
   try {
     const raw = await def.handler(args, ctx);
     // Pictures ride beside the JSON, never inside it (redaction would walk

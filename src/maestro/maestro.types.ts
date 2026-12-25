@@ -58,6 +58,8 @@ export interface ToolContext {
     plan?: MaestroPlan;
     /** A question card or a pick-one picture grid: the turn waits on the user. */
     awaitingUser?: boolean;
+    /** A pick-one picture grid was shown this turn (a checkpoint). */
+    pickShown?: boolean;
     /** The turn's latest tool call threw or returned `ok: false`. */
     lastToolFailed?: boolean;
   };
