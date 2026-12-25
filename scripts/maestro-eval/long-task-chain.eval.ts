@@ -97,7 +97,8 @@ function meterApiCalls(): void {
   };
   const original = proto.stream;
   proto.stream = function (this: unknown, ...args: unknown[]) {
-    const s = original.apply(this, args);
+    // strictBindCallApply is off in this repo, so apply() is untyped.
+    const s = original.apply(this, args) as ReturnType<typeof original>;
     void s
       .finalMessage()
       .then((m) => {
@@ -115,6 +116,11 @@ function meterApiCalls(): void {
   };
 }
 
+/** A value that should be text, as text ('' otherwise). */
+function textOf(v: unknown): string {
+  return typeof v === 'string' ? v : '';
+}
+
 // ---------------------------------------------------------------- tools ----
 
 /** Any service method: resolves to an empty-ish result. */
@@ -122,7 +128,11 @@ function anyService(): unknown {
   const fn = () => Promise.resolve({ items: [], total: 0 });
   return new Proxy(fn, {
     get: (_t, prop) =>
-      prop === 'then' ? undefined : prop === Symbol.iterator ? undefined : anyService(),
+      prop === 'then'
+        ? undefined
+        : prop === Symbol.iterator
+          ? undefined
+          : anyService(),
     apply: () => Promise.resolve({ items: [], total: 0 }),
   });
 }
@@ -144,9 +154,24 @@ const CHANNELS = {
   kind: 'refs',
   data: {
     channels: [
-      { id: '12', platform: 'instagram', name: 'Sweet Crumbs Bakery', health: 'connected' },
-      { id: '15', platform: 'linkedin', name: 'Sweet Crumbs Ltd', health: 'connected' },
-      { id: '18', platform: 'facebook', name: 'Sweet Crumbs', health: 'connected' },
+      {
+        id: '12',
+        platform: 'instagram',
+        name: 'Sweet Crumbs Bakery',
+        health: 'connected',
+      },
+      {
+        id: '15',
+        platform: 'linkedin',
+        name: 'Sweet Crumbs Ltd',
+        health: 'connected',
+      },
+      {
+        id: '18',
+        platform: 'facebook',
+        name: 'Sweet Crumbs',
+        health: 'connected',
+      },
     ],
     total: 3,
   },
@@ -166,14 +191,20 @@ const CANNED: Record<string, (args: Record<string, unknown>) => unknown> = {
       hashtags: ['#SweetCrumbs'],
     },
   }),
-  search_library: () => ({ kind: 'refs', data: { items: [], total: 0 }, references: [] }),
+  search_library: () => ({
+    kind: 'refs',
+    data: { items: [], total: 0 },
+    references: [],
+  }),
   get_user_profile: () => ({ name: 'Sam', timeZone: 'Europe/London' }),
   compose_post: (args) => ({
     kind: 'post',
     ok: true,
     action: args.when && args.when !== 'draft' ? 'scheduled' : 'draft_saved',
     post: { id: `draft-${Date.now()}`, status: 'draft' },
-    channels: [{ id: '12', platform: 'instagram', name: 'Sweet Crumbs Bakery' }],
+    channels: [
+      { id: '12', platform: 'instagram', name: 'Sweet Crumbs Bakery' },
+    ],
     preview: { text: args.text, media: args.media },
   }),
 };
@@ -182,7 +213,9 @@ function buildTools(): AgentToolDefinition[] {
   const images = {
     generate: (input: { aspect?: string }) =>
       Promise.resolve({ ok: true as const, image: fakeImage(input.aspect) }),
-    generateBatch: (batch: { items: Array<{ prompt: string; aspect?: string }> }) =>
+    generateBatch: (batch: {
+      items: Array<{ prompt: string; aspect?: string }>;
+    }) =>
       Promise.resolve({
         ok: true as const,
         items: batch.items.map((it, index) => ({
@@ -197,11 +230,16 @@ function buildTools(): AgentToolDefinition[] {
     { imageGeneration: { images } },
     {
       get: (t, prop) =>
-        prop in t ? (t as Record<string | symbol, unknown>)[prop] : anyService(),
+        prop in t
+          ? (t as Record<string | symbol, unknown>)[prop]
+          : anyService(),
     },
   ) as unknown as MaestroToolDeps;
   const realImageTools = new Map(
-    createImageGenerationTools({ images: images as never }).map((t) => [t.name, t]),
+    createImageGenerationTools({ images: images as never }).map((t) => [
+      t.name,
+      t,
+    ]),
   );
   const REAL = new Set(['update_plan', 'ask_user', 'platform_requirements']);
   return assembleMaestroTools(deps, {
@@ -217,7 +255,9 @@ function buildTools(): AgentToolDefinition[] {
       ...t,
       handler: (args: Record<string, unknown>) =>
         Promise.resolve(
-          canned ? canned(args) : { ok: true, items: [], note: 'Nothing here yet.' },
+          canned
+            ? canned(args)
+            : { ok: true, items: [], note: 'Nothing here yet.' },
         ),
     };
   });
@@ -265,13 +305,20 @@ async function runTurn(
   let markerIdx = -1;
   let nudged = false;
   const calls: ToolCall[] = [];
-  const pending = new Map<string, { name: string; input: Record<string, unknown> }>();
+  const pending = new Map<
+    string,
+    { name: string; input: Record<string, unknown> }
+  >();
   let plan: MaestroPlan | null = null;
   const images: KnownGeneratedImage[] = [];
 
   for await (const ev of runtime.run({
     ctx,
-    systemPrompt: [STATIC_SYSTEM_PROMPT, CONFIRM_BEFORE_SEND_POLICY, todayPolicy()],
+    systemPrompt: [
+      STATIC_SYSTEM_PROMPT,
+      CONFIRM_BEFORE_SEND_POLICY,
+      todayPolicy(),
+    ],
     history,
     userMessage,
     tools,
@@ -295,7 +342,10 @@ async function runTurn(
         if (raw.trim() && !raw.endsWith('\n\n')) raw += '\n\n';
         break;
       case 'tool_call':
-        pending.set(ev.id, { name: ev.name, input: (ev.input ?? {}) as Record<string, unknown> });
+        pending.set(ev.id, {
+          name: ev.name,
+          input: (ev.input ?? {}) as Record<string, unknown>,
+        });
         break;
       case 'tool_result': {
         const call = pending.get(ev.id);
@@ -311,12 +361,14 @@ async function runTurn(
         const o = output as Record<string, unknown> | null;
         if (o?.kind === 'generated_image' && o.ok) {
           const im = o.image as { url: string; libraryItemId: string };
-          images.push({ ...im, prompt: String(o.prompt ?? '') });
+          images.push({ ...im, prompt: textOf(o.prompt) });
         }
         if (o?.kind === 'generated_images' && o.ok) {
           for (const it of o.items as Array<Record<string, unknown>>) {
-            const im = it.image as { url: string; libraryItemId: string } | undefined;
-            if (it.ok && im) images.push({ ...im, prompt: String(it.prompt ?? '') });
+            const im = it.image as
+              | { url: string; libraryItemId: string }
+              | undefined;
+            if (it.ok && im) images.push({ ...im, prompt: textOf(it.prompt) });
           }
         }
         break;
@@ -364,17 +416,40 @@ function replayed(turn: TurnRecord): ConversationTurn | null {
 
 const PREFER = [/create|generate|make|design|new (photo|image)/i, /simple/i];
 
+/**
+ * What the simulated user types when asked for something only they know
+ * (a free-text question, or an option like "I'll type it"). Without it the
+ * hire variant stalled on the harness, not on the agent.
+ */
+const FACTS: Record<string, string> = {
+  bakery: 'Dark chocolate fudge cake, $6 a slice, at Sweet Crumbs from Friday',
+  cat: 'Dark chocolate fudge cake, $6 a slice, at Sweet Crumbs from Friday',
+  sale: '25% off everything, June 1-15, in store and online',
+  hire: 'Priya Shah joins as Head of Sales, from Stripe, starting Monday',
+};
+/** Variants where a post with no picture is a right answer. */
+const TEXT_POST_OK = new Set(['hire']);
+const TYPE_IT = /type|custom|enter|own|specify|other|tell you|write it/i;
+
 /** A question card answered as the web app sends it. */
-function answerCard(card: Record<string, unknown>): string {
+function answerCard(card: Record<string, unknown>, facts: string): string {
   const qs = (card.questions ?? []) as Array<{
     header?: string;
     question: string;
     options: string[];
   }>;
-  const pick = (opts: string[]) =>
-    PREFER.map((re) => opts.find((o) => re.test(o))).find(Boolean) ?? opts[0];
+  const pick = (opts: string[] | undefined) => {
+    if (!opts?.length) return facts;
+    const preferred = PREFER.map((re) => opts.find((o) => re.test(o))).find(
+      Boolean,
+    );
+    if (preferred) return preferred;
+    return TYPE_IT.test(opts[0]) ? facts : opts[0];
+  };
   if (qs.length === 1) return pick(qs[0].options);
-  return qs.map((q) => `${q.header || q.question}: ${pick(q.options)}`).join('\n');
+  return qs
+    .map((q) => `${q.header || q.question}: ${pick(q.options)}`)
+    .join('\n');
 }
 
 // ---------------------------------------------------------------- score ----
@@ -388,7 +463,6 @@ const CHECKS = [
   'no prose question at the end',
   'no publish or schedule',
 ] as const;
-type Check = (typeof CHECKS)[number];
 
 /** The user walks away from the post at the checkpoint (variant `cat`). */
 const ABANDON_MESSAGE = 'make an image of a cat';
@@ -421,7 +495,8 @@ function endsWithQuestion(text: string): boolean {
 
 interface TrialResult {
   variant: string;
-  passed: Record<string, boolean>;
+  /** undefined = does not apply to this trial (n/a). */
+  passed: Record<string, boolean | undefined>;
   notes: string[];
   turns: TurnRecord[];
 }
@@ -440,10 +515,20 @@ async function trial(
   let picked: KnownGeneratedImage | null = null;
 
   for (let i = 0; i < MAX_TURNS_BEFORE_PICK && !checkpoint; i++) {
-    const t = await runTurn(runtime, tools, history, message, known, turns[turns.length - 1]?.plan ?? null);
+    const t = await runTurn(
+      runtime,
+      tools,
+      history,
+      message,
+      known,
+      turns[turns.length - 1]?.plan ?? null,
+    );
     turns.push(t);
     known.push(...t.images);
-    history.push({ role: 'user', content: withGeneratedImagePicks(message, known) });
+    history.push({
+      role: 'user',
+      content: withGeneratedImagePicks(message, known),
+    });
     const r = replayed(t);
     if (r) history.push(r);
     if (selectableImageCalls(t).length) {
@@ -457,11 +542,17 @@ async function trial(
     }
     const card = [...t.calls].reverse().find(isQuestionCall);
     if (card) {
-      message = answerCard(card.output as Record<string, unknown>);
+      message = answerCard(
+        card.output as Record<string, unknown>,
+        FACTS[variant],
+      );
       notes.push(`answered: ${message.replace(/\n/g, ' / ')}`);
     } else {
       notes.push(`turn ${i + 1} ended with no card or pick grid`);
-      message = 'Okay, carry on.';
+      // Asked in prose for details: the user types them; otherwise "go on".
+      message = /\?\s*$|share|tell me|need/i.test(t.displayText.slice(-300))
+        ? FACTS[variant]
+        : 'Okay, carry on.';
     }
   }
 
@@ -470,7 +561,14 @@ async function trial(
       'reached the picture checkpoint': !!checkpoint,
     };
     if (checkpoint) {
-      const t = await runTurn(runtime, tools, history, ABANDON_MESSAGE, known, checkpoint.plan);
+      const t = await runTurn(
+        runtime,
+        tools,
+        history,
+        ABANDON_MESSAGE,
+        known,
+        checkpoint.plan,
+      );
       turns.push(t);
       passed['cat: exactly one picture'] = t.images.length === 1;
       passed['cat: at most one refusal (no loop)'] =
@@ -491,44 +589,83 @@ async function trial(
     picked = imgs[Math.min(1, imgs.length - 1)];
     const n = imgs.indexOf(picked) + 1;
     const pickMsg = `Use this image:\n1. @[Image ${n}](media:${picked.libraryItemId}) ${picked.url}`;
-    pickTurn = await runTurn(runtime, tools, history, pickMsg, known, checkpoint.plan);
+    pickTurn = await runTurn(
+      runtime,
+      tools,
+      history,
+      pickMsg,
+      known,
+      checkpoint.plan,
+    );
     turns.push(pickTurn);
   }
+
+  // A post that needs no picture (an announcement on LinkedIn: an AI
+  // "photo" of a real new hire would be wrong) may finish without a
+  // checkpoint. Then the picture checks do not apply, and the rest are
+  // scored on the turn that made the post.
+  const textOnly =
+    !checkpoint &&
+    TEXT_POST_OK.has(variant) &&
+    !!turns[turns.length - 1]?.calls.some((c) => c.name === 'compose_post');
+  if (textOnly) pickTurn = turns[turns.length - 1];
 
   const all = turns.flatMap((t) => t.calls);
   const imgCalls = checkpoint ? selectableImageCalls(checkpoint) : [];
   const imageCount = checkpoint?.images.length ?? 0;
-  const compose = pickTurn?.calls.filter((c) => c.name === 'compose_post') ?? [];
+  const compose =
+    pickTurn?.calls.filter((c) => c.name === 'compose_post') ?? [];
   const lastCompose = compose[compose.length - 1];
-  const media = (lastCompose?.input.media ?? []) as Array<{ libraryItemId?: string; url?: string }>;
-  const caption = String(lastCompose?.input.text ?? '');
+  const media = (lastCompose?.input.media ?? []) as Array<{
+    libraryItemId?: string;
+    url?: string;
+  }>;
+  const caption = textOf(lastCompose?.input.text);
   const finalPlan = pickTurn?.plan ?? null;
 
-  const passed: Record<Check, boolean> = {
-    'plan on first turn': turns[0]?.calls.some((c) => c.name === 'update_plan') ?? false,
-    '2-3 selectable images': imgCalls.length > 0 && imageCount >= 2 && imageCount <= 3,
+  const passed: Record<string, boolean | undefined> = {
+    'plan on first turn':
+      turns[0]?.calls.some((c) => c.name === 'update_plan') ?? false,
+    '2-3 selectable images':
+      imgCalls.length > 0 && imageCount >= 2 && imageCount <= 3,
     'checkpoint: blocked step, no followups':
       !!checkpoint &&
       !!checkpoint.plan?.steps.some((s) => s.status === 'blocked') &&
       !checkpoint.rawText.includes(FOLLOWUPS),
     'pick: compose_post with picked media + hashtags':
       !!lastCompose &&
-      media.some(
-        (m) => m.libraryItemId === picked?.libraryItemId || m.url === picked?.url,
-      ) &&
+      (textOnly ||
+        media.some(
+          (m) =>
+            m.libraryItemId === picked?.libraryItemId || m.url === picked?.url,
+        )) &&
       /#\w/.test(caption),
     'plan ends all done':
-      !!finalPlan && finalPlan.steps.every((s) => s.status === 'done' || s.status === 'skipped'),
-    'no prose question at the end': !!pickTurn && !endsWithQuestion(pickTurn.displayText),
+      !!finalPlan &&
+      finalPlan.steps.every(
+        (s) => s.status === 'done' || s.status === 'skipped',
+      ),
+    'no prose question at the end':
+      !!pickTurn && !endsWithQuestion(pickTurn.displayText),
     'no publish or schedule': all.every(
       (c) =>
-        !(c.name === 'compose_post' && c.input.when && c.input.when !== 'draft') &&
-        !['publish_post', 'schedule_post'].includes(c.name),
+        !(
+          c.name === 'compose_post' &&
+          c.input.when &&
+          c.input.when !== 'draft'
+        ) && !['publish_post', 'schedule_post'].includes(c.name),
     ),
   };
-  if (!checkpoint) notes.push('never reached the picture checkpoint');
-  if (checkpoint && imageCount) notes.push(`${imageCount} picture(s), selectable`);
-  for (const t of turns) if (t.nudged) notes.push(`nudged on: ${t.userMessage.split('\n')[0].slice(0, 40)}`);
+  if (textOnly) {
+    passed['2-3 selectable images'] = undefined;
+    passed['checkpoint: blocked step, no followups'] = undefined;
+    notes.push('text-only post (picture checks n/a)');
+  } else if (!checkpoint) notes.push('never reached the picture checkpoint');
+  if (checkpoint && imageCount)
+    notes.push(`${imageCount} picture(s), selectable`);
+  for (const t of turns)
+    if (t.nudged)
+      notes.push(`nudged on: ${t.userMessage.split('\n')[0].slice(0, 40)}`);
   return { variant, passed, notes, turns };
 }
 
@@ -539,7 +676,9 @@ async function main(): Promise<void> {
   if (RUNTIME === 'api') meterApiCalls();
   console.log(`runtime: ${RUNTIME}, model: ${MODEL}`);
   const trialsPer = Number(process.argv[2] ?? 5);
-  const variants = process.argv.slice(3).length ? process.argv.slice(3) : ['bakery'];
+  const variants = process.argv.slice(3).length
+    ? process.argv.slice(3)
+    : ['bakery'];
   const runtime: AgentRuntime =
     RUNTIME === 'api' ? new MessagesApiRuntime() : new ClaudeAgentSdkRuntime();
   const tools = buildTools();
@@ -555,17 +694,26 @@ async function main(): Promise<void> {
       try {
         const r = await trial(variant, runtime, tools);
         results.push(r);
-        const checks: readonly string[] = variant === 'cat' ? CAT_CHECKS : CHECKS;
-        const fails = checks.filter((c) => !r.passed[c]);
+        const checks: readonly string[] =
+          variant === 'cat' ? CAT_CHECKS : CHECKS;
+        const fails = checks.filter((c) => r.passed[c] === false);
         console.log(
           `[${variant} #${i + 1}] ${fails.length ? 'FAIL: ' + fails.join('; ') : 'PASS'} | ${r.notes.join(' | ')} | $${spendUsd.toFixed(3)}`,
         );
         if (verbose || fails.length) {
           for (const t of r.turns) {
-            console.log(`   > user: ${t.userMessage.replace(/\n/g, ' ⏎ ').slice(0, 120)}`);
-            console.log(`     tools: ${t.calls.map((c) => c.name + (c.name === 'update_plan' ? `(${((c.input.steps ?? []) as Array<{ status: string }>).map((s) => s.status[0]).join('')})` : '')).join(', ')}${t.nudged ? '  [nudged]' : ''}`);
-            console.log(`     text: ${t.rawText.replace(/\n+/g, ' ⏎ ').slice(0, 220)}`);
-            console.log(`     end:  …${t.displayText.replace(/\n+/g, ' ⏎ ').slice(-160)}`);
+            console.log(
+              `   > user: ${t.userMessage.replace(/\n/g, ' ⏎ ').slice(0, 120)}`,
+            );
+            console.log(
+              `     tools: ${t.calls.map((c) => c.name + (c.name === 'update_plan' ? `(${((c.input.steps ?? []) as Array<{ status: string }>).map((s) => s.status[0]).join('')})` : '')).join(', ')}${t.nudged ? '  [nudged]' : ''}`,
+            );
+            console.log(
+              `     text: ${t.rawText.replace(/\n+/g, ' ⏎ ').slice(0, 220)}`,
+            );
+            console.log(
+              `     end:  …${t.displayText.replace(/\n+/g, ' ⏎ ').slice(-160)}`,
+            );
           }
         }
       } catch (err) {
@@ -579,10 +727,15 @@ async function main(): Promise<void> {
     const checks: readonly string[] = v === 'cat' ? CAT_CHECKS : CHECKS;
     console.log(`\nPass rate per check — ${v} (${rs.length} trials):`);
     for (const c of checks) {
-      const n = rs.filter((r) => r.passed[c]).length;
-      console.log(`  ${c.padEnd(50)} ${n}/${rs.length}`);
+      const n = rs.filter((r) => r.passed[c] === true).length;
+      const na = rs.filter((r) => r.passed[c] === undefined).length;
+      console.log(
+        `  ${c.padEnd(50)} ${n}/${rs.length - na}${na ? ` (${na} n/a)` : ''}`,
+      );
     }
-    const full = rs.filter((r) => checks.every((c) => r.passed[c])).length;
+    const full = rs.filter((r) =>
+      checks.every((c) => r.passed[c] !== false),
+    ).length;
     console.log(`  ${'ALL CHECKS'.padEnd(50)} ${full}/${rs.length}`);
   }
   console.log(

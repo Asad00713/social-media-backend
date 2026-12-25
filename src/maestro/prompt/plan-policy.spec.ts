@@ -23,7 +23,7 @@ describe('long tasks in the system prompt', () => {
 
   it('starts a long task with a 3-7 step update_plan, kept up to date', () => {
     expect(s).toMatch(
-      /Start with update_plan on the FIRST turn of the task, before any other tool and before ask_user: 3-7 short steps/,
+      /Start with update_plan on the FIRST turn of the task, before any other tool and before ask_user — even when you first need details only the user has .*: 3-7 short steps/,
     );
     // The image pick is a step of its own, so the checkpoint has one to block.
     expect(s).toMatch(
