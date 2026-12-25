@@ -1,4 +1,5 @@
 import {
+  FINISH_INSTRUCTION,
   checkpointRefusal,
   isAwaitingUserResult,
   isLongTaskRunning,
@@ -6,6 +7,7 @@ import {
   isTaskOpen,
   planContinuationReason,
   recordToolOutcome,
+  withFinishInstruction,
   type PlanTurnState,
 } from './plan-continuation';
 import type { MaestroPlan, PlanStepStatus } from '../tools/plan.tools';
@@ -389,5 +391,43 @@ describe('isTaskOpen', () => {
     expect(checkpointRefusal(turn, 'compose_post')).toBeNull();
     expect(planContinuationReason(turn)).toBeNull();
     expect(isLongTaskRunning(turn)).toBe(false);
+  });
+});
+
+describe('withFinishInstruction', () => {
+  const draft = {
+    kind: 'post',
+    ok: true,
+    action: 'drafted',
+    post: { id: '1' },
+  };
+  const running = { plan: plan('done', 'active') };
+
+  it('tells the model how to end when a long task saves its draft', () => {
+    expect(withFinishInstruction(running, draft)).toEqual({
+      ...draft,
+      instruction: FINISH_INSTRUCTION,
+    });
+  });
+
+  it('sees the draft inside the wrapper compose_post returns', () => {
+    const wrapped = { kind: 'refs', refs: [], data: draft };
+    expect(withFinishInstruction(running, wrapped)).toEqual({
+      ...wrapped,
+      instruction: FINISH_INSTRUCTION,
+    });
+    const other = { kind: 'refs', refs: [], data: { channels: [] } };
+    expect(withFinishInstruction(running, other)).toBe(other);
+  });
+
+  it('leaves every other result as it came', () => {
+    const scheduled = { ...draft, action: 'scheduled' };
+    const failed = { kind: 'post', ok: false, message: 'no channel' };
+    expect(withFinishInstruction(running, scheduled)).toBe(scheduled);
+    expect(withFinishInstruction(running, failed)).toBe(failed);
+    // No plan, or a finished one: a plain "save this as a draft".
+    expect(withFinishInstruction(undefined, draft)).toBe(draft);
+    expect(withFinishInstruction({}, draft)).toBe(draft);
+    expect(withFinishInstruction({ plan: plan('done') }, draft)).toBe(draft);
   });
 });

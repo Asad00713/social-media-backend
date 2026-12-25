@@ -220,3 +220,25 @@ export function checkpointRefusal(
       : 'Not run: you asked the user a question this turn. Do not answer it yourself or carry on without them: end your turn now. Their answer comes back as their next message.',
   };
 }
+
+/** Carried by a draft saved inside a long task (withFinishInstruction). */
+export const FINISH_INSTRUCTION =
+  'The chat shows this draft as a card with Edit. Tick this step done with update_plan and carry on with any step left. When none is left, end with one short statement: do not repeat the caption, and do not ask a question or offer changes in your text ("Want me to adjust the tone?") — put those in the __FOLLOWUPS__ line.';
+
+/**
+ * Say, in a saved draft's own result, how a long task ends. The same reason
+ * as PICK_INSTRUCTION: live, Haiku read the rule in the prompt and still
+ * closed on "Want me to adjust the tone?". Outside a long task, and for
+ * anything but a saved draft, the result is returned as it came.
+ */
+export function withFinishInstruction<T>(
+  turn: PlanTurnState | undefined,
+  data: T,
+): T {
+  if (!isRecord(data) || !isLongTaskRunning(turn)) return data;
+  // compose_post wraps its result to carry the post's reference (references.ts).
+  const post = data.kind === 'refs' ? data.data : data;
+  if (!isRecord(post) || post.kind !== 'post' || post.ok !== true) return data;
+  if (post.action !== 'drafted') return data;
+  return { ...data, instruction: FINISH_INSTRUCTION };
+}

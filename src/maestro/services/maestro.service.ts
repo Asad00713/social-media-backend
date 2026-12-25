@@ -2057,8 +2057,11 @@ export class MaestroService {
       const shownText = markerIdx === -1 ? raw : raw.slice(0, markerIdx);
       const displayText = shownText.trim();
       const hasToolCalls = maestroToolCalls.length > 0;
+      // None while the turn waits on the user (a question card or a pick
+      // grid): the card is the next step, and a small model writes the line
+      // there anyway.
       const followups =
-        markerIdx === -1
+        markerIdx === -1 || ctx.turn?.awaitingUser
           ? []
           : raw
               .slice(markerIdx + FOLLOWUPS_MARKER.length)

@@ -5,6 +5,7 @@ import { redactSecrets, redactSecretsDeep } from './redact-secrets';
 import {
   checkpointRefusal,
   recordToolOutcome,
+  withFinishInstruction,
 } from '../services/plan-continuation';
 
 /**
@@ -126,7 +127,7 @@ export async function runTool(
     // when the model stops (plan-continuation.ts).
     recordToolOutcome(ctx, def.name, data, false);
     return {
-      text: JSON.stringify(data),
+      text: JSON.stringify(withFinishInstruction(ctx.turn, data)),
       isError: false,
       ...(withImages?.images.length ? { images: [...withImages.images] } : {}),
     };

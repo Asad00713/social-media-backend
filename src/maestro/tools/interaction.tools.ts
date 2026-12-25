@@ -10,7 +10,9 @@ interface NormalizedQuestion {
 }
 
 /** Coerce whatever the model passed into a clean 1-3 question batch. */
-function normalizeQuestions(args: Record<string, unknown>): NormalizedQuestion[] {
+function normalizeQuestions(
+  args: Record<string, unknown>,
+): NormalizedQuestion[] {
   const raw = Array.isArray(args.questions)
     ? args.questions
     : // Legacy single-question shape: { question, options, multiSelect }
@@ -25,31 +27,34 @@ function normalizeQuestions(args: Record<string, unknown>): NormalizedQuestion[]
         ]
       : [];
 
-  return raw
-    .map((q) => {
-      const item = (q ?? {}) as Record<string, unknown>;
-      const question = String(item.question || '').trim();
-      const options = Array.isArray(item.options)
-        ? item.options
-            .map((o) => String(o).trim())
-            .filter(Boolean)
-            .slice(0, 6)
-        : [];
-      const header = String(item.header || '').trim() || question.slice(0, 24);
-      return {
-        header,
-        question,
-        options,
-        multiSelect: Boolean(item.multiSelect),
-      };
-    })
-    // Only the question text is required. An option-less question is now a
-    // real thing to ask — the card gives every question a free-text row of
-    // its own, so an open question is answerable in place. It used to be
-    // dropped here AND again in the service AND again on the frontend, so
-    // relaxing any one of the three alone would have changed nothing.
-    .filter((q) => q.question)
-    .slice(0, 3);
+  return (
+    raw
+      .map((q) => {
+        const item = (q ?? {}) as Record<string, unknown>;
+        const question = String(item.question || '').trim();
+        const options = Array.isArray(item.options)
+          ? item.options
+              .map((o) => String(o).trim())
+              .filter(Boolean)
+              .slice(0, 6)
+          : [];
+        const header =
+          String(item.header || '').trim() || question.slice(0, 24);
+        return {
+          header,
+          question,
+          options,
+          multiSelect: Boolean(item.multiSelect),
+        };
+      })
+      // Only the question text is required. An option-less question is now a
+      // real thing to ask — the card gives every question a free-text row of
+      // its own, so an open question is answerable in place. It used to be
+      // dropped here AND again in the service AND again on the frontend, so
+      // relaxing any one of the three alone would have changed nothing.
+      .filter((q) => q.question)
+      .slice(0, 3)
+  );
 }
 
 export function createInteractionTools(): AgentToolDefinition[] {
@@ -57,7 +62,7 @@ export function createInteractionTools(): AgentToolDefinition[] {
     {
       name: 'ask_user',
       description:
-        'Ask the user 1-3 clarifying questions at once, each with selectable options. The UI renders them as a single panel — multiple questions appear as tabs (like a short wizard). ALWAYS use this instead of writing choices as a bullet/numbered list in your text. Use it only when you genuinely cannot proceed without the user picking. After calling this, STOP and end your turn — wait for the user to reply; do not keep talking or answer your own questions.',
+        'Ask the user 1-3 clarifying questions at once, each with selectable options. The UI renders them as a single panel — multiple questions appear as tabs (like a short wizard). ALWAYS use this instead of writing choices as a bullet/numbered list in your text. Use it only when you genuinely cannot proceed without the user picking. After calling this, STOP and end your turn — wait for the user to reply; do not keep talking or answer your own questions. In a long task (e.g. "make a LinkedIn post about our new hire"), call update_plan first, then this.',
       inputSchema: {
         questions: z
           .array(

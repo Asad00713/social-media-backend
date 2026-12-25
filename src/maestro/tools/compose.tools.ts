@@ -1470,7 +1470,7 @@ export function createComposeTools(
           .string()
           .optional()
           .describe(
-            'The caption shared by every channel, exactly as posted. {a|b} spintax is resolved the way the composer resolves it. On an edit, omit to keep.',
+            'The caption shared by every channel, exactly as posted — hashtags included, at the end: only what is in here is posted, not what you wrote in your reply. {a|b} spintax is resolved the way the composer resolves it. On an edit, omit to keep.',
           ),
         title: z
           .string()

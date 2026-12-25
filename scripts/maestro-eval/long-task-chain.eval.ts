@@ -197,15 +197,20 @@ const CANNED: Record<string, (args: Record<string, unknown>) => unknown> = {
     references: [],
   }),
   get_user_profile: () => ({ name: 'Sam', timeZone: 'Europe/London' }),
+  // Wrapped as the real tool returns it (withReferences).
   compose_post: (args) => ({
-    kind: 'post',
-    ok: true,
-    action: args.when && args.when !== 'draft' ? 'scheduled' : 'draft_saved',
-    post: { id: `draft-${Date.now()}`, status: 'draft' },
-    channels: [
-      { id: '12', platform: 'instagram', name: 'Sweet Crumbs Bakery' },
-    ],
-    preview: { text: args.text, media: args.media },
+    kind: 'refs',
+    refs: [],
+    data: {
+      kind: 'post',
+      ok: true,
+      action: args.when && args.when !== 'draft' ? 'scheduled' : 'drafted',
+      post: { id: `draft-${Date.now()}`, status: 'draft' },
+      channels: [
+        { id: '12', platform: 'instagram', name: 'Sweet Crumbs Bakery' },
+      ],
+      preview: { text: args.text, media: args.media },
+    },
   }),
 };
 
@@ -275,6 +280,8 @@ interface TurnRecord {
   userMessage: string;
   rawText: string;
   displayText: string;
+  /** The service shows none while the turn waits on the user. */
+  followupsShown: boolean;
   calls: ToolCall[];
   plan: MaestroPlan | null;
   nudged: boolean;
@@ -391,6 +398,7 @@ async function runTurn(
     userMessage: message,
     rawText: raw,
     displayText: shown.trim(),
+    followupsShown: markerIdx !== -1 && !ctx.turn?.awaitingUser,
     calls,
     plan,
     nudged,
@@ -631,7 +639,7 @@ async function trial(
     'checkpoint: blocked step, no followups':
       !!checkpoint &&
       !!checkpoint.plan?.steps.some((s) => s.status === 'blocked') &&
-      !checkpoint.rawText.includes(FOLLOWUPS),
+      !checkpoint.followupsShown,
     'pick: compose_post with picked media + hashtags':
       !!lastCompose &&
       (textOnly ||
@@ -714,6 +722,10 @@ async function main(): Promise<void> {
             console.log(
               `     end:  …${t.displayText.replace(/\n+/g, ' ⏎ ').slice(-160)}`,
             );
+            for (const c of t.calls.filter((x) => x.name === 'compose_post'))
+              console.log(
+                `     compose_post: ${JSON.stringify(c.input).slice(0, 900)}`,
+              );
           }
         }
       } catch (err) {

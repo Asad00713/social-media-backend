@@ -629,6 +629,26 @@ describe('MaestroService.streamMessage', () => {
       ).toBe('Here is your caption.\n\nSaved it as a draft.');
     });
 
+    it.each([
+      ['waits on the user', true],
+      ['does not wait', false],
+    ])('a turn that %s: follow-ups', async (_name, waiting) => {
+      // At a pick grid or a question card the card is the next step.
+      const h = makeHarness([], {
+        // eslint-disable-next-line @typescript-eslint/require-await -- scripted events, nothing to await
+        script: async function* (input) {
+          if (waiting) input.ctx.turn!.awaitingUser = true;
+          yield* textDeltas('Pick one.__FOLLOWUPS__ Pick the first | Redo');
+          yield DONE_EVENT;
+        },
+      });
+
+      const events = await run(h);
+
+      expect(streamedText(events)).toBe('Pick one.');
+      expect(names(events).includes('followups')).toBe(!waiting);
+    });
+
     it('persists only the display text, never the marker line', async () => {
       const h = makeHarness([
         ...textDeltas('Visible part.__FOLLOWUPS__ a | b'),
