@@ -37,7 +37,10 @@ export class WhatsAppCampaignMessagesService {
     private readonly realtime: InboxRealtimeService,
   ) {}
 
-  /** The chat each message landed in, by `messageId`. */
+  /**
+   * The chat each message landed in, by `messageId`. Open screens hear of it
+   * from `announce`, once the caller has tied the chats to its campaign.
+   */
   async record(i: {
     workspaceId: string;
     channelId: number;
@@ -115,8 +118,12 @@ export class WhatsAppCampaignMessagesService {
         );
       }
     }
-    if (chats.size > 0) this.realtime.conversationsChanged(i.workspaceId);
     return chats;
+  }
+
+  /** Open Inboxes read their lists again. */
+  announce(workspaceId: string): void {
+    this.realtime.conversationsChanged(workspaceId);
   }
 
   /** A receipt that arrived before its message was in the Inbox. */

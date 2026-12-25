@@ -37,6 +37,11 @@ interface PendingCounts {
   firstAt: number;
   timer: NodeJS.Timeout;
 }
+/** The quiet time after a bulk event; `isAgain`: more changed during it. */
+interface BulkWindow {
+  timer: NodeJS.Timeout;
+  isAgain: boolean;
+}
 
 /**
  * Debounced Inbox realtime events. Timers use setTimeout so jest fake timers
@@ -48,7 +53,7 @@ export class InboxRealtimeService implements OnModuleDestroy {
   private readonly conversations = new Map<string, PendingConversation>();
   private readonly counts = new Map<string, PendingCounts>();
   private readonly timelines = new Map<string, PendingTimeline>();
-  private readonly bulk = new Map<string, NodeJS.Timeout>();
+  private readonly bulk = new Map<string, BulkWindow>();
   private readonly conversationFlights = new Map<string, InFlight>();
   private readonly countsFlights = new Map<string, InFlight>();
   private generation = 0;
@@ -63,7 +68,7 @@ export class InboxRealtimeService implements OnModuleDestroy {
     for (const p of this.conversations.values()) clearTimeout(p.timer);
     for (const p of this.counts.values()) clearTimeout(p.timer);
     for (const p of this.timelines.values()) clearTimeout(p.timer);
-    for (const t of this.bulk.values()) clearTimeout(t);
+    for (const w of this.bulk.values()) clearTimeout(w.timer);
     this.bulk.clear();
     this.conversations.clear();
     this.counts.clear();
@@ -106,18 +111,25 @@ export class InboxRealtimeService implements OnModuleDestroy {
 
   /**
    * Many chats changed at once (a campaign is sending): open lists read
-   * themselves again. At most once in five seconds per workspace.
+   * themselves again. The first goes out at once, the rest at most once in
+   * five seconds per workspace, and the last change is always told.
    */
   conversationsChanged(workspaceId: string): void {
-    if (this.bulk.has(workspaceId)) return;
+    const open = this.bulk.get(workspaceId);
+    if (open) {
+      open.isAgain = true;
+      return;
+    }
     const timer = setTimeout(() => {
+      const isAgain = this.bulk.get(workspaceId)?.isAgain;
       this.bulk.delete(workspaceId);
-      this.emitter.emit(workspaceId, 'inbox.conversations.changed', {
-        workspaceId,
-      });
-      this.countsChanged(workspaceId);
+      if (isAgain) this.conversationsChanged(workspaceId);
     }, BULK_WAIT_MS);
-    this.bulk.set(workspaceId, timer);
+    this.bulk.set(workspaceId, { timer, isAgain: false });
+    this.emitter.emit(workspaceId, 'inbox.conversations.changed', {
+      workspaceId,
+    });
+    this.countsChanged(workspaceId);
   }
 
   conversationRemoved(workspaceId: string, conversationId: string): void {
