@@ -5,6 +5,7 @@ import {
   type WorkspaceRole,
 } from '../../workspace-members/role-capabilities';
 import { MaestroService } from './maestro.service';
+import type { QueueVerdict, TriageInput } from './queued-message-triage';
 import type {
   AgentEvent,
   ToolContext,
@@ -127,6 +128,8 @@ function makeHarness(
     }) => AsyncIterable<AgentEvent>;
     /** Stands in for the Redis-backed message queue (MaestroQueueService). */
     messageQueue?: unknown;
+    /** Stands in for the steer-or-separate judge (QueuedMessageTriageService). */
+    queueTriage?: unknown;
   } = {},
 ): Harness {
   const runInputs: RunInputSeen[] = [];
@@ -307,6 +310,7 @@ function makeHarness(
     undefined, // compose
     undefined, // inboxActions
     opts.messageQueue as never,
+    opts.queueTriage as never,
   );
 
   jest
@@ -2340,11 +2344,21 @@ describe('MaestroService.streamMessage — mid-turn message queue', () => {
     const queue = {
       add: (id: string, text: string) => waiting.push({ id, text }),
       open: jest.fn().mockResolvedValue(opts.opens ?? true),
-      take: jest.fn(() => {
-        const out = waiting;
-        waiting = [];
-        return Promise.resolve(out);
-      }),
+      peek: jest.fn(() => Promise.resolve([...waiting])),
+      // Like the Redis script: only the named ones, only with the same text.
+      takeItems: jest.fn(
+        (
+          _c: string,
+          _t: string,
+          items: Array<{ id: string; text: string }>,
+        ) => {
+          const taken = items.filter((i) =>
+            waiting.some((w) => w.id === i.id && w.text === i.text),
+          );
+          waiting = waiting.filter((w) => !taken.some((t) => t.id === w.id));
+          return Promise.resolve(taken);
+        },
+      ),
       finish: jest.fn(() => {
         const out = waiting;
         waiting = [];
@@ -2378,10 +2392,32 @@ describe('MaestroService.streamMessage — mid-turn message queue', () => {
     return run(h, signal);
   }
 
+  /** A judge that answers by message text; anything unnamed is set aside. */
+  function judge(verdicts: Record<string, QueueVerdict> = {}) {
+    return {
+      classify: jest.fn((input: TriageInput) =>
+        Promise.resolve(verdicts[input.message] ?? 'separate'),
+      ),
+    };
+  }
+
+  function runAsking(h: Harness, message: string) {
+    return collect(
+      h.service.streamMessage(
+        { conversationId: CONVERSATION_ID, userId: USER_ID, message },
+        new AbortController().signal,
+      ) as AsyncGenerator<unknown, void, unknown>,
+    );
+  }
+
   it('opens the queue under the turn id, and streams and stores what was taken', async () => {
     const queue = fakeQueue();
     queue.add('q-1', 'also make it blue');
-    const h = makeHarness([], { messageQueue: queue, script: pickupScript() });
+    const h = makeHarness([], {
+      messageQueue: queue,
+      queueTriage: judge({ 'also make it blue': 'steer' }),
+      script: pickupScript(),
+    });
 
     const events = await runWeb(h);
 
@@ -2402,6 +2438,129 @@ describe('MaestroService.streamMessage — mid-turn message queue', () => {
       (saved?.[1] as { metadata: Record<string, unknown> }).metadata
         .maestroInjectedMessages,
     ).toEqual([{ id: 'q-1', text: 'also make it blue', at: 0 }]);
+  });
+
+  it('the live bug: an unrelated request is NOT injected; it comes back in done.queue for its own turn', async () => {
+    const queue = fakeQueue();
+    queue.add('q-1', 'Give me some heavy bikes images');
+    const triage = judge();
+    const h = makeHarness([], {
+      messageQueue: queue,
+      queueTriage: triage,
+      script: pickupScript(),
+    });
+
+    const events = await runAsking(
+      h,
+      'What are the biggest social media trends this week? Search the web',
+    );
+
+    // Judged against the request the turn is answering.
+    expect(triage.classify).toHaveBeenCalledWith({
+      request:
+        'What are the biggest social media trends this week? Search the web',
+      steered: [],
+      setAside: [],
+      message: 'Give me some heavy bikes images',
+    });
+    expect(events.some((e) => e.event === 'queued_message_taken')).toBe(false);
+    expect(queue.takeItems).not.toHaveBeenCalled();
+    expect(events.find((e) => e.event === 'done')?.data.queue).toEqual([
+      { id: 'q-1', text: 'Give me some heavy bikes images' },
+    ]);
+    const saved = h.updateMessage.mock.calls.find((c) => c[0] === TURN_ID);
+    expect(
+      (saved?.[1] as { metadata: Record<string, unknown> }).metadata
+        .maestroInjectedMessages,
+    ).toBeUndefined();
+  });
+
+  it('FIFO per class: a steer queued behind a separate one is still injected; the separate one keeps its place', async () => {
+    const queue = fakeQueue();
+    queue.add('q-1', 'Give me some heavy bikes images');
+    queue.add('q-2', 'only Instagram trends please');
+    queue.add('q-3', 'make them red');
+    const triage = judge({ 'only Instagram trends please': 'steer' });
+    const h = makeHarness([], {
+      messageQueue: queue,
+      queueTriage: triage,
+      script: pickupScript(),
+    });
+
+    const events = await runAsking(h, 'What are the trends this week?');
+
+    const taken = events.filter((e) => e.event === 'queued_message_taken');
+    expect(taken.map((e) => e.data.id)).toEqual(['q-2']);
+    expect(events.find((e) => e.event === 'done')?.data.queue).toEqual([
+      { id: 'q-1', text: 'Give me some heavy bikes images' },
+      { id: 'q-3', text: 'make them red' },
+    ]);
+    // Each judgement sees the ones before it: the follow-up to the bikes
+    // request is judged knowing the bikes request was set aside.
+    expect(triage.classify).toHaveBeenLastCalledWith({
+      request: 'What are the trends this week?',
+      steered: ['only Instagram trends please'],
+      setAside: ['Give me some heavy bikes images'],
+      message: 'make them red',
+    });
+  });
+
+  it('judges each queued message once per turn, however many boundaries it waits through', async () => {
+    const queue = fakeQueue();
+    queue.add('q-1', 'Give me some heavy bikes images');
+    const triage = judge();
+    const h = makeHarness([], {
+      messageQueue: queue,
+      queueTriage: triage,
+      script: (input) =>
+        // eslint-disable-next-line @typescript-eslint/require-await -- scripted events
+        (async function* (): AsyncGenerator<AgentEvent> {
+          // Three tool boundaries; a second message arrives at the second.
+          expect(await input.queue?.take()).toEqual([]);
+          queue.add('q-2', 'shorter please');
+          expect(await input.queue?.take()).toEqual([]);
+          expect(await input.queue?.take()).toEqual([]);
+          yield DONE_EVENT;
+        })(),
+    });
+
+    await runWeb(h);
+
+    expect(triage.classify).toHaveBeenCalledTimes(2);
+    expect(triage.classify.mock.calls.map(([i]) => i.message)).toEqual([
+      'Give me some heavy bikes images',
+      'shorter please',
+    ]);
+  });
+
+  it('with no judge at all, everything is set aside (the fail-safe), never dropped', async () => {
+    const queue = fakeQueue();
+    queue.add('q-1', 'also make it blue');
+    const h = makeHarness([], { messageQueue: queue, script: pickupScript() });
+
+    const events = await runWeb(h);
+
+    expect(events.some((e) => e.event === 'queued_message_taken')).toBe(false);
+    expect(events.find((e) => e.event === 'done')?.data.queue).toEqual([
+      { id: 'q-1', text: 'also make it blue' },
+    ]);
+  });
+
+  it('MAESTRO_MESSAGE_QUEUE=off: no queue is opened and nothing is judged', async () => {
+    process.env.MAESTRO_MESSAGE_QUEUE = 'off';
+    const queue = fakeQueue();
+    const triage = judge({ 'also make it blue': 'steer' });
+    const h = makeHarness([...textDeltas('Hi'), DONE_EVENT], {
+      messageQueue: queue,
+      queueTriage: triage,
+    });
+
+    const events = await runWeb(h);
+
+    expect(queue.open).not.toHaveBeenCalled();
+    expect(h.runInputs[0].queue).toBeUndefined();
+    expect(triage.classify).not.toHaveBeenCalled();
+    expect(events.find((e) => e.event === 'done')?.data.queue).toEqual([]);
   });
 
   it('hands back what is still queued on done, runtime leftovers first', async () => {
@@ -2510,7 +2669,8 @@ describe('MaestroService.streamMessage — mid-turn message queue', () => {
 
     const events = await runWeb(h);
 
-    expect(queue.take).not.toHaveBeenCalled();
+    expect(queue.peek).not.toHaveBeenCalled();
+    expect(queue.takeItems).not.toHaveBeenCalled();
     expect(events.find((e) => e.event === 'done')?.data.queue).toEqual([
       { id: 'q-1', text: 'wait' },
     ]);

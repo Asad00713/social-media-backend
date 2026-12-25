@@ -114,6 +114,33 @@ class FakeRedis implements MaestroQueueRedis {
         if (end === '1') this.strings.delete(turn);
         return out;
       }
+      case QUEUE_SCRIPTS.peek: {
+        const [turn, order, items] = k;
+        if (this.strings.get(turn) !== a[0]) return [];
+        const out: string[] = [];
+        for (const id of this.list(order)) {
+          const text = this.hash(items).get(id);
+          if (text !== undefined) out.push(id, text);
+        }
+        return out;
+      }
+      case QUEUE_SCRIPTS.takeItems: {
+        const [turn, order, items, gone] = k;
+        if (this.strings.get(turn) !== a[0]) return [];
+        const out: string[] = [];
+        for (let i = 2; i + 1 < a.length; i += 2) {
+          const [wanted, text] = [a[i], a[i + 1]];
+          if (this.hash(items).get(wanted) !== text) continue;
+          this.hash(items).delete(wanted);
+          this.lists.set(
+            order,
+            this.list(order).filter((x) => x !== wanted),
+          );
+          this.set(gone).add(wanted);
+          out.push(wanted, text);
+        }
+        return out;
+      }
       default:
         throw new Error('unknown script');
     }
@@ -234,6 +261,78 @@ describe('MaestroQueueService', () => {
       await service.enqueue(CONV, { id: id(1), text: 'stale' });
       await service.open(CONV, TURN);
       await expect(service.take(CONV, TURN)).resolves.toEqual([]);
+    });
+  });
+
+  describe('peek and takeItems (the steering triage)', () => {
+    it('peek reads the queue in order and leaves it in place', async () => {
+      const { service } = setup();
+      await service.open(CONV, TURN);
+      await service.enqueue(CONV, { id: id(1), text: 'a' });
+      await service.enqueue(CONV, { id: id(2), text: 'b' });
+      const expected = [
+        { id: id(1), text: 'a' },
+        { id: id(2), text: 'b' },
+      ];
+      await expect(service.peek(CONV, TURN)).resolves.toEqual(expected);
+      await expect(service.peek(CONV, TURN)).resolves.toEqual(expected);
+      await expect(service.peek(CONV, 'other-turn')).resolves.toEqual([]);
+    });
+
+    it('takeItems takes only the named ones; the rest keep their order and come back on finish', async () => {
+      const { service } = setup();
+      await service.open(CONV, TURN);
+      for (const [n, text] of [
+        [1, 'bikes'],
+        [2, 'shorter'],
+        [3, 'weather'],
+      ] as const) {
+        await service.enqueue(CONV, { id: id(n), text });
+      }
+
+      await expect(
+        service.takeItems(CONV, TURN, [{ id: id(2), text: 'shorter' }]),
+      ).resolves.toEqual([{ id: id(2), text: 'shorter' }]);
+      // Taken: gone for good, so a late edit says so.
+      await expect(service.update(CONV, id(2), 'x')).resolves.toBe(
+        'ALREADY_TAKEN',
+      );
+      await expect(service.finish(CONV, TURN)).resolves.toEqual([
+        { id: id(1), text: 'bikes' },
+        { id: id(3), text: 'weather' },
+      ]);
+    });
+
+    it('takeItems leaves a message that was edited after it was judged', async () => {
+      const { service } = setup();
+      await service.open(CONV, TURN);
+      await service.enqueue(CONV, { id: id(1), text: 'make it blue' });
+      await service.update(CONV, id(1), 'show me bike images');
+
+      await expect(
+        service.takeItems(CONV, TURN, [{ id: id(1), text: 'make it blue' }]),
+      ).resolves.toEqual([]);
+      await expect(service.peek(CONV, TURN)).resolves.toEqual([
+        { id: id(1), text: 'show me bike images' },
+      ]);
+    });
+
+    it('only the owning turn can take, and Redis down takes nothing', async () => {
+      const { redis, service } = setup();
+      await service.open(CONV, TURN);
+      await service.enqueue(CONV, { id: id(1), text: 'a' });
+      await expect(
+        service.takeItems(CONV, 'other-turn', [{ id: id(1), text: 'a' }]),
+      ).resolves.toEqual([]);
+      redis.mode = 'down';
+      await expect(service.peek(CONV, TURN)).resolves.toEqual([]);
+      await expect(
+        service.takeItems(CONV, TURN, [{ id: id(1), text: 'a' }]),
+      ).resolves.toEqual([]);
+      redis.mode = 'up';
+      await expect(service.peek(CONV, TURN)).resolves.toEqual([
+        { id: id(1), text: 'a' },
+      ]);
     });
   });
 

@@ -132,6 +132,7 @@ import { WhatsAppTemplatesModule } from '../whatsapp-templates/whatsapp-template
 import { MaestroChannelAdminServices } from './tools/channel-admin.shared';
 import { MaestroQueueController } from './maestro-queue.controller';
 import { MaestroQueueService } from './services/maestro-queue.service';
+import { QueuedMessageTriageService } from './services/queued-message-triage';
 
 /**
  * Its own Redis client for the poll leases and the send limiter, like
@@ -249,6 +250,9 @@ const WHATSAPP_AGENT_PROVIDERS: Provider[] = [
     // Messages typed while a turn runs. On the shared REDIS_CLIENT that
     // AnalyticsModule exports (and closes on shutdown).
     MaestroQueueService,
+    // Steer-or-separate judge for those messages (Haiku, ClaudeTextService
+    // from AiModule).
+    QueuedMessageTriageService,
     // Plan + launch gates for tools (SubscriptionLookupService from
     // BillingModule, WhatsAppLaunch from ChannelsModule).
     MaestroToolFeatures,

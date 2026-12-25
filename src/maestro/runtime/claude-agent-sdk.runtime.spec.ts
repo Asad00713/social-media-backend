@@ -4,6 +4,7 @@ import {
   textBlocksOf,
 } from './claude-agent-sdk.runtime';
 import { withToolProgress } from './tool-progress';
+import { queuedMessageText } from './queued-messages';
 import type { AgentEvent, AgentRunInput } from '../maestro.types';
 
 /**
@@ -523,11 +524,20 @@ describe('ClaudeAgentSdkRuntime', () => {
         type: 'user',
         message: { role: 'user', content: 'hi' },
       });
+      // Framed as an ADDITION to the work in progress, exactly as the
+      // Messages-API runtime frames it — never the raw text, which read as a
+      // new request replacing the old one.
       expect(seen[1]).toMatchObject({
         type: 'user',
         priority: 'next',
-        message: { role: 'user', content: 'also make it blue' },
+        message: {
+          role: 'user',
+          content: queuedMessageText('also make it blue'),
+        },
       });
+      expect(String((seen[1].message as { content: string }).content)).toMatch(
+        /^The user added this while you were working\. It does not replace their earlier request/,
+      );
       expect(typeof seen[1].uuid).toBe('string');
       // The documented acknowledgment flag is what makes the echo exist.
       const options = ((mockQuery.mock.calls[0] as unknown[])[0] as QueryParams)

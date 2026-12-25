@@ -217,8 +217,11 @@ export interface QueuedUserMessage {
  */
 export interface TurnMessageQueue {
   /**
-   * Takes everything queued so far, in order, off the queue. Never throws:
-   * an unreachable store reads as an empty queue.
+   * Takes the queued messages that belong in THIS turn — the ones the triage
+   * judged to steer the work in progress (a correction, an added detail, a
+   * cancel) — in order, off the queue. An unrelated new request is left
+   * queued: it comes back in `done.queue` and runs as its own turn. Never
+   * throws: an unreachable store reads as an empty queue.
    */
   take(): Promise<QueuedUserMessage[]>;
 }
