@@ -5,37 +5,53 @@
 import { sql } from 'drizzle-orm';
 import type { DbType } from '../drizzle/db';
 import type { RecipientState } from '../drizzle/schema/whatsapp-campaigns.schema';
-import { countUsed, sharedAccounts } from './audience.queries';
+import { countUsed, sharedAccounts, turnOf } from './audience.queries';
+import { HAS_ANSWERED } from './follow-up.queries';
 import { openCampaign, perDayOf } from './run.queries';
 
 export const BATCH = 10;
 
-export interface NextCampaign {
+/** One message of one campaign: what a batch is made of. */
+export interface NextMessage {
   id: string;
   workspaceId: string;
+  messageId: string;
 }
 
-/** The number's next campaign with someone due, leaving out `held` ones. */
-export async function nextCampaign(
+/** The number's next message with someone due, leaving out `held` ones. */
+export async function nextMessage(
   db: DbType,
   channelId: number,
   held: string[],
-): Promise<NextCampaign | null> {
-  const res = await db.execute<{ id: string; workspace_id: string }>(sql`
-    SELECT c.id, c.workspace_id
+): Promise<NextMessage | null> {
+  const res = await db.execute<{
+    id: string;
+    workspace_id: string;
+    message_id: string;
+  }>(sql`
+    SELECT c.id, c.workspace_id, m.id AS message_id
       FROM whatsapp_campaigns w
       JOIN campaigns c ON c.id = w.campaign_id AND c.status = 'active'
       JOIN workspace ws ON ws.id = c.workspace_id AND ws.deleted_at IS NULL
+      JOIN whatsapp_campaign_messages m ON m.campaign_id = c.id
      WHERE w.channel_id = ${channelId}::int AND w.locked_at IS NOT NULL
-       AND NOT (c.id::text IN (SELECT jsonb_array_elements_text(${JSON.stringify(held)}::jsonb)))
+       AND NOT (m.id::text IN (SELECT jsonb_array_elements_text(${JSON.stringify(held)}::jsonb)))
        AND EXISTS (SELECT 1 FROM whatsapp_campaign_recipients r
-                    WHERE r.campaign_id = c.id AND r.state = 'waiting'
+                    WHERE r.campaign_id = c.id AND r.message_id = m.id
+                      AND r.state = 'waiting'
                       AND (r.next_try_at IS NULL OR r.next_try_at <= now()))
-     ORDER BY w.go_first_at DESC NULLS LAST, w.locked_at, c.id
+     ORDER BY w.go_first_at DESC NULLS LAST, ${turnOf('w', 'm')}, w.locked_at,
+              c.id, m.position
      LIMIT 1
   `);
   const row = res.rows[0];
-  return row ? { id: row.id, workspaceId: row.workspace_id } : null;
+  return row
+    ? {
+        id: row.id,
+        workspaceId: row.workspace_id,
+        messageId: row.message_id,
+      }
+    : null;
 }
 
 /** Numbers with a campaign that has someone due. */
@@ -67,7 +83,7 @@ export type Claim =
   | { is: 'claimed'; people: ClaimedPerson[] }
   /** The business has reached its limit for now. */
   | { is: 'full' }
-  /** What is left of it belongs to a campaign that goes first. */
+  /** What is left of it belongs to a message that goes first. */
   | { is: 'behind' }
   | { is: 'stopped' };
 
@@ -75,6 +91,9 @@ export async function claimPeople(
   db: DbType,
   i: {
     campaignId: string;
+    messageId: string;
+    /** Whoever has answered since doesn't get it. */
+    isFollowUp: boolean;
     channelId: number;
     wabaId: string;
     templateId: string;
@@ -103,18 +122,20 @@ export async function claimPeople(
       const ahead = await tx.execute<{ n: number }>(sql`
         SELECT count(*)::int AS n
           FROM whatsapp_campaigns me
-          JOIN whatsapp_campaigns w ON w.campaign_id <> me.campaign_id
-           AND w.waba_id IN (${sharedAccounts(i.wabaId)}) AND w.locked_at IS NOT NULL
+          JOIN whatsapp_campaign_messages mine ON mine.id = ${i.messageId}::uuid
+          JOIN whatsapp_campaigns w ON w.waba_id IN (${sharedAccounts(i.wabaId)})
+           AND w.locked_at IS NOT NULL
+          JOIN whatsapp_campaign_messages m ON m.campaign_id = w.campaign_id AND m.id <> mine.id
            AND (COALESCE(w.go_first_at, '-infinity') > COALESCE(me.go_first_at, '-infinity')
                 OR (w.go_first_at IS NOT DISTINCT FROM me.go_first_at
-                    AND (w.locked_at, w.campaign_id) < (me.locked_at, me.campaign_id)))
+                    AND (${turnOf('w', 'm')}, w.locked_at, w.campaign_id, m.position)
+                        < (${turnOf('me', 'mine')}, me.locked_at, me.campaign_id, mine.position)))
           JOIN campaigns c ON c.id = w.campaign_id AND c.status = 'active'
           JOIN whatsapp_campaign_recipients r ON r.campaign_id = w.campaign_id
-           AND r.state = 'waiting'
+           AND r.message_id = m.id AND r.state = 'waiting'
            AND (r.next_try_at IS NULL OR r.next_try_at <= now())
           -- One that can't send now must not hold the others up.
           JOIN workspace ws ON ws.id = c.workspace_id AND ws.deleted_at IS NULL
-          JOIN whatsapp_campaign_messages m ON m.campaign_id = w.campaign_id AND m.position = 1
           JOIN whatsapp_message_templates t ON t.id = m.template_id AND t.status = 'APPROVED'
          WHERE me.campaign_id = ${i.campaignId}::uuid AND w.channel_id IS NOT NULL`);
       room = Math.min(BATCH, left - Number(ahead.rows[0]?.n ?? 0));
@@ -132,7 +153,8 @@ export async function claimPeople(
     }>(sql`
       WITH picked AS (
         SELECT r.id FROM whatsapp_campaign_recipients r
-         WHERE r.campaign_id = ${i.campaignId}::uuid AND r.state = 'waiting'
+         WHERE r.campaign_id = ${i.campaignId}::uuid
+           AND r.message_id = ${i.messageId}::uuid AND r.state = 'waiting'
            AND (r.next_try_at IS NULL OR r.next_try_at <= now())
          ORDER BY r.send_order, r.id
          LIMIT ${room}::int
@@ -143,6 +165,8 @@ export async function claimPeople(
                  WHEN p.id IS NULL THEN 'removed'
                  -- The old number may be someone else's.
                  WHEN p.phone_e164 IS DISTINCT FROM r.phone_e164 THEN 'number_changed'
+                 -- Someone is talking to them now.
+                 WHEN ${i.isFollowUp} AND ${HAS_ANSWERED} THEN 'replied'
                  WHEN ${i.isMarketing} AND EXISTS (
                    SELECT 1 FROM whatsapp_marketing_stops s
                     WHERE s.waba_id = ${i.wabaId} AND s.phone_e164 = r.phone_e164)

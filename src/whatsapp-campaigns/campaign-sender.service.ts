@@ -35,12 +35,12 @@ import { skipWaiting } from './run.queries';
 import { saveStop } from './signal.queries';
 import {
   claimPeople,
-  nextCampaign,
+  nextMessage,
   saveAccepted,
   saveRefused,
   type AcceptedSend,
   type ClaimedPerson,
-  type NextCampaign,
+  type NextMessage,
   type RefusedSend,
 } from './sender.queries';
 import type { MessageRules } from './types/message-rules';
@@ -55,7 +55,7 @@ type Attempt =
   | { person: ClaimedPerson; accepted: AcceptedSend }
   | { person: ClaimedPerson; outcome: SendOutcome };
 
-/** `held`: this campaign can't go now. `rest`: the number can't. */
+/** `held`: this message can't go now. `rest`: the number can't. */
 type BatchResult = 'sent' | 'held' | 'rest';
 
 /** What one run keeps instead of asking again every second. */
@@ -91,27 +91,28 @@ export class CampaignSenderService {
     const run: Run = { channelId, tokens: new Map(), links: new Map() };
     const held: string[] = [];
     while (!shouldStop()) {
-      const next = await nextCampaign(this.db, channelId, held);
+      const next = await nextMessage(this.db, channelId, held);
       if (!next) return;
       const startedAt = Date.now();
       const result = await this.batch(run, next);
       if (result === 'rest') return;
-      if (result === 'held') held.push(next.id);
+      if (result === 'held') held.push(next.messageId);
       else await this.sleep(Math.max(0, BATCH_MS - (Date.now() - startedAt)));
     }
   }
 
-  private async batch(run: Run, next: NextCampaign): Promise<BatchResult> {
-    const { id, workspaceId } = next;
+  private async batch(run: Run, next: NextMessage): Promise<BatchResult> {
+    const { id, workspaceId, messageId } = next;
     const now = this.now();
-    const [loaded, [first], timeZone] = await Promise.all([
+    const [loaded, messages, timeZone] = await Promise.all([
       loadCampaign(this.db, workspaceId, id),
       loadMessages(this.db, id),
       loadWorkspaceTimezone(this.db, workspaceId),
     ]);
     const { wa } = loaded;
-    const template = first?.template ?? null;
-    const rules = first?.message.rules ?? { blanks: [] };
+    const mine = messages.find((m) => m.message.id === messageId);
+    const template = mine?.template ?? null;
+    const rules = mine?.message.rules ?? { blanks: [] };
 
     const state = templateStateOf(template);
     if (state === 'review') return 'held';
@@ -120,6 +121,7 @@ export class CampaignSenderService {
         id,
         {
           reason: state === 'ok' ? 'template_missing' : state,
+          messageId,
           until: template?.pausedUntil,
         },
         now,
@@ -127,8 +129,8 @@ export class CampaignSenderService {
       return 'held';
     }
     if (hasOfferEnded(rules, now, timeZone)) {
-      if (wa.leaveOutLate) await skipWaiting(this.db, id, 'offer_ended');
-      else await this.runs.pause(id, { reason: 'offer_ended' }, now);
+      if (wa.leaveOutLate) await skipWaiting(this.db, id, 'offer_ended', messageId);
+      else await this.runs.pause(id, { reason: 'offer_ended', messageId }, now);
       return 'held';
     }
     const isQuietOff = wa.quietOffUntil !== null && wa.quietOffUntil > now;
@@ -149,6 +151,8 @@ export class CampaignSenderService {
       this.db,
       {
         campaignId: id,
+        messageId,
+        isFollowUp: (mine?.message.position ?? 1) > 1,
         channelId: run.channelId,
         wabaId: wa.wabaId,
         templateId: template.id,
@@ -182,7 +186,7 @@ export class CampaignSenderService {
         });
       }),
     );
-    const result = await this.save(id, wa.wabaId, attempts);
+    const result = await this.save(next, wa.wabaId, attempts);
 
     const people = attempts.flatMap((a) => {
       if (!('accepted' in a)) return [];
@@ -247,7 +251,7 @@ export class CampaignSenderService {
   }
 
   private async save(
-    campaignId: string,
+    { id: campaignId, messageId }: NextMessage,
     wabaId: string,
     attempts: Attempt[],
   ): Promise<{ next: BatchResult; sentAt: Map<string, Date> }> {
@@ -286,7 +290,7 @@ export class CampaignSenderService {
     if (pause) {
       await this.runs.pause(
         campaignId,
-        { reason: pause.reason, code: pause.code },
+        { reason: pause.reason, code: pause.code, messageId },
         now,
       );
       return { next: 'held', sentAt };

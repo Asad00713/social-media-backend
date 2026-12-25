@@ -17,6 +17,9 @@ export type CampaignEventType =
   | 'resumed'
   | 'changed'
   | 'retried'
+  | 'time_skipped'
+  | 'time_restored'
+  | 'time_changed'
   | 'stopped'
   | 'finished';
 
