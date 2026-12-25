@@ -322,4 +322,39 @@ describe('InboxRealtimeService', () => {
       }
     });
   });
+
+  describe('conversationsChanged', () => {
+    const NAME = 'inbox.conversations.changed';
+
+    it('tells the first change at once, with fresh counts right after', async () => {
+      service.conversationsChanged(WS);
+      expect(emitted(NAME)).toEqual([[WS, NAME, { workspaceId: WS }]]);
+      await tick(500);
+      expect(emitted('inbox.conversation.counts.changed')).toHaveLength(1);
+      await tick(10_000);
+      expect(emitted(NAME)).toHaveLength(1);
+    });
+
+    it('groups the rest to one in five seconds and never loses the last', async () => {
+      // A batch every second for 12 seconds: at 0, 5 and 10, then the last at 15.
+      for (let i = 0; i < 12; i++) {
+        service.conversationsChanged(WS);
+        await tick(1000);
+      }
+      expect(emitted(NAME)).toHaveLength(3);
+      await tick(3000);
+      expect(emitted(NAME)).toHaveLength(4);
+      await tick(20_000);
+      expect(emitted(NAME)).toHaveLength(4);
+    });
+
+    it('keeps workspaces apart and starts afresh after a quiet spell', async () => {
+      service.conversationsChanged(WS);
+      service.conversationsChanged('ws-2');
+      expect(emitted(NAME)).toHaveLength(2);
+      await tick(5000);
+      service.conversationsChanged(WS);
+      expect(emitted(NAME)).toHaveLength(3);
+    });
+  });
 });

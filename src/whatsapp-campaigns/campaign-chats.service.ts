@@ -92,6 +92,8 @@ export class CampaignChatsService {
           FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb) AS g(m text, t text)
          WHERE r.meta_message_id = g.m`);
       await this.catchUp(channel.id, people);
+      // Last: an open Inbox reads at once, and must find the campaign's name.
+      this.inbox.announce(campaign.workspaceId);
     } catch (err) {
       this.logger.warn(
         `Campaign ${campaign.id}: chats not written yet (${errName(err)})`,
