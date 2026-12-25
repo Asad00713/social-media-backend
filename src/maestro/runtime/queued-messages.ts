@@ -6,14 +6,24 @@
  */
 
 /**
- * The words around a queued message in the Messages-API runtime.
+ * The opening line of a steered message, in both runtimes.
  *
- * Mirrors the framing Claude Code itself gives a message the user typed while
- * it worked (the Agent SDK runtime gets that framing from the CLI), so both
- * runtimes show the model the same thing.
+ * Only a message the triage judged to be about the work in progress reaches
+ * the model mid-turn (see queued-message-triage.ts), so it is framed as an
+ * ADDITION to that work. A bare "the user sent a new message" read as a new
+ * request that replaced the old one: in production a mid-search addition got
+ * the only answer and the researched question was never written up.
+ */
+export const STEERED_MESSAGE_PREAMBLE =
+  'The user added this while you were working. It does not replace their earlier request unless it clearly corrects, changes or cancels it: apply it to the current work, and still deliver what was asked.';
+
+/**
+ * The text a steered message reaches the model as. Both runtimes send exactly
+ * this: the Messages API as a text block after the tool results, the Agent SDK
+ * as the content of the user message it pushes with `priority: 'next'`.
  */
 export function queuedMessageText(text: string): string {
-  return `The user sent a new message while you were working:\n${text}`;
+  return `${STEERED_MESSAGE_PREAMBLE}\n\n${text}`;
 }
 
 /**

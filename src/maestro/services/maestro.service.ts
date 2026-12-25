@@ -35,6 +35,11 @@ import {
   MaestroQueueService,
   messageQueueEnabled,
 } from './maestro-queue.service';
+import {
+  createSteeringQueue,
+  QueuedMessageTriageService,
+  type QueueClassifier,
+} from './queued-message-triage';
 import { assembleMaestroTools } from '../tools/assemble';
 import { MAESTRO_MODELS } from '../maestro-models';
 import { gateTools } from '../tools/capability-gate';
@@ -480,6 +485,9 @@ export class MaestroService {
     // The mid-turn message queue (Redis). Optional for the same reason; when
     // absent a turn simply runs without one.
     @Optional() private readonly messageQueue?: MaestroQueueService,
+    // Steer-or-separate judge for queued messages. Optional for the same
+    // reason; MaestroModule always provides it.
+    @Optional() private readonly queueTriage?: QueuedMessageTriageService,
   ) {}
 
   /**
@@ -1783,13 +1791,22 @@ export class MaestroService {
         const queue = this.messageQueue;
         const openId = turnId;
         queueTurnId = openId;
-        input.queue = {
-          // A question card ends the turn; nothing is taken after one.
-          take: () =>
-            maestroQuestion || queueTurnId !== openId
-              ? Promise.resolve([])
-              : queue.take(conversationId, openId),
+        // Each queued message is judged before it can reach the model: one
+        // about the work in progress is steered into this turn, an unrelated
+        // one stays queued and runs as its own turn (queued-message-triage.ts).
+        // No classifier (a hand-built service) sets everything aside — the
+        // fail-safe, never a dropped message.
+        const classifier: QueueClassifier = this.queueTriage ?? {
+          classify: () => Promise.resolve('separate'),
         };
+        input.queue = createSteeringQueue({
+          request: message,
+          classifier,
+          peek: () => queue.peek(conversationId, openId),
+          takeItems: (items) => queue.takeItems(conversationId, openId, items),
+          // A question card ends the turn; nothing is taken after one.
+          paused: () => Boolean(maestroQuestion) || queueTurnId !== openId,
+        });
       }
 
       yield { event: 'message_start', data: { messageId: turnId } };

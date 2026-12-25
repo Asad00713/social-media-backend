@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { MessagesApiRuntime } from './messages-api.runtime';
 import { withToolProgress } from './tool-progress';
+import { queuedMessageText, STEERED_MESSAGE_PREAMBLE } from './queued-messages';
 import { MAESTRO_API_RUNTIME_KEY_ENV } from '../auth/agent-auth';
 import { ToolResultWithImages } from '../tools/run-tool';
 import type {
@@ -797,8 +798,11 @@ describe('MessagesApiRuntime', () => {
         'text',
         'text',
       ]);
-      expect(last.content[2].text).toContain('also make it blue');
-      expect(last.content[3].text).toContain('and post at 9');
+      // Framed as additions to the current work, the same text the Agent SDK
+      // runtime pushes.
+      expect(last.content[2].text).toBe(queuedMessageText('also make it blue'));
+      expect(last.content[3].text).toBe(queuedMessageText('and post at 9'));
+      expect(last.content[2].text).toContain(STEERED_MESSAGE_PREAMBLE);
 
       // Reported in order, placed after the second tool call (index 1).
       const taken = events.filter((e) => e.type === 'queued_message_taken');

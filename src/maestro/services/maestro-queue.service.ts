@@ -142,6 +142,50 @@ return out
 `;
 
 /**
+ * KEYS turn, order, items. ARGV turnId.
+ * What is queued, in order, left in place — the steering triage reads it
+ * before deciding what to take. Only the owning turn sees anything.
+ */
+const PEEK_SCRIPT = `
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return {} end
+local ids = redis.call('LRANGE', KEYS[2], 0, -1)
+local out = {}
+for _, id in ipairs(ids) do
+  local text = redis.call('HGET', KEYS[3], id)
+  if text then
+    table.insert(out, id)
+    table.insert(out, text)
+  end
+end
+return out
+`;
+
+/**
+ * KEYS turn, order, items, gone. ARGV turnId, ttl, id, text, id, text...
+ * Takes ONLY the named messages, and each only if its text is still the text
+ * the caller decided on (an edit in between leaves it queued, to be judged
+ * again). Everything else keeps its place. Returns [id, text, ...] taken, in
+ * the order named.
+ */
+const TAKE_ITEMS_SCRIPT = `
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return {} end
+local out = {}
+for i = 3, #ARGV - 1, 2 do
+  local id = ARGV[i]
+  local text = redis.call('HGET', KEYS[3], id)
+  if text and text == ARGV[i + 1] then
+    redis.call('HDEL', KEYS[3], id)
+    redis.call('LREM', KEYS[2], 0, id)
+    redis.call('SADD', KEYS[4], id)
+    table.insert(out, id)
+    table.insert(out, text)
+  end
+end
+if #out > 0 then redis.call('EXPIRE', KEYS[4], ARGV[2]) end
+return out
+`;
+
+/**
  * KEYS turn, order, items. ARGV turnId, ttl.
  * A new turn starts with an empty queue: anything left belongs to a turn
  * that died without ending (the client still holds its own copies).
@@ -159,6 +203,8 @@ export const QUEUE_SCRIPTS = {
   remove: REMOVE_SCRIPT,
   reorder: REORDER_SCRIPT,
   take: TAKE_SCRIPT,
+  peek: PEEK_SCRIPT,
+  takeItems: TAKE_ITEMS_SCRIPT,
   open: OPEN_SCRIPT,
 } as const;
 
@@ -325,6 +371,55 @@ export class MaestroQueueService {
     turnId: string,
   ): Promise<QueuedUserMessage[]> {
     return this.drain(conversationId, turnId, false);
+  }
+
+  /**
+   * What is queued, in order, without taking it. Only the turn that opened
+   * the queue sees anything. Never throws: Redis down reads as empty.
+   */
+  async peek(
+    conversationId: string,
+    turnId: string,
+  ): Promise<QueuedUserMessage[]> {
+    const k = keysOf(conversationId);
+    try {
+      return pairsOf(
+        await this.run(PEEK_SCRIPT, [k.turn, k.order, k.items], [turnId]),
+      );
+    } catch (err) {
+      this.logger.warn(`queue peek failed: ${errorText(err)}`);
+      return [];
+    }
+  }
+
+  /**
+   * Take only these messages off the queue — each only if it is still queued
+   * with exactly this text. The rest stay, in their order. Returns what was
+   * taken, in the order given. Never throws.
+   */
+  async takeItems(
+    conversationId: string,
+    turnId: string,
+    items: QueuedUserMessage[],
+  ): Promise<QueuedUserMessage[]> {
+    if (items.length === 0) return [];
+    const k = keysOf(conversationId);
+    try {
+      return pairsOf(
+        await this.run(
+          TAKE_ITEMS_SCRIPT,
+          [k.turn, k.order, k.items, k.gone],
+          [
+            turnId,
+            String(MAESTRO_QUEUE_TTL_SECONDS),
+            ...items.flatMap((item) => [item.id, item.text]),
+          ],
+        ),
+      );
+    } catch (err) {
+      this.logger.warn(`queue take failed: ${errorText(err)}`);
+      return [];
+    }
   }
 
   /**

@@ -53,6 +53,8 @@ export class TavilyService {
       includeDomains?: string[];
       excludeDomains?: string[];
       topic?: 'general' | 'news';
+      /** Only pages published this recently (Tavily drops undated pages). */
+      timeRange?: 'day' | 'week' | 'month' | 'year';
     },
   ): Promise<TavilySearchResponse> {
     if (!this.client) {
@@ -74,6 +76,7 @@ export class TavilyService {
         includeDomains: options?.includeDomains,
         excludeDomains: options?.excludeDomains,
         topic: options?.topic || 'general',
+        ...(options?.timeRange ? { timeRange: options.timeRange } : {}),
       });
 
       const results: TavilySearchResult[] = response.results.map((r) => ({

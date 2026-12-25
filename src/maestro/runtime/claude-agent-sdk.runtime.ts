@@ -14,7 +14,7 @@ import type {
   ToolResultContent,
   TurnMessageQueue,
 } from '../maestro.types';
-import { isQuestionOutput } from './queued-messages';
+import { isQuestionOutput, queuedMessageText } from './queued-messages';
 import type { ToolOutcome } from '../tools/run-tool';
 import {
   buildMcpServer,
@@ -178,7 +178,9 @@ class SdkQueuePickup {
         this.sent.set(uuid, item);
         this.channel.push({
           type: 'user',
-          message: { role: 'user', content: item.text },
+          // Framed the same way as on the Messages API: an addition to the
+          // work in progress, never a replacement for it.
+          message: { role: 'user', content: queuedMessageText(item.text) },
           parent_tool_use_id: null,
           priority: 'next',
           uuid,
