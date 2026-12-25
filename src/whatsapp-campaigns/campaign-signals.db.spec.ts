@@ -142,8 +142,15 @@ describeInboxDb('What Meta tells us after sending (real Postgres)', () => {
           people: 1,
           canRetry: false,
           retryFrom: null,
+          retryLater: 0,
         },
-        { reason: 'opted_out', people: 1, canRetry: false, retryFrom: null },
+        {
+          reason: 'opted_out',
+          people: 1,
+          canRetry: false,
+          retryFrom: null,
+          retryLater: 0,
+        },
       ]);
     }));
 

@@ -85,6 +85,67 @@ describeInboxDb('What a campaign’s report tells (real Postgres)', () => {
       expect(after.items.every((p) => p.plannedOn === null)).toBe(true);
     }));
 
+  it('says how many can be tried now, and tries exactly those', () =>
+    withRunWorld(async (w) => {
+      const id = await launch(w, 4);
+      await w.drain();
+      // Meta's daily cap: three failed days ago, one an hour ago.
+      await w.client.query(
+        `UPDATE whatsapp_campaign_recipients
+            SET state = 'failed', reason = 'meta_limit',
+                failed_at = now() - CASE WHEN phone_e164 = $2
+                  THEN interval '1 hour' ELSE interval '3 days' END
+          WHERE campaign_id = $1`,
+        [id, phoneOf(0)],
+      );
+      const [group] = (await w.report.report(w.workspaceId, id)).notDelivered;
+      expect(group).toMatchObject({ people: 4, canRetry: true, retryLater: 1 });
+      const hours = (Date.parse(group.retryFrom!) - Date.now()) / 3_600_000;
+      expect(Math.round(hours)).toBe(23);
+
+      await w.lifecycle.retry(w.workspaceId, w.ownerId, id);
+      const states = (await w.people(id)).map((p) => p.state).sort();
+      expect(states).toEqual(['failed', 'waiting', 'waiting', 'waiting']);
+    }));
+
+  it('pages don’t shift while replies come in; the export keeps to the search', () =>
+    withRunWorld(async (w) => {
+      const id = await launch(w, 5);
+      await w.drain();
+      const page = (offset: number, asOf?: string) =>
+        w.report.results(w.workspaceId, id, {
+          tab: 'all',
+          offset,
+          limit: 2,
+          asOf,
+        });
+      const first = await page(0);
+      const last = (await page(4)).items[0];
+      await w.client.query(
+        `UPDATE whatsapp_campaign_recipients SET replied_at = clock_timestamp()
+          WHERE id = $1`,
+        [last.id],
+      );
+      const rest = [
+        await page(2, first.asOf),
+        await page(4, first.asOf),
+      ].flatMap((p) => p.items);
+      const ids = [...first.items, ...rest].map((p) => p.id);
+      expect(new Set(ids).size).toBe(5);
+      expect(ids[4]).toBe(last.id);
+      // Asked afresh, who replied comes first.
+      const fresh = await page(0, new Date(Date.now() + 5_000).toISOString());
+      expect(fresh.items[0].id).toBe(last.id);
+
+      const { body } = await w.report.resultsCsv(
+        w.workspaceId,
+        id,
+        'all',
+        last.phone,
+      );
+      expect(body.trim().split('\r\n')).toHaveLength(2);
+    }));
+
   it('a campaign planned for one of the coming days shares that day', () =>
     withRunWorld(async (w) => {
       const id = await launch(w, 3);
