@@ -15,6 +15,7 @@ import type {
   TurnMessageQueue,
 } from '../maestro.types';
 import { isQuestionOutput, queuedMessageText } from './queued-messages';
+import { planContinuationReason } from '../services/plan-continuation';
 import type { ToolOutcome } from '../tools/run-tool';
 import {
   buildMcpServer,
@@ -24,6 +25,7 @@ import {
 } from '../tools/build-mcp-server';
 
 type AgentSdk = typeof import('@anthropic-ai/claude-agent-sdk');
+type SdkHookCallback = import('@anthropic-ai/claude-agent-sdk').HookCallback;
 
 /**
  * The text blocks of a tool_result's content, as the event carries them.
@@ -285,9 +287,40 @@ export class ClaudeAgentSdkRuntime implements AgentRuntime {
       }
     }
 
+    // "Finish your plan", at most once per turn (plan-continuation.ts).
+    //
+    // The CLI fires Stop when the model ends its turn, before the `result`
+    // message. `decision: 'block'` keeps the turn going with `reason` as the
+    // model's next input — the documented way to keep an agent working
+    // (code.claude.com/docs/en/hooks, Stop decision control). The CLI's own
+    // `stop_hook_active` guard and our flag together cap it at one round, so
+    // it can never loop. The hook runs in this process while the stream
+    // waits, so the `continuation` event is queued and flushed on the next
+    // message. The reason reaches the model only: it is not a streamed user
+    // message, so nothing here shows or stores it.
+    let nudged = false;
+    const pendingEvents: AgentEvent[] = [];
+    const stopHook: SdkHookCallback = (hookInput) => {
+      if (
+        hookInput.hook_event_name !== 'Stop' ||
+        hookInput.stop_hook_active ||
+        nudged ||
+        input.abortController?.signal.aborted
+      ) {
+        return Promise.resolve({});
+      }
+      const reason = planContinuationReason(input.ctx.turn);
+      if (!reason) return Promise.resolve({});
+      nudged = true;
+      this.logger.log(`plan unfinished at stop; sent back once`);
+      pendingEvents.push({ type: 'continuation' });
+      return Promise.resolve({ decision: 'block', reason });
+    };
+
     const conversation = sdk.query({
       prompt,
       options: {
+        hooks: { Stop: [{ hooks: [stopHook] }] },
         model: input.model,
         maxTurns: input.maxTurns ?? 8,
         tools: [], // disable ALL built-in FS/Bash/Web tools
@@ -353,6 +386,7 @@ export class ClaudeAgentSdkRuntime implements AgentRuntime {
 
     try {
       for await (const message of conversation) {
+        while (pendingEvents.length) yield pendingEvents.shift()!;
         switch (message.type) {
           case 'stream_event': {
             // eslint-disable-next-line @typescript-eslint/no-explicit-any -- raw stream event union

@@ -2,6 +2,7 @@ import { Logger } from '@nestjs/common';
 import type { AgentToolDefinition, ToolContext } from '../maestro.types';
 import { stampPendingAction } from './confirm';
 import { redactSecrets, redactSecretsDeep } from './redact-secrets';
+import { recordToolOutcome } from '../services/plan-continuation';
 
 /**
  * Running one tool, the same way for every runtime.
@@ -111,6 +112,9 @@ export async function runTool(
       args,
     );
     toolLogger.debug(`${def.name} -> ${outcomeOf(data)}`);
+    // The plan, a pending question and a failure, for the check that runs
+    // when the model stops (plan-continuation.ts).
+    recordToolOutcome(ctx, def.name, data, false);
     return {
       text: JSON.stringify(data),
       isError: false,
@@ -118,6 +122,7 @@ export async function runTool(
     };
   } catch (err) {
     toolLogger.warn(`${def.name} failed: ${String(err)}`);
+    recordToolOutcome(ctx, def.name, null, true);
     return {
       text: JSON.stringify({
         // A provider error can quote its request URL, token and all.

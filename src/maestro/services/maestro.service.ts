@@ -2013,6 +2013,19 @@ export class MaestroService {
           case 'queued_messages_unconsumed':
             unconsumedQueue = [...unconsumedQueue, ...ev.items];
             break;
+          // The model stopped with its plan unfinished and was sent back to
+          // finish it (plan-continuation.ts). What it wrote so far was not
+          // its last word: a follow-ups line in it was premature (it was
+          // held back, never shown), and what comes next is a new paragraph.
+          case 'continuation':
+            if (markerIdx !== -1) {
+              raw = raw.slice(0, markerIdx);
+              markerIdx = -1;
+              emittedLen = Math.min(emittedLen, raw.length);
+            }
+            if (raw.trim() && !raw.endsWith('\n\n')) raw += '\n\n';
+            partialText = raw;
+            break;
           // A running tool's progress, passed on as it is; not stored (the
           // tool's final result is).
           case 'tool_progress':

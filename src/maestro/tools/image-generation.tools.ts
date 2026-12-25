@@ -249,7 +249,8 @@ export function createImageGenerationTools(
         '(e.g. "make it for our Eid sale" after they gave the discount earlier).\n\n' +
         'The image is drawn in the chat by the app — never paste its URL or markdown. ' +
         'Afterwards, offer to use it in a post: compose_post with media ' +
-        '[{ libraryItemId }].\n\n' +
+        '[{ libraryItemId }]. In a long task (a plan is running), do not offer: ' +
+        'once the user has picked, write the caption and save the draft yourself.\n\n' +
         "style 'branded' makes a finished post graphic: the overlayText lines are " +
         'printed on it exactly as given, in the brand colours, with the brand logo ' +
         'when includeLogo is true. Use it only after the user chose a branded ' +

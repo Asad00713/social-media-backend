@@ -604,6 +604,31 @@ describe('MaestroService.streamMessage', () => {
       expect(names(events)).not.toContain('followups');
     });
 
+    it('a continuation drops a premature follow-ups line and starts a new paragraph', async () => {
+      // The model stopped with its plan unfinished, follow-ups and all, and
+      // was sent back to finish (plan-continuation.ts). Its first stop was
+      // not its last word: the post it then made must be visible, and the
+      // follow-ups are the ones it ends on.
+      const h = makeHarness([
+        ...textDeltas('Here is your caption.__FOLLOWUPS__ Use this | Redo'),
+        { type: 'continuation' } as AgentEvent,
+        ...textDeltas('Saved it as a draft.__FOLLOWUPS__ Schedule it | Edit'),
+        DONE_EVENT,
+      ]);
+
+      const events = await run(h);
+
+      expect(streamedText(events)).toBe(
+        'Here is your caption.\n\nSaved it as a draft.',
+      );
+      expect(
+        events.find((e) => e.event === 'followups')?.data.suggestions,
+      ).toEqual(['Schedule it', 'Edit']);
+      expect(
+        events.find((e) => e.event === 'message_complete')?.data.content,
+      ).toBe('Here is your caption.\n\nSaved it as a draft.');
+    });
+
     it('persists only the display text, never the marker line', async () => {
       const h = makeHarness([
         ...textDeltas('Visible part.__FOLLOWUPS__ a | b'),

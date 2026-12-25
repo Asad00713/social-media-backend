@@ -1,5 +1,6 @@
 import type { WorkspaceRole } from '../workspace-members/role-capabilities';
 import type { ToolDefinitionPolicy } from './tools/tool-policy';
+import type { MaestroPlan } from './tools/plan.tools';
 
 /**
  * Shared types for the Maestro agent module.
@@ -48,6 +49,17 @@ export interface ToolContext {
      * found twice keeps its first number). See web.tools.ts.
      */
     webCitations?: Map<string, number>;
+    /**
+     * The last update_plan snapshot drawn THIS turn. With `awaitingUser` and
+     * `lastToolFailed`, what decides whether a turn that stops with work left
+     * in its plan is sent back to finish (services/plan-continuation.ts).
+     * Recorded by runTool on both runtimes.
+     */
+    plan?: MaestroPlan;
+    /** A question card or a pick-one picture grid: the turn waits on the user. */
+    awaitingUser?: boolean;
+    /** The turn's latest tool call threw or returned `ok: false`. */
+    lastToolFailed?: boolean;
   };
   /**
    * Streams a running tool's progress to the client as a `tool_progress`
@@ -202,7 +214,15 @@ export type AgentEvent =
    * (the Agent SDK held them and the turn ended first). Emitted at most once,
    * before the runtime's last event, so the service can hand them back.
    */
-  | { type: 'queued_messages_unconsumed'; items: QueuedUserMessage[] };
+  | { type: 'queued_messages_unconsumed'; items: QueuedUserMessage[] }
+  /**
+   * The model stopped with its plan unfinished and was sent back, once, to
+   * finish it (services/plan-continuation.ts). The text it wrote before this
+   * was not its last word: a `__FOLLOWUPS__` line in it is dropped, and what
+   * follows is a new paragraph of the same reply. The nudge itself is never
+   * shown or stored.
+   */
+  | { type: 'continuation' };
 
 /** A message the user typed while a turn was running (the mid-turn queue). */
 export interface QueuedUserMessage {
