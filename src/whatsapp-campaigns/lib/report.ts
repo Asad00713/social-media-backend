@@ -8,14 +8,18 @@ export interface FailedGroup {
   people: number;
   /** The last of them to fail. */
   lastFailedAt: Date;
+  /** How many failed within Meta's day of rest: a retry now skips them. */
+  resting: number;
 }
 
 export interface NotDelivered {
   reason: string;
   people: number;
   canRetry: boolean;
-  /** Set while Meta's daily cap per person still holds. */
+  /** When the last of `retryLater` can be tried; null when nobody has to wait. */
   retryFrom: string | null;
+  /** How many Meta's daily cap per person still holds back. */
+  retryLater: number;
 }
 
 export function notDelivered(groups: FailedGroup[], now: Date): NotDelivered[] {
@@ -23,14 +27,16 @@ export function notDelivered(groups: FailedGroup[], now: Date): NotDelivered[] {
     .map((g) => {
       const canRetry = RETRYABLE.includes(g.reason as FailReason);
       const from =
-        g.reason === 'meta_limit'
+        g.reason === 'meta_limit' && g.resting > 0
           ? new Date(g.lastFailedAt.getTime() + META_LIMIT_REST_MS)
           : null;
+      const isResting = from !== null && from > now;
       return {
         reason: g.reason,
         people: g.people,
         canRetry,
-        retryFrom: from && from > now ? from.toISOString() : null,
+        retryFrom: isResting ? from.toISOString() : null,
+        retryLater: isResting ? g.resting : 0,
       };
     })
     .sort((a, b) => b.people - a.people || a.reason.localeCompare(b.reason));

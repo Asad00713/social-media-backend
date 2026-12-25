@@ -116,7 +116,7 @@ export class CampaignReportService {
           firstReplyCloses(this.db, id),
           loadDays(this.db, id, timeZone),
           loadReadHours(this.db, id, timeZone),
-          loadFailed(this.db, id),
+          loadFailed(this.db, id, now),
           loadBilled(this.db, id),
           loadEvents(this.db, id),
           campaign.status === 'active'
@@ -190,11 +190,19 @@ export class CampaignReportService {
   results(
     workspaceId: string,
     id: string,
-    q: { tab: ResultTab; q?: string; offset: number; limit: number },
+    q: {
+      tab: ResultTab;
+      q?: string;
+      offset: number;
+      limit: number;
+      asOf?: string;
+    },
   ): Promise<CampaignResultsDto> {
     return this.guarded('results', workspaceId, async () => {
       await loadCampaign(this.db, workspaceId, id);
-      return loadResults(this.db, id, q);
+      const asOf = q.asOf ? new Date(q.asOf) : new Date();
+      const page = await loadResults(this.db, id, { ...q, asOf });
+      return { ...page, asOf: asOf.toISOString() };
     });
   }
 
@@ -202,13 +210,16 @@ export class CampaignReportService {
     workspaceId: string,
     id: string,
     tab: ResultTab,
+    q?: string,
   ): Promise<{ fileName: string; body: string }> {
     return this.guarded('resultsCsv', workspaceId, async () => {
       await loadCampaign(this.db, workspaceId, id);
       const { items } = await loadResults(this.db, id, {
         tab,
+        q,
         offset: 0,
         limit: CSV_MAX,
+        asOf: new Date(),
       });
       return {
         fileName: `campaign-results-${new Date().toISOString().slice(0, 10)}.csv`,

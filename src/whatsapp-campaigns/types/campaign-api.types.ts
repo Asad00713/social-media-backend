@@ -228,6 +228,8 @@ export interface CampaignReportDto {
 export interface CampaignResultsDto {
   items: ResultPerson[];
   total: number;
+  /** Send it back with the next page: the order then stays as it was. */
+  asOf: string;
 }
 
 export interface ChatOffersDto {
